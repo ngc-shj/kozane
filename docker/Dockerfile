@@ -289,6 +289,45 @@ RUN set -eux; \
     cp kozane-virt.dtb /opt/microkit/sdk/kozane-virt.dtb; \
     chmod -R a+rX /opt/microkit/sdk
 
+# M10 plan P2: sigsum-go v1.0.0, the differential oracle (D8) and the
+# operator's submit and key tools. The official Go release and the sigsum-go
+# source are checked by sha256; the modules come from sigsum-go's go.sum
+# (`go mod download`) and the build itself runs with no network.
+FROM base AS sigsum
+RUN apt-get update -q && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+ARG TARGETARCH
+ARG GO_VERSION=1.27.3
+ARG GO_SHA256_ARM64=a06e99309dbcbdca1a8ccd2282c3ee146e55930886e26b4f1193269587165f49
+ARG GO_SHA256_AMD64=65efbc80fdc1fa2cd2631cad5b481777a68e8725f34e89f50fc6ac714e379b40
+ARG SIGSUM_VERSION=v1.0.0
+ARG SIGSUM_SHA256=22c4415fb817c8134e994023714ab68fa1934e56e186a85ad195b1b89d419c72
+# GOTOOLCHAIN=local: never fetch another Go toolchain.
+ENV PATH=/opt/go/bin:$PATH GOPATH=/opt/gopath GOTOOLCHAIN=local GOFLAGS=-mod=readonly CGO_ENABLED=0
+RUN set -eux; \
+    case "$TARGETARCH" in \
+        arm64) GO_SHA256="$GO_SHA256_ARM64";; \
+        amd64) GO_SHA256="$GO_SHA256_AMD64";; \
+        *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1;; \
+    esac; \
+    curl -sSfL -o /tmp/go.tar.gz "https://go.dev/dl/go${GO_VERSION}.linux-${TARGETARCH}.tar.gz"; \
+    echo "$GO_SHA256  /tmp/go.tar.gz" | sha256sum -c -; \
+    tar -xzf /tmp/go.tar.gz -C /opt; \
+    rm /tmp/go.tar.gz; \
+    curl -sSfL -o /tmp/sigsum.tar.gz "https://git.glasklar.is/sigsum/core/sigsum-go/-/archive/${SIGSUM_VERSION}/sigsum-go-${SIGSUM_VERSION}.tar.gz"; \
+    echo "$SIGSUM_SHA256  /tmp/sigsum.tar.gz" | sha256sum -c -; \
+    mkdir -p /src/sigsum-go; \
+    tar -xzf /tmp/sigsum.tar.gz -C /src/sigsum-go --strip-components=1; \
+    rm /tmp/sigsum.tar.gz; \
+    (cd /src/sigsum-go && go mod download)
+RUN --network=none set -eux; \
+    cd /src/sigsum-go; \
+    mkdir -p /opt/sigsum/bin; \
+    for c in sigsum-key sigsum-submit sigsum-verify sigsum-token sigsum-monitor; do \
+        go build -trimpath -o "/opt/sigsum/bin/$c" "./cmd/$c"; \
+    done; \
+    echo "$SIGSUM_VERSION" > /opt/sigsum/SOURCE
+
 FROM base
 RUN apt-get update -q && apt-get install -y --no-install-recommends \
     build-essential \
@@ -432,5 +471,15 @@ COPY --from=verus /opt/verus /opt/verus
 # verified sources, for the C5 pairing check (M5 plan C5).
 COPY --from=verus /src/verus/dependencies/syn /opt/verus/syn
 COPY --from=verus /src/verus/dependencies/prettyplease /opt/verus/prettyplease
+
+# M10 plan P2: sigsum-go (the sigsum stage), and ssh-keygen for the monitor's
+# owner-signed release acks (C6). Appended last so the layers above stay
+# cached.
+COPY --from=sigsum /opt/sigsum /opt/sigsum
+ENV PATH=/opt/sigsum/bin:$PATH
+USER root
+RUN apt-get update -q && apt-get install -y --no-install-recommends openssh-client \
+    && rm -rf /var/lib/apt/lists/*
+USER dev
 
 WORKDIR /work
