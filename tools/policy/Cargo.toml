@@ -27,6 +27,7 @@ policy-wire = { path = "../../crates/policy-wire", features = ["render", "verifi
 # tools/mksecrets: the `fleet` command renders each node's `NodeConfig`
 # through the same checks, not a second parser.
 secret-blob = { path = "../../crates/secret-blob" }
+sigsum-wire = { path = "../../crates/sigsum-wire", features = ["render"] }
 
 [lints.clippy]
 unwrap_used = "deny"

@@ -17,6 +17,10 @@ use crate::key_is_sound;
 use crate::policy::{Group, MAX_GROUPS, MAX_LOGS, MAX_MEMBERS, MAX_WITNESSES, Node, Policy, Quorum};
 
 pub const MAGIC: &[u8; 4] = b"KZTP";
+/// [`decode`] compares the magic as one integer, so the `policy` PD's
+/// rodata holds no second contiguous `KZTP` beside `TRUST` (C2: the image
+/// check requires the magic exactly once).
+const MAGIC_WORD: u32 = u32::from_be_bytes(*MAGIC);
 pub const VERSION: u8 = 1;
 const QUORUM_NONE: u8 = 0xff;
 const GROUP_BIT: u8 = 0x80;
@@ -73,7 +77,8 @@ fn node(b: u8, n_witnesses: u8, groups_so_far: u8) -> Result<Node, BlobError> {
 /// The policy and submitter key a trust blob holds.
 pub fn decode(blob: &[u8]) -> Result<(Policy, [u8; 32]), BlobError> {
     let mut r = Reader { rest: blob };
-    if r.take(4).map_err(|_| BlobError::BadMagic)? != MAGIC {
+    let magic: [u8; 4] = r.take(4).ok().and_then(|m| m.try_into().ok()).ok_or(BlobError::BadMagic)?;
+    if u32::from_be_bytes(magic) != MAGIC_WORD {
         return Err(BlobError::BadMagic);
     }
     if r.byte()? != VERSION {

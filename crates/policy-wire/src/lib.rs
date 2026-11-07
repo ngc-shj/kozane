@@ -12,13 +12,16 @@
 //! `magic "KZPP" ‖ format u16 ‖ fleet_id [16] ‖ version u32 ‖ min_release
 //! u32 ‖ prev_sha256 [32] ‖ roster_sha256 [32] ‖ peer_count (1..=MAX_PEERS)
 //! ‖ group_count (0..=MAX_GROUPS) ‖ peers ‖ groups ‖ sig_ed25519 [64] ‖
-//! sig_mldsa65 [3309] ‖ zero tail`. A peer is `wg_pub [32] ‖ rp_pub
+//! sig_mldsa65 [3309] ‖ proof_len u16 ‖ proof ‖ zero tail`, with
+//! `proof_len <= limits::PROOF_MAX` (M10 plan D3: the Sigsum proof, which
+//! the signatures do not cover; `proof_len = 0` with a zero rest is an M8
+//! slot). A peer is `wg_pub [32] ‖ rp_pub
 //! [SPK_LEN] ‖ groups u8 ‖ allowed_count (1..=MAX_ALLOWED) ‖ prefixes`; a
 //! group is `rule_count (1..=MAX_RULES) ‖ rules`; a rule is `dst prefix (5)
 //! ‖ proto u8 ‖ port_lo u16 ‖ port_hi u16`. Canonical: peers strictly
 //! ascending by raw `wg_pub`, rules within a group strictly ascending by
-//! their encoded bytes, exact length from the counts, every tail byte
-//! zero. Anything else is [`Reject::Malformed`].
+//! their encoded bytes, exact length from the counts, every byte after
+//! the proof zero. Anything else is [`Reject::Malformed`].
 //!
 //! [`Bundle`] has no public fields and no public constructor besides
 //! [`parse`] and [`open`]; [`Verified`] has none besides [`Verified::from_reply`]:
@@ -54,7 +57,7 @@
 #[cfg(any(test, feature = "render"))]
 extern crate alloc;
 
-use limits::{BUNDLE_MAX, MAX_ALLOWED, MAX_GROUPS, MAX_PEERS, MAX_RULES, SPK_LEN};
+use limits::{BUNDLE_MAX, MAX_ALLOWED, MAX_GROUPS, MAX_PEERS, MAX_RULES, PROOF_MAX, SPK_LEN};
 
 /// The verifier signs `DOMAIN ‖ body` (`body` from [`split`]).
 pub const DOMAIN: &[u8] = b"kozane-peer-policy-v1\0";
@@ -175,11 +178,15 @@ pub enum Reject {
     MeasureMismatch = 9,
     AdvanceFailed = 10,
     StateRefused = 11,
+    /// Signed and well-formed, but without a proof `sigsum_wire::verify`
+    /// accepts (M10 plan C3): the `policy` PD's alone, with
+    /// `BadSignature`'s view; `classify` never produces it.
+    Unlogged = 12,
 }
 
 impl Reject {
     /// Every reason, in code order (`ALL[i].code() == i`).
-    pub const ALL: [Reject; 12] = [
+    pub const ALL: [Reject; 13] = [
         Reject::Malformed,
         Reject::WrongFleet,
         Reject::BadSignature,
@@ -192,6 +199,7 @@ impl Reject {
         Reject::MeasureMismatch,
         Reject::AdvanceFailed,
         Reject::StateRefused,
+        Reject::Unlogged,
     ];
 
     /// A stable code for audit lines (M8 plan C9).
@@ -215,6 +223,7 @@ impl Reject {
             Reject::MeasureMismatch => "MeasureMismatch",
             Reject::AdvanceFailed => "AdvanceFailed",
             Reject::StateRefused => "StateRefused",
+            Reject::Unlogged => "Unlogged",
         }
     }
 }
@@ -249,6 +258,8 @@ struct Layout {
     peer_offsets: [usize; MAX_PEERS + 1],
     group_offsets: [usize; MAX_GROUPS + 1],
     sig_start: usize,
+    /// One past the proof: `sig_start + 64 + 3309 + 2 + proof_len`.
+    proof_end: usize,
 }
 
 /// The structural walk, generic over the rp public key length `K` so
@@ -256,7 +267,7 @@ struct Layout {
 /// real `SPK_LEN` (M8 plan C1); [`walk`] fixes `K = SPK_LEN` for every
 /// real caller. Checks every length, every count bound, canonical
 /// ordering, every prefix's host bits, every rule's proto/ports, and
-/// that the tail (after the signatures) is all zero. Does not look at
+/// the trailer ([`walk_trailer`]). Does not look at
 /// `NodeConfig`: that is [`parse`]'s job, once the structure is known
 /// sound.
 fn walk_structure<const K: usize>(slot: &[u8], total: usize) -> Result<Layout, Reject> {
@@ -298,12 +309,27 @@ fn walk_structure<const K: usize>(slot: &[u8], total: usize) -> Result<Layout, R
 
     let sig_start = pos;
     let sigs_end = advance(advance(sig_start, SIG_ED25519_LEN)?, SIG_MLDSA65_LEN)?;
-    let tail = slot.get(sigs_end..).ok_or(Reject::Malformed)?;
+    let proof_end = walk_trailer(slot, sigs_end, PROOF_MAX)?;
+
+    Ok(Layout { peer_count, group_count, peer_offsets, group_offsets, sig_start, proof_end })
+}
+
+/// The trailer after the signatures (M10 plan C3, D3): `proof_len u16 ‖
+/// proof ‖ zeros`, `proof_len <= max`. On `Ok(end)`, the proof is
+/// `slot[sigs_end + 2..end]`, `end <= slot.len()`, and every byte from
+/// `end` on is zero. Structure only: whether a proof is required, and
+/// whether it verifies, is the adjudicator's (the `policy` PD).
+fn walk_trailer(slot: &[u8], sigs_end: usize, max: usize) -> Result<usize, Reject> {
+    let proof_len = usize::from(read_u16(slot, sigs_end)?);
+    if proof_len > max {
+        return Err(Reject::Malformed);
+    }
+    let end = advance(advance(sigs_end, 2)?, proof_len)?;
+    let tail = slot.get(end..).ok_or(Reject::Malformed)?;
     if tail.iter().any(|&b| b != 0) {
         return Err(Reject::Malformed);
     }
-
-    Ok(Layout { peer_count, group_count, peer_offsets, group_offsets, sig_start })
+    Ok(end)
 }
 
 /// One peer entry at `pos` (I1.1 step): on `Ok((next, wg_pub))`,
@@ -613,14 +639,16 @@ impl<'a> Bundle<'a> {
     }
 }
 
-/// The body and the two signatures of a slot, split out by structure alone
-/// (D10: no signature verification here). The verifier (the `policy` PD)
-/// checks both signatures over `DOMAIN ‖ body` and, only then, calls
-/// [`parse`].
+/// The body, the two signatures and the proof of a slot, split out by
+/// structure alone (D10: no signature verification here). The verifier
+/// (the `policy` PD) checks both signatures over `DOMAIN ‖ body` and, only
+/// then, calls [`parse`].
 pub struct Unverified<'a> {
     body: &'a [u8],
     sig_ed25519: &'a [u8; SIG_ED25519_LEN],
     sig_mldsa65: &'a [u8; SIG_MLDSA65_LEN],
+    signed: &'a [u8],
+    proof: &'a [u8],
 }
 
 impl<'a> Unverified<'a> {
@@ -635,11 +663,22 @@ impl<'a> Unverified<'a> {
     pub fn sig_mldsa65(&self) -> &'a [u8; SIG_MLDSA65_LEN] {
         self.sig_mldsa65
     }
+
+    /// `slot[..sig_end]`: the body and both signatures, what the Sigsum
+    /// message covers (M10 plan D2).
+    pub fn signed(&self) -> &'a [u8] {
+        self.signed
+    }
+
+    /// The Sigsum proof text, empty when `proof_len = 0` (M10 plan D3).
+    pub fn proof(&self) -> &'a [u8] {
+        self.proof
+    }
 }
 
-/// Splits a slot into its signed body and its two signatures, checking
-/// enough of the structure to find the boundary. Never verifies a
-/// signature (D10).
+/// Splits a slot into its signed body, its two signatures and its proof,
+/// checking enough of the structure to find the boundaries. Never
+/// verifies a signature or a proof (D10).
 pub fn split(slot: &[u8]) -> Result<Unverified<'_>, Reject> {
     let layout = walk(slot)?;
     let body = slot.get(..layout.sig_start).ok_or(Reject::Malformed)?;
@@ -648,7 +687,9 @@ pub fn split(slot: &[u8]) -> Result<Unverified<'_>, Reject> {
     let sig_ed25519: &[u8; SIG_ED25519_LEN] =
         slot.get(layout.sig_start..ed_end).ok_or(Reject::Malformed)?.try_into().map_err(|_| Reject::Malformed)?;
     let sig_mldsa65: &[u8; SIG_MLDSA65_LEN] = slot.get(ed_end..ml_end).ok_or(Reject::Malformed)?.try_into().map_err(|_| Reject::Malformed)?;
-    Ok(Unverified { body, sig_ed25519, sig_mldsa65 })
+    let signed = slot.get(..ml_end).ok_or(Reject::Malformed)?;
+    let proof = slot.get(advance(ml_end, 2)?..layout.proof_end).ok_or(Reject::Malformed)?;
+    Ok(Unverified { body, sig_ed25519, sig_mldsa65, signed, proof })
 }
 
 /// Parses and validates a slot's bundle against `node`. Intended to be
@@ -925,7 +966,9 @@ fn rank(r: Reject) -> u8 {
         Reject::Skipped => 1,
         Reject::PrevMismatch => 2,
         Reject::RolledBack => 3,
-        Reject::BadSignature => 4,
+        // `classify` never yields `Unlogged` (the PD maps it to the
+        // `BadSignature` view); ranked with it for completeness.
+        Reject::BadSignature | Reject::Unlogged => 4,
         Reject::Malformed => 5,
         Reject::Empty => 6,
         Reject::WrongFleet | Reject::Equivocation | Reject::AdvanceFailed | Reject::StateRefused | Reject::MeasureMismatch => 7,
@@ -1122,6 +1165,20 @@ pub mod render {
         out.extend_from_slice(&b.sig_mldsa65);
         out.resize(BUNDLE_MAX, 0);
         out
+    }
+
+    /// `slot` with `proof_len ‖ proof` written after its signatures (M10
+    /// plan C3, D3); `None` unless `slot` splits with an empty trailer and
+    /// `proof` is 1 to `PROOF_MAX` bytes. Checks structure only: the
+    /// caller verifies the proof.
+    pub fn attach_proof(slot: &[u8], proof: &[u8]) -> Option<Vec<u8>> {
+        let sig_end = super::split(slot).ok().filter(|u| u.proof().is_empty())?.signed().len();
+        let len = u16::try_from(proof.len()).ok().filter(|n| (1..=limits::PROOF_MAX).contains(&usize::from(*n)))?;
+        let start = sig_end.checked_add(2)?;
+        let mut out = slot.to_vec();
+        out.get_mut(sig_end..start)?.copy_from_slice(&len.to_be_bytes());
+        out.get_mut(start..start.checked_add(proof.len())?)?.copy_from_slice(proof);
+        Some(out)
     }
 }
 

@@ -138,7 +138,7 @@ pub const POLICY_SLOTS: u16 = 2;
 pub const POLICY_SLOT_NAMES: [&str; POLICY_SLOTS as usize] = ["A", "B"];
 /// `policy_wire::Reject`'s variants, by code; `policy` asserts at compile
 /// time that this table matches the enum (this crate depends on neither).
-pub const POLICY_REASONS: u16 = 12;
+pub const POLICY_REASONS: u16 = 13;
 pub const POLICY_REASON_NAMES: [&str; POLICY_REASONS as usize] = [
     "Malformed",
     "WrongFleet",
@@ -152,6 +152,7 @@ pub const POLICY_REASON_NAMES: [&str; POLICY_REASONS as usize] = [
     "MeasureMismatch",
     "AdvanceFailed",
     "StateRefused",
+    "Unlogged",
 ];
 /// `StateRefused`'s code: `tpm` refused the state, so no current version
 /// is known, and its line says `current=unknown` whatever `a` holds.
@@ -222,6 +223,41 @@ const PEER_LAST_CODE: u16 = PEER_ENDPOINT_PORT_UNKNOWN;
 const _: () = assert!(PEER_HANDSHAKE_UNKNOWN < PEER_ENDPOINT_IP_BASE);
 const _: () = assert!(PEER_ENDPOINT_IP_UNKNOWN < PEER_ENDPOINT_PORT_BASE);
 const _: () = assert!(PEER_LAST_CODE < 0x03b0);
+
+/// The `policy` PD's Sigsum lines (M10 plan C3): for the accepted slot,
+/// the log, tree size and root its proof was accepted under, as ten
+/// consecutive records (edges, never coalesced, values in `a` alone so
+/// `b` stays the lost count). `POLICY_LOGGED_BASE + log`, `a` = the size's
+/// low 32 bits; then `POLICY_LOGGED_SIZE_HIGH`, `a` = its high 32 bits;
+/// then `POLICY_LOGGED_ROOT_BASE + i` for `i` in 0..8, `a` = root bytes
+/// `4i..4i + 4`, big-endian. Each indexed range's code after its last is
+/// its unknown. Four log codes, not `sigsum_wire::policy::MAX_LOGS`: the
+/// block has sixteen codes (M10 deviation D-5); `config` refuses a trust
+/// policy with more logs.
+pub const POLICY_LOGS: u16 = 4;
+pub const POLICY_LOGGED_BASE: u16 = 0x03b0;
+pub const POLICY_LOGGED_UNKNOWN: u16 = POLICY_LOGGED_BASE + POLICY_LOGS;
+pub const POLICY_LOGGED_SIZE_HIGH: u16 = POLICY_LOGGED_UNKNOWN + 1;
+/// Root words: 32 bytes, four per record.
+pub const POLICY_ROOT_WORDS: u16 = 8;
+pub const POLICY_LOGGED_ROOT_BASE: u16 = POLICY_LOGGED_SIZE_HIGH + 1;
+pub const POLICY_LOGGED_ROOT_UNKNOWN: u16 = POLICY_LOGGED_ROOT_BASE + POLICY_ROOT_WORDS;
+const POLICY_LOGGED_LAST_CODE: u16 = POLICY_LOGGED_ROOT_UNKNOWN;
+const _: () = assert!(POLICY_LOGGED_LAST_CODE < 0x03c0);
+
+/// The ten `policy logged` records for a proof accepted from trust-policy
+/// log `log` at tree `size` with `root`, in the order `audit` prints and
+/// `tools/audit-verify` assembles them.
+pub fn policy_logged(log: u16, size: u64, root: &[u8; 32]) -> [Event; 10] {
+    let mut out = [Event::PolicyLoggedSizeHigh { size_high: (size >> 32) as u32 }; 10];
+    if let Some(first) = out.first_mut() {
+        *first = Event::PolicyLogged { log, size_low: size as u32 };
+    }
+    for ((slot, word), index) in out.iter_mut().skip(2).zip(root.as_chunks::<4>().0).zip(0u16..) {
+        *slot = Event::PolicyLoggedRoot { index, word: u32::from_be_bytes(*word) };
+    }
+    out
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
@@ -412,6 +448,15 @@ pub enum Event {
     /// is the slot's version if its signatures verified, else 0 (never
     /// coalesced, at most once per slot and boot).
     PolicyRejected { slot: u16, reason: u16, version: u32 },
+    /// The accepted slot's proof (M10 plan C3; never coalesced, once per
+    /// boot): `log` is the index in the trust policy's log list, `size_low`
+    /// (`a`) the tree size's low 32 bits.
+    PolicyLogged { log: u16, size_low: u32 },
+    /// The tree size's high 32 bits (`a`), right after `PolicyLogged`.
+    PolicyLoggedSizeHigh { size_high: u32 },
+    /// Root bytes `4 × index..4 × index + 4` (`a`, big-endian), `index`
+    /// 0..8 in order, after `PolicyLoggedSizeHigh`.
+    PolicyLoggedRoot { index: u16, word: u32 },
     /// `inner` dropped a packet from or for peer `peer` (the bundle index)
     /// for `reason`, an `inner_core::flow::Denied` code (coalesced per peer
     /// and reason, M8 plan C8).
@@ -528,6 +573,11 @@ impl Event {
                 } else {
                     POLICY_REJECTED_UNKNOWN
                 }
+            }
+            Event::PolicyLogged { log, .. } => POLICY_LOGGED_BASE.wrapping_add(if log < POLICY_LOGS { log } else { POLICY_LOGS }),
+            Event::PolicyLoggedSizeHigh { .. } => POLICY_LOGGED_SIZE_HIGH,
+            Event::PolicyLoggedRoot { index, .. } => {
+                POLICY_LOGGED_ROOT_BASE.wrapping_add(if index < POLICY_ROOT_WORDS { index } else { POLICY_ROOT_WORDS })
             }
             Event::InnerDenied { peer, reason } => inner_denied_code(peer, reason),
             Event::PeerHandshake { peer, .. } => peer_code(PEER_HANDSHAKE_BASE, peer),
@@ -689,6 +739,9 @@ impl Event {
             Event::ReleaseSeq { .. } => "ReleaseSeq",
             Event::PolicyUnavailable { .. } => "PolicyUnavailable",
             Event::PolicyRejected { .. } => "PolicyRejected",
+            Event::PolicyLogged { .. } => "PolicyLogged",
+            Event::PolicyLoggedSizeHigh { .. } => "PolicyLoggedSizeHigh",
+            Event::PolicyLoggedRoot { .. } => "PolicyLoggedRoot",
             Event::InnerDenied { .. } => "InnerDenied",
             Event::PeerHandshake { .. } => "PeerHandshake",
             Event::PeerEndpointIp { .. } => "PeerEndpointIp",
@@ -724,6 +777,9 @@ impl Event {
             | Event::ReleaseSeq { .. }
             | Event::PolicyUnavailable { .. }
             | Event::PolicyRejected { .. }
+            | Event::PolicyLogged { .. }
+            | Event::PolicyLoggedSizeHigh { .. }
+            | Event::PolicyLoggedRoot { .. }
             | Event::PeerHandshake { .. }
             | Event::PeerEndpointIp { .. }
             | Event::PeerEndpointPort { .. } => false,
@@ -802,6 +858,9 @@ impl Event {
             Event::ReleaseSeq { seq } => Some(seq),
             Event::PolicyUnavailable { current, .. } => Some(current),
             Event::PolicyRejected { version, .. } => Some(version),
+            Event::PolicyLogged { size_low, .. } => Some(size_low),
+            Event::PolicyLoggedSizeHigh { size_high } => Some(size_high),
+            Event::PolicyLoggedRoot { word, .. } => Some(word),
             Event::PeerHandshake { index, .. } => Some(index),
             Event::PeerEndpointIp { ip, .. } => Some(ip),
             Event::PeerEndpointPort { port, .. } => Some(port as u32),
@@ -910,6 +969,11 @@ impl Event {
             | Event::PolicyRejected { .. } => {
                 POLICY_SLOT.saturating_add(self.code().saturating_sub(POLICY_ACCEPTED_BASE) as usize)
             }
+            // One slot per code, POLICY_LOGGED_SLOT..: `code` keeps the
+            // three kinds inside POLICY_LOGGED_BASE..=POLICY_LOGGED_LAST_CODE.
+            Event::PolicyLogged { .. } | Event::PolicyLoggedSizeHigh { .. } | Event::PolicyLoggedRoot { .. } => {
+                POLICY_LOGGED_SLOT.saturating_add(self.code().saturating_sub(POLICY_LOGGED_BASE) as usize)
+            }
             // One slot per code, INNER_SLOT..: `code` keeps the event inside
             // INNER_DENIED_BASE..=INNER_DENIED_UNKNOWN.
             Event::InnerDenied { .. } => INNER_SLOT.saturating_add(self.code().saturating_sub(INNER_DENIED_BASE) as usize),
@@ -941,7 +1005,8 @@ const TLS_KIND_UNKNOWN_SLOT: usize = TLS_TIMEOUT_SLOT + MAX_TLS_KIND as usize + 
 const POLICY_SLOT: usize = TLS_KIND_UNKNOWN_SLOT + 1;
 const INNER_SLOT: usize = POLICY_SLOT + (POLICY_LAST_CODE - POLICY_ACCEPTED_BASE) as usize + 1;
 const PEER_SLOT: usize = INNER_SLOT + (INNER_DENIED_UNKNOWN - INNER_DENIED_BASE) as usize + 1;
-const SLOTS: usize = PEER_SLOT + (PEER_LAST_CODE - PEER_HANDSHAKE_BASE) as usize + 1;
+const POLICY_LOGGED_SLOT: usize = PEER_SLOT + (PEER_LAST_CODE - PEER_HANDSHAKE_BASE) as usize + 1;
+const SLOTS: usize = POLICY_LOGGED_SLOT + (POLICY_LOGGED_LAST_CODE - POLICY_LOGGED_BASE) as usize + 1;
 
 /// A per-peer kind's code: `base + peer`, or the range's unknown, `base +
 /// PEERS`, for a peer id out of range (never clamped onto a real peer).
@@ -1104,6 +1169,13 @@ pub enum Decoded {
     PeerEndpointIp(u16),
     /// `PeerEndpointPort`: the peer; `a` is the UDP port.
     PeerEndpointPort(u16),
+    /// `PolicyLogged`: the log (< `POLICY_LOGS`); `a` is the size's low half.
+    PolicyLogged(u16),
+    /// `PolicyLoggedSizeHigh`: `a` is the size's high half.
+    PolicyLoggedSizeHigh,
+    /// `PolicyLoggedRoot`: the word's index (< `POLICY_ROOT_WORDS`); `a` is
+    /// four root bytes, big-endian.
+    PolicyLoggedRoot(u16),
     Unknown,
 }
 
@@ -1178,6 +1250,15 @@ pub fn decode(code: u16) -> Decoded {
     }
     if let Some(p) = peer(PEER_ENDPOINT_PORT_BASE) {
         return Decoded::PeerEndpointPort(p);
+    }
+    if let Some(log) = code.checked_sub(POLICY_LOGGED_BASE).filter(|l| *l < POLICY_LOGS) {
+        return Decoded::PolicyLogged(log);
+    }
+    if code == POLICY_LOGGED_SIZE_HIGH {
+        return Decoded::PolicyLoggedSizeHigh;
+    }
+    if let Some(i) = code.checked_sub(POLICY_LOGGED_ROOT_BASE).filter(|i| *i < POLICY_ROOT_WORDS) {
+        return Decoded::PolicyLoggedRoot(i);
     }
     match code.checked_sub(FRAME_DROPPED_BASE) {
         Some(r) if r <= MAX_DROP_REASON => Decoded::FrameDropped(r),

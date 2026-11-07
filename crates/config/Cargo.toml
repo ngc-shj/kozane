@@ -14,10 +14,14 @@ limits = { path = "../limits" }
 policy-wire = { path = "../policy-wire" }
 secret-blob = { path = "../secret-blob" }
 serde = { version = "=1.0.229", features = ["derive"] }
+# `[transparency]` (M10 plan C2): the policy parser, the submitter key
+# reader and the trust blob encoder; the library itself links none of it.
+sigsum-wire = { path = "../sigsum-wire", features = ["render"] }
 toml = "=0.9.8"
 
 [dev-dependencies]
 limits = { path = "../limits" }
 secret-blob = { path = "../secret-blob" }
 serde = { version = "=1.0.229", features = ["derive"] }
+sigsum-wire = { path = "../sigsum-wire", features = ["render"] }
 toml = "=0.9.8"

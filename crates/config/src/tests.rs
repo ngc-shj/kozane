@@ -48,6 +48,20 @@ fn load(name: &str) -> Result<Vec<u8>, String> {
         "mldsa.pk" => Ok(std::vec![0x33; validate::MLDSA65_PUB_LEN]),
         "mldsa-short.pk" => Ok(std::vec![0x33; validate::MLDSA65_PUB_LEN - 1]),
         "mldsa-zero.pk" => Ok(std::vec![0; validate::MLDSA65_PUB_LEN]),
+        "prod.policy" => Ok(PROD_POLICY.to_vec()),
+        "test.policy" => Ok(TEST_POLICY.to_vec()),
+        "five-logs.policy" => Ok(five_logs().into_bytes()),
+        "none.policy" => Ok(TEST_POLICY_HEAD.replace("group quorum-rule 2 w0 w1 w2\nquorum quorum-rule\n", "quorum none\n").into_bytes()),
+        "unknown.policy" => Ok(std::format!("{TEST_POLICY_HEAD}checkpoint 1\n").into_bytes()),
+        "zero.pub" => Ok(include_bytes!("../../../config/placeholder-submitter.pub").to_vec()),
+        "age.pub" => Ok(std::format!("ssh-ed25519 {AGE_B64}\n").into_bytes()),
+        "rsa.pub" => Ok(std::format!("ssh-rsa {AGE_B64}\n").into_bytes()),
+        // The identity point's encoding (0x01, zeros): canonical, small order.
+        "small.pub" => Ok(ssh_line(&{
+            let mut k = [0u8; 32];
+            k[0] = 1;
+            k
+        })),
         _ => name
             .strip_prefix("rp-")
             .and_then(|n| n.strip_suffix(".pk"))
@@ -510,4 +524,98 @@ fn node_config_is_the_compiled_configuration() {
     let ips: Vec<[u8; 4]> = crate::NEIGHBORS.iter().map(|x| x.ip).collect();
     assert_eq!(n.neighbors, ips.as_slice());
     assert_eq!((n.gateway_wg_public, n.gateway_rp_digest), (crate::GATEWAY_PUBLIC, crate::GATEWAY_RP_HASH));
+}
+
+// M10 plan C2: `[transparency]`, the trust blob.
+
+const PROD_POLICY: &[u8] = include_bytes!("../../sigsum-wire/policy/sigsum-generic-2025-1.policy");
+const TEST_POLICY: &[u8] = include_bytes!("../../sigsum-wire/policy/test.policy");
+const TEST_POLICY_HEAD: &str = include_str!("../../sigsum-wire/policy/test.policy");
+/// The age release key (P3's submitter), a sound key.
+const AGE_B64: &str = "AAAAC3NzaC1lZDI1NTE5AAAAIAz2WM5CyPLqiNjk7CLl4roDXwKhQ0QExXLebukZEZFS";
+
+fn ssh_line(key: &[u8; 32]) -> Vec<u8> {
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut wire = b"\0\0\0\x0bssh-ed25519\0\0\0\x20".to_vec();
+    wire.extend_from_slice(key);
+    let mut line = b"ssh-ed25519 ".to_vec();
+    for c in wire.chunks(3) {
+        let n = (u32::from(c[0]) << 16) | (u32::from(c[1]) << 8) | u32::from(c[2]);
+        line.extend([18, 12, 6, 0].map(|s| B64[((n >> s) & 63) as usize]));
+    }
+    line.push(b'\n');
+    line
+}
+
+/// The test policy with five logs: its own, the production policy's first,
+/// and its three witness keys named as logs too.
+fn five_logs() -> String {
+    let prod = std::str::from_utf8(PROD_POLICY).unwrap();
+    let first = prod.lines().find(|l| l.starts_with("log ")).unwrap();
+    let witnesses: String =
+        TEST_POLICY_HEAD.lines().filter(|l| l.starts_with("witness ")).map(|l| std::format!("log {}\n", l.split(' ').nth(2).unwrap())).collect();
+    std::format!("{first}\n{witnesses}{TEST_POLICY_HEAD}")
+}
+
+/// A zero-key blob's policy and key: the PD's decoder refuses the zero
+/// key (`BadKey`), so the policy is read with a sound key in its place.
+fn decode_zero_key(blob: &[u8]) -> (sigsum_wire::Policy, [u8; 32]) {
+    assert_eq!(sigsum_wire::blob::decode(blob).err(), Some(sigsum_wire::blob::BlobError::BadKey));
+    let (head, key) = blob.split_at(blob.len() - 32);
+    let sound = sigsum_wire::ssh::parse_openssh_ed25519(&load("age.pub").unwrap()).unwrap();
+    let (policy, _) = sigsum_wire::blob::decode(&[head, &sound].concat()).unwrap();
+    (policy, key.try_into().unwrap())
+}
+
+fn with_transparency(policy: &str, submitter: &str) -> String {
+    std::format!("{}\n[transparency]\npolicy = \"{policy}\"\nsubmitter = \"{submitter}\"\n", base())
+}
+
+#[test]
+fn the_production_policy_with_the_placeholder_key_renders_its_blob() {
+    let c = check(&with_transparency("prod.policy", "zero.pub")).unwrap();
+    let (policy, key) = decode_zero_key(&c.trust_blob);
+    assert_eq!(policy, sigsum_wire::policy::parse(PROD_POLICY).unwrap());
+    assert_eq!(key, [0; 32]);
+    assert_eq!(&c.trust_blob[..4], b"KZTP");
+    let r = validate::render(&c, "gw.pk");
+    assert!(r.contains(&std::format!("pub const TRUST_BLOB: [u8; {}] = {:?};\n", c.trust_blob.len(), c.trust_blob)));
+}
+
+#[test]
+fn the_test_policy_with_a_sound_key_renders_its_blob() {
+    let c = check(&with_transparency("test.policy", "age.pub")).unwrap();
+    let (policy, key) = sigsum_wire::blob::decode(&c.trust_blob).unwrap();
+    assert_eq!(policy, sigsum_wire::policy::parse(TEST_POLICY).unwrap());
+    assert_eq!(key, sigsum_wire::ssh::parse_openssh_ed25519(&load("age.pub").unwrap()).unwrap());
+}
+
+/// Absent means fail closed: the empty policy and a zero key, which the
+/// `policy` PD refuses before any proof is read.
+#[test]
+fn without_a_transparency_table_the_blob_holds_the_empty_policy_and_a_zero_key() {
+    let c = check(&base()).unwrap();
+    assert_eq!(decode_zero_key(&c.trust_blob), (sigsum_wire::Policy::empty(), [0; 32]));
+}
+
+/// The compiled default configuration is the vendored production policy
+/// with the placeholder key.
+#[test]
+fn the_default_config_compiles_in_the_production_policy_and_the_placeholder() {
+    let (policy, key) = decode_zero_key(&crate::TRUST_BLOB);
+    assert_eq!(policy, sigsum_wire::policy::parse(PROD_POLICY).unwrap());
+    assert_eq!(key, [0; 32]);
+}
+
+#[test]
+fn a_bad_transparency_table_is_refused() {
+    assert!(err(&with_transparency("unknown.policy", "zero.pub")).contains("transparency policy unknown.policy"));
+    assert!(err(&with_transparency("five-logs.policy", "zero.pub")).contains("5 logs, expected 1 to 4"));
+    assert!(err(&with_transparency("none.policy", "zero.pub")).contains("quorum none"));
+    assert!(err(&with_transparency("missing.policy", "zero.pub")).contains("no such file missing.policy"));
+    assert!(err(&with_transparency("test.policy", "rsa.pub")).contains("not an OpenSSH ssh-ed25519 public key line"));
+    assert!(err(&with_transparency("test.policy", "small.pub")).contains("not a sound Ed25519 key"));
+    assert!(err(&with_transparency("test.policy", "missing.pub")).contains("no such file missing.pub"));
+    let extra = with_transparency("test.policy", "zero.pub").replace("submitter =", "witnesses = 1\nsubmitter =");
+    assert!(err(&extra).contains("unknown field"));
 }

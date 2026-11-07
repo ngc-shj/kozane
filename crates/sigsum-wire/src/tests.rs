@@ -12,7 +12,9 @@ use alloc::vec::Vec;
 use crate::blob::{self, BlobError};
 use crate::policy::{self, PolicyError, Quorum};
 use crate::proof::Cosignature;
-use crate::{Accepted, COSIG_MAX, L_MAX, MAX_NODES, PROOF_MAX, Policy, Proof, Reject, checkpoint, key_is_sound, sha256, verify};
+use crate::{
+    Accepted, COSIG_MAX, L_MAX, MAX_NODES, PROOF_MAX, Policy, Proof, Reject, bundle_message, checkpoint, key_is_sound, release_message, sha256, verify,
+};
 
 struct Key {
     sk: [u8; 32],
@@ -556,4 +558,41 @@ fn a_leaf_signature_whose_r_is_small_order_is_refused() {
     let mut bad = p.clone();
     bad.leaf_sig[..32].copy_from_slice(&crate::SMALL_ORDER[0]);
     assert_eq!(check(&w, &bad, 0), Err(Reject::LeafSignature));
+}
+
+/// D2's messages, known answers computed apart (Python's hashlib): the
+/// domain strings with their NUL, then the bytes; a bundle's and a
+/// release's message over the same bytes differ.
+#[test]
+fn the_d2_messages_match_their_known_answers() {
+    assert_eq!(hex(&bundle_message(b"abc")), "3f5eea94338c1e9bdb86e57ef36731b725dd5a5634f79c2cc35881ad0787b944");
+    assert_eq!(hex(&release_message(b"manifest", b"sig")), "182625789ceb121207f0462df9122976613192dd66ce7dfad689a79d5529fd0b");
+    assert_eq!(hex(&release_message(b"abc", b"")), "0a8123d572006184d06830788576257d74d4d0d4ef8b013c192381b29f971b24");
+    assert_ne!(bundle_message(b"abc"), release_message(b"abc", b""));
+}
+
+/// The submitter key file: P3's published age key parses to its bytes; a
+/// comment is allowed; another type, a missing newline, a second line,
+/// padding or a stray character are refused.
+#[test]
+fn an_openssh_ed25519_line_parses_to_its_key_and_nothing_else_does() {
+    use crate::ssh::parse_openssh_ed25519 as parse;
+    let b64 = "AAAAC3NzaC1lZDI1NTE5AAAAIAz2WM5CyPLqiNjk7CLl4roDXwKhQ0QExXLebukZEZFS";
+    let key = parse(format!("ssh-ed25519 {b64}\n").as_bytes()).unwrap();
+    assert_eq!(hex(&key), "0cf658ce42c8f2ea88d8e4ec22e5e2ba035f02a1434404c572de6ee919119152");
+    assert_eq!(parse(format!("ssh-ed25519 {b64} age@release\n").as_bytes()), Some(key));
+    for bad in [
+        format!("ssh-ed25519 {b64}"),
+        format!("ssh-ed25519 {b64}\n\n"),
+        format!("ssh-rsa {b64}\n"),
+        format!("ssh-ed25519 {b64} \n"),
+        format!("ssh-ed25519 {b64}=\n"),
+        format!("ssh-ed25519 {}\n", &b64[..67]),
+        format!("ssh-ed25519 {}*\n", &b64[..67]),
+        format!("ssh-ed25519 {b64}\r\n"),
+        // The text says ssh-ed25519, the wire key names another type.
+        String::from("ssh-ed25519 AAAAC3NzaC1lZDI1NTE4AAAAIAz2WM5CyPLqiNjk7CLl4roDXwKhQ0QExXLebukZEZFS\n"),
+    ] {
+        assert_eq!(parse(bad.as_bytes()), None, "{bad:?}");
+    }
 }

@@ -222,7 +222,7 @@ KANI_HARNESS = (
 CASES_FOR_GATE = {
     "clean-counts": {"stale-counts", "check-propagation"},
     # pins runs the package checker fixtures; package-debug drives the real target.
-    "pins": {"pins", "package-debug", "package-waiver", "package-waiver-removed", "mkcert-constraints",
+    "pins": {"pins", "audit-verify-logged-interleave", "package-debug", "package-waiver", "package-waiver-removed", "mkcert-constraints",
              "l14-constructor", "l14-codepoint", "finished-ct-eq", "c13-pass-due-pin", "cap-barrier-pin",
              "supervisor-allowlist",
              # M9 plan C12, C14, D13 (the package cases drive the real target).
@@ -235,7 +235,10 @@ CASES_FOR_GATE = {
     "lint": {"lint"},
     "audit": {"audit"},
     "lint-pds": {"lint-pds", "tls-audit-names"},
-    "unit": {"unit", "c5-forward-burst", "c5-backlog", "c5-interval", "c5-key-calls",
+    "unit": {"unit",
+             # M10 plan C2, C3: the trailer, the log page, `[transparency]`.
+             "policy-trailer-bound", "policy-trailer-tail", "policy-log-slots", "transparency-quorum-none",
+             "c5-forward-burst", "c5-backlog", "c5-interval", "c5-key-calls",
              "arrival-interval-order", "arrival-burst-order", "late-notify", "unbounded-drain",
              "rotate-before-max-age", "net-buffers-equal", "l8-stale", "l8-expiry-tick", "l8-order",
              "rp-domain-label", "rp-mac-always", "c2-hello-burst", "c2-hello-interval", "c2-boot-spkm",
@@ -262,6 +265,8 @@ CASES_FOR_GATE = {
            "tls-exchange-residue", "tls-exchange-scrub-depth", "tls-hello-scrub", "tls-hello-scrub-depth", "residue-secret-drop"},
     "ct-shape": {"ct-shape", "ct-identity", "verus-erasure", "tls-identity", "stage-run-init", "stage-callee-boot-stop"},
     # M9 plan C7, I7.2 (deviation D-16): the initiator's residue cases.
+    # M10 plan C7: the differential oracle and the test log's own checks.
+    "transparency": {"transparency-r-check", "transparency-sigsum-version", "transparency-test-policy"},
     "rp-residue": {"rp-residue-state-wipe", "rp-residue-scrub", "rp-residue-control", "rp-residue-unscrubbed",
                    "rp-residue-unit", "rp-residue-lint"},
     "verus": {"verus-cache", "verus-trusted", "verus-trusted-item", "verus-no-cheating", "verus-required", "verus-required-site",
@@ -1727,6 +1732,42 @@ CASES = {
                        lambda t: append(t, "policy/waivers.toml",
                                         '\n[[waivers]]\nid = "SC99"\nowner = "M9"\nstatus = "open"\n'),
                        "waiver SC99 (owner M9) is open"),
+    # M10 plan C3: the trailer's bound and its zero tail, each its own test.
+    "policy-trailer-bound": (["unit"], lambda t: edit(
+        t, "crates/policy-wire/src/lib.rs", "    if proof_len > max {\n        return Err(Reject::Malformed);\n    }\n", ""),
+                             "a_proof_of_proof_max_bytes_is_structure_and_one_more_is_malformed ... FAILED"),
+    "policy-trailer-tail": (["unit"], lambda t: edit(
+        t, "crates/policy-wire/src/lib.rs",
+        "    let end = advance(advance(sigs_end, 2)?, proof_len)?;\n    let tail = slot.get(end..).ok_or(Reject::Malformed)?;\n",
+        "    let end = advance(advance(sigs_end, 2)?, proof_len)?;\n    let tail = slot.get(slot.len()..).ok_or(Reject::Malformed)?;\n"),
+                            "a_nonzero_byte_after_the_proof_is_malformed ... FAILED"),
+    # The log page back to M8's 8 records: policy's worst boot no longer fits.
+    "policy-log-slots": (["unit"], lambda t: edit(
+        t, "crates/audit-event/src/log.rs", "pub const SLOTS: usize = 24;", "pub const SLOTS: usize = 8;"),
+                         "POLICY_WORST_BOOT <= SLOTS"),
+    # M10 deviation D-7: a policy that needs no witness is refused.
+    "transparency-quorum-none": (["unit"], lambda t: edit(
+        t, "crates/config/src/validate.rs", "if policy.quorum() == sigsum_wire::policy::Quorum::None {", "if false {"),
+                                 "a_bad_transparency_table_is_refused ... FAILED"),
+    # audit-verify joins a `policy logged` group only from consecutive lines.
+    "audit-verify-logged-interleave": (["pins"], lambda t: edit(
+        t, "tools/audit-verify", '        why = g.take(seq, body) if logged else "interleaved"',
+        '        why = g.take(seq, body) if logged else ""'),
+                                       "FAIL deny: another line inside a policy logged group"),
+    # M10 plan C7 (deviation D-4): sigsum-wire without sigsum-go's R check
+    # accepts a small-order R that sigsum-verify refuses; the oracle names it.
+    "transparency-r-check": (["transparency"], lambda t: edit(
+        t, "crates/sigsum-wire/src/lib.rs", "    key_is_sound(key) && sound_r && libcrux_ed25519::verify(",
+        "    let _ = sound_r;\n    key_is_sound(key) && libcrux_ed25519::verify("),
+                             "p1-r-identity: sigsum-wire 'accept'"),
+    # The oracle compares against sigsum-go v1.0.0 only; another pin stops it.
+    "transparency-sigsum-version": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-oracle", '    if version != "v1.0.0":', '    if version != "v1.0.1":'),
+                                    "sigsum-oracle: sigsum-go is 'v1.0.0'"),
+    # The committed test policy is the generator's render, byte for byte.
+    "transparency-test-policy": (["transparency"], lambda t: edit(
+        t, "crates/sigsum-wire/policy/test.policy", "group quorum-rule 2 w0 w1 w2", "group quorum-rule 1 w0 w1 w2"),
+                                 "differs from `sigsum-testlog policy`"),
     # M9 plan C7, I7.2 (deviation D-16): a wipe of the state skipped. (A
     # transient kept past an error path on the stack is no longer a case:
     # the client's scrub below the call clears it.)

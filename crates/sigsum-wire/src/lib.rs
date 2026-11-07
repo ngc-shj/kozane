@@ -23,6 +23,8 @@ pub mod blob;
 pub mod merkle;
 pub mod policy;
 pub mod proof;
+#[cfg(any(test, feature = "render"))]
+pub mod ssh;
 mod text;
 
 pub use policy::{Policy, PolicyError};
@@ -103,12 +105,27 @@ pub struct Accepted {
 pub(crate) fn sha256(parts: &[&[u8]]) -> [u8; 32] {
     let mut h = Sha256::new();
     for p in parts {
-        // At most PROOF_MAX or a few hundred bytes, far below libcrux's u32 limit.
+        // At most a slot's signed prefix (under BUNDLE_MAX, 4.5 MiB), far
+        // below libcrux's u32 limit.
         h.update(p);
     }
     let mut out = [0u8; 32];
     h.finish(&mut out);
     out
+}
+
+/// The Sigsum message for a bundle (M10 plan D2): `SHA-256("kozane-bundle-v2"
+/// ‖ 0x00 ‖ signed)`, `signed` being the slot up to the end of
+/// `sig_mldsa65` (`policy_wire::Unverified::signed`).
+pub fn bundle_message(signed: &[u8]) -> [u8; 32] {
+    sha256(&[b"kozane-bundle-v2\0", signed])
+}
+
+/// The Sigsum message for a release (M10 plan D2): `SHA-256("kozane-release-v1"
+/// ‖ 0x00 ‖ manifest ‖ manifest.sig)`. The two domain strings keep a bundle's
+/// message from ever equalling a release's.
+pub fn release_message(manifest: &[u8], signature: &[u8]) -> [u8; 32] {
+    sha256(&[b"kozane-release-v1\0", manifest, signature])
 }
 
 /// The encodings of the eight small-order points of edwards25519, plus the

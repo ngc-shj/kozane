@@ -166,3 +166,112 @@ listed by probe ID.
 - **Not yet:** the forked-tree, consistency-proof and response modes C6
   needs come with the monitor (slice 6); D2's message KAT comes with the
   first D2 function (C3).
+
+## Slice 3: the gateway's groundwork (C2 config side, C3 structure and audit)
+
+### D-5 — the slice order: the proof requirement lands with C4's composer
+
+- **Plan:** C3 makes the `policy` PD require a proof, with run.py's boot
+  suites attaching test-log proofs through `policy slot` (C4).
+- **Change:** slice 3 lands everything that keeps every gate green
+  without a proof: the trailer in `policy_wire`'s walk, `Reject::Unlogged`,
+  D2's messages, `[transparency]` and `config::TRUST_BLOB`, the
+  `policy logged` audit group, the 24-record log page and `audit-verify`'s
+  join. Slice 4 lands together what cannot be split: the PD's `TRUST`
+  static and proof check (with the PD-reads-`TRUST` check-pins rule and
+  the `PROOF_MAX` equality assert), C4's `log-attach` and `slot`, and
+  run.py's proofed bundles. `release check-image`, `make leak-check` and
+  the `image-check` gate come with C5, whose seams builds they compare
+  against.
+- **Why:** an M10 PD refuses every proof-less slot, so without C4's
+  composer every integration boot would fail between the two slices.
+
+### D-6 — four log codes in the `0x03b0` block
+
+- **Plan:** `PolicyLogged` at base + log index, `PolicyLoggedSizeHigh`, eight
+  `PolicyLoggedRoot` records, every indexed range with an unknown, all in
+  `0x03b0..0x03c0`.
+- **Change:** `audit_event::POLICY_LOGS` = 4: logs 0–3 and their unknown
+  (`0x03b0..=0x03b4`), size-high `0x03b5`, root words 0–7 and their unknown
+  (`0x03b6..=0x03be`). `config` refuses a trust policy naming more than
+  four logs (`MAX_TRUST_LOGS`, which the PD will assert equal to
+  `POLICY_LOGS`).
+- **Why:** sixteen codes cannot hold `sigsum_wire::policy::MAX_LOGS` (8)
+  log codes plus the rest. Production names two logs.
+
+### D-7 — `config` refuses a policy that needs no witness
+
+- **Change:** `[transparency]`'s policy must parse, name one to four logs,
+  and have a quorum other than `none`. The submitter key file is an
+  OpenSSH `ssh-ed25519` line (`sigsum_wire::ssh`); all zero (the committed
+  placeholder) or a sound key, nothing else.
+- **Why:** `quorum none` takes the witnesses out of the check, the point
+  of M10 (security first). The zero-key blob is left undecodable on
+  purpose: `blob::decode` refuses the zero key (`BadKey`), so the PD
+  refuses it with the policy unread.
+
+### D-8 — `limits::PROOF_MAX`, the blob magic as an integer
+
+- `policy-wire` takes the trailer's bound from `limits::PROOF_MAX` (8960),
+  as it takes `BUNDLE_MAX`; it links no `sigsum-wire`. The `policy` PD,
+  which links both, asserts them equal (slice 4). `limits`' bundle test
+  now counts `2 + PROOF_MAX`, so every encodable bundle leaves the
+  trailer room; `policy render` refuses one that does not.
+- `blob::decode` compares the magic as one big-endian integer, so the
+  PD's rodata carries no second contiguous `KZTP` beside `TRUST`. The
+  image check counts it (C5).
+
+### The audit lines
+
+`policy: logged log=<i> size_low=<n> lost=<b>`, `policy: logged
+size_high=<n> lost=<b>`, `policy: logged root<k>=<8 hex> lost=<b>`.
+`audit` prints a `policy` page in one pass on `policy`'s notification, and
+`policy` notifies once, so the ten lines are consecutive; `audit-verify`
+prints `logged boot=<i> seq=<n> verified=<yes|no>: log=<l> size=<n>
+root=<hex>` and fails an incomplete, interleaved or out-of-order group,
+or a group line with no `log=` line before it.
+
+### Found while gating
+
+- **Slice 2's gate had no self-test case.** `make transparency` joined
+  `check` in slice 2 without a `CASES_FOR_GATE` entry, which
+  `test_check_selftest.py` (in `pins`) refuses; slice 2's gates did not
+  run `pins`. Three cases now cover it: the R check removed (the oracle
+  names `p1-r-identity`), a sigsum-go pin other than v1.0.0, and the
+  committed test policy edited.
+- **Fixtures that move `gateway.toml`.** `test_config_build.py` and
+  `test_policy.py` (and through it `test_provision.py`) rewrite the default
+  config's relative paths to absolute ones before using it elsewhere; the
+  `[transparency]` paths were missed, so the copied configs no longer
+  built. Both now take the config from `tests/tools/gateway_config.py`,
+  the one place that rewrites the paths. Sweep: no other tool or fixture relocates
+  the config (`tools/package` digests it in place; `mksecrets` renders a
+  config without `[transparency]`, so run.py's boots get the empty policy
+  and the zero key until slice 4 adds the table).
+
+### Gate record
+
+- **Unit:** 1665 (`UNIT-POLICY-WIRE` 83, `UNIT-AUDIT-EVENT` 73,
+  `UNIT-CONFIG` 49, `UNIT-SIGSUM-WIRE` 30, `UNIT-LIMITS` 5); lint 41 crates.
+- **Kani** (each new or changed harness alone first, then the crates):
+  `trailer_stays_inside_the_slot_and_leaves_a_zero_tail`,
+  `policy_logged_kinds_encode_and_decode_exactly`, and
+  `the_log_stays_inside_its_page` at `unwind(26)` with the refused push
+  covered; `KANI-POLICY-WIRE` 18 (9 in each variant), `KANI-AUDIT-EVENT`
+  8, `KANI-HARNESSES` 177.
+- **pins:** `AUDIT-VERIFY-FIXTURES` 50 (seven for the `policy logged`
+  group), `CONFIG-BUILD-FIXTURES` 9; `transparency` unchanged (44 cases).
+- **Integration** (`make test` on z1mn, the slice's tree): 130 cases, the
+  proof-less M8 slots booting under the new walk.
+- **Red-proofs** (scratch copy, one mutation each, its own test red): the
+  trailer bound, its zero tail, the proof slice, `Unlogged`'s code and
+  name, both D2 domain strings, the key line's comment rule and wire
+  type, size-high, root word order, `SLOTS` back to 8, the logged unknown,
+  the config's log count, quorum `none`, sound key and absent-table key,
+  and `audit-verify`'s interleave, incomplete, root-order and orphan
+  checks. All 21 red; the wire-type mutation was green first and gained
+  its test case.
+- **Self-test cases:** `transparency-r-check`,
+  `transparency-sigsum-version`, `transparency-test-policy`,
+  `policy-trailer-bound`, `policy-trailer-tail`, `policy-log-slots`,
+  `transparency-quorum-none`, `audit-verify-logged-interleave`: each ok.

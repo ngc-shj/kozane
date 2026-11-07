@@ -16,10 +16,11 @@ import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/tools"))
+import gateway_config  # noqa: E402  (the relocated default config)
 # Case files live in a temporary directory: point the committed key paths
 # (relative to config/) at the repository.
-BASE = (ROOT / "config/gateway.toml").read_text().replace('rp_pub_path = "keys/', f'rp_pub_path = "{ROOT}/config/keys/') \
-    .replace('tls_cert = "keys/', f'tls_cert = "{ROOT}/config/keys/')
+BASE = gateway_config.relocated()
 RP_PUBLIC_KEY_LEN = 524160
 GATEWAY_RP_HASH = re.search(r'rp_hash = "([0-9a-f]{64})"', BASE).group(1)
 # M8 plan D4, C7: what used to be the configuration's peer, now refused.
@@ -30,6 +31,10 @@ SHORT_HASH = hashlib.blake2s(bytes([7]) * (RP_PUBLIC_KEY_LEN - 1)).hexdigest()
 
 CASES = [
     ("committed config builds", None, BASE),
+    # M10 plan C2: the submitter key file must be an OpenSSH ssh-ed25519 line.
+    ("a transparency submitter that is no key line fails the build", "not an OpenSSH ssh-ed25519 public key line",
+     BASE.replace(f'submitter = "{ROOT}/config/placeholder-submitter.pub"',
+                  f'submitter = "{ROOT}/crates/sigsum-wire/policy/test.policy"')),
     ("a [[peers]] table fails the build", "unknown field `peers`", BASE + "\n" + PEER),
     ("unknown field fails the build", "unknown field", BASE.replace("[gateway]", "[gateway]\nmtu = 1400")),
     ("McEliece key one byte short fails the build", "524159 bytes, expected 524160",

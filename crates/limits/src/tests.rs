@@ -48,7 +48,8 @@ fn the_flow_table_splits_into_equal_peer_quotas() {
 /// `BUNDLE_MAX` must fit the largest bundle the format in `policy-wire` can
 /// encode: the fixed header, `MAX_PEERS` peers each with `MAX_ALLOWED`
 /// prefixes and one `SPK_LEN` rp key, `MAX_GROUPS` groups each with
-/// `MAX_RULES` rules, and the two signatures (Ed25519 and ML-DSA-65).
+/// `MAX_RULES` rules, the two signatures (Ed25519 and ML-DSA-65), and the
+/// proof trailer (M10 plan C3: `proof_len u16` and `PROOF_MAX` bytes).
 #[test]
 fn bundle_max_fits_the_largest_encodable_bundle() {
     const HEADER: usize = 4 + 2 + 16 + 4 + 4 + 32 + 32 + 1 + 1;
@@ -57,6 +58,6 @@ fn bundle_max_fits_the_largest_encodable_bundle() {
     const RULE: usize = PREFIX + 1 + 2 + 2;
     const GROUP: usize = 1 + MAX_RULES * RULE;
     const SIGS: usize = 64 + 3309;
-    let largest = HEADER + MAX_PEERS * PEER + MAX_GROUPS * GROUP + SIGS;
+    let largest = HEADER + MAX_PEERS * PEER + MAX_GROUPS * GROUP + SIGS + 2 + PROOF_MAX;
     assert!(BUNDLE_MAX >= largest, "BUNDLE_MAX {BUNDLE_MAX} < largest encodable bundle {largest}");
 }

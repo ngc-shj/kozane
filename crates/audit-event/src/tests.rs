@@ -201,6 +201,9 @@ fn fixed_list_names_every_non_parameterised_variant() {
         | Event::ReleaseSeq { .. }
         | Event::PolicyUnavailable { .. }
         | Event::PolicyRejected { .. }
+        | Event::PolicyLogged { .. }
+        | Event::PolicyLoggedSizeHigh { .. }
+        | Event::PolicyLoggedRoot { .. }
         | Event::InnerDenied { .. }
         | Event::PeerHandshake { .. }
         | Event::PeerEndpointIp { .. }
@@ -804,6 +807,9 @@ fn policy_events_carry_their_value_in_a_and_are_never_coalesced() {
         (Event::ReleaseSeq { seq: 9 }, 9),
         (Event::PolicyUnavailable { reason: 3, current: 5 }, 5),
         (Event::PolicyRejected { slot: 0, reason: 2, version: 6 }, 6),
+        (Event::PolicyLogged { log: 1, size_low: 7 }, 7),
+        (Event::PolicyLoggedSizeHigh { size_high: 8 }, 8),
+        (Event::PolicyLoggedRoot { index: 3, word: 0xdead_beef }, 0xdead_beef),
     ];
     for (ev, a) in events {
         let mut c = Coalescer::new();
@@ -815,11 +821,14 @@ fn policy_events_carry_their_value_in_a_and_are_never_coalesced() {
     }
 }
 
-/// `StateRefused` is a reason code of its own (no sentinel current value).
+/// `StateRefused` is a reason code of its own (no sentinel current value),
+/// and `Unlogged` (M10 plan C3) is appended after it.
 #[test]
-fn state_refused_is_the_last_reason_and_named_so() {
+fn state_refused_keeps_its_code_and_unlogged_is_the_last_reason() {
     assert_eq!(POLICY_REASON_NAMES[usize::from(POLICY_STATE_REFUSED)], "StateRefused");
-    assert_eq!(POLICY_STATE_REFUSED, POLICY_REASONS - 1);
+    assert_eq!(POLICY_STATE_REFUSED, 11);
+    assert_eq!(POLICY_REASON_NAMES[12], "Unlogged");
+    assert_eq!(POLICY_REASONS - 1, 12);
     assert_eq!(decode(POLICY_UNAVAILABLE_BASE + POLICY_STATE_REFUSED), Decoded::PolicyUnavailable(POLICY_STATE_REFUSED));
 }
 
@@ -845,6 +854,9 @@ fn policy_code_ranges_are_disjoint_from_each_other_and_from_every_other_code() {
         (PEER_HANDSHAKE_BASE, PEERS + 1),
         (PEER_ENDPOINT_IP_BASE, PEERS + 1),
         (PEER_ENDPOINT_PORT_BASE, PEERS + 1),
+        (POLICY_LOGGED_BASE, POLICY_LOGS + 1),
+        (POLICY_LOGGED_SIZE_HIGH, 1),
+        (POLICY_LOGGED_ROOT_BASE, POLICY_ROOT_WORDS + 1),
     ];
     for (i, (a, n)) in ranges.iter().enumerate() {
         for (b, m) in &ranges[i + 1..] {
@@ -871,6 +883,58 @@ fn policy_events_have_their_own_counter_slots() {
     assert_eq!(out.len(), 4);
     assert_eq!((out[2].code, out[2].a), (Event::ArpReplied.code(), 1));
     assert_eq!((out[3].code, out[3].a), (TLS_KIND_UNKNOWN, 1));
+}
+
+// M10 plan C3: the `policy logged` group.
+
+/// The group is the log and the size's low half, the high half, then the
+/// root in eight big-endian words, in that order; each decodes as itself.
+#[test]
+fn policy_logged_is_ten_records_in_order() {
+    let root: [u8; 32] = core::array::from_fn(|i| i as u8);
+    let group = policy_logged(1, 0x0000_0002_0000_0003, &root);
+    assert_eq!(group[0], Event::PolicyLogged { log: 1, size_low: 3 });
+    assert_eq!(group[1], Event::PolicyLoggedSizeHigh { size_high: 2 });
+    for i in 0..8u16 {
+        let b = 4 * i as u8;
+        assert_eq!(group[2 + usize::from(i)], Event::PolicyLoggedRoot { index: i, word: u32::from_be_bytes([b, b + 1, b + 2, b + 3]) });
+    }
+    let decoded: Vec<Decoded> = group.iter().map(|e| decode(e.code())).collect();
+    assert_eq!(decoded[0], Decoded::PolicyLogged(1));
+    assert_eq!(decoded[1], Decoded::PolicyLoggedSizeHigh);
+    assert!((0..8).all(|i| decoded[2 + i] == Decoded::PolicyLoggedRoot(i as u16)));
+}
+
+/// A size of exactly 2^32 is high 1, low 0 (no lost carry).
+#[test]
+fn a_size_of_two_to_the_32_splits_into_high_one_low_zero() {
+    let group = policy_logged(0, 1 << 32, &[0; 32]);
+    assert_eq!((group[0].value(), group[1].value()), (Some(0), Some(1)));
+}
+
+/// A log index past `POLICY_LOGS` and a root index past 8 encode to their
+/// ranges' unknowns, never onto a real log or word.
+#[test]
+fn policy_logged_out_of_range_indices_encode_to_their_unknowns() {
+    for log in [POLICY_LOGS, 7, u16::MAX] {
+        assert_eq!(Event::PolicyLogged { log, size_low: 0 }.code(), POLICY_LOGGED_UNKNOWN);
+    }
+    assert_eq!(Event::PolicyLoggedRoot { index: 8, word: 0 }.code(), POLICY_LOGGED_ROOT_UNKNOWN);
+    assert_eq!(decode(POLICY_LOGGED_UNKNOWN), Decoded::Unknown);
+    assert_eq!(decode(POLICY_LOGGED_ROOT_UNKNOWN), Decoded::Unknown);
+    const { assert!(POLICY_LOGGED_ROOT_UNKNOWN < 0x03c0) };
+}
+
+/// `policy`'s worst boot fits the log page: the writer takes exactly
+/// `SLOTS` records.
+#[test]
+fn the_policy_log_page_holds_the_worst_boot() {
+    assert_eq!(log::SLOTS, 24);
+    const { assert!(log::POLICY_WORST_BOOT <= log::SLOTS) };
+    let mut w = log::Writer::new();
+    let mut page = [0u64; log::WORDS];
+    assert_eq!((0..log::SLOTS).filter(|_| w.push(Record::default(), |at, v| page[at] = v)).count(), log::SLOTS);
+    assert!(!w.push(Record::default(), |at, v| page[at] = v));
 }
 
 #[test]

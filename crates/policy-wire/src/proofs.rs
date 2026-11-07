@@ -50,6 +50,31 @@ fn group_step_moves_forward_inside_the_buffer() {
     }
 }
 
+/// The trailer (M10 plan C3): on `Ok(end)`, `sigs_end + 2 + proof_len =
+/// end <= len` with `proof_len <= max`, and every byte from `end` on is
+/// zero. A small buffer and bound stand for `BUNDLE_MAX` and `PROOF_MAX`;
+/// `walk_trailer` takes both as arguments, so this is the shipped code.
+const TRAILER_BUF: usize = 12;
+const TRAILER_MAX: usize = 6;
+
+#[kani::proof]
+#[kani::unwind(13)]
+fn trailer_stays_inside_the_slot_and_leaves_a_zero_tail() {
+    let slot: [u8; TRAILER_BUF] = kani::any();
+    let sigs_end: usize = kani::any();
+    kani::assume(sigs_end <= TRAILER_BUF);
+    let r = walk_trailer(&slot, sigs_end, TRAILER_MAX);
+    kani::cover!(matches!(r, Ok(end) if end > sigs_end + 2));
+    if let Ok(end) = r {
+        let proof_len = usize::from(u16::from_be_bytes([slot[sigs_end], slot[sigs_end + 1]]));
+        assert!(proof_len <= TRAILER_MAX);
+        assert!(sigs_end + 2 + proof_len == end && end <= TRAILER_BUF);
+        let i: usize = kani::any();
+        kani::assume(end <= i && i < TRAILER_BUF);
+        assert!(slot[i] == 0);
+    }
+}
+
 // --- I5.3: `select` is correct over all small symbolic inputs -----------
 
 fn any_slot_view() -> SlotView {

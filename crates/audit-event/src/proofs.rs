@@ -133,6 +133,43 @@ fn peer_kinds_encode_and_decode_exactly() {
     kani::cover!(peer == PEERS);
 }
 
+/// M10 plan C3: each `policy logged` kind decodes as its own kind and
+/// index when in range and as `Unknown` (its range's unknown) otherwise;
+/// no other code decodes as one; its counter slot is in bounds and it
+/// carries its value uncoalesced.
+#[kani::proof]
+fn policy_logged_kinds_encode_and_decode_exactly() {
+    let (i, value): (u16, u32) = (kani::any(), kani::any());
+    let indexed = [
+        (Event::PolicyLogged { log: i, size_low: value }, Decoded::PolicyLogged(i), POLICY_LOGGED_BASE, POLICY_LOGS),
+        (Event::PolicyLoggedRoot { index: i, word: value }, Decoded::PolicyLoggedRoot(i), POLICY_LOGGED_ROOT_BASE, POLICY_ROOT_WORDS),
+    ];
+    for (ev, decoded, base, n) in indexed {
+        let code = ev.code();
+        assert!((base..=base + n).contains(&code));
+        if i < n {
+            assert!(decode(code) == decoded);
+        } else {
+            assert!(code == base + n);
+            assert!(decode(code) == Decoded::Unknown);
+        }
+        assert!(ev.slot() < SLOTS);
+        assert!(!ev.is_coalesced() && ev.value() == Some(value));
+    }
+    let high = Event::PolicyLoggedSizeHigh { size_high: value };
+    assert!(decode(high.code()) == Decoded::PolicyLoggedSizeHigh && high.slot() < SLOTS);
+    assert!(!high.is_coalesced() && high.value() == Some(value));
+    let other: u16 = kani::any();
+    match decode(other) {
+        Decoded::PolicyLogged(l) => assert!(Event::PolicyLogged { log: l, size_low: 0 }.code() == other),
+        Decoded::PolicyLoggedSizeHigh => assert!(other == POLICY_LOGGED_SIZE_HIGH),
+        Decoded::PolicyLoggedRoot(r) => assert!(Event::PolicyLoggedRoot { index: r, word: 0 }.code() == other),
+        _ => {}
+    }
+    kani::cover!(i == POLICY_LOGS - 1);
+    kani::cover!(i == POLICY_ROOT_WORDS);
+}
+
 /// M9 plan C3: no code a ring can carry decodes as an event named
 /// `HEARTBEAT`, the name of `audit`'s own liveness line. The bound covers
 /// both loops: `decode`'s search of `Event::FIXED` (64 entries) and the
@@ -150,14 +187,15 @@ fn no_code_decodes_as_the_heartbeat() {
 /// I9.4: the log writer writes only inside its page, and the reader's
 /// range never leaves the slots, whatever the page's count says.
 #[kani::proof]
-#[kani::unwind(10)]
+#[kani::unwind(26)] // log::SLOTS + 2
 fn the_log_stays_inside_its_page() {
     let mut w = log::Writer::new();
     let pushes: usize = kani::any();
     kani::assume(pushes <= log::SLOTS + 1);
-    for _ in 0..pushes {
+    for i in 0..pushes {
         let r = Record { code: kani::any(), _reserved: kani::any(), a: kani::any(), b: kani::any() };
-        let _ = w.push(r, |at, _| assert!(at < log::WORDS));
+        let pushed = w.push(r, |at, _| assert!(at < log::WORDS));
+        kani::cover!(i == log::SLOTS && !pushed);
     }
     let range = log::pending(kani::any(), kani::any());
     assert!(range.start <= range.end && range.end <= log::SLOTS);

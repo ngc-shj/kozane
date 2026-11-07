@@ -478,6 +478,91 @@ fn split_separates_body_from_the_two_signatures() {
     assert_eq!(&after_body[64..64 + 3309], u.sig_mldsa65().as_slice());
 }
 
+// --- the proof trailer (M10 plan C3, D3) ----------------------------------
+
+#[test]
+fn an_empty_trailer_splits_to_an_empty_proof_over_the_signed_prefix() {
+    let slot = valid_slot();
+    let u = split(&slot).unwrap();
+    assert!(u.proof().is_empty());
+    assert_eq!(u.signed().len(), u.body().len() + 64 + 3309);
+    assert!(slot.starts_with(u.signed()));
+}
+
+#[test]
+fn an_attached_proof_splits_back_out_and_the_slot_still_parses() {
+    let slot = valid_slot();
+    let proof = [b'p'; 300];
+    let with = render::attach_proof(&slot, &proof).unwrap();
+    let sig_end = split(&slot).unwrap().signed().len();
+    assert_eq!(&with[sig_end..sig_end + 2], &300u16.to_be_bytes());
+    let u = split(&with).unwrap();
+    assert_eq!(u.proof(), proof.as_slice());
+    assert_eq!(u.signed(), &slot[..sig_end]);
+    assert!(parse(&with, &node(), &fake_digest).is_ok());
+}
+
+#[test]
+fn a_proof_of_proof_max_bytes_is_structure_and_one_more_is_malformed() {
+    let slot = valid_slot();
+    let with = render::attach_proof(&slot, &[b'p'; PROOF_MAX]).unwrap();
+    assert_eq!(split(&with).unwrap().proof().len(), PROOF_MAX);
+    assert!(render::attach_proof(&slot, &[b'p'; PROOF_MAX + 1]).is_none());
+    // The same length written by hand, the extra byte in place.
+    let sig_end = split(&slot).unwrap().signed().len();
+    let mut over = with.clone();
+    over[sig_end..sig_end + 2].copy_from_slice(&((PROOF_MAX + 1) as u16).to_be_bytes());
+    over[sig_end + 2 + PROOF_MAX] = b'p';
+    assert_eq!(split(&over).err(), Some(Reject::Malformed));
+}
+
+#[test]
+fn a_nonzero_byte_after_the_proof_is_malformed() {
+    let slot = valid_slot();
+    let mut with = render::attach_proof(&slot, &[b'p'; 10]).unwrap();
+    let sig_end = split(&slot).unwrap().signed().len();
+    assert!(split(&with).is_ok());
+    with[sig_end + 2 + 10] = 1;
+    assert_eq!(split(&with).err(), Some(Reject::Malformed));
+    assert_eq!(parse(&with, &node(), &fake_digest).unwrap_err(), Reject::Malformed);
+}
+
+#[test]
+fn a_zero_proof_len_with_a_nonzero_rest_is_malformed() {
+    let slot = valid_slot();
+    let sig_end = split(&slot).unwrap().signed().len();
+    let mut bad = slot.clone();
+    bad[sig_end + 2] = b'p';
+    assert_eq!(split(&bad).err(), Some(Reject::Malformed));
+}
+
+/// The largest encodable bundle still takes a `PROOF_MAX` proof (C3's
+/// render headroom): `limits::BUNDLE_MAX` reserves the trailer.
+#[test]
+fn the_largest_bundle_takes_a_proof_max_proof() {
+    let rp = std::vec![7u8; limits::SPK_LEN];
+    let rp: &[u8; limits::SPK_LEN] = rp.as_slice().try_into().unwrap();
+    let allowed: Vec<Vec<Prefix>> =
+        (0..MAX_PEERS).map(|p| (0..MAX_ALLOWED).map(|a| Prefix { addr: [20 + p as u8, a as u8, 0, 0], len: 16 }).collect()).collect();
+    let peers: Vec<PlainPeer> =
+        (0..MAX_PEERS).map(|p| PlainPeer { wg_pub: [p as u8 + 1; 32], rp_pub: rp, groups: 0xff, allowed: &allowed[p] }).collect();
+    let rules: Vec<Rule> =
+        (0..MAX_RULES).map(|r| Rule { dst: Prefix { addr: [10, 60, r as u8, 0], len: 24 }, proto: PROTO_TCP, port_lo: 1, port_hi: 2 }).collect();
+    let groups: Vec<PlainGroup> = (0..MAX_GROUPS).map(|_| PlainGroup { rules: &rules }).collect();
+    let slot = render(&base_bundle(&peers, &groups));
+    assert_eq!(split(&slot).unwrap().body().len(), 96 + MAX_PEERS * (32 + limits::SPK_LEN + 2 + MAX_ALLOWED * 5) + MAX_GROUPS * (1 + MAX_RULES * 10));
+    let with = render::attach_proof(&slot, &[b'p'; PROOF_MAX]).unwrap();
+    assert_eq!(split(&with).unwrap().proof().len(), PROOF_MAX);
+}
+
+#[test]
+fn attach_proof_refuses_a_slot_that_already_holds_one_and_an_empty_proof() {
+    let slot = valid_slot();
+    let with = render::attach_proof(&slot, b"x").unwrap();
+    assert!(render::attach_proof(&with, b"y").is_none());
+    assert!(render::attach_proof(&slot, b"").is_none());
+}
+
 #[test]
 fn domain_is_the_fixed_label() {
     assert_eq!(DOMAIN, b"kozane-peer-policy-v1\0");
@@ -834,10 +919,11 @@ fn fuzz_one(bytes: &[u8]) {
     // structural branch sees arbitrary bytes at full slot length.
     let mut mutated = slot.clone();
     let rest = bytes.get(2..).unwrap_or(&[]);
-    // The last window starts 16 bytes before the signatures (the body's
-    // end), so it reaches into them.
+    // The fourth window starts 16 bytes before the signatures (the body's
+    // end), so it reaches into them; the last 8 before the trailer, so it
+    // reaches `proof_len` and the proof (M10 plan C3).
     let sig_at = split(&slot).unwrap().body().len();
-    let anchors = [0usize, 96, 96 + 32 + limits::SPK_LEN, sig_at - 16];
+    let anchors = [0usize, 96, 96 + 32 + limits::SPK_LEN, sig_at - 16, sig_at + 64 + 3309 - 8];
     let at = anchors[usize::from(b1) % anchors.len()] + usize::from(b0 % 16);
     for (i, &b) in rest.iter().take(64).enumerate() {
         if let Some(m) = mutated.get_mut(at + i) {
@@ -883,6 +969,14 @@ fn not_candidate_follows_selects_classification() {
     assert_eq!(not_candidate(5, 3, valid(5, 3, [0; 32], [1; 32])), None);
     assert_eq!(not_candidate(5, 3, valid(5, 4, [0; 32], [1; 32])), Some(Reject::BelowFloor));
     assert_eq!(not_candidate(u32::MAX, 0, valid(0, 0, [0; 32], [1; 32])), Some(Reject::RolledBack));
+}
+
+/// `Unlogged` is appended (M10 plan C3): `StateRefused` keeps 11, the
+/// code `audit_event::POLICY_STATE_REFUSED` pins.
+#[test]
+fn unlogged_is_appended_after_state_refused() {
+    assert_eq!((Reject::StateRefused.code(), Reject::Unlogged.code()), (11, 12));
+    assert_eq!(Reject::ALL.last(), Some(&Reject::Unlogged));
 }
 
 /// `Reject::ALL` lists every reason once, in code order, under its Debug

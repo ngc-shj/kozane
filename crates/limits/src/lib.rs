@@ -28,6 +28,11 @@ pub const SPK_LEN: usize = 524_160;
 /// `MAX_PEERS`/`MAX_GROUPS`/`MAX_ALLOWED`/`MAX_RULES`/`SPK_LEN` can encode,
 /// so every fleet size fits one slot with no variable-length framing.
 pub const BUNDLE_MAX: usize = 0x480_000;
+/// The bundle's Sigsum proof bound (M10 plan C3, D3): the slot's tail
+/// after `sig_mldsa65` is `proof_len u16 ‖ proof ‖ zeros`, with `proof_len`
+/// at most this; `sigsum_wire::PROOF_MAX`, which the `policy` PD asserts
+/// equal.
+pub const PROOF_MAX: usize = 8960;
 
 /// Flows `inner` tracks for peer-opened traffic (M8 plan C8, D9): each peer
 /// owns `MAX_FLOWS / MAX_PEERS` of them (64), room for a device's working

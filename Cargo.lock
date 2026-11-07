@@ -288,6 +288,7 @@ dependencies = [
  "policy-wire",
  "secret-blob",
  "serde",
+ "sigsum-wire",
  "toml",
 ]
 
@@ -1080,6 +1081,7 @@ dependencies = [
  "policy-wire",
  "secret-blob",
  "serde",
+ "sigsum-wire",
  "toml",
  "tpm2",
  "tpm2-wire",

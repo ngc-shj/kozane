@@ -11,6 +11,7 @@ auditkey-core = { path = "../../crates/auditkey-core" }
 limits = { path = "../../crates/limits" }
 policy-wire = { path = "../../crates/policy-wire" }
 secret-blob = { path = "../../crates/secret-blob" }
+sigsum-wire = { path = "../../crates/sigsum-wire", features = ["render"] }
 libc = "=0.2.191"
 libcrux-curve25519 = { version = "=0.0.9", default-features = false }
 mce460896 = { path = "../../crates/mce460896" }

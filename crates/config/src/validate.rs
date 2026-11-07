@@ -14,6 +14,10 @@ pub struct RawConfig {
     /// provisioned for M8.
     #[serde(default)]
     pub policy: Option<RawPolicy>,
+    /// The Sigsum trust policy and submitter key (M10 plan C2, D6); absent
+    /// renders an empty policy and a zero key, which `policy` refuses.
+    #[serde(default)]
+    pub transparency: Option<RawTransparency>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -63,6 +67,17 @@ pub struct RawPolicy {
     pub mldsa65_pub: String,
     pub nv_ctr_name: String,
     pub nv_base_name: String,
+}
+
+/// The trust policy file (Sigsum's policy text) and the submitter's public
+/// key file (OpenSSH `ssh-ed25519`, as `sigsum-key` writes it), relative
+/// to this file (M10 plan C2). The all-zero placeholder key is accepted
+/// here and refused by `policy` and the release tools.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawTransparency {
+    pub policy: String,
+    pub submitter: String,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -119,6 +134,10 @@ pub struct Checked {
     pub ed25519_pub: [u8; 32],
     pub mldsa65_pub: Vec<u8>,
     pub inside_prefix: Prefix,
+    /// The `KZTP` trust blob (`sigsum_wire::blob`): the policy and the
+    /// submitter key, or the empty policy and a zero key without
+    /// `[transparency]`.
+    pub trust_blob: Vec<u8>,
 }
 
 pub fn decode_key(s: &str) -> Result<[u8; 32], String> {
@@ -236,6 +255,50 @@ pub fn decode_policy_hex<const N: usize>(what: &str, s: &str) -> Result<[u8; N],
         return Err(bad());
     }
     Ok(out)
+}
+
+/// Most logs a trust policy may name: the `policy logged` audit block
+/// has codes for four (M10 deviation D-5); `policy` asserts this equals
+/// `audit_event::POLICY_LOGS`.
+pub const MAX_TRUST_LOGS: usize = 4;
+
+/// The trust blob for `[transparency]`, or for the empty policy and a zero
+/// key without one. The policy must parse, name 1 to `MAX_TRUST_LOGS`
+/// logs and require a quorum; the key must be all zero (the placeholder)
+/// or a sound Ed25519 key (M10 deviation D-1).
+fn trust_blob(raw: Option<&RawTransparency>, load: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Result<Vec<u8>, String> {
+    let (policy, submitter) = match raw {
+        None => (sigsum_wire::Policy::empty(), [0u8; 32]),
+        Some(t) => {
+            let text = load(&t.policy)?;
+            let policy = sigsum_wire::policy::parse(&text).map_err(|e| format!("config: transparency policy {}: {e:?}", t.policy))?;
+            if policy.logs().is_empty() || policy.logs().len() > MAX_TRUST_LOGS {
+                return Err(format!("config: transparency policy {}: {} logs, expected 1 to {MAX_TRUST_LOGS}", t.policy, policy.logs().len()));
+            }
+            if policy.quorum() == sigsum_wire::policy::Quorum::None {
+                return Err(format!("config: transparency policy {}: quorum none (no witness required)", t.policy));
+            }
+            let key = load(&t.submitter)?;
+            let key = sigsum_wire::ssh::parse_openssh_ed25519(&key)
+                .ok_or_else(|| format!("config: transparency submitter {}: not an OpenSSH ssh-ed25519 public key line", t.submitter))?;
+            if key != [0; 32] && !sigsum_wire::key_is_sound(&key) {
+                return Err(format!("config: transparency submitter {}: not a sound Ed25519 key", t.submitter));
+            }
+            (policy, key)
+        }
+    };
+    let mut out = [0u8; 2048];
+    let blob = sigsum_wire::blob::encode(&policy, &submitter, &mut out)
+        .and_then(|n| out.get(..n))
+        .ok_or("config: the trust blob does not fit 2048 bytes")?
+        .to_vec();
+    // Never ship a real key's blob the PD's decoder would refuse. A zero
+    // key's blob (the placeholder, or no `[transparency]`) is refused by
+    // that decoder as `BadKey`: `policy` serves no bundle under it.
+    if submitter != [0; 32] {
+        sigsum_wire::blob::decode(&blob).map_err(|e| format!("config: the trust blob does not decode: {e:?}"))?;
+    }
+    Ok(blob)
 }
 
 /// Reads the ML-DSA-65 public key through `load` and checks its size.
@@ -411,6 +474,7 @@ pub fn check(text: &str, load: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Resu
         }
         None => ([0; NV_NAME_LEN], [0; NV_NAME_LEN], [0; FLEET_ID_LEN], [0; 32], Vec::from([0; MLDSA65_PUB_LEN])),
     };
+    let trust_blob = trust_blob(raw.transparency.as_ref(), load)?;
     Ok(Checked {
         gateway_public,
         listen_port: g.listen_port,
@@ -433,6 +497,7 @@ pub fn check(text: &str, load: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Resu
         ed25519_pub,
         mldsa65_pub,
         inside_prefix,
+        trust_blob,
     })
 }
 
@@ -470,6 +535,9 @@ pub fn render(c: &Checked, gateway_rp_file: &str) -> String {
     s += &format!("pub const FLEET_ID: [u8; {FLEET_ID_LEN}] = {:?};\n", c.fleet_id);
     s += &format!("pub const POLICY_ED25519_PUB: [u8; 32] = {:?};\n", c.ed25519_pub);
     s += &format!("pub const POLICY_MLDSA65_PUB: [u8; {MLDSA65_PUB_LEN}] = {:?};\n", c.mldsa65_pub);
+    s += "/// The `KZTP` trust blob (M10 plan C2): a const, so only the `policy` PD's `#[used] static TRUST` puts it in the image.\n";
+    s += &format!("pub const TRUST_BLOB: [u8; {}] = {:?};\n", c.trust_blob.len(), c.trust_blob);
+    s += &format!("pub const MAX_TRUST_LOGS: usize = {MAX_TRUST_LOGS};\n");
     s += "/// The inside network (`policy_wire::NodeConfig`).\n";
     s += &format!("pub const INSIDE_PREFIX: Prefix = Prefix {{ addr: {:?}, len: {} }};\n", c.inside_prefix.addr, c.inside_prefix.len);
     s += "pub const NEIGHBORS: &[Neighbor] = &[\n";

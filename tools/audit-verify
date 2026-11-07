@@ -52,7 +52,10 @@ tools/provision's to check (`provision nv`); this reads its fields.
 Prints `baseline srk=… reset=… restart=… seq=…` (what the capture is
 anchored to; `-` where provisioning fixes no value), one line per boot,
 the C9 version lines (`c9 boot=<i> seq=<n> verified=<yes|no>: <line>`),
-with --events every audit line the same way (`event boot=<i> seq=<n>
+the `policy logged` groups (M10 plan C3: `logged boot=<i> seq=<n>
+verified=<yes|no>: log=<l> size=<n> root=<64 hex>`, joined from the ten
+consecutive `policy: logged` lines; an incomplete, interleaved or
+out-of-order group fails), with --events every audit line the same way (`event boot=<i> seq=<n>
 verified=<yes|no>: <line>`, for checks such as "no `policy: rejected` and
 no `PeerHandshake` for a revoked peer" that need the absence of a line
 proved over the signed part of the stream),
@@ -82,6 +85,11 @@ SIGNED = re.compile(rb"^audit: checkpoint srk=(?P<srk>[0-9a-f]{68}) boot=(?P<boo
 UNSIGNED = re.compile(rb"^audit: checkpoint boot=unavailable chain=(?P<chain>[0-9a-f]{64}) "
                       rb"lost=(?P<lost>0|[1-9][0-9]{0,19}) sig=unavailable reason=(?P<reason>0|[1-9][0-9]{0,9})$")
 C9 = re.compile(rb"^policy: (accepted|release_seq|unavailable)[ =]")
+LOST = rb" lost=(?:0|[1-9][0-9]{0,19})$"
+LOGGED = re.compile(rb"^policy: logged ")
+LOGGED_LOG = re.compile(rb"^policy: logged log=(?P<log>[0-3]) size_low=(?P<v>0|[1-9][0-9]{0,9})" + LOST)
+LOGGED_HIGH = re.compile(rb"^policy: logged size_high=(?P<v>0|[1-9][0-9]{0,9})" + LOST)
+LOGGED_ROOT = re.compile(rb"^policy: logged root(?P<i>[0-7])=(?P<w>[0-9a-f]{8})" + LOST)
 RECORD_FIELDS = ("body_sha256", "fleet_id", "node", "reset_at_provision", "srk_name", "v0")
 
 
@@ -159,6 +167,41 @@ class Boot:
         self.lost = 0
         self.c9 = []
         self.events = []
+        self.logged = []          # (first seq, "log=… size=… root=…")
+        self.group = None         # the `policy logged` group being joined
+
+
+class Group:
+    """One `policy logged` group: the log line, then size_high, then
+    root0..root7, each the line right after the one before."""
+
+    def __init__(self, seq: int, m: re.Match):
+        self.start, self.next_seq, self.step = seq, seq + 1, 0
+        self.log, self.low, self.high, self.root = int(m["log"]), int(m["v"]), None, b""
+
+    def take(self, seq: int, body: bytes) -> str:
+        """Adds a line; why it does not belong (empty when it does)."""
+        if seq != self.next_seq:
+            return "interleaved"
+        if self.step == 0:
+            m = LOGGED_HIGH.match(body)
+            if not m:
+                return "out of order"
+            self.high = int(m["v"])
+        else:
+            m = LOGGED_ROOT.match(body)
+            if not m or int(m["i"]) != self.step - 1:
+                return "out of order"
+            self.root += bytes.fromhex(m["w"].decode())
+        self.step += 1
+        self.next_seq = seq + 1
+        return ""
+
+    def done(self) -> bool:
+        return self.step == 9
+
+    def describe(self) -> str:
+        return f"log={self.log} size={self.high << 32 | self.low} root={self.root.hex()}"
 
 
 def load_pub(path: str) -> Ed25519PublicKey:
@@ -234,6 +277,7 @@ def verify(capture: bytes, key: Ed25519PublicKey, after: Checkpoint = None, reco
             check_checkpoint(b, body, seq, line, key, fail, note)
         if C9.match(body):
             b.c9.append((seq, body))
+        join_logged(b, seq, body, fail)
         if events:
             b.events.append((seq, body))
         b.last_seq = seq
@@ -242,6 +286,10 @@ def verify(capture: bytes, key: Ed25519PublicKey, after: Checkpoint = None, reco
 
     if not boots:
         fail("no audit lines (no ` seq=` trailer) in the capture")
+    for b in boots:
+        if b.group is not None:
+            fail(f"boot {b.index}: policy logged group at seq={b.group.start}: incomplete")
+
 
     for b in boots:
         out.append(f"boot {b.index}: " + (b.signed[0].describe() if b.signed else "no signed checkpoint")
@@ -256,6 +304,9 @@ def verify(capture: bytes, key: Ed25519PublicKey, after: Checkpoint = None, reco
         for seq, body in b.c9:
             ok = b.verified_cp is not None and seq < b.verified_cp
             out.append(f"c9 boot={b.index} seq={seq} verified={'yes' if ok else 'no'}: {body.decode(errors='replace')}")
+        for seq, text in b.logged:
+            ok = b.verified_cp is not None and seq < b.verified_cp
+            out.append(f"logged boot={b.index} seq={seq} verified={'yes' if ok else 'no'}: {text}")
         for seq, body in b.events:
             ok = b.verified_cp is not None and seq < b.verified_cp
             out.append(f"event boot={b.index} seq={seq} verified={'yes' if ok else 'no'}: {body.decode(errors='replace')}")
@@ -266,6 +317,30 @@ def verify(capture: bytes, key: Ed25519PublicKey, after: Checkpoint = None, reco
         out.append(f"anchor: {last.line.decode()}")
     out.append("audit-verify: ok" if not fails else f"audit-verify: FAILED ({len(fails)})")
     return out, len(fails)
+
+
+def join_logged(b: Boot, seq: int, body: bytes, fail):
+    """Feeds one line to the boot's `policy logged` group (M10 plan C3)."""
+    logged = LOGGED.match(body)
+    if b.group is not None:
+        g = b.group
+        why = g.take(seq, body) if logged else "interleaved"
+        if not why:
+            if g.done():
+                b.logged.append((g.start, g.describe()))
+                b.group = None
+            return
+        fail(f"boot {b.index}: policy logged group at seq={g.start}: {why} at seq={seq}")
+        b.group = None
+        if not LOGGED_LOG.match(body):
+            return
+    if not logged:
+        return
+    m = LOGGED_LOG.match(body)
+    if m:
+        b.group = Group(seq, m)
+    else:
+        fail(f"boot {b.index}: policy logged line at seq={seq} outside a group (out of order)")
 
 
 def check_checkpoint(b: Boot, body: bytes, seq: int, line: bytes, key, fail, note):

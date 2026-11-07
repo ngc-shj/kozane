@@ -398,6 +398,12 @@ fn cmd_render(args: &[String]) -> Result<(), String> {
     if slot.len() != limits::BUNDLE_MAX {
         return Err(format!("render: internal: rendered {} bytes, expected {}", slot.len(), limits::BUNDLE_MAX));
     }
+    // M10 plan C3: room for the proof trailer, `proof_len` and PROOF_MAX
+    // bytes, after the signatures.
+    let sig_end = policy_wire::split(&slot).map_err(|e| format!("render: internal: the draft does not split: {e:?}"))?.signed().len();
+    if limits::BUNDLE_MAX - sig_end < 2 + limits::PROOF_MAX {
+        return Err(format!("render: the bundle leaves {} bytes after its signatures, less than the proof's {}", limits::BUNDLE_MAX - sig_end, 2 + limits::PROOF_MAX));
+    }
 
     for node in &fleet.nodes {
         policy_wire::parse(&slot, &node.as_node_config(), &rp_digest).map_err(|e| format!("render: node {} rejects the draft: {e:?}", node.name))?;

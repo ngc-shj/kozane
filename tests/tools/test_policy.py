@@ -19,6 +19,8 @@ import tempfile
 import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/tools"))
+import gateway_config  # noqa: E402  (the relocated default config)
 BIN = ROOT / "build/policy/target/release/policy"
 APPROVERS = pathlib.Path()
 SPK_LEN = 524_160
@@ -32,9 +34,7 @@ MIN_RELEASE_AT = 26
 PREV_SHA256_AT, PREV_SHA256_LEN = 30, 32
 ROSTER_SHA256_AT, ROSTER_SHA256_LEN = 62, 32
 
-GATEWAY_BASE = (ROOT / "config/gateway.toml").read_text() \
-    .replace('rp_pub_path = "keys/', f'rp_pub_path = "{ROOT}/config/keys/') \
-    .replace('tls_cert = "keys/', f'tls_cert = "{ROOT}/config/keys/')
+GATEWAY_BASE = gateway_config.relocated()
 
 
 def run(*args) -> tuple:

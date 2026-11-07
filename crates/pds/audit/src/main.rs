@@ -426,6 +426,20 @@ impl Audit {
                 }
                 Err(_) => false,
             },
+            // M10 plan C3: the accepted proof's log, size and root, one
+            // record per line; `tools/audit-verify` joins the ten lines.
+            Decoded::PolicyLogged(log) => {
+                println!(console, "{}: logged log={} size_low={} lost={}", src, log, r.a, r.b);
+                true
+            }
+            Decoded::PolicyLoggedSizeHigh => {
+                println!(console, "{}: logged size_high={} lost={}", src, r.a, r.b);
+                true
+            }
+            Decoded::PolicyLoggedRoot(i) => {
+                println!(console, "{}: logged root{}={:08x} lost={}", src, i, r.a, r.b);
+                true
+            }
             Decoded::Unknown => false,
         };
         if !named && let Some(total) = self.unknown.record() {

@@ -90,6 +90,33 @@ def ready_boot(key: Key, boot_id: bytes, reset: int, restart: int = 0, tail: int
     return d
 
 
+ROOT_BYTES = bytes(range(32))
+
+
+def logged_lines(size: int = 2**32 + 2, log: int = 1, root: bytes = ROOT_BYTES) -> list:
+    """The ten `policy logged` lines (M10 plan C3), in `audit`'s order."""
+    words = [f"policy: logged root{i}={root[4 * i:4 * i + 4].hex()} lost=0" for i in range(8)]
+    return [f"policy: logged log={log} size_low={size & 0xffffffff} lost=0",
+            f"policy: logged size_high={size >> 32} lost=0"] + words
+
+
+def logged_boot(key: Key, boot_id: bytes, reset: int, lines: list) -> Device:
+    """`ready_boot` with `lines` between policy's version lines and its
+    ready line, as `policy` emits them."""
+    d = Device(key, boot_id, reset)
+    d.line("audit: ready")
+    for pd in ("eth_out", "eth_in", "ingress", "inner", "data", "hs", "pq", "tls"):
+        d.line(f"{pd}: ready")
+    d.line("policy: accepted version=0 slot=A lost=0")
+    d.line("policy: release_seq=1 lost=0")
+    for text in lines:
+        d.line(text)
+    d.line("policy: ready")
+    d.checkpoint()
+    d.events(3)
+    return d
+
+
 def capture(*boots, raw=None) -> bytes:
     """The UART text: firmware lines before each boot, CR CR LF endings as
     QEMU's pty gives them."""
@@ -146,6 +173,32 @@ def cases(run: Run) -> list:
     case("allow: a clean first boot with the matching record", run.verify(clean), 0, "audit-verify: ok")
     case("allow: the baseline line from the record", run.verify(clean), 0,
          f"baseline srk={SRK.hex()} reset={RESET_AT_PROVISION} restart=- seq=-")
+    # M10 plan C3: the `policy logged` group, joined; each deny breaks the
+    # group in one respect.
+    reset = RESET_AT_PROVISION + 1
+    whole = logged_lines()
+    case("allow: a policy logged group is joined and verified",
+         run.verify(capture(logged_boot(k, boot_id(1), reset, whole))), 0,
+         f"logged boot=0 seq=11 verified=yes: log=1 size=4294967298 root={ROOT_BYTES.hex()}")
+    case("deny: a policy logged group missing its last root line",
+         run.verify(capture(logged_boot(k, boot_id(1), reset, whole[:-1]))), 1,
+         "policy logged group at seq=11: interleaved at seq=20")
+    case("deny: a policy logged group cut by the capture's end",
+         run.verify(capture(logged_boot(k, boot_id(1), reset, whole).lines[:20])), 1,
+         "policy logged group at seq=11: incomplete")
+    case("deny: another line inside a policy logged group",
+         run.verify(capture(logged_boot(k, boot_id(1), reset, whole[:5] + ["audit: src=ingress ArpReplied total=1 lost=0"]
+                                         + whole[5:]))), 1,
+         "policy logged group at seq=11: interleaved at seq=16")
+    case("deny: two root lines swapped",
+         run.verify(capture(logged_boot(k, boot_id(1), reset, whole[:5] + [whole[6], whole[5]] + whole[7:]))), 1,
+         "policy logged group at seq=11: out of order at seq=16")
+    case("deny: a policy logged group without its size_high line",
+         run.verify(capture(logged_boot(k, boot_id(1), reset, whole[:1] + whole[2:]))), 1,
+         "policy logged group at seq=11: out of order at seq=12")
+    case("deny: a root line with no group before it",
+         run.verify(capture(logged_boot(k, boot_id(1), reset, whole[2:3]))), 1,
+         "policy logged line at seq=11 outside a group (out of order)")
     case("allow: the C9 lines are extracted, verified", run.verify(clean), 0,
          "c9 boot=0 seq=9 verified=yes: policy: accepted version=0 slot=A lost=0")
     case("allow: the unverified tail is reported", run.verify(clean), 0, "boot 0: 3 unverified lines after the last checkpoint")

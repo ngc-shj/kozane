@@ -9,8 +9,15 @@
 //! Layout, in 64-bit words: the count of records written, then two words
 //! per record. Every bit pattern is valid: `audit` clamps the count.
 
-/// Records one log holds.
-pub const SLOTS: usize = 8;
+/// Records one log holds: `policy`'s worst boot is 15 (M10 plan C3: an
+/// accepted slot, release, a rejected slot, the ten `PolicyLogged*`
+/// records, the stack mark and `Ready`), with room to spare.
+pub const SLOTS: usize = 24;
+/// `policy`'s most records in one boot.
+pub const POLICY_WORST_BOOT: usize = 15;
+const _: () = assert!(POLICY_WORST_BOOT <= SLOTS);
+/// The page `audit_policy` maps is 0x1000 bytes.
+const _: () = assert!(WORDS * 8 <= 0x1000);
 /// Words of one log: the count, then two per record.
 pub const WORDS: usize = 1 + 2 * SLOTS;
 
