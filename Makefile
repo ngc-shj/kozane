@@ -25,7 +25,7 @@ loader := $(BUILD)/loader.img
 counts := $(BUILD)/counts
 
 pds := supervisor eth-out eth-in ingress audit timer tpm rng key hs inner data pq pqkey tls tlskey policy auditkey
-host_crates := wire ring boot-stage rng-core supervisor-core audit-event drbg ingress-core inner-core layout laws supervisor-allowlist config secret-blob mksecrets wg-wire wg-core key-core msgs hs-core data-core cpu rosenpass-wire rosenpass-core pqkey-core mce460896 tpm2-wire tpm2 tls-wire tls-core http-wire ct limits tlskey-core secret policy-wire policy-client release-seq auditkey-core audit-core
+host_crates := wire ring boot-stage rng-core supervisor-core audit-event drbg ingress-core inner-core layout laws supervisor-allowlist config secret-blob mksecrets wg-wire wg-core key-core msgs hs-core data-core cpu rosenpass-wire rosenpass-core pqkey-core mce460896 tpm2-wire tpm2 tls-wire tls-core http-wire ct limits tlskey-core secret policy-wire policy-client release-seq auditkey-core audit-core sigsum-wire
 empty :=
 space := $(empty) $(empty)
 # A crate shipped in more than one feature set is proved in each
@@ -35,7 +35,7 @@ kani_variants_boot-stage := --features boot-stop
 # The `policy` PD links policy-wire with `verifier` (M8 plan D-2), every
 # other PD without it.
 kani_variants_policy-wire := --features verifier
-kani_crates := wire ring boot-stage drbg rng-core supervisor-core ingress-core inner-core wg-wire msgs rosenpass-wire tpm2-wire tls-wire http-wire policy-wire audit-event auditkey-core audit-core rosenpass-core
+kani_crates := wire ring boot-stage drbg rng-core supervisor-core ingress-core inner-core wg-wire msgs rosenpass-wire tpm2-wire tls-wire http-wire policy-wire audit-event auditkey-core audit-core rosenpass-core sigsum-wire
 
 .PHONY: clean-counts
 .PHONY: all image package run test check check-selftest repro mir audit lint lint-pds unit kani verus ct ct-harness ct-shape rp-residue bolero fuzz-long laws pins manifest kernel-config clean
@@ -338,7 +338,8 @@ bolero_targets := wire/tests::fuzz_parse_never_panics_and_round_trips \
 	tpm2-wire/tests::fuzz_response_parsers_never_panic_and_stay_in_bounds \
 	tls-wire/tests::fuzz_parsers_never_panic_and_stay_in_bounds \
 	http-wire/tests::fuzz_parse_never_panics_and_rewrite_reparses \
-	http-wire/tests::fuzz_next_option_matches_the_reference_splitter
+	http-wire/tests::fuzz_next_option_matches_the_reference_splitter \
+	sigsum-wire/tests::fuzz_parse_never_panics_and_round_trips
 
 # Each target must load its committed seed corpus and complete > 0 runs, so
 # a target that silently stops running fails (BOLERO-TARGETS).

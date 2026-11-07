@@ -88,3 +88,45 @@ listed by probe ID.
   message verifies. Keys are pinned, so this needs a bad pin, but the
   check is cheap and fails closed. It refuses only keys, never a proof
   sigsum-go would accept under a sound key, so C1's invariant stands.
+
+## Slice 1: `sigsum-wire` (C1, C2 text and blob)
+
+### D-2 — host verifiers parse the vendored policy file, no generated table
+
+- **Plan:** C2 pins "the production table the host verifiers compile in"
+  as the re-render of the vendored file.
+- **Change:** host tools `include_bytes!` the vendored file
+  (`crates/sigsum-wire/policy/sigsum-generic-2025-1.policy`) and run
+  `sigsum_wire::policy::parse` on it; there is no second, generated table
+  to drift. The pin is the file's SHA-256 alone
+  (`666d9d0b…f53e3`); the PD still gets its policy from the `KZTP` blob.
+- **Why:** one source instead of two removes the re-render clause and its
+  failure mode; `parse` is the code under test either way.
+
+### D-3 — `verify` relies on `root_from_path` for the path length
+
+- The explicit length check before `root_from_path` duplicated the one
+  inside it and was dropped. `root_from_path` checks the length on entry
+  and that every node was consumed on exit; the red-proof removes both
+  (removing one alone leaves the other refusing).
+
+### Gate record
+
+- **Unit:** 27 tests (`UNIT-SIGSUM-WIRE`), each refusal asserting its
+  `Reject` beside its accepted neighbour; P3's public proof is accepted
+  under the vendored production policy (ginkgo, size 4041) and refused for
+  a flipped message and below quorum. The widest grammatical proof renders
+  to exactly `L_MAX` = 8891 bytes and verifies (`PROOF_MAX` = 8960).
+- **Red-proofs** (scratch copy under `build/`, one mutation each, its own
+  test red): too long, duplicate cosignature, `COSIG_MAX`, 63 nodes,
+  `2^63`, unknown log, unsound submitter, submitter mismatch, leaf
+  signature, tree head signature, a bad known cosignature counted, an
+  unknown witness counted, quorum, index range, path length (both checks),
+  root, small-order keys, uppercase hex. All 18 red.
+- **Kani:** `path_length_is_defined_exactly_below_size_and_at_most_63`
+  (0.1 s) and `root_from_path_consumes_exactly_the_required_nodes`
+  (612 s), run alone; both covers satisfied.
+- **bolero:** the committed seeds (P3 proof, its size-1 form) load;
+  5.9 M runs in 31 s.
+- **MIR-CRATES** stays 19: the MIR gate counts `kani_crates` a PD links,
+  and the `policy` PD links `sigsum-wire` from C3 on.
