@@ -46,11 +46,12 @@ listed by probe ID.
   (sigsum-go's) agree on five: valid, R = identity and A = identity
   accepted; S + L and a non-canonical R refused. They differ on one: a
   non-canonical A (`y = 1 + p`) is accepted by Go and refused by libcrux.
-- **Consequence:** libcrux accepts nothing Go refuses, so C1's invariant
-  holds with no extra signature check. The one asymmetry is in the safe
-  direction and goes into D8's list and C7's per-verifier verdicts.
-- **D-1 below:** both accept a small-order key, which would verify a
-  forged signature for any message.
+- **Consequence (corrected in slice 2, D-4):** this compared libcrux with
+  Go's bare `crypto/ed25519`, not with what sigsum-go runs. sigsum-go's
+  `PublicKey.Verify` first requires the key and the signature's R to be
+  canonical points of large order (`pkg/crypto/ed25519.go`), so it refuses
+  R = identity and A = identity that the bare call accepts. The oracle
+  found the gap on its first run; D-4 closes it.
 
 ### P2 — sigsum-go v1.0.0 in the dev image (built)
 
@@ -130,3 +131,38 @@ listed by probe ID.
   5.9 M runs in 31 s.
 - **MIR-CRATES** stays 19: the MIR gate counts `kani_crates` a PD links,
   and the `policy` PD links `sigsum-wire` from C3 on.
+
+## Slice 2: the test log and the differential oracle (C7)
+
+### D-4 — sigsum-wire checks R and the key as sigsum-go does
+
+- **Found by:** the oracle's first run. `p1-r-identity` (a valid leaf
+  signature whose R is the identity, nonce 0) was accepted by sigsum-wire
+  and refused by sigsum-verify, breaking C1's invariant. Probe P1 had
+  compared libcrux with Go's bare `crypto/ed25519`, which accepts it.
+- **Change:** `ed25519()` requires `key_is_sound` of the key and of the
+  signature's first 32 bytes (R) before libcrux's check, as sigsum-go's
+  `validateEd25519Point` does: canonical, and not of small order. D-1's key
+  rule turns out to be sigsum-go's own, not stricter.
+- **Tests:** a unit test (R = identity refused, the valid proof accepted)
+  and the oracle's `p1-r-identity`, `p1-small-order-witness` and
+  `p1-small-order-witness-noncanonical` cases, now refused by both.
+- **Sweep:** every Ed25519 verification in sigsum-wire goes through
+  `ed25519()` (leaf, tree head, cosignatures); no other call site exists.
+
+### Gate record
+
+- **`make transparency`** (in `check`): builds `sigsum-wire-check`, runs
+  `tools/sigsum-oracle` over `tools/sigsum-testlog cases` (44 cases:
+  DIFF-ACCEPT 11, DIFF-REFUSE 30, DIFF-ASYMMETRIC 3 = `cosig-max-plus-one`,
+  `uppercase-hex`, `version-1`), and `tests/tools/test_sigsum_testlog.py`
+  (4 cases). The production cases are P3's proof under the vendored
+  policy and three negatives.
+- **Red-proofs:** sigsum-wire without the R check reddens the oracle
+  (`p1-r-identity`); a corrupted test policy reddens it (2 mismatches);
+  a missing `sigsum-verify` and a `SOURCE` other than `v1.0.0` each stop
+  it with their own message; a mutated committed test policy reddens
+  `test_sigsum_testlog.py`.
+- **Not yet:** the forked-tree, consistency-proof and response modes C6
+  needs come with the monitor (slice 6); D2's message KAT comes with the
+  first D2 function (C3).

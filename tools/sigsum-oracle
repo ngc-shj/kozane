@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""The differential oracle (M10 plan C7, D8): every case of
+`tools/sigsum-testlog cases` runs through `sigsum-wire-check` and
+sigsum-go's `sigsum-verify`, and each verdict must equal the case's own
+expected one; a `sigsum-wire` refusal must name the expected `Reject`.
+
+sigsum-verify exits 1 for every failure, so a refusal is recognised by its
+message (probe P2): `Sigsum proof failed to verify:` or `Invalid proof:`.
+Anything else from it, a missing or wrong-version binary, or a usage error
+from either tool fails the suite: examined nothing is not "agreed".
+
+Usage: sigsum-oracle --wire-check BIN [--sigsum-verify BIN] [--sigsum-source FILE] [--cases DIR]
+Prints DIFF-ACCEPT, DIFF-REFUSE and DIFF-ASYMMETRIC counts; exit 1 on any
+mismatch or tool error.
+"""
+
+import argparse
+import json
+import pathlib
+import subprocess
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+GO_REFUSALS = ("Sigsum proof failed to verify:", "Invalid proof:")
+
+
+def go_verdict(tool, case, d):
+    r = subprocess.run([tool, "--raw-hash", "-k", str(d / case["key_file"]), "-p", str(d / case["policy"]),
+                        str(d / case["proof"])], input=case["message"] + "\n", capture_output=True, text=True, timeout=60)
+    if r.returncode == 0:
+        return "accept"
+    if r.returncode == 1 and r.stderr.startswith(GO_REFUSALS):
+        return "refuse"
+    raise RuntimeError(f"sigsum-verify did not examine {case['name']}: exit {r.returncode}: {r.stderr.strip()}")
+
+
+def wire_verdict(tool, case, d):
+    r = subprocess.run([tool, str(d / case["policy"]), case["key"], case["message"], str(d / case["proof"])],
+                       capture_output=True, text=True, timeout=60)
+    out = r.stdout.strip()
+    if r.returncode == 0 and out.startswith("accept "):
+        return "accept"
+    if r.returncode == 1 and out.startswith("refuse "):
+        return out
+    raise RuntimeError(f"sigsum-wire-check did not examine {case['name']}: exit {r.returncode}: {r.stderr.strip()}")
+
+
+def run(wire, go, source, d):
+    if not pathlib.Path(go).is_file():
+        raise RuntimeError(f"sigsum-verify missing: {go}")
+    version = pathlib.Path(source).read_text().strip() if pathlib.Path(source).is_file() else None
+    if version != "v1.0.0":
+        raise RuntimeError(f"sigsum-go is {version!r} ({source}), not v1.0.0")
+    cases = json.loads((d / "cases.json").read_text())
+    if not cases:
+        raise RuntimeError("no cases")
+    counts = {"DIFF-ACCEPT": 0, "DIFF-REFUSE": 0, "DIFF-ASYMMETRIC": 0}
+    bad = []
+    for c in cases:
+        w, g = wire_verdict(wire, c, d), go_verdict(go, c, d)
+        if w != c["wire"] or g != c["go"]:
+            bad.append(f"{c['name']}: sigsum-wire {w!r} (want {c['wire']!r}), sigsum-verify {g!r} (want {c['go']!r})")
+            continue
+        both = ("accept" if w == "accept" else "refuse", g)
+        key = {("accept", "accept"): "DIFF-ACCEPT", ("refuse", "refuse"): "DIFF-REFUSE"}.get(both, "DIFF-ASYMMETRIC")
+        counts[key] += 1
+    return counts, bad
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--wire-check", required=True)
+    ap.add_argument("--sigsum-verify", default="/opt/sigsum/bin/sigsum-verify")
+    ap.add_argument("--sigsum-source", default="/opt/sigsum/SOURCE")
+    ap.add_argument("--cases", help="a cases directory; generated afresh when omitted")
+    a = ap.parse_args()
+    try:
+        if a.cases:
+            counts, bad = run(a.wire_check, a.sigsum_verify, a.sigsum_source, pathlib.Path(a.cases))
+        else:
+            with tempfile.TemporaryDirectory() as t:
+                g = subprocess.run([sys.executable, "-B", str(ROOT / "tools/sigsum-testlog"), "cases", t],
+                                   capture_output=True, text=True)
+                if g.returncode != 0:
+                    raise RuntimeError(f"sigsum-testlog failed: {g.stderr.strip()}")
+                counts, bad = run(a.wire_check, a.sigsum_verify, a.sigsum_source, pathlib.Path(t))
+    except (RuntimeError, OSError, json.JSONDecodeError, subprocess.TimeoutExpired) as e:
+        print(f"sigsum-oracle: {e}", file=sys.stderr)
+        return 1
+    for line in bad:
+        print(f"sigsum-oracle: {line}", file=sys.stderr)
+    for k, v in counts.items():
+        print(f"{k} {v}")
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -544,3 +544,16 @@ fn fuzz_parse_never_panics_and_round_trips() {
         }
     });
 }
+
+/// A valid signature whose R is the identity (nonce 0): Go's
+/// `crypto/ed25519` and libcrux accept it (probe P1), sigsum-go refuses it
+/// (its R check), so `verify` must too (deviation D-4).
+#[test]
+fn a_leaf_signature_whose_r_is_small_order_is_refused() {
+    let w = world();
+    let p = proof_for(&w, 1, 0, &[0, 1]);
+    assert!(check(&w, &p, 0).is_ok());
+    let mut bad = p.clone();
+    bad.leaf_sig[..32].copy_from_slice(&crate::SMALL_ORDER[0]);
+    assert_eq!(check(&w, &bad, 0), Err(Reject::LeafSignature));
+}

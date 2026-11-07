@@ -38,7 +38,7 @@ kani_variants_policy-wire := --features verifier
 kani_crates := wire ring boot-stage drbg rng-core supervisor-core ingress-core inner-core wg-wire msgs rosenpass-wire tpm2-wire tls-wire http-wire policy-wire audit-event auditkey-core audit-core rosenpass-core sigsum-wire
 
 .PHONY: clean-counts
-.PHONY: all image package run test check check-selftest repro mir audit lint lint-pds unit kani verus ct ct-harness ct-shape rp-residue bolero fuzz-long laws pins manifest kernel-config clean
+.PHONY: all image package run test check check-selftest repro mir audit lint lint-pds unit kani verus ct ct-harness ct-shape rp-residue transparency bolero fuzz-long laws pins manifest kernel-config clean
 all: image
 
 $(counts):
@@ -329,6 +329,17 @@ rp-residue: | $(counts)
 	{ grep '^RP-RESIDUE-CASES ' $(counts)/rp-residue.log; \
 		awk '/^test result: ok\./ { n += $$4 } END { print "UNIT-RP-RESIDUE", n + 0 }' $(counts)/rp-residue-unit.log; } \
 		> $(counts)/rp-residue
+
+# M10 plan C7, D8: the differential oracle (sigsum-wire against sigsum-go
+# v1.0.0, each against its own expected verdicts) and the test log's tests.
+transparency: | $(counts)
+	cargo build --locked -p sigsum-wire --bin sigsum-wire-check > $(counts)/transparency-build.log 2>&1 \
+		|| { cat $(counts)/transparency-build.log; exit 1; }
+	python3 -B tools/sigsum-oracle --wire-check target/debug/sigsum-wire-check > $(counts)/transparency.log 2>&1 \
+		|| { cat $(counts)/transparency.log; exit 1; }
+	python3 -B tests/tools/test_sigsum_testlog.py >> $(counts)/transparency.log 2>&1 \
+		|| { cat $(counts)/transparency.log; exit 1; }
+	grep -E '^(DIFF-ACCEPT|DIFF-REFUSE|DIFF-ASYMMETRIC|SIGSUM-TESTLOG-FIXTURES) ' $(counts)/transparency.log > $(counts)/transparency
 
 bolero_targets := wire/tests::fuzz_parse_never_panics_and_round_trips \
 	policy-wire/tests::fuzz_render_round_trips_and_parse_never_panics \
@@ -632,7 +643,7 @@ clean-counts:
 
 check:
 	$(MAKE) clean-counts
-	$(MAKE) pins audit lint lint-pds unit client host kani verus ct ct-shape rp-residue bolero laws mir repro test
+	$(MAKE) pins audit lint lint-pds unit client host transparency kani verus ct ct-shape rp-residue bolero laws mir repro test
 	$(MAKE) manifest
 
 # Requires a prior `make check` (the manifest case reuses build/counts).

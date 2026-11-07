@@ -1,0 +1,7 @@
+# Kozane's test policy (tools/sigsum-testlog): never in a release.
+log df56ea7a3a947edfdffac953d6fa3835168c988cc5e84f4b14a77953c154be6f
+witness w0 010781145ce69ac7c8dc1f988c20b5d8aceb0ee15eb07bc14a900837f21d100c
+witness w1 91c59a0444458e76c15b9c2259784123e4d04497d9e1203185f21eeeba40d5b2
+witness w2 7665f11fb9260e21bc58ffbeed3e632584d2b1f82c7de387968a7c67067ed02f
+group quorum-rule 2 w0 w1 w2
+quorum quorum-rule

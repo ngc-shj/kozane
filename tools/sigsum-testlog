@@ -1,0 +1,409 @@
+#!/usr/bin/env python3
+"""The local Sigsum test log (M10 plan C7): a Merkle tree over given
+messages, tree heads signed by a test log key, cosigned by test witnesses,
+written as Sigsum proof v2 text; the test policy; and the differential
+oracle's cases. Every key derives from one seed, so the same run gives the
+same bytes, and the test policy text the gateway config and sigsum-verify
+read comes from the keys the proofs are signed with.
+
+Usage:
+  sigsum-testlog policy                 the test policy text
+  sigsum-testlog submitter [--ssh]      the test submitter key (hex, or OpenSSH)
+  sigsum-testlog proof --message HEX [--size N] [--index I] [--cosigners 0,1,2]
+  sigsum-testlog cases DIR              the oracle's cases and DIR/cases.json
+
+The signatures that no library makes (P1's classes) are built by curve
+arithmetic below; everything else is signed with python3-cryptography.
+"""
+
+import argparse
+import base64
+import hashlib
+import json
+import pathlib
+import sys
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+SEED = b"kozane-m10-sigsum-testlog"
+TIME = 1_700_000_000
+
+# --- edwards25519, for the signatures no library signs (probe P1) --------
+
+P = 2**255 - 19
+L = 2**252 + 27742317777372353535851937790883648493
+D = (-121665 * pow(121666, P - 2, P)) % P
+
+
+def _inv(x):
+    return pow(x, P - 2, P)
+
+
+def _add(p1, p2):
+    (x1, y1), (x2, y2) = p1, p2
+    t = D * x1 * x2 * y1 * y2 % P
+    return ((x1 * y2 + x2 * y1) * _inv(1 + t) % P, (y1 * y2 + x1 * x2) * _inv(1 - t) % P)
+
+
+def _mul(k, pt):
+    r = (0, 1)
+    while k:
+        if k & 1:
+            r = _add(r, pt)
+        pt = _add(pt, pt)
+        k >>= 1
+    return r
+
+
+def _recover_x(y):
+    xx = (y * y - 1) * _inv(D * y * y + 1) % P
+    x = pow(xx, (P + 3) // 8, P)
+    if (x * x - xx) % P:
+        x = x * pow(2, (P - 1) // 4, P) % P
+    return x if x % 2 == 0 else P - x
+
+
+_BY = 4 * _inv(5) % P
+B = (_recover_x(_BY), _BY)
+
+
+def _enc(pt):
+    x, y = pt
+    return (y | ((x & 1) << 255)).to_bytes(32, "little")
+
+
+def _h512(*parts):
+    return int.from_bytes(hashlib.sha512(b"".join(parts)).digest(), "little")
+
+
+IDENTITY = (1).to_bytes(32, "little")
+IDENTITY_NONCANONICAL = (P + 1).to_bytes(32, "little")
+
+# --- keys ------------------------------------------------------------------
+
+
+class Key:
+    def __init__(self, label):
+        self.seed = hashlib.sha256(SEED + b"\0" + label.encode()).digest()
+        self._sk = Ed25519PrivateKey.from_private_bytes(self.seed)
+        self.pub = self._sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        h = hashlib.sha512(self.seed).digest()
+        a = int.from_bytes(h[:32], "little")
+        a &= (1 << 254) - 8
+        self.scalar = a | (1 << 254)
+
+    def sign(self, msg):
+        return self._sk.sign(msg)
+
+    def sign_with_r(self, r_enc, r, msg):
+        """A signature with the given nonce point; r = 0 makes R the identity."""
+        s = (r + _h512(r_enc, self.pub, msg) * self.scalar) % L
+        return r_enc + s.to_bytes(32, "little")
+
+    @property
+    def keyhash(self):
+        return sha256(self.pub)
+
+    def ssh(self):
+        blob = b"".join(len(x).to_bytes(4, "big") + x for x in (b"ssh-ed25519", self.pub))
+        return "ssh-ed25519 " + base64.b64encode(blob).decode() + "\n"
+
+
+def sha256(*parts):
+    return hashlib.sha256(b"".join(parts)).digest()
+
+
+LOG = Key("log")
+WITNESSES = [Key(f"witness-{i}") for i in range(3)]
+SUBMITTER = Key("submitter")
+
+
+def policy_text(log=LOG, witnesses=WITNESSES, quorum="2"):
+    lines = ["# Kozane's test policy (tools/sigsum-testlog): never in a release.",
+             f"log {log.pub.hex()}"]
+    lines += [f"witness w{i} {w.pub.hex()}" for i, w in enumerate(witnesses)]
+    lines += [f"group quorum-rule {quorum} " + " ".join(f"w{i}" for i in range(len(witnesses))), "quorum quorum-rule"]
+    return "\n".join(lines) + "\n"
+
+
+# --- the tree --------------------------------------------------------------
+
+
+def leaf_sig(msg, key=SUBMITTER):
+    return key.sign(b"sigsum.org/v1/tree-leaf\0" + sha256(msg))
+
+
+def leaf_hash(msg, sig=None, key=SUBMITTER):
+    sig = leaf_sig(msg, key) if sig is None else sig
+    return sha256(b"\0", sha256(msg), sig, key.keyhash)
+
+
+def node(left, right):
+    return sha256(b"\1", left, right)
+
+
+def mth(leaves):
+    if len(leaves) == 1:
+        return leaves[0]
+    k = 1 << ((len(leaves) - 1).bit_length() - 1)
+    return node(mth(leaves[:k]), mth(leaves[k:]))
+
+
+def inclusion(m, leaves):
+    if len(leaves) == 1:
+        return []
+    k = 1 << ((len(leaves) - 1).bit_length() - 1)
+    if m < k:
+        return inclusion(m, leaves[:k]) + [mth(leaves[k:])]
+    return inclusion(m - k, leaves[k:]) + [mth(leaves[:k])]
+
+
+def root_from_path(leaf, index, size, path):
+    r, fn, sn = leaf, index, size - 1
+    it = iter(path)
+    while sn > 0:
+        if fn & 1:
+            r = node(next(it), r)
+        elif fn < sn:
+            r = node(r, next(it))
+        fn >>= 1
+        sn >>= 1
+    return r
+
+
+def checkpoint(log, size, root):
+    return (f"sigsum.org/v1/tree/{log.keyhash.hex()}\n{size}\n"
+            f"{base64.b64encode(root).decode()}\n").encode()
+
+
+def cosign(witness, cp, time=TIME):
+    return (witness.keyhash, time, witness.sign(f"cosignature/v1\ntime {time}\n".encode() + cp))
+
+
+def filler(j):
+    return sha256(b"filler", j.to_bytes(8, "big"))
+
+
+def make(message, size=4, index=1, cosigners=(0, 1, 2), log=LOG, submitter=SUBMITTER, witnesses=WITNESSES):
+    """A proof (as a dict) for `message` at `index` of a `size`-leaf log."""
+    msgs = [filler(j) for j in range(size)]
+    msgs[index] = message
+    leaves = [leaf_hash(m, key=submitter) for m in msgs]
+    root = mth(leaves)
+    cp = checkpoint(log, size, root)
+    return {
+        "log": log.keyhash, "leaf_keyhash": submitter.keyhash, "leaf_sig": leaf_sig(message, submitter),
+        "size": size, "root": root, "tree_sig": log.sign(cp),
+        "cosigs": [cosign(witnesses[i], cp) for i in cosigners],
+        "index": index, "path": inclusion(index, leaves),
+    }
+
+
+def render(p):
+    out = [f"version=2", f"log={p['log'].hex()}", f"leaf={p['leaf_keyhash'].hex()} {p['leaf_sig'].hex()}", "",
+           f"size={p['size']}", f"root_hash={p['root'].hex()}", f"signature={p['tree_sig'].hex()}"]
+    out += [f"cosignature={k.hex()} {t} {s.hex()}" for k, t, s in p["cosigs"]]
+    if p["size"] > 1:
+        out += ["", f"leaf_index={p['index']}"] + [f"node_hash={n.hex()}" for n in p["path"]]
+    return ("\n".join(out) + "\n").encode()
+
+
+# --- the oracle's cases ----------------------------------------------------
+
+
+def resign_head(p, log=LOG, witnesses=WITNESSES, cosigners=(0, 1, 2)):
+    cp = checkpoint(log, p["size"], p["root"])
+    p["tree_sig"] = log.sign(cp)
+    p["cosigs"] = [cosign(witnesses[i], cp) for i in cosigners]
+    return p
+
+
+def cases():
+    """(name, proof bytes, message, submitter key, policy text or None for
+    the test policy, wire verdict, go verdict). A wire refusal names its
+    `Reject`; a policy the parser refuses is `BadPolicy`."""
+    m = sha256(b"kozane-m10-oracle")
+    other = sha256(b"another message")
+    out = []
+
+    def add(name, proof, wire, go, message=m, key=SUBMITTER, policy=None):
+        out.append((name, proof, message, key, policy, wire, go))
+
+    for size, index in [(1, 0), (2, 1), (5, 4), (8, 3), (13, 6)]:
+        add(f"valid-size{size}-index{index}", render(make(m, size, index)), "accept", "accept")
+    add("quorum-exactly-met", render(make(m, cosigners=(0, 2))), "accept", "accept")
+    add("quorum-one-short", render(make(m, cosigners=(1,))), "refuse Quorum", "refuse")
+    add("no-cosignatures", render(make(m, cosigners=())), "refuse Quorum", "refuse")
+    add("cosignatures-reordered", render(make(m, cosigners=(2, 0, 1))), "accept", "accept")
+    p = make(m, cosigners=(0, 1))
+    p["cosigs"].append(p["cosigs"][0])
+    add("duplicate-cosignature", render(p), "refuse DuplicateCosignature", "refuse")
+    p = make(m, cosigners=(0, 1))
+    p["cosigs"].append(cosign(Key("stranger"), checkpoint(LOG, p["size"], p["root"])))
+    add("unknown-witness-skipped", render(p), "accept", "accept")
+    p = make(m)
+    k, t, s = p["cosigs"][2]
+    p["cosigs"][2] = (k, t, bytes([s[0] ^ 1]) + s[1:])
+    add("bad-known-cosignature-quorum-met", render(p), "accept", "accept")
+    k, t, s = p["cosigs"][1]
+    p["cosigs"][1] = (k, t, bytes([s[0] ^ 1]) + s[1:])
+    add("bad-known-cosignature-quorum-short", render(p), "refuse Quorum", "refuse")
+    p = make(m)
+    cp = checkpoint(LOG, p["size"], p["root"])
+    p["cosigs"] += [cosign(Key(f"stranger-{i}"), cp) for i in range(14)]
+    add("cosig-max-plus-one", render(p), "refuse TooManyCosignatures", "accept")  # D8 asymmetry
+    add("another-message", render(make(other)), "refuse LeafSignature", "refuse")
+    add("another-submitter", render(make(m, submitter=Key("other-submitter"))), "refuse SubmitterMismatch", "refuse")
+    add("unknown-log", render(make(m, log=Key("other-log"))), "refuse UnknownLog", "refuse")
+    p = make(m)
+    p["tree_sig"] = bytes([p["tree_sig"][0] ^ 1]) + p["tree_sig"][1:]
+    add("bad-tree-head-signature", render(p), "refuse TreeHeadSignature", "refuse")
+    p = make(m, size=5, index=4)
+    p["index"] = 5
+    add("index-equals-size", render(p), "refuse IndexOutOfRange", "refuse")
+    p = make(m, size=8, index=3)
+    p["path"] = p["path"][:-1]
+    add("path-one-short", render(p), "refuse PathLength", "refuse")
+    p = make(m, size=8, index=3)
+    p["path"].append(b"\7" * 32)
+    add("path-one-long", render(p), "refuse PathLength", "refuse")
+    p = make(m, size=8, index=3)
+    p["path"][1] = bytes([p["path"][1][0] ^ 1]) + p["path"][1][1:]
+    add("root-mismatch", render(p), "refuse RootMismatch", "refuse")
+    add("size-zero", render(make(m)).replace(b"size=4\n", b"size=0\n"), "refuse EmptyTree", "refuse")
+
+    # Grammar.
+    t = render(make(m))
+    add("leading-zero", t.replace(b"size=4\n", b"size=04\n"), "refuse Malformed", "refuse")
+    add("crlf", t.replace(b"version=2\n", b"version=2\r\n"), "refuse Malformed", "refuse")
+    add("trailing-bytes", t + b"x\n", "refuse Malformed", "refuse")
+    add("unterminated", t[:-1], "refuse Malformed", "refuse")
+    add("unknown-key", t.replace(b"root_hash=", b"root_hesh="), "refuse Malformed", "refuse")
+    add("double-space", t.replace(b"leaf=", b"leaf= ", 1), "refuse Malformed", "refuse")
+    add("no-empty-line", t.replace(b"\n\nleaf_index", b"\nleaf_index"), "refuse Malformed", "refuse")
+    root_hex = make(m)["root"].hex().encode()
+    add("uppercase-hex", t.replace(root_hex, root_hex.upper()), "refuse Malformed", "accept")  # D8 asymmetry
+    v1 = t.replace(b"version=2", b"version=1").replace(
+        b"leaf=", b"leaf=" + sha256(m)[:2].hex().encode() + b" ", 1)
+    add("version-1", v1, "refuse Malformed", "accept")  # D8 asymmetry
+
+    # Widths: 2^63 - 1 is read, 2^63 is not; 63 nodes, not 64.
+    size, index = 2**63 - 1, 2**62
+    leaf = leaf_hash(m)
+    path = [bytes([i]) * 32 for i in range(63)]
+    wide = {"log": LOG.keyhash, "leaf_keyhash": SUBMITTER.keyhash, "leaf_sig": leaf_sig(m), "size": size,
+            "root": root_from_path(leaf, index, size, path), "tree_sig": b"", "cosigs": [], "index": index, "path": path}
+    resign_head(wide)
+    add("widest-63-nodes", render(wide), "accept", "accept")
+    add("size-2-63", render(wide).replace(b"size=9223372036854775807", b"size=9223372036854775808"),
+        "refuse Malformed", "refuse")
+    w64 = dict(wide, path=path + [b"\x09" * 32])
+    add("node-hashes-64", render(w64), "refuse TooManyNodes", "refuse")
+
+    # P1's classes, in the leaf signature and in a witness key.
+    p = make(m)
+    s = int.from_bytes(p["leaf_sig"][32:], "little")
+    p["leaf_sig"] = p["leaf_sig"][:32] + (s + L).to_bytes(32, "little")
+    add("p1-s-plus-l", render(p), "refuse LeafSignature", "refuse")
+    leaf_msg = b"sigsum.org/v1/tree-leaf\0" + sha256(m)
+    for name, r_enc, wire, go in [("p1-r-identity", IDENTITY, "refuse LeafSignature", "refuse"),
+                                  ("p1-r-identity-noncanonical", IDENTITY_NONCANONICAL, "refuse LeafSignature", "refuse")]:
+        sig = SUBMITTER.sign_with_r(r_enc, 0, leaf_msg)
+        msgs = [filler(j) for j in range(4)]
+        msgs[1] = m
+        leaves = [leaf_hash(x, sig=sig if j == 1 else None) for j, x in enumerate(msgs)]
+        q = {"log": LOG.keyhash, "leaf_keyhash": SUBMITTER.keyhash, "leaf_sig": sig, "size": 4,
+             "root": mth(leaves), "tree_sig": b"", "cosigs": [], "index": 1, "path": inclusion(1, leaves)}
+        add(name, render(resign_head(q)), wire, go)
+    # A small-order witness key: any message verifies under it, so one
+    # forged line would stand in for a witness. sigsum-go refuses the key at
+    # verification (pkg/crypto/ed25519.go), sigsum-wire at parse (D-1).
+    for name, a_enc in [("p1-small-order-witness", IDENTITY), ("p1-small-order-witness-noncanonical", IDENTITY_NONCANONICAL)]:
+        policy = (f"log {LOG.pub.hex()}\nwitness w0 {WITNESSES[0].pub.hex()}\nwitness bad {a_enc.hex()}\n"
+                  "group quorum-rule 2 w0 bad\nquorum quorum-rule\n")
+        p = make(m, cosigners=(0,))
+        p["cosigs"].append((sha256(a_enc), TIME, _enc(B) + (1).to_bytes(32, "little")))
+        add(name, render(p), "refuse BadPolicy(BadKey)", "refuse", policy=policy)
+    return out
+
+
+def write_cases(d):
+    d = pathlib.Path(d)
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "test.policy").write_text(policy_text())
+    entries = []
+    for i, (name, proof, message, key, policy, wire, go) in enumerate(cases()):
+        stem = f"{i:03d}-{name}"
+        (d / f"{stem}.proof").write_bytes(proof)
+        (d / f"{stem}.key").write_text(key.ssh())
+        pol = "test.policy"
+        if policy is not None:
+            pol = f"{stem}.policy"
+            (d / pol).write_text(policy)
+        entries.append({"name": name, "proof": f"{stem}.proof", "policy": pol, "key_file": f"{stem}.key",
+                        "key": key.pub.hex(), "message": message.hex(), "wire": wire, "go": go})
+    entries += production_cases(d)
+    (d / "cases.json").write_text(json.dumps(entries, indent=1) + "\n")
+    return entries
+
+
+def production_cases(d):
+    """P3's public proof under the vendored production policy, and its
+    negatives (M10 plan C7)."""
+    sw = ROOT / "crates/sigsum-wire"
+    proof = (sw / "fixtures/p3-age.proof").read_bytes()
+    (d / "production.policy").write_bytes((sw / "policy/sigsum-generic-2025-1.policy").read_bytes())
+    key = "0cf658ce42c8f2ea88d8e4ec22e5e2ba035f02a1434404c572de6ee919119152"
+    blob = b"".join(len(x).to_bytes(4, "big") + x for x in (b"ssh-ed25519", bytes.fromhex(key)))
+    (d / "p3.key").write_text("ssh-ed25519 " + base64.b64encode(blob).decode() + "\n")
+    message = "6b8dc4333c53a5a57c9e5834e3a48f92605d7154014cd07269ff3327db5d37f4"
+    flipped = f"{int(message[:2], 16) ^ 1:02x}" + message[2:]
+    lines = proof.split(b"\n")
+    first = next(i for i, l in enumerate(lines) if l.startswith(b"cosignature="))
+    below = b"\n".join(l for i, l in enumerate(lines) if not (l.startswith(b"cosignature=") and i != first))
+    node = next(l for l in lines if l.startswith(b"node_hash="))
+    flipped_proof = proof.replace(node, node[:10] + (b"1" if node[10:11] == b"0" else b"0") + node[11:])
+    out = []
+    for name, data, msg, wire, go in [("p3-production", proof, message, "accept", "accept"),
+                                      ("p3-message-flipped", proof, flipped, "refuse LeafSignature", "refuse"),
+                                      ("p3-below-quorum", below, message, "refuse Quorum", "refuse"),
+                                      ("p3-proof-byte-flipped", flipped_proof, message, "refuse RootMismatch", "refuse")]:
+        (d / f"{name}.proof").write_bytes(data)
+        out.append({"name": name, "proof": f"{name}.proof", "policy": "production.policy", "key_file": "p3.key",
+                    "key": key, "message": msg, "wire": wire, "go": go})
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("policy")
+    s = sub.add_parser("submitter")
+    s.add_argument("--ssh", action="store_true")
+    pr = sub.add_parser("proof")
+    pr.add_argument("--message", required=True)
+    pr.add_argument("--size", type=int, default=4)
+    pr.add_argument("--index", type=int, default=1)
+    pr.add_argument("--cosigners", default="0,1,2")
+    c = sub.add_parser("cases")
+    c.add_argument("dir")
+    a = ap.parse_args()
+    if a.cmd == "policy":
+        sys.stdout.write(policy_text())
+    elif a.cmd == "submitter":
+        sys.stdout.write(SUBMITTER.ssh() if a.ssh else SUBMITTER.pub.hex() + "\n")
+    elif a.cmd == "proof":
+        msg = bytes.fromhex(a.message)
+        if len(msg) != 32 or not 0 <= a.index < a.size:
+            ap.error("--message is 32 bytes of hex, and --index below --size")
+        cos = tuple(int(x) for x in a.cosigners.split(",") if x)
+        sys.stdout.buffer.write(render(make(msg, a.size, a.index, cos)))
+    else:
+        n = len(write_cases(a.dir))
+        print(f"sigsum-testlog: {n} cases in {a.dir}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

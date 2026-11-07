@@ -140,8 +140,10 @@ const fn hex32(s: &[u8; 64]) -> [u8; 32] {
     out
 }
 
-/// Whether `key` is a canonically encoded Ed25519 point of large order
-/// (deviation D-1): y < p, and not one of [`SMALL_ORDER`].
+/// Whether `key` is a canonically encoded Ed25519 point of large order:
+/// y < p, and not one of [`SMALL_ORDER`]. sigsum-go v1.0.0 requires the
+/// same of every key and every signature's R (deviations D-1, D-4); a point
+/// off the curve is left to libcrux's decompression, which refuses it.
 pub fn key_is_sound(key: &[u8; 32]) -> bool {
     // y < p = 2^255 - 19, read little-endian with the sign bit cleared:
     // y >= p only when bytes 1..31 are all 0xff (0x7f for the top byte)
@@ -202,8 +204,12 @@ fn checkpoint(keyhash: &[u8; 32], size: u64, root: &[u8; 32]) -> Option<Buf<160>
     Some(b)
 }
 
+/// sigsum-go's `PublicKey.Verify` (`pkg/crypto/ed25519.go`): the key and
+/// the signature's R must each be a canonical point of large order before
+/// the curve check (deviation D-4).
 fn ed25519(key: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> bool {
-    libcrux_ed25519::verify(msg, key, sig).is_ok()
+    let sound_r = sig.first_chunk::<32>().is_some_and(key_is_sound);
+    key_is_sound(key) && sound_r && libcrux_ed25519::verify(msg, key, sig).is_ok()
 }
 
 /// Verifies `proof` for the 32-byte `message` (M10 plan D2) under

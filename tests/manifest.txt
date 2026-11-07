@@ -1,7 +1,7 @@
 # Executed counts per gate (plan C2). `make check` fails if a gate reports
 # zero, fewer than listed, or more than listed: raise a number when you add
 # tests, never lower it to make a failure go away.
-UNIT-TESTS 1645
+UNIT-TESTS 1646
 KANI-HARNESSES 174
 CHECK-PINS-RULES 41
 CHECK-PINS-FIXTURES 430
@@ -36,6 +36,10 @@ INTEGRATION-CASES 130
 # M9 plan D13: the PDs the shipped release package's timer scan read.
 TIMER-SCAN-PDS 17
 BOLERO-TARGETS 10
+DIFF-ACCEPT 11
+DIFF-REFUSE 30
+DIFF-ASYMMETRIC 3
+SIGSUM-TESTLOG-FIXTURES 4
 REPRO-ARTIFACTS 22
 MIR-CRATES 19
 LINT-CRATES 41
@@ -73,7 +77,7 @@ UNIT-INGRESS-RP-COOKIE-ADAPTER 4
 UNIT-ROSENPASS-CORE 71
 UNIT-PQKEY-CORE 24
 UNIT-ROSENPASS-WIRE 13
-UNIT-SIGSUM-WIRE 27
+UNIT-SIGSUM-WIRE 28
 UNIT-MCE460896 5
 UNIT-MCE-RNG 5
 UNIT-MCE-STACK 1
