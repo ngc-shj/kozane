@@ -1,0 +1,612 @@
+#!/usr/bin/env python3
+"""The fleet's Sigsum monitor (M10 plan C6, D9): a report, not a gate, run
+on a host neither the signing-key nor the submitter-key custodians can
+write. Its custodian alone runs `init`, `ack` and `clear`.
+
+Usage:
+  sigsum-monitor init --state DIR --release-keys DIR --ack-signers FILE
+                      --fleet NAME KEYS_PUB LEDGER [--fleet ...]
+                      [--checkpoint LOG=SIZE:ROOT]...
+  sigsum-monitor run --state DIR
+  sigsum-monitor ack --state DIR RELEASE_DIR ACK_SIG
+  sigsum-monitor clear --state DIR FINDING --reason TEXT
+Seams (tests only, refused unless both tool binaries are test-seams
+builds): --release-bin BIN --policy-bin BIN --now SECONDS
+--log-url LOG=URL --policy FILE.
+
+Each run, per log of the trust policy: fetch the tree head and require
+its log signature and a quorum of cosignatures timed in [now - 24 h,
+now + 5 min]; require a consistency proof from the stored checkpoint;
+fetch every leaf since, recompute the root from the stored frontier and
+compare; then store the new checkpoint. Every leaf under a watched
+submitter key (each fleet's current and retired, and the releases') must
+be accounted for: its checksum, SHA-256 of D2's message, is a bundle of a
+fleet's ledger copy that `policy verify --ledger` passes under the keys in
+monitor state, or an acked release. Anything else is a finding, persisted
+and reported on every run until `ack` accounts for it or the custodian
+`clear`s it with a reason (kept in the cleared log every run prints).
+
+`ack RELEASE_DIR ACK_SIG`: the release verifies under the release keys in
+monitor state (`release verify`: signatures, proof, media, trust blob),
+and ACK_SIG is the owner ack key's `ssh-keygen -Y sign -n
+kozane-release-ack` signature over the release's checksum (32 bytes),
+checked against the allowed-signers file in state. The checksum joins the
+ack list and its findings go, in one write.
+
+State: DIR/state.json (checkpoints, ack list, findings, cleared log),
+replaced by rename, so the ack list and the findings change in one atomic
+step; the key directories are written once, at `init`.
+
+Exit: 1 when any finding stands (listed, with any exit-2 causes); else 2
+when any subject could not be examined, each with its cause; else 0.
+Control class: detection or audit only.
+"""
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+RELEASE_BIN = ROOT / "build/release/target/release/release"
+POLICY_BIN = ROOT / "build/policy/target/release/policy"
+POLICIES = {"SEAMS=0": ROOT / "crates/sigsum-wire/policy/sigsum-generic-2025-1.policy",
+            "SEAMS=1": ROOT / "crates/sigsum-wire/policy/test.policy"}
+SUBMITTER_FILE = "sigsum-submitter.pub"
+ACK_NAMESPACE = "kozane-release-ack"
+WINDOW_PAST, WINDOW_FUTURE = 24 * 3600, 5 * 60
+RESPONSE_MAX = 4 << 20
+HEAD_MAX = 64 << 10
+
+
+class Unexaminable(Exception):
+    """A subject that could not be examined: exit 2 with its cause."""
+
+
+def sha256(*parts: bytes) -> bytes:
+    return hashlib.sha256(b"".join(parts)).digest()
+
+
+# --- the trust policy ------------------------------------------------------
+
+
+def parse_policy(text: str) -> dict:
+    """Sigsum's policy grammar: logs (with their URLs), witnesses, groups
+    and the quorum."""
+    logs, witnesses, groups, quorum = {}, {}, {}, None
+    for n, line in enumerate(text.splitlines(), 1):
+        words = line.split("#", 1)[0].split()
+        if not words:
+            continue
+        kind, rest = words[0], words[1:]
+        if kind == "log" and len(rest) in (1, 2):
+            logs[rest[0]] = rest[1] if len(rest) == 2 else None
+        elif kind == "witness" and len(rest) in (2, 3):
+            witnesses[rest[0]] = bytes.fromhex(rest[1])
+        elif kind == "group" and len(rest) >= 3:
+            groups[rest[0]] = (rest[1], rest[2:])
+        elif kind == "quorum" and len(rest) == 1:
+            quorum = rest[0]
+        else:
+            raise Unexaminable(f"the trust policy, line {n}: {line!r}")
+    if not logs or quorum is None:
+        raise Unexaminable("the trust policy names no log or no quorum")
+    return {"logs": logs, "witnesses": witnesses, "groups": groups, "quorum": quorum}
+
+
+def quorum_met(policy: dict, name: str, signed: set) -> bool:
+    if name == "none":
+        return True
+    if name in policy["witnesses"]:
+        return name in signed
+    rule, members = policy["groups"][name]
+    met = sum(quorum_met(policy, m, signed) for m in members)
+    need = {"any": 1, "all": len(members)}.get(rule) or int(rule)
+    return met >= need
+
+
+def verified(pub: bytes, sig: bytes, msg: bytes) -> bool:
+    try:
+        Ed25519PublicKey.from_public_bytes(pub).verify(sig, msg)
+        return True
+    except (InvalidSignature, ValueError):
+        return False
+
+
+# --- Merkle ----------------------------------------------------------------
+
+
+def node(left: bytes, right: bytes) -> bytes:
+    return sha256(b"\1", left, right)
+
+
+def frontier_push(frontier: list, leaf: bytes) -> list:
+    """The perfect subtrees' roots (height, hash), left to right, after
+    appending `leaf`."""
+    out = [*frontier, (0, leaf)]
+    while len(out) > 1 and out[-1][0] == out[-2][0]:
+        (h, a), (_, b) = out[-2], out[-1]
+        out[-2:] = [(h + 1, node(a, b))]
+    return out
+
+
+def frontier_root(frontier: list) -> bytes:
+    if not frontier:
+        return sha256()
+    root = frontier[-1][1]
+    for _, h in reversed(frontier[:-1]):
+        root = node(h, root)
+    return root
+
+
+def consistent(m: int, n: int, old: bytes, new: bytes, proof: list) -> bool:
+    """RFC 9162 2.1.4.2."""
+    if m == n:
+        return not proof and old == new
+    if not 0 < m < n or not proof:
+        return False
+    path = list(proof)
+    if m & (m - 1) == 0:
+        path.insert(0, old)
+    fn, sn = m - 1, n - 1
+    while fn & 1:
+        fn, sn = fn >> 1, sn >> 1
+    fr = sr = path[0]
+    for c in path[1:]:
+        if sn == 0:
+            return False
+        if fn & 1 or fn == sn:
+            fr, sr = node(c, fr), node(c, sr)
+            while fn and not fn & 1:
+                fn, sn = fn >> 1, sn >> 1
+        else:
+            sr = node(sr, c)
+        fn, sn = fn >> 1, sn >> 1
+    return sn == 0 and fr == old and sr == new
+
+
+# --- the log's API ---------------------------------------------------------
+
+
+def fetch(base: str, path: str, limit: int) -> str:
+    url = f"{base.rstrip('/')}/{path}"
+    try:
+        with urllib.request.urlopen(url, timeout=30) as r:
+            body = r.read(limit + 1)
+    except OSError as e:
+        raise Unexaminable(f"{url}: {e}")
+    if len(body) > limit:
+        raise Unexaminable(f"{url}: more than {limit} bytes")
+    if not body:
+        raise Unexaminable(f"{url}: empty response")
+    try:
+        text = body.decode("ascii")
+    except UnicodeDecodeError:
+        raise Unexaminable(f"{url}: not ASCII")
+    if not text.endswith("\n"):
+        raise Unexaminable(f"{url}: truncated (no final LF)")
+    return text
+
+
+def hex_field(value: str, n: int, what: str) -> bytes:
+    if len(value) != 2 * n or value != value.lower():
+        raise Unexaminable(f"{what}: not {n} bytes of lowercase hex")
+    try:
+        return bytes.fromhex(value)
+    except ValueError:
+        raise Unexaminable(f"{what}: not hex")
+
+
+def decimal(value: str, what: str) -> int:
+    if not value.isdigit() or (len(value) > 1 and value[0] == "0") or int(value) >= 1 << 63:
+        raise Unexaminable(f"{what}: not a canonical u63")
+    return int(value)
+
+
+def parse_head(text: str) -> dict:
+    lines = text.splitlines()
+    if len(lines) < 3 or not lines[0].startswith("size=") or not lines[1].startswith("root_hash=") \
+            or not lines[2].startswith("signature="):
+        raise Unexaminable("tree head: not size=, root_hash=, signature= lines")
+    head = {"size": decimal(lines[0][5:], "tree head size"), "root": hex_field(lines[1][10:], 32, "root_hash"),
+            "sig": hex_field(lines[2][10:], 64, "signature"), "cosigs": []}
+    for line in lines[3:]:
+        words = line.removeprefix("cosignature=").split(" ")
+        if not line.startswith("cosignature=") or len(words) != 3:
+            raise Unexaminable(f"tree head: {line!r} is not a cosignature line")
+        head["cosigs"].append((hex_field(words[0], 32, "cosignature key hash"), decimal(words[1], "cosignature time"),
+                               hex_field(words[2], 64, "cosignature")))
+    return head
+
+
+def checkpoint(log_key: bytes, size: int, root: bytes) -> bytes:
+    return f"sigsum.org/v1/tree/{sha256(log_key).hex()}\n{size}\n{base64.b64encode(root).decode()}\n".encode()
+
+
+def check_head(head: dict, log_key: bytes, policy: dict, now: int):
+    cp = checkpoint(log_key, head["size"], head["root"])
+    if not verified(log_key, head["sig"], cp):
+        raise Unexaminable("the tree head's log signature does not verify")
+    by_hash = {sha256(pub): name for name, pub in policy["witnesses"].items()}
+    signed = set()
+    for keyhash, t, sig in head["cosigs"]:
+        name = by_hash.get(keyhash)
+        if name is None or not now - WINDOW_PAST <= t <= now + WINDOW_FUTURE:
+            continue
+        if verified(policy["witnesses"][name], sig, f"cosignature/v1\ntime {t}\n".encode() + cp):
+            signed.add(name)
+    if not quorum_met(policy, policy["quorum"], signed):
+        raise Unexaminable(f"the tree head lacks a quorum of cosignatures timed within 24 h before and 5 min "
+                           f"after now ({sorted(signed)} count)")
+
+
+def fetch_leaves(base: str, start: int, end: int) -> list:
+    """(checksum, signature, key hash) of leaves start..end-1, in pages."""
+    out = []
+    while start + len(out) < end:
+        text = fetch(base, f"get-leaves/{start + len(out)}/{end}", RESPONSE_MAX)
+        page = []
+        for line in text.splitlines():
+            words = line.removeprefix("leaf=").split(" ")
+            if not line.startswith("leaf=") or len(words) != 3:
+                raise Unexaminable(f"get-leaves: {line!r} is not a leaf line")
+            page.append((hex_field(words[0], 32, "leaf checksum"), hex_field(words[1], 64, "leaf signature"),
+                         hex_field(words[2], 32, "leaf key hash")))
+        if len(page) > end - start - len(out):
+            raise Unexaminable("get-leaves: more leaves than asked for")
+        out += page
+    return out
+
+
+# --- state -----------------------------------------------------------------
+
+
+def load_state(d: pathlib.Path) -> dict:
+    try:
+        state = json.loads((d / "state.json").read_text())
+    except (OSError, ValueError) as e:
+        raise Unexaminable(f"the monitor state {d}/state.json: {e}")
+    if not isinstance(state, dict) or set(state) != {"logs", "fleets", "acks", "findings", "cleared"} \
+            or not isinstance(state["findings"], list) or not all(isinstance(f, dict) and "id" in f for f in state["findings"]):
+        raise Unexaminable(f"the monitor state {d}/state.json: not the monitor's shape (logs, fleets, acks, findings, "
+                           "cleared)")
+    return state
+
+
+def save_state(d: pathlib.Path, state: dict):
+    tmp = d / "state.json.new"
+    with open(tmp, "w") as f:
+        f.write(json.dumps(state, indent=1, sort_keys=True) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, d / "state.json")
+    fd = os.open(d, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def openssh_key(path: pathlib.Path) -> bytes:
+    try:
+        words = path.read_text().split()
+        blob = base64.b64decode(words[1], validate=True)
+    except (OSError, IndexError, ValueError) as e:
+        raise Unexaminable(f"{path}: not an OpenSSH ssh-ed25519 public key line ({e})")
+    want = len(b"ssh-ed25519").to_bytes(4, "big") + b"ssh-ed25519" + (32).to_bytes(4, "big")
+    if words[0] != "ssh-ed25519" or len(blob) != len(want) + 32 or not blob.startswith(want):
+        raise Unexaminable(f"{path}: not an OpenSSH ssh-ed25519 public key line")
+    return blob[len(want):]
+
+
+def watched_keys(d: pathlib.Path, state: dict) -> set:
+    """Key hashes of every submitter key a deployed gateway or host pins:
+    each fleet's current and retired keys, and the releases'."""
+    files = [d / "release-keys" / SUBMITTER_FILE]
+    for name in state["fleets"]:
+        keys = d / "fleets" / name / "keys-pub"
+        files += sorted(keys.glob("sigsum-submitter*.pub"))
+    return {sha256(openssh_key(f)).hex() for f in files}
+
+
+def finding(kind: str, **fields) -> dict:
+    ident = sha256(json.dumps([kind, fields], sort_keys=True).encode()).hex()[:16]
+    return {"id": ident, "kind": kind, **fields}
+
+
+# --- the tool binaries -----------------------------------------------------
+
+
+def build_info(binary: pathlib.Path) -> str:
+    try:
+        r = subprocess.run([str(binary), "--build-info"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Unexaminable(f"{binary} --build-info: {e}")
+    if r.returncode != 0 or r.stdout not in ("SEAMS=0\n", "SEAMS=1\n"):
+        raise Unexaminable(f"{binary} --build-info: {r.stdout.strip() or f'exit {r.returncode}'}")
+    return r.stdout.strip()
+
+
+def tools(a) -> str:
+    """The build both binaries report: SEAMS=0 at the default paths,
+    SEAMS=1 for an override (tests); the seams flags only under SEAMS=1."""
+    seams = None
+    for given, default in ((a.release_bin, RELEASE_BIN), (a.policy_bin, POLICY_BIN)):
+        want = "SEAMS=1" if given else "SEAMS=0"
+        got = build_info(pathlib.Path(given) if given else default)
+        if got != want:
+            raise Unexaminable(f"{given or default} reports {got}, want {want}"
+                               + (" (an override is a test-seams build)" if given else " (the shipped build)"))
+        seams = seams or want
+        if seams != want:
+            raise Unexaminable("--release-bin and --policy-bin must both be given or both left out")
+    if seams == "SEAMS=0" and (a.now is not None or a.log_url or a.policy):
+        raise Unexaminable("--now, --log-url and --policy are test seams; they need the test-seams binaries")
+    return seams
+
+
+def run_tool(binary: str, args: list) -> str:
+    r = subprocess.run([binary, *args], capture_output=True, text=True, timeout=600)
+    if r.returncode != 0:
+        raise Unexaminable(f"{pathlib.Path(binary).name} {args[0]}: {(r.stderr or r.stdout).strip()}")
+    return r.stdout
+
+
+# --- run -------------------------------------------------------------------
+
+
+def accounted(a, d: pathlib.Path, state: dict) -> set:
+    """Checksums of every bundle of each fleet's ledger copy that verifies
+    under the fleet's keys in monitor state, and the ack list."""
+    sums = set(state["acks"])
+    for name, fleet in sorted(state["fleets"].items()):
+        keys = str(d / "fleets" / name / "keys-pub")
+        out = run_tool(a.policy_bin_path, ["verify", "--ledger", fleet["ledger"], "--keys-pub", keys])
+        if "ledger verifies (genesis, empty)" in out:
+            continue
+        head = out.strip().rsplit(" ", 1)[-1]
+        if "ledger verifies up to version" not in out or not head.isdigit():
+            raise Unexaminable(f"fleet {name}: policy verify --ledger printed {out.strip()!r}")
+        for v in range(int(head) + 1):
+            message = run_tool(a.policy_bin_path, ["log-message", "--ledger", fleet["ledger"], "--keys-pub", keys,
+                                                   "--version", str(v)]).strip()
+            sums.add(sha256(hex_field(message, 32, f"fleet {name} version {v}'s message")).hex())
+    return sums
+
+
+def examine_log(a, log_hex: str, url: str, entry: dict, policy: dict, now: int, watched: set, sums: set) -> tuple:
+    """The log's new state entry and its findings; Unexaminable leaves it."""
+    log_key = bytes.fromhex(log_hex)
+    head = parse_head(fetch(url, "get-tree-head", HEAD_MAX))
+    check_head(head, log_key, policy, now)
+    size, root = entry["size"], bytes.fromhex(entry["root"])
+    frontier = [(h, bytes.fromhex(x)) for h, x in entry["frontier"]] if entry["frontier"] is not None else None
+    if head["size"] < size:
+        raise Unexaminable(f"the tree head's size {head['size']} is below the checkpoint's {size}")
+    if head["size"] == size:
+        if head["root"] != root:
+            return entry, [finding("split-view", log=log_hex, size=size, root=head["root"].hex(),
+                                   detail=f"the log's head at the checkpoint's size {size} has another root")]
+        if frontier is not None:
+            return entry, []
+    elif size:
+        text = fetch(url, f"get-consistency-proof/{size}/{head['size']}", RESPONSE_MAX)
+        proof = []
+        for line in text.splitlines():
+            if not line.startswith("node_hash="):
+                raise Unexaminable(f"get-consistency-proof: {line!r} is not a node_hash line")
+            proof.append(hex_field(line[10:], 32, "consistency node_hash"))
+        if not consistent(size, head["size"], root, head["root"], proof):
+            raise Unexaminable(f"the consistency proof from {size} to {head['size']} does not verify")
+    # An owner-recorded checkpoint has no frontier yet: its leaves give it,
+    # and must give its root.
+    start = size if frontier is not None else 0
+    leaves = fetch_leaves(url, start, head["size"])
+    frontier = frontier or []
+    found = []
+    for i, (checksum, sig, keyhash) in enumerate(leaves, start):
+        frontier = frontier_push(frontier, sha256(b"\0", checksum, sig, keyhash))
+        if i + 1 == size and frontier_root(frontier) != root:
+            raise Unexaminable(f"the leaves up to the recorded checkpoint give another root than its {root.hex()}")
+        if i >= size and keyhash.hex() in watched and checksum.hex() not in sums:
+            found.append(finding("unaccounted", log=log_hex, index=i, checksum=checksum.hex(),
+                                 detail=f"leaf {i} under a watched submitter key is neither a ledger bundle nor an "
+                                        "acked release"))
+    if frontier_root(frontier) != head["root"]:
+        raise Unexaminable(f"the leaves give root {frontier_root(frontier).hex()}, the tree head says "
+                           f"{head['root'].hex()}")
+    new = {"size": head["size"], "root": head["root"].hex(), "frontier": [[h, x.hex()] for h, x in frontier]}
+    return new, found
+
+
+def cmd_run(a, d: pathlib.Path) -> int:
+    state = load_state(d)
+    causes, now = [], int(time.time()) if a.now is None else a.now
+    policy = parse_policy(a.policy_text)
+    urls = dict(policy["logs"])
+    for item in a.log_url:
+        log_hex, _, url = item.partition("=")
+        urls[log_hex] = url
+    try:
+        watched = watched_keys(d, state)
+        sums = accounted(a, d, state)
+    except Unexaminable as e:
+        # Without the accounted set no leaf can be decided: no log advances.
+        causes.append(f"accounting: {e}")
+        watched = sums = None
+    for log_hex in sorted(policy["logs"]):
+        entry = state["logs"].get(log_hex, {"size": 0, "root": sha256().hex(), "frontier": []})
+        if sums is None:
+            continue
+        if not urls.get(log_hex):
+            causes.append(f"log {log_hex}: no URL")
+            continue
+        try:
+            new, found = examine_log(a, log_hex, urls[log_hex], entry, policy, now, watched, sums)
+        except Unexaminable as e:
+            causes.append(f"log {log_hex}: {e}")
+            continue
+        state["logs"][log_hex] = new
+        known = {f["id"] for f in state["findings"]}
+        state["findings"] += [f for f in found if f["id"] not in known]
+    save_state(d, state)
+    return report(state, causes)
+
+
+def report(state: dict, causes: list) -> int:
+    for c in state["cleared"]:
+        print(f"cleared {c['id']} at {c['time']}: {c['reason']}")
+    for f in state["findings"]:
+        print(f"FINDING {f['id']} {f['kind']}: {f['detail']}" + (f" checksum={f['checksum']}" if "checksum" in f else ""))
+    for c in causes:
+        print(f"NOT-EXAMINED {c}")
+    return 1 if state["findings"] else 2 if causes else 0
+
+
+# --- the custodian's commands ----------------------------------------------
+
+
+def cmd_init(a, d: pathlib.Path) -> int:
+    if os.path.lexists(d):
+        raise Unexaminable(f"the monitor state {d} already exists")
+    tmp = d.with_name(d.name + ".init")
+    if os.path.lexists(tmp):
+        raise Unexaminable(f"{tmp} exists (an interrupted init); remove it")
+    names = [f[0] for f in a.fleet]
+    if not names or len(set(names)) != len(names) or not all(n.isidentifier() for n in names):
+        raise Unexaminable("init needs --fleet NAME KEYS_PUB LEDGER, names distinct identifiers")
+    logs = {}
+    for item in a.checkpoint:
+        log_hex, _, rest = item.partition("=")
+        size, _, root = rest.partition(":")
+        logs[log_hex] = {"size": decimal(size, "--checkpoint size"), "root": hex_field(root, 32, "--checkpoint root").hex(),
+                         "frontier": None}
+    try:
+        tmp.mkdir(mode=0o700)
+        shutil.copytree(a.release_keys, tmp / "release-keys")
+        shutil.copyfile(a.ack_signers, tmp / "ack.allowed-signers")
+        for name, keys, _ in a.fleet:
+            shutil.copytree(keys, tmp / "fleets" / name / "keys-pub")
+    except OSError as e:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise Unexaminable(f"init: {e}")
+    state = {"logs": logs, "fleets": {n: {"ledger": str(pathlib.Path(l).resolve())} for n, _, l in a.fleet},
+             "acks": [], "findings": [], "cleared": []}
+    try:
+        watched_keys(tmp, state)
+        ack_principal(tmp)
+        for f in ("ed25519.pub", "ml-dsa-65.pub"):
+            if not (tmp / "release-keys" / f).is_file():
+                raise Unexaminable(f"--release-keys has no {f}")
+    except Unexaminable:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    save_state(tmp, state)
+    os.rename(tmp, d)
+    print(f"sigsum-monitor: state initialised in {d}")
+    return 0
+
+
+def ack_principal(d: pathlib.Path) -> str:
+    lines = [l for l in (d / "ack.allowed-signers").read_text().splitlines() if l.strip() and not l.startswith("#")]
+    if len(lines) != 1:
+        raise Unexaminable("the ack allowed-signers file must name exactly one key (the owner ack key)")
+    return lines[0].split()[0]
+
+
+def cmd_ack(a, d: pathlib.Path) -> int:
+    state = load_state(d)
+    release = pathlib.Path(a.release)
+    run_tool(a.release_bin_path, ["verify", "--pub", str(d / "release-keys"), "--release", str(release)])
+    try:
+        message = sha256(b"kozane-release-v1\0", (release / "manifest").read_bytes(), (release / "manifest.sig").read_bytes())
+        sig = pathlib.Path(a.ack_sig)
+        if not sig.is_file():
+            raise Unexaminable(f"ack: {sig} is not a file")
+    except OSError as e:
+        raise Unexaminable(f"ack: {e}")
+    checksum = sha256(message)
+    keygen = shutil.which("ssh-keygen")
+    if keygen is None:
+        raise Unexaminable("ack: ssh-keygen is not on PATH")
+    r = subprocess.run([keygen, "-Y", "verify", "-f", str(d / "ack.allowed-signers"), "-I", ack_principal(d),
+                        "-n", ACK_NAMESPACE, "-s", str(sig)], input=checksum, capture_output=True, timeout=60)
+    if r.returncode != 0:
+        raise Unexaminable(f"ack: the ack signature is not the owner ack key's over this release's checksum "
+                           f"({(r.stderr or r.stdout).decode(errors='replace').strip()})")
+    if checksum.hex() not in state["acks"]:
+        state["acks"].append(checksum.hex())
+    state["findings"] = [f for f in state["findings"] if not (f["kind"] == "unaccounted" and f.get("checksum") == checksum.hex())]
+    save_state(d, state)
+    print(f"sigsum-monitor: acked release checksum {checksum.hex()}")
+    return 0
+
+
+def cmd_clear(a, d: pathlib.Path) -> int:
+    state = load_state(d)
+    if not a.reason or not a.reason.strip():
+        raise Unexaminable("clear needs a non-empty --reason")
+    match = [f for f in state["findings"] if f["id"] == a.finding]
+    if not match:
+        raise Unexaminable(f"clear: no finding {a.finding}")
+    state["findings"] = [f for f in state["findings"] if f["id"] != a.finding]
+    now = int(time.time()) if a.now is None else a.now
+    state["cleared"].append({"id": a.finding, "time": now, "reason": a.reason.strip(), "finding": match[0]})
+    save_state(d, state)
+    print(f"sigsum-monitor: cleared {a.finding}")
+    return 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="sigsum-monitor", description=__doc__.split("\n\n")[0])
+    ap.add_argument("command", choices=["init", "run", "ack", "clear"])
+    ap.add_argument("args", nargs="*")
+    ap.add_argument("--state", required=True)
+    ap.add_argument("--release-keys")
+    ap.add_argument("--ack-signers")
+    ap.add_argument("--fleet", nargs=3, action="append", default=[])
+    ap.add_argument("--checkpoint", action="append", default=[])
+    ap.add_argument("--reason")
+    ap.add_argument("--release-bin")
+    ap.add_argument("--policy-bin")
+    ap.add_argument("--now", type=int)
+    ap.add_argument("--log-url", action="append", default=[])
+    ap.add_argument("--policy")
+    a = ap.parse_args(argv)
+    d = pathlib.Path(a.state)
+    want = {"init": 0, "run": 0, "ack": 2, "clear": 1}[a.command]
+    try:
+        if len(a.args) != want:
+            raise Unexaminable(f"{a.command} takes {want} positional arguments")
+        seams = tools(a)
+        a.release_bin_path = a.release_bin or str(RELEASE_BIN)
+        a.policy_bin_path = a.policy_bin or str(POLICY_BIN)
+        a.policy_text = pathlib.Path(a.policy or POLICIES[seams]).read_text()
+        if a.command == "init":
+            if not (a.release_keys and a.ack_signers):
+                raise Unexaminable("init needs --release-keys and --ack-signers")
+            return cmd_init(a, d)
+        if a.command == "run":
+            return cmd_run(a, d)
+        if a.command == "ack":
+            a.release, a.ack_sig = a.args
+            return cmd_ack(a, d)
+        a.finding = a.args[0]
+        return cmd_clear(a, d)
+    except Unexaminable as e:
+        print(f"sigsum-monitor: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

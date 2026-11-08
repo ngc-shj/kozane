@@ -12,6 +12,10 @@ Usage:
   sigsum-testlog proof --message HEX [--size N] [--index I] [--cosigners 0,1,2] [--submitter N]
   sigsum-testlog cases DIR              the oracle's cases and DIR/cases.json
 
+The monitor's fixtures (M10 plan C6) import `write_log_dir`, which writes a
+log's `get-tree-head`, `get-leaves` and `get-consistency-proof` responses as
+files under a directory a `file://` base URL serves.
+
 --submitter N picks another submitter key from the seed (0, the default,
 is the one every fixture uses; 1, 2, ... stand for a rotated-out key).
 
@@ -377,6 +381,57 @@ def production_cases(d):
         out.append({"name": name, "proof": f"{name}.proof", "policy": "production.policy", "key_file": "p3.key",
                     "key": key, "message": msg, "wire": wire, "go": go})
     return out
+
+
+# --- the log's API, for the monitor's transport seam (M10 plan C6) --------
+
+
+def consistency(m, leaves):
+    """RFC 9162's consistency proof from size m to len(leaves)."""
+
+    def sub(m, leaves, whole):
+        n = len(leaves)
+        if m == n:
+            return [] if whole else [mth(leaves)]
+        k = 1 << ((n - 1).bit_length() - 1)
+        if m <= k:
+            return sub(m, leaves[:k], whole) + [mth(leaves[k:])]
+        return sub(m - k, leaves[k:], False) + [mth(leaves[:k])]
+
+    return sub(m, leaves, True)
+
+
+def tree_head_text(size, root, log=LOG, cosigners=(0, 1, 2), time=TIME, witnesses=WITNESSES):
+    """`get-tree-head`'s body; `time` is one value or one per cosigner."""
+    cp = checkpoint(log, size, root)
+    times = time if isinstance(time, (list, tuple)) else [time] * len(cosigners)
+    lines = [f"size={size}", f"root_hash={root.hex()}", f"signature={log.sign(cp).hex()}"]
+    for i, t in zip(cosigners, times):
+        k, t, s = cosign(witnesses[i], cp, t)
+        lines.append(f"cosignature={k.hex()} {t} {s.hex()}")
+    return "\n".join(lines) + "\n"
+
+
+def write_log_dir(d, entries, cosigners=(0, 1, 2), time=TIME, log=LOG):
+    """A log's API as files under `d` (`file://d` is its base URL):
+    `get-tree-head`, `get-leaves/<start>/<size>` for every start and
+    `get-consistency-proof/<m>/<size>` for every 0 < m < size. `entries`
+    are (message, submitter Key). Returns the leaf hashes."""
+    d = pathlib.Path(d)
+    d.mkdir(parents=True, exist_ok=True)
+    leaves = [leaf_hash(m, key=k) for m, k in entries]
+    size = len(leaves)
+    root = mth(leaves) if leaves else sha256()
+    (d / "get-tree-head").write_text(tree_head_text(size, root, log, cosigners, time))
+    for start in range(size):
+        rows = [f"leaf={sha256(m).hex()} {leaf_sig(m, k).hex()} {k.keyhash.hex()}" for m, k in entries[start:]]
+        (d / "get-leaves" / str(start)).mkdir(parents=True, exist_ok=True)
+        (d / "get-leaves" / str(start) / str(size)).write_text("\n".join(rows) + "\n")
+    for m in range(1, size):
+        (d / "get-consistency-proof" / str(m)).mkdir(parents=True, exist_ok=True)
+        (d / "get-consistency-proof" / str(m) / str(size)).write_text(
+            "".join(f"node_hash={h.hex()}\n" for h in consistency(m, leaves)))
+    return leaves
 
 
 def submitter_key(n: int) -> "Key":

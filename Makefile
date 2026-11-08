@@ -332,7 +332,7 @@ rp-residue: | $(counts)
 
 # M10 plan C7, D8: the differential oracle (sigsum-wire against sigsum-go
 # v1.0.0, each against its own expected verdicts) and the test log's tests.
-transparency: | $(counts)
+transparency: release-tool release-seams | $(counts)
 	cargo build --locked -p sigsum-wire --bin sigsum-wire-check > $(counts)/transparency-build.log 2>&1 \
 		|| { cat $(counts)/transparency-build.log; exit 1; }
 	python3 -B tools/sigsum-oracle --wire-check target/debug/sigsum-wire-check > $(counts)/transparency.log 2>&1 \
@@ -341,7 +341,9 @@ transparency: | $(counts)
 		|| { cat $(counts)/transparency.log; exit 1; }
 	python3 -B tests/tools/test_sigsum_submit.py >> $(counts)/transparency.log 2>&1 \
 		|| { cat $(counts)/transparency.log; exit 1; }
-	grep -E '^(DIFF-ACCEPT|DIFF-REFUSE|DIFF-ASYMMETRIC|SIGSUM-TESTLOG-FIXTURES|SUBMIT-CASES) ' $(counts)/transparency.log > $(counts)/transparency
+	python3 -B tests/tools/test_sigsum_monitor.py >> $(counts)/transparency.log 2>&1 \
+		|| { cat $(counts)/transparency.log; exit 1; }
+	grep -E '^(DIFF-ACCEPT|DIFF-REFUSE|DIFF-ASYMMETRIC|SIGSUM-TESTLOG-FIXTURES|SUBMIT-CASES|MONITOR-CASES) ' $(counts)/transparency.log > $(counts)/transparency
 
 bolero_targets := wire/tests::fuzz_parse_never_panics_and_round_trips \
 	policy-wire/tests::fuzz_render_round_trips_and_parse_never_panics \

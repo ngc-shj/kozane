@@ -497,3 +497,53 @@ equals `audit_event::POLICY_LOGS`.
   both stopped by clippy before the tests; it now zeroes the current
   shape's floor in `kv.rs`, the twin of `pin-firmware-older-m9`, rerun
   alone.
+
+## Slice 8: C6's monitor, the log side
+
+### D-16 — C6 split across slices 8 and 9
+
+- **Slice 8:** `tools/sigsum-monitor` `init`, `run` over the policy's
+  logs (tree head, the 24 h / 5 min cosignature window, consistency,
+  leaves, accounting), `ack`, `clear`, the findings and the cleared log,
+  the tool-binary rule, and the test log's API mode
+  (`sigsum-testlog`'s `write_log_dir`).
+- **Slice 9:** the gateways: `enrol` (new, `--rotate`,
+  `--reprovision`), `audit-verify --anchor-pub`, the per-gateway run
+  (captures, the `policy logged` group against the log's view, the
+  downgrade rule, the 24 h capture rule) and run.py's group-reader case.
+- **Why:** the log side stands alone (D9's exit codes, the ack flow);
+  the gateway side adds audit-verify and provision on top of it.
+
+### D-17 — decided while building slice 8
+
+- **The state is one file, `state.json`, replaced by rename**, beside
+  key directories written once at `init`. The plan's "one directory
+  replaced by rename" asks that the ack list and the findings change in
+  one atomic step; one file does that without a directory swap.
+- **The run keeps a frontier per log** (the perfect subtrees' roots), so
+  the new leaves alone recompute the root. An owner-recorded checkpoint
+  (`--checkpoint LOG=SIZE:ROOT`) has none: its first run fetches its
+  leaves from 0 and refuses (exit 2) unless they give the recorded root.
+- **No log advances while the accounted set is incomplete.** If a fleet's
+  ledger copy does not verify, no leaf can be decided, so every log is
+  exit 2 for that run rather than advancing past leaves it could not
+  account for.
+- **A head smaller than the checkpoint is exit 2;** a different root at
+  the checkpoint's own size is a split-view finding (exit 1).
+- **The seams (`--now`, `--log-url`, `--policy`) need both tool binaries
+  to be the test-seams builds,** so a shipped monitor's clock, logs and
+  policy cannot be redirected by a flag. The policy follows the binaries'
+  build, as in `release.py`.
+- **`ack`'s signed data is the checksum's 32 raw bytes**
+  (`ssh-keygen -Y sign -n kozane-release-ack` on stdin), verified with
+  `ssh-keygen -Y verify` against the allowed-signers file's one
+  principal.
+- **Found while gating:** `monitor-ack-lookup` survived its first needle:
+  in the logged-then-acked case the leaf is already behind the
+  checkpoint when the ack lands, so the ack list's lookup was never
+  exercised. A case where the ack precedes the log entry now covers it.
+- **Gates (slice 8):** gx10 `make transparency` (MONITOR-CASES 37 beside
+  the oracle's and the submitter's counts) and `make pins` green; z1mn
+  `make test` (INTEGRATION-CASES 137). Self-test: the nine monitor cases
+  red, `monitor-ack-lookup` after its fixture was added (above), rerun
+  alone.

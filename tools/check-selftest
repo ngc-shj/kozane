@@ -273,7 +273,11 @@ CASES_FOR_GATE = {
     # M9 plan C7, I7.2 (deviation D-16): the initiator's residue cases.
     # M10 plan C7: the differential oracle and the test log's own checks.
     "transparency": {"transparency-r-check", "transparency-sigsum-version", "transparency-test-policy",
-                     "transparency-submit-inside-repo"},
+                     "transparency-submit-inside-repo",
+                     # M10 plan C6: the monitor's log side, ack and clear.
+                     "monitor-ack-lookup", "monitor-ack-removal", "monitor-cleared-log", "monitor-reason",
+                     "monitor-ack-identity", "monitor-global-freeze", "monitor-finding-not-persisted",
+                     "monitor-window", "monitor-consistency"},
     "rp-residue": {"rp-residue-state-wipe", "rp-residue-scrub", "rp-residue-control", "rp-residue-unscrubbed",
                    "rp-residue-unit", "rp-residue-lint"},
     "verus": {"verus-cache", "verus-trusted", "verus-trusted-item", "verus-no-cheating", "verus-required", "verus-required-site",
@@ -1842,6 +1846,39 @@ CASES = {
                                        "FAIL deny: another line inside a policy logged group"),
     # M10 plan C7 (deviation D-4): sigsum-wire without sigsum-go's R check
     # accepts a small-order R that sigsum-verify refuses; the oracle names it.
+    # M10 plan C6: each of the monitor's rules dropped reddens its fixture.
+    "monitor-ack-lookup": (["transparency"], lambda t: edit(t, "tools/sigsum-monitor", '    sums = set(state["acks"])\n', "    sums = set()\n"),
+                           "FAIL a release acked before it is logged is accounted"),
+    "monitor-ack-removal": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor",
+        '    state["findings"] = [f for f in state["findings"] if not (f["kind"] == "unaccounted" and f.get("checksum") == checksum.hex())]\n',
+        ""),
+                            "FAIL a release logged, monitored, then acked"),
+    "monitor-cleared-log": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", '    state["cleared"].append(', '    [].append('),
+                            "FAIL clear with a reason removes the finding, the cleared log reports it"),
+    "monitor-reason": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", "    if not a.reason or not a.reason.strip():\n", "    if False:\n"),
+                       "FAIL clear refuses without a reason"),
+    "monitor-ack-identity": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", '"-Y", "verify", "-f", str(d / "ack.allowed-signers"), "-I", ack_principal(d),', '"-Y", "check-novalidate",'),
+                             "FAIL ack refuses an ack.sig by a key other than the owner ack key"),
+    "monitor-global-freeze": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", "    save_state(d, state)\n    return report(state, causes)\n",
+        "    if not causes:\n        save_state(d, state)\n    return report(state, causes)\n"),
+                              "FAIL one log unreachable, the other still advances"),
+    "monitor-finding-not-persisted": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", '        state["findings"] += [f for f in found if f["id"] not in known]\n',
+        '        print("".join(f"FINDING {f[\'id\']}\\n" for f in found if f["id"] not in known), end="")\n'),
+                                      "FAIL a finding is reported again until cleared"),
+    "monitor-window": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", "        if name is None or not now - WINDOW_PAST <= t <= now + WINDOW_FUTURE:\n",
+        "        if name is None:\n"),
+                       "FAIL cosignatures 24 h + 1 s old do not count"),
+    "monitor-consistency": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", "        if not consistent(size, head[\"size\"], root, head[\"root\"], proof):\n",
+        "        if False:\n"),
+                            "FAIL a tampered consistency proof is not examinable"),
     "transparency-r-check": (["transparency"], lambda t: edit(
         t, "crates/sigsum-wire/src/lib.rs", "    key_is_sound(key) && sound_r && libcrux_ed25519::verify(",
         "    let _ = sound_r;\n    key_is_sound(key) && libcrux_ed25519::verify("),
