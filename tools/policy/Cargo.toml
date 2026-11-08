@@ -15,6 +15,9 @@ libcrux-ml-dsa = { version = "=0.0.11", default-features = false, features = ["s
 libcrux-ed25519 = "=0.0.10"
 # Wipes the decode-time copies of the signing keys (L12), as tools/release.
 zeroize = { version = "=1.9.1", features = ["alloc"] }
+# renameat2(RENAME_NOREPLACE) for `ledger restore` (M10 plan C4), at
+# tools/mksecrets' pin.
+libc = "=0.2.191"
 sha2 = "=0.10.9"
 serde = { version = "=1.0.229", features = ["derive"] }
 toml = "=0.9.8"

@@ -223,7 +223,9 @@ CASES_FOR_GATE = {
     "clean-counts": {"stale-counts", "check-propagation"},
     # pins runs the package checker fixtures; package-debug drives the real target.
     "pins": {"pins", "audit-verify-logged-interleave", "policy-tool-no-proof-check", "policy-tool-c1-skipped",
-             "policy-tool-ledger-proofs-skipped", "pins-trust-reader", "package-debug", "package-waiver", "package-waiver-removed", "mkcert-constraints",
+             "policy-tool-ledger-proofs-skipped", "pins-trust-reader", "policy-tool-retired-ignored",
+             "policy-tool-ambiguity-unchecked", "policy-tool-cross-check-skipped", "policy-tool-restore-no-proofs",
+             "provision-seams-unchecked", "package-debug", "package-waiver", "package-waiver-removed", "mkcert-constraints",
              "l14-constructor", "l14-codepoint", "finished-ct-eq", "c13-pass-due-pin", "cap-barrier-pin",
              "supervisor-allowlist",
              # M9 plan C12, C14, D13 (the package cases drive the real target).
@@ -267,7 +269,8 @@ CASES_FOR_GATE = {
     "ct-shape": {"ct-shape", "ct-identity", "verus-erasure", "tls-identity", "stage-run-init", "stage-callee-boot-stop"},
     # M9 plan C7, I7.2 (deviation D-16): the initiator's residue cases.
     # M10 plan C7: the differential oracle and the test log's own checks.
-    "transparency": {"transparency-r-check", "transparency-sigsum-version", "transparency-test-policy"},
+    "transparency": {"transparency-r-check", "transparency-sigsum-version", "transparency-test-policy",
+                     "transparency-submit-inside-repo"},
     "rp-residue": {"rp-residue-state-wipe", "rp-residue-scrub", "rp-residue-control", "rp-residue-unscrubbed",
                    "rp-residue-unit", "rp-residue-lint"},
     "verus": {"verus-cache", "verus-trusted", "verus-trusted-item", "verus-no-cheating", "verus-required", "verus-required-site",
@@ -1773,6 +1776,30 @@ CASES = {
         "        transparency::check_stored(Path::new(&dir), &|v| ledger.read_entry(v), &submitter, &transparency::trust_policy()?)\n"
         "            .map_err(|e| format!(\"verify: {e}\"))?;\n", "        let _ = &submitter;\n"),
                                           "FAIL verify --ledger refuses proofs swapped between versions (M10)"),
+    # M10 plan C4 (slice 5): retired keys, the ambiguity check, sigsum-go's
+    # verdict, restore's proofs and provision's build check, each red alone.
+    "policy-tool-retired-ignored": (["pins"], lambda t: edit(
+        t, "tools/policy/src/transparency.rs", "if current.is_err() && submitters.retired.iter().any(",
+        "if current.is_err() && false && submitters.retired.iter().any("),
+                                    "FAIL a rotated submitter key keeps the ledger's history (M10)"),
+    "policy-tool-ambiguity-unchecked": (["pins"], lambda t: edit(
+        t, "tools/policy/src/transparency.rs", "if key == current || retired.contains(&key) {", "if retired.contains(&key) {"),
+                                        "FAIL ambiguous, zero and unreadable retired keys are refused (M10)"),
+    "policy-tool-cross-check-skipped": (["pins"], lambda t: edit(
+        t, "tools/policy/src/main.rs",
+        "    let go = transparency::sigsum_verify(&entry, &canonical, &keys_dir).map_err(|e| format!(\"log-attach: {e}\"))?;",
+        "    let go = c1.is_ok();\n    let _ = &keys_dir;"),
+                                        "FAIL log-attach needs sigsum-wire and sigsum-verify to agree (M10)"),
+    "policy-tool-restore-no-proofs": (["pins"], lambda t: edit(
+        t, "tools/policy/src/main.rs", 'for name in ["entries", "roster", "approvals", "proofs"] {',
+        'for name in ["entries", "roster", "approvals"] {'),
+                                      "FAIL restore copies proofs and re-checks them (M10)"),
+    "provision-seams-unchecked": (["pins"], lambda t: edit(
+        t, "tools/provision", '    if r.returncode != 0 or r.stdout != want + "\\n":', "    if False:"),
+                                  "FAIL deny: --policy-bin with the shipped build (SEAMS=0)"),
+    "transparency-submit-inside-repo": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-submit", "    if key == ROOT or ROOT in key.parents:", "    if False:"),
+                                        "FAIL deny: a submitter key inside the repository"),
     # check-pins P43 over the real PD: a decode of another blob.
     "pins-trust-reader": (["pins"], lambda t: edit(
         t, "crates/pds/policy/src/main.rs", "let trust = sigsum_wire::blob::decode(&TRUST).ok();",

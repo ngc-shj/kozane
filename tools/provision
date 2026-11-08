@@ -240,6 +240,24 @@ def write_new(path: pathlib.Path, data: bytes, mode: int = 0o644):
     os.rename(staged, path)
 
 
+def policy_binary(a) -> str:
+    """tools/policy, checked by its build info before any other use (M10
+    plan C4): the default path must be the shipped build (SEAMS=0, the
+    production trust policy); `--policy-bin` is the fixtures' test-seams
+    build (SEAMS=1). Anything else, build info missing included, is
+    refused."""
+    path, want = (str(a.policy_bin), "SEAMS=1") if a.policy_bin else (str(POLICY_BIN), "SEAMS=0")
+    try:
+        r = subprocess.run([path, "--build-info"], capture_output=True, text=True, cwd=ROOT)
+    except OSError as e:
+        raise Refused(f"provision: cannot run tools/policy {path}: {e}")
+    if r.returncode != 0 or r.stdout != want + "\n":
+        got = r.stdout.strip() or "no build info"
+        raise Refused(f"provision: tools/policy {path} reports {got!r}, want {want}"
+                      + (" (--policy-bin is the test-seams build)" if a.policy_bin else " (the shipped build)"))
+    return path
+
+
 class Head:
     """The verified ledger's head: what v0 and the record's body must be."""
 
@@ -256,12 +274,12 @@ def ledger_head(a, scratch: pathlib.Path) -> Head:
     composition of the entry and its stored Sigsum proof (M10 plan C4), and
     `verify --slot` re-checks those composed bytes: signatures, version and
     the proof. A head without a proof is refused."""
+    policy = policy_binary(a)
     copy = scratch / "ledger"
     try:
         shutil.copytree(a.ledger, copy, symlinks=False)
     except OSError as e:
         raise Refused(f"provision: cannot copy the ledger {a.ledger}: {e}")
-    policy = str(a.policy_bin or POLICY_BIN)
     out = run("ledger", [policy, "verify", "--ledger", str(copy), "--keys-pub", a.keys_pub]).decode()
     m = re.fullmatch(r"policy: ledger verifies up to version (\d+)\n", out)
     if not m:

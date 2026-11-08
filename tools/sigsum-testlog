@@ -8,9 +8,12 @@ read comes from the keys the proofs are signed with.
 
 Usage:
   sigsum-testlog policy                 the test policy text
-  sigsum-testlog submitter [--ssh]      the test submitter key (hex, or OpenSSH)
-  sigsum-testlog proof --message HEX [--size N] [--index I] [--cosigners 0,1,2]
+  sigsum-testlog submitter [--ssh] [--submitter N]      a test submitter key (hex, or OpenSSH)
+  sigsum-testlog proof --message HEX [--size N] [--index I] [--cosigners 0,1,2] [--submitter N]
   sigsum-testlog cases DIR              the oracle's cases and DIR/cases.json
+
+--submitter N picks another submitter key from the seed (0, the default,
+is the one every fixture uses; 1, 2, ... stand for a rotated-out key).
 
 The signatures that no library makes (P1's classes) are built by curve
 arithmetic below; everything else is signed with python3-cryptography.
@@ -376,30 +379,38 @@ def production_cases(d):
     return out
 
 
+def submitter_key(n: int) -> "Key":
+    """Submitter 0 is SUBMITTER; n > 0 another key from the same seed."""
+    return SUBMITTER if n == 0 else Key(f"submitter-{n}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("policy")
     s = sub.add_parser("submitter")
     s.add_argument("--ssh", action="store_true")
+    s.add_argument("--submitter", type=int, default=0)
     pr = sub.add_parser("proof")
     pr.add_argument("--message", required=True)
     pr.add_argument("--size", type=int, default=4)
     pr.add_argument("--index", type=int, default=1)
     pr.add_argument("--cosigners", default="0,1,2")
+    pr.add_argument("--submitter", type=int, default=0)
     c = sub.add_parser("cases")
     c.add_argument("dir")
     a = ap.parse_args()
     if a.cmd == "policy":
         sys.stdout.write(policy_text())
     elif a.cmd == "submitter":
-        sys.stdout.write(SUBMITTER.ssh() if a.ssh else SUBMITTER.pub.hex() + "\n")
+        k = submitter_key(a.submitter)
+        sys.stdout.write(k.ssh() if a.ssh else k.pub.hex() + "\n")
     elif a.cmd == "proof":
         msg = bytes.fromhex(a.message)
         if len(msg) != 32 or not 0 <= a.index < a.size:
             ap.error("--message is 32 bytes of hex, and --index below --size")
         cos = tuple(int(x) for x in a.cosigners.split(",") if x)
-        sys.stdout.buffer.write(render(make(msg, a.size, a.index, cos)))
+        sys.stdout.buffer.write(render(make(msg, a.size, a.index, cos, submitter=submitter_key(a.submitter))))
     else:
         n = len(write_cases(a.dir))
         print(f"sigsum-testlog: {n} cases in {a.dir}", file=sys.stderr)

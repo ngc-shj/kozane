@@ -822,10 +822,10 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
         let keys_pub = load_bundle_verifying(&keys_dir)?;
         // Required even for a ledger with no proofs: a missing input is
         // never "nothing to check" (M10 plan C4).
-        let submitter = transparency::load_submitter(&keys_dir).map_err(|e| format!("verify: {e}"))?;
+        let submitters = transparency::load_submitters(&keys_dir).map_err(|e| format!("verify: {e}"))?;
         let pinned = read_pin()?;
         let state = ledger.verify_chain(&keys_pub, pinned)?;
-        transparency::check_stored(Path::new(&dir), &|v| ledger.read_entry(v), &submitter, &transparency::trust_policy()?)
+        transparency::check_stored(Path::new(&dir), &|v| ledger.read_entry(v), &submitters, &transparency::trust_policy()?)
             .map_err(|e| format!("verify: {e}"))?;
         match state.height {
             None => println!("policy: ledger verifies (genesis, empty)"),
@@ -846,6 +846,7 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
 /// policy and the submitter key: what both commands check a proof with.
 struct ProofInputs {
     dir: PathBuf,
+    keys_dir: PathBuf,
     version: u32,
     entry: Vec<u8>,
     policy: sigsum_wire::Policy,
@@ -864,7 +865,7 @@ fn proof_inputs(args: &[String], what: &str) -> Result<ProofInputs, String> {
         return Err(format!("{what}: the ledger holds no version {version}"));
     }
     let entry = ledger.read_entry(version)?;
-    Ok(ProofInputs { dir, version, entry, policy: transparency::trust_policy()?, submitter })
+    Ok(ProofInputs { dir, keys_dir, version, entry, policy: transparency::trust_policy()?, submitter })
 }
 
 /// D2's Sigsum message for ledger entry v, the value `sigsum-submit` logs.
@@ -875,16 +876,26 @@ fn cmd_log_message(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Checks a Sigsum proof against ledger entry v (C1, D2's message) and
-/// stores its canonical form, the policy witnesses' cosignatures alone, as
+/// Checks a Sigsum proof against ledger entry v (C1, D2's message), and
+/// with sigsum-go's `sigsum-verify` too (D8: both must accept), and stores
+/// its canonical form, the policy witnesses' cosignatures alone, as
 /// `proofs/<v:010>.proof`. A fresher proof replaces an older one; the
 /// entry itself is never rewritten.
 fn cmd_log_attach(args: &[String]) -> Result<(), String> {
-    let ProofInputs { dir, version, entry, policy, submitter } = proof_inputs(args, "log-attach")?;
+    let ProofInputs { dir, keys_dir, version, entry, policy, submitter } = proof_inputs(args, "log-attach")?;
     let proof_file = arg(args, "--proof")?;
     let proof = fs::read(&proof_file).map_err(|e| format!("log-attach: the proof {proof_file}: {e}"))?;
     let canonical = transparency::canonical(&proof, &policy).map_err(|e| format!("log-attach: {e}"))?;
-    let accepted = transparency::check(&entry, &canonical, &submitter, &policy).map_err(|e| format!("log-attach: version {version}: {e}"))?;
+    let c1 = transparency::check(&entry, &canonical, &submitter, &policy);
+    let go = transparency::sigsum_verify(&entry, &canonical, &keys_dir).map_err(|e| format!("log-attach: {e}"))?;
+    let accepted = match (c1, go) {
+        (Ok(a), true) => a,
+        (Err(e), false) => return Err(format!("log-attach: version {version}: {e}")),
+        (Ok(_), false) => return Err(format!("log-attach: version {version}: sigsum-verify refuses a proof sigsum-wire accepts: the verifiers disagree")),
+        (Err(e), true) => {
+            return Err(format!("log-attach: version {version}: sigsum-verify accepts a proof sigsum-wire refuses ({e}): the verifiers disagree"));
+        }
+    };
     let path = transparency::proof_path(&dir, version);
     let parent = path.parent().ok_or("log-attach: internal")?;
     fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
@@ -899,7 +910,7 @@ fn cmd_log_attach(args: &[String]) -> Result<(), String> {
 /// The one composer (C4): entry v's signed prefix, `proof_len`, its stored
 /// proof and zeros, checked with C1 again on the composed bytes.
 fn cmd_slot(args: &[String]) -> Result<(), String> {
-    let ProofInputs { dir, version, entry, policy, submitter } = proof_inputs(args, "slot")?;
+    let ProofInputs { dir, version, entry, policy, submitter, .. } = proof_inputs(args, "slot")?;
     let out = PathBuf::from(arg(args, "--out")?);
     let path = transparency::proof_path(&dir, version);
     let proof = match fs::read(&path) {
@@ -987,12 +998,12 @@ fn cmd_ledger(args: &[String]) -> Result<(), String> {
             // approver's head, so the copy must be one `restore` would accept.
             let keys_dir = PathBuf::from(arg(args, "--keys-pub")?);
             let keys_pub = load_bundle_verifying(&keys_dir)?;
-            let submitter = transparency::load_submitter(&keys_dir).map_err(|e| format!("ledger approve-restore: {e}"))?;
+            let submitters = transparency::load_submitters(&keys_dir).map_err(|e| format!("ledger approve-restore: {e}"))?;
             let copy = ledger::Ledger::open(&from);
             let state = copy
                 .verify_chain(&keys_pub, pinned)
                 .map_err(|e| format!("ledger approve-restore: the copy's chain does not verify: {e}"))?;
-            transparency::check_stored(&from, &|v| copy.read_entry(v), &submitter, &transparency::trust_policy()?)
+            transparency::check_stored(&from, &|v| copy.read_entry(v), &submitters, &transparency::trust_policy()?)
                 .map_err(|e| format!("ledger approve-restore: {e}"))?;
             let Some(version) = state.height else {
                 return Err("ledger approve-restore: the copy is empty; nothing to restore".into());
@@ -1054,12 +1065,12 @@ fn cmd_ledger(args: &[String]) -> Result<(), String> {
             let head_paths = arg_list(args, "--head");
             let keys_dir = PathBuf::from(arg(args, "--keys-pub")?);
             let keys_pub = load_bundle_verifying(&keys_dir)?;
-            let submitter = transparency::load_submitter(&keys_dir).map_err(|e| format!("ledger restore: {e}"))?;
+            let submitters = transparency::load_submitters(&keys_dir).map_err(|e| format!("ledger restore: {e}"))?;
             let pinned = read_pin()?;
 
             let copy = ledger::Ledger::open(&from);
             let state = copy.verify_chain(&keys_pub, pinned).map_err(|e| format!("ledger restore: the copy's chain does not verify: {e}"))?;
-            transparency::check_stored(&from, &|v| copy.read_entry(v), &submitter, &transparency::trust_policy()?)
+            transparency::check_stored(&from, &|v| copy.read_entry(v), &submitters, &transparency::trust_policy()?)
                 .map_err(|e| format!("ledger restore: {e}"))?;
             let Some(restored_version) = state.height else {
                 return Err("ledger restore: the copy is empty; nothing to restore".into());
@@ -1102,20 +1113,49 @@ fn cmd_ledger(args: &[String]) -> Result<(), String> {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
             let approval_bytes = check_restore_approvals(&approval_paths, &state.roster, restored_version, &restored_body_sha256, &fleet_id, now)?;
 
-            if dir.exists() {
+            if dir.exists() || dir.is_symlink() {
                 return Err(format!("ledger restore: {} already exists", dir.display()));
             }
-            copy_ledger_tree(&from, &dir)?;
-            let restore_dir = dir.join("restore-approvals");
-            fs::create_dir_all(&restore_dir).map_err(|e| e.to_string())?;
-            for (i, bytes) in approval_bytes.iter().enumerate() {
-                fs::write(restore_dir.join(format!("{i}.approval")), bytes).map_err(|e| e.to_string())?;
+            // M10 plan C4: the copy goes to a sibling staging directory, is
+            // verified there (chain, signatures and proofs, on the copied
+            // bytes), and only then takes `--dir`'s name, never replacing
+            // anything; on any refusal the staging directory is removed and
+            // `--dir` never exists.
+            let name = dir.file_name().ok_or("ledger restore: --dir has no name")?.to_string_lossy().into_owned();
+            let staging = dir.with_file_name(format!(".{name}.restore-{}", std::process::id()));
+            let staged = || -> Result<(), String> {
+                copy_ledger_tree(&from, &staging)?;
+                let copied = ledger::Ledger::open(&staging);
+                copied.verify_chain(&keys_pub, pinned).map_err(|e| format!("ledger restore: the copied chain does not verify: {e}"))?;
+                transparency::check_stored(&staging, &|v| copied.read_entry(v), &submitters, &transparency::trust_policy()?)
+                    .map_err(|e| format!("ledger restore: the copied {e}"))?;
+                let restore_dir = staging.join("restore-approvals");
+                fs::create_dir_all(&restore_dir).map_err(|e| e.to_string())?;
+                for (i, bytes) in approval_bytes.iter().enumerate() {
+                    fs::write(restore_dir.join(format!("{i}.approval")), bytes).map_err(|e| e.to_string())?;
+                }
+                rename_noreplace(&staging, &dir).map_err(|e| format!("ledger restore: {} not created: {e}", dir.display()))
+            };
+            if let Err(e) = staged() {
+                let _ = fs::remove_dir_all(&staging);
+                return Err(e);
             }
             println!("policy: ledger restored to {} (version {restored_version})", dir.display());
             Ok(())
         }
         _ => Err("usage: policy ledger init|restore ...".into()),
     }
+}
+
+/// rename(2) that fails if `to` exists (RENAME_NOREPLACE), as
+/// tools/mksecrets': a directory made after the checks is never replaced.
+fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(std::io::Error::other);
+    let (from, to) = (c(from)?, c(to)?);
+    // SAFETY: two valid NUL-terminated paths relative to the cwd.
+    let rc = unsafe { libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_NOREPLACE) };
+    if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
 
 /// Copies the known ledger layout (`entries/`, `roster/`, `approvals/`,

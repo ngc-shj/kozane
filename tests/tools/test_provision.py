@@ -51,7 +51,7 @@ LAUNCH = ("import pathlib, sys; src = sys.argv[1]; g = {'__file__': src, '__name
           "exec(compile(open(src).read(), src, 'exec'), g); g['RECORD_KEYS'] = pathlib.Path(sys.argv[2]); "
           "sys.argv = [src] + sys.argv[3:]; sys.exit(g['main']())")
 RECORD_DOMAIN = b"kozane-reprovision-v1\0"
-FIXTURES = 28
+FIXTURES = 31
 
 
 def make_ca(run_dir: pathlib.Path, name: str) -> pathlib.Path:
@@ -205,6 +205,42 @@ class Ledger:
         return dict(line.split("=", 1) for line in path.read_text().splitlines())[key]
 
 
+def seams_fixtures(run_dir: pathlib.Path, ledger: "Ledger", results: list):
+    """M10 plan C4, C11: provision checks tools/policy's build info before
+    anything else. --policy-bin must be the test-seams build; the default
+    path must be the shipped one. The default-path cases run a copy of
+    tools/ in a temporary tree (ROOT comes from __file__), with the binary
+    under test at that tree's default path: the shared build is never
+    overwritten."""
+    shipped = ROOT / "build/policy/target/release/policy"
+    out = run_dir / "seams.record"
+    rc, text = tool(run_dir / "none", "record", "--tcti", "none", "--ledger", ledger.dir, "--keys-pub", ledger.keys,
+                    "--node", "n1", "--out", out, "--policy-bin", shipped)
+    results.append(("deny: --policy-bin with the shipped build (SEAMS=0)",
+                    rc != 0 and "reports 'SEAMS=0', want SEAMS=1" in text and not out.exists(), text))
+    for name, binary, refused in (("a test-seams build", ledger.bin, True), ("the shipped build", shipped, False)):
+        tree = run_dir / f"tree-{'seams' if refused else 'shipped'}"
+        shutil.copytree(ROOT / "tools", tree / "tools", ignore=shutil.ignore_patterns("__pycache__"))
+        # measure.py reads the slot size from limits' source.
+        (tree / "crates/limits/src").mkdir(parents=True)
+        shutil.copy2(ROOT / "crates/limits/src/lib.rs", tree / "crates/limits/src/lib.rs")
+        default = tree / "build/policy/target/release/policy"
+        default.parent.mkdir(parents=True)
+        shutil.copy2(binary, default)
+        r = subprocess.run([sys.executable, "-c", LAUNCH, str(tree / "tools/provision"), str(run_dir / "none"), "record",
+                            "--tcti", "none", "--ledger", str(ledger.dir), "--keys-pub", str(ledger.keys), "--node", "n1",
+                            "--out", str(out)], capture_output=True, text=True, cwd=tree)
+        text = r.stdout + r.stderr
+        seams = "reports 'SEAMS=1', want SEAMS=0" in text
+        if refused:
+            results.append(("deny: a test-seams build at the default tools/policy path", r.returncode != 0 and seams, text))
+        else:
+            # Past the build check, the unpinned shipped build refuses this
+            # run's ledger: the refusal is the genesis roster's, not SEAMS.
+            results.append(("allow: the shipped build at the default path passes the build check",
+                            r.returncode != 0 and not seams and "SEAMS" not in text and "genesis roster" in text, text))
+
+
 def provision(tcti: str, ca: pathlib.Path, out: pathlib.Path, env=None):
     r = subprocess.run([sys.executable, str(TOOL), "--tcti", tcti, "--ek-root", str(ca / "swtpm-localca-rootca-cert.pem"),
                         "--ek-intermediates", str(ca / "issuercert.pem"), "--out", str(out)],
@@ -226,6 +262,7 @@ def nv_fixtures(run_dir: pathlib.Path, ca: pathlib.Path, other: Swtpm, tpms: lis
                     rc1 == 0 and rc2 == 0 and first.read_bytes() != second.read_bytes(), text1 + text2))
 
     ledger = Ledger(run_dir / "ledger-fixture")
+    seams_fixtures(run_dir, ledger, results)
     keys = {}
     for k in ("r1", "r2", "r3"):
         keys[k] = run_dir / f"{k}.pem"

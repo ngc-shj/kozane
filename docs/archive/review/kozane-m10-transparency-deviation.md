@@ -363,3 +363,55 @@ equals `audit_event::POLICY_LOGS`.
   `policy-logged-size-swapped` (test gate), `policy-tool-no-proof-check`,
   `policy-tool-c1-skipped`, `policy-tool-ledger-proofs-skipped`,
   `pins-trust-reader` (pins gate).
+
+## Slice 5: C4's remainder
+
+- **Retired keys:** `sigsum-submitter.retired-<n>.pub` beside the current
+  key. `verify --ledger`, `ledger restore` and `approve-restore` accept a
+  stored proof under the current or any retired key; `log-attach`,
+  `slot`, `verify --slot` and provision's head take the current key only.
+  A key listed twice (current and retired, or two retired) is ambiguous;
+  an all-zero, malformed or unreadable retired file is refused by name.
+- **sigsum-go's verdict (D8):** `log-attach` runs `sigsum-verify --raw-hash`
+  on the canonical proof as well as C1 and stores it only when both
+  accept; either one alone accepting is "the verifiers disagree". A
+  missing binary, a usage error, an unrecognised refusal or a
+  `/opt/sigsum/SOURCE` other than `v1.0.0` is a refusal. The fixed paths
+  are P2's; only the `test-seams` build reads `KOZANE_SIGSUM_VERIFY` and
+  `KOZANE_SIGSUM_SOURCE` (`seams.rs`).
+- **restore:** copies into `.<dir>.restore-<pid>` beside `--dir`, verifies
+  the chain and every proof there, and renames it into place with
+  `renameat2(RENAME_NOREPLACE)`; any refusal removes the staging
+  directory and `--dir` never exists. The source is checked before the
+  copy too, so the staged re-check is defence against a source changed
+  mid-copy and has no red-proof of its own (as D-3: removing one check
+  alone leaves the other refusing).
+- **provision:** `tools/policy --build-info` is checked before the ledger
+  is read: `SEAMS=0` at the default path, `SEAMS=1` from `--policy-bin`.
+  The default-path cases run a copy of `tools/` (and limits' source, which
+  `measure.py` reads) in a temporary tree, never the shared build.
+- **`tools/sigsum-submit`:** D2's message (a bundle through `policy
+  log-message`, a release from `manifest ‖ manifest.sig`), signed and
+  submitted by sigsum-go's `sigsum-submit` with the key and the DNS token
+  domain (default `jpng.jp`) from `/etc/kozane/sigsum-submit.toml`; a key
+  inside the repository is refused. `KOZANE_SIGSUM_SUBMIT` names the
+  fixtures' stub (a host script, no shipped binary to keep it out of).
+  `SUBMIT-CASES` 8, in `make transparency`.
+- **The test log** gains `--submitter N` (more keys from its seed) for the
+  rotation fixtures.
+- **Image:** z1mn's container was recreated from the M10 dev image (21
+  layers, sigsum-go at `/opt/sigsum`), which `log-attach` now needs in
+  every integration run.
+- **Found while gating — the dev image lacks the stable toolchains'
+  components.** A container made fresh from `kozane-dev:m10` has 1.97.1
+  without `clippy` and `rustfmt`, which `host/` and `client/`'s
+  `rust-toolchain.toml` require; rustup then tries the network and `make
+  test` stops at `host-launcher`. gx10's container had fetched them once
+  online. z1mn's was given gx10's copy (tar of the toolchain directory).
+  The Dockerfile fix (install both components at build time) goes in with
+  the next image rebuild, recorded in the C10 slice.
+- **Gates (slice 5):** gx10 `make pins`, `transparency` (SUBMIT-CASES 8),
+  `unit` and `lint` green; z1mn `make test` green (INTEGRATION-CASES 137,
+  every `log-attach` cross-checked by sigsum-verify v1.0.0). Self-test: the
+  six new cases red; `policy-tool-restore-no-proofs` first missed on a
+  needle that did not match the fixture's name, fixed and rerun alone.
