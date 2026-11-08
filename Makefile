@@ -400,7 +400,7 @@ laws: | $(counts)
 	cargo run --locked -q -p laws -- check --system $(system) --policy $(policy) --search-path $(BUILD) --no-elf-check
 	echo "LAWS-SYSTEMS 1" > $(counts)/laws
 
-pins: release-tool policy-tool | $(counts)
+pins: release-tool policy-tool policy-seams | $(counts)
 	tools/check-pins > $(counts)/pins.log || { cat $(counts)/pins.log; exit 1; }
 	# M7 plan C8: what the supervisor's source may name (RM7-5).
 	cargo run --locked -q -p supervisor-allowlist -- crates/pds/supervisor/src >> $(counts)/pins.log \
@@ -607,6 +607,16 @@ client: | $(counts)
 
 policy-tool:
 	cargo build --locked --release --manifest-path tools/policy/Cargo.toml --target-dir $(policy_target)
+	$(policy_bin) --build-info | grep -qx 'SEAMS=0' || { echo "policy-tool: the shipped build is not SEAMS=0"; exit 1; }
+
+# M10 plan C4: the policy tool with the test log's trust policy, in its own
+# target directory, never shipped (the positive control: SEAMS=1).
+policy_seams_bin = $(BUILD)/policy-seams/target/release/policy
+.PHONY: policy-seams
+policy-seams:
+	cargo build --locked --release --manifest-path tools/policy/Cargo.toml --features test-seams \
+		--target-dir $(BUILD)/policy-seams/target
+	$(policy_seams_bin) --build-info | grep -qx 'SEAMS=1' || { echo "policy-seams: the seams build is not SEAMS=1"; exit 1; }
 
 # M9 plan C4, C10: kozane-vm, kzc and kzc-psk with the test seams
 # (--root-prefix, --user-map), which the test-kvm and test-kzc harness runs

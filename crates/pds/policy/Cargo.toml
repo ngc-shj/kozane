@@ -21,6 +21,8 @@ limits = { path = "../../limits" }
 # `parse` without a token: this PD verified the signatures itself (check-pins P27).
 policy-wire = { path = "../../policy-wire", features = ["verifier"] }
 release-seq = { path = "../../release-seq" }
+# The Sigsum proof verifier (M10 plan C1, C3), on the libcrux pins above.
+sigsum-wire = { path = "../../sigsum-wire" }
 # BLAKE2s, the gateway's rp digest (`config`'s rp_hash).
 secret-blob = { path = "../../secret-blob" }
 sel4-microkit = { workspace = true }

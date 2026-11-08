@@ -14,6 +14,10 @@
 //!   policy verify --keys-pub <dir> --slot slot.bin [--fleet <file> [--package-node <file>]]
 //!   policy verify --fleet <file> --package-node <file>
 //!   policy verify --ledger <dir> --keys-pub <dir>
+//!   policy log-message --ledger <dir> --keys-pub <dir> --version <v>   (D2's Sigsum message, hex, to submit)
+//!   policy log-attach --ledger <dir> --keys-pub <dir> --version <v> --proof <file>
+//!   policy slot --ledger <dir> --keys-pub <dir> --version <v> --out <file>
+//!   policy --build-info                                   (SEAMS=0 shipped, SEAMS=1 under test-seams)
 //!   policy ledger init --dir <dir> --genesis-roster <roster.toml>
 //!   policy ledger approve-restore --from <copy> --keys-pub <dir> --approver-key <file> --approver-id <id> --head <file> [--supersede <earlier approval>] --out R.approval
 //!   policy ledger restore --from <copy> --dir <dir> --approvals R1 R2 --keys-pub <dir> --head <file>...
@@ -24,6 +28,12 @@
 //! `--forbid` root, create it 0700 and the private key files 0600.
 //! The genesis-roster pin is compiled in; no flag bypasses an approval, the
 //! roster lookup or the ledger chain (M8 plan C2).
+//!
+//! Sigsum (M10 plan C4): `--keys-pub` also holds `sigsum-submitter.pub`;
+//! every command that checks a proof (`log-attach`, `slot`, `verify`,
+//! `ledger restore`, `approve-restore`) requires it. A slot reaches a
+//! gateway only through `slot`, which composes the entry and its stored
+//! proof; `verify --slot` refuses a slot without a proof.
 
 mod approval;
 mod diff;
@@ -32,7 +42,9 @@ mod ledger;
 mod peers;
 mod record;
 mod roster;
+mod seams;
 mod sig;
+mod transparency;
 mod util;
 mod wire_header;
 
@@ -793,14 +805,28 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
         } else if arg_opt(args, "--package-node").is_some() {
             return Err("verify: --package-node needs --fleet".into());
         }
+        // M10 plan C4: a slot reaches a gateway only with a proof, which
+        // the gateway's `policy` PD checks the same way.
+        if split.proof().is_empty() {
+            return Err("verify: the slot carries no Sigsum proof (compose it with `policy slot`)".into());
+        }
+        let submitter = transparency::load_submitter(Path::new(&arg(args, "--keys-pub")?)).map_err(|e| format!("verify: {e}"))?;
+        let accepted = transparency::check(&slot, split.proof(), &submitter, &transparency::trust_policy()?).map_err(|e| format!("verify: {e}"))?;
         println!("policy: both signatures verify; version={} min_release={} peer_count={}", header.version, header.min_release, header.peer_count);
+        println!("policy: the Sigsum proof verifies; log={} size={} root={}", accepted.log, accepted.size, hex(&accepted.root));
         return Ok(());
     }
     if let Some(dir) = arg_opt(args, "--ledger") {
         let ledger = ledger::Ledger::open(Path::new(&dir));
-        let keys_pub = load_bundle_verifying(Path::new(&arg(args, "--keys-pub")?))?;
+        let keys_dir = PathBuf::from(arg(args, "--keys-pub")?);
+        let keys_pub = load_bundle_verifying(&keys_dir)?;
+        // Required even for a ledger with no proofs: a missing input is
+        // never "nothing to check" (M10 plan C4).
+        let submitter = transparency::load_submitter(&keys_dir).map_err(|e| format!("verify: {e}"))?;
         let pinned = read_pin()?;
         let state = ledger.verify_chain(&keys_pub, pinned)?;
+        transparency::check_stored(Path::new(&dir), &|v| ledger.read_entry(v), &submitter, &transparency::trust_policy()?)
+            .map_err(|e| format!("verify: {e}"))?;
         match state.height {
             None => println!("policy: ledger verifies (genesis, empty)"),
             Some(h) => println!("policy: ledger verifies up to version {h}"),
@@ -812,6 +838,83 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
         return check_package_node(&fleet, &path);
     }
     Err("verify: need --slot, --ledger, or --fleet with --package-node".into())
+}
+
+// --- log-attach / slot (M10 plan C4) --------------------------------------
+
+/// The verified ledger at `--ledger`, its entry `--version`, the trust
+/// policy and the submitter key: what both commands check a proof with.
+struct ProofInputs {
+    dir: PathBuf,
+    version: u32,
+    entry: Vec<u8>,
+    policy: sigsum_wire::Policy,
+    submitter: [u8; 32],
+}
+
+fn proof_inputs(args: &[String], what: &str) -> Result<ProofInputs, String> {
+    let dir = PathBuf::from(arg(args, "--ledger")?);
+    let keys_dir = PathBuf::from(arg(args, "--keys-pub")?);
+    let version: u32 = arg(args, "--version")?.parse().map_err(|_| format!("{what}: --version is not a version number"))?;
+    let keys_pub = load_bundle_verifying(&keys_dir)?;
+    let submitter = transparency::load_submitter(&keys_dir).map_err(|e| format!("{what}: {e}"))?;
+    let ledger = ledger::Ledger::open(&dir);
+    let state = ledger.verify_chain(&keys_pub, read_pin()?)?;
+    if state.height.is_none_or(|h| version > h) {
+        return Err(format!("{what}: the ledger holds no version {version}"));
+    }
+    let entry = ledger.read_entry(version)?;
+    Ok(ProofInputs { dir, version, entry, policy: transparency::trust_policy()?, submitter })
+}
+
+/// D2's Sigsum message for ledger entry v, the value `sigsum-submit` logs.
+fn cmd_log_message(args: &[String]) -> Result<(), String> {
+    let ProofInputs { entry, .. } = proof_inputs(args, "log-message")?;
+    let signed = policy_wire::split(&entry).map_err(|e| format!("log-message: {e:?}"))?.signed();
+    println!("{}", hex(&sigsum_wire::bundle_message(signed)));
+    Ok(())
+}
+
+/// Checks a Sigsum proof against ledger entry v (C1, D2's message) and
+/// stores its canonical form, the policy witnesses' cosignatures alone, as
+/// `proofs/<v:010>.proof`. A fresher proof replaces an older one; the
+/// entry itself is never rewritten.
+fn cmd_log_attach(args: &[String]) -> Result<(), String> {
+    let ProofInputs { dir, version, entry, policy, submitter } = proof_inputs(args, "log-attach")?;
+    let proof_file = arg(args, "--proof")?;
+    let proof = fs::read(&proof_file).map_err(|e| format!("log-attach: the proof {proof_file}: {e}"))?;
+    let canonical = transparency::canonical(&proof, &policy).map_err(|e| format!("log-attach: {e}"))?;
+    let accepted = transparency::check(&entry, &canonical, &submitter, &policy).map_err(|e| format!("log-attach: version {version}: {e}"))?;
+    let path = transparency::proof_path(&dir, version);
+    let parent = path.parent().ok_or("log-attach: internal")?;
+    fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    let staged = parent.join(format!(".{version:010}.proof.attach"));
+    let _ = fs::remove_file(&staged);
+    write_new(&staged, &canonical, 0o644)?;
+    fs::rename(&staged, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+    println!("policy: proof for version {version} attached; log={} size={} root={}", accepted.log, accepted.size, hex(&accepted.root));
+    Ok(())
+}
+
+/// The one composer (C4): entry v's signed prefix, `proof_len`, its stored
+/// proof and zeros, checked with C1 again on the composed bytes.
+fn cmd_slot(args: &[String]) -> Result<(), String> {
+    let ProofInputs { dir, version, entry, policy, submitter } = proof_inputs(args, "slot")?;
+    let out = PathBuf::from(arg(args, "--out")?);
+    let path = transparency::proof_path(&dir, version);
+    let proof = match fs::read(&path) {
+        Ok(p) => p,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!("slot: version {version} has no proof attached (run `policy log-attach`)"));
+        }
+        Err(e) => return Err(format!("slot: {}: {e}", path.display())),
+    };
+    let slot = policy_wire::render::attach_proof(&entry, &proof).ok_or_else(|| format!("slot: version {version}'s entry and proof do not compose"))?;
+    let split = policy_wire::split(&slot).map_err(|e| format!("slot: the composed slot does not split: {e:?}"))?;
+    transparency::check(&slot, split.proof(), &submitter, &policy).map_err(|e| format!("slot: version {version}: {e}"))?;
+    write_new(&out, &slot, 0o644)?;
+    println!("policy: slot for version {version} composed ({})", out.display());
+    Ok(())
 }
 
 // --- ledger init / restore -----------------------------------------------
@@ -882,11 +985,15 @@ fn cmd_ledger(args: &[String]) -> Result<(), String> {
 
             // With the bundle signatures (S5-1): a supersede here changes the
             // approver's head, so the copy must be one `restore` would accept.
-            let keys_pub = load_bundle_verifying(Path::new(&arg(args, "--keys-pub")?))?;
+            let keys_dir = PathBuf::from(arg(args, "--keys-pub")?);
+            let keys_pub = load_bundle_verifying(&keys_dir)?;
+            let submitter = transparency::load_submitter(&keys_dir).map_err(|e| format!("ledger approve-restore: {e}"))?;
             let copy = ledger::Ledger::open(&from);
             let state = copy
                 .verify_chain(&keys_pub, pinned)
                 .map_err(|e| format!("ledger approve-restore: the copy's chain does not verify: {e}"))?;
+            transparency::check_stored(&from, &|v| copy.read_entry(v), &submitter, &transparency::trust_policy()?)
+                .map_err(|e| format!("ledger approve-restore: {e}"))?;
             let Some(version) = state.height else {
                 return Err("ledger approve-restore: the copy is empty; nothing to restore".into());
             };
@@ -945,11 +1052,15 @@ fn cmd_ledger(args: &[String]) -> Result<(), String> {
             let dir = PathBuf::from(arg(args, "--dir")?);
             let approval_paths = arg_list(args, "--approvals");
             let head_paths = arg_list(args, "--head");
-            let keys_pub = load_bundle_verifying(Path::new(&arg(args, "--keys-pub")?))?;
+            let keys_dir = PathBuf::from(arg(args, "--keys-pub")?);
+            let keys_pub = load_bundle_verifying(&keys_dir)?;
+            let submitter = transparency::load_submitter(&keys_dir).map_err(|e| format!("ledger restore: {e}"))?;
             let pinned = read_pin()?;
 
             let copy = ledger::Ledger::open(&from);
             let state = copy.verify_chain(&keys_pub, pinned).map_err(|e| format!("ledger restore: the copy's chain does not verify: {e}"))?;
+            transparency::check_stored(&from, &|v| copy.read_entry(v), &submitter, &transparency::trust_policy()?)
+                .map_err(|e| format!("ledger restore: {e}"))?;
             let Some(restored_version) = state.height else {
                 return Err("ledger restore: the copy is empty; nothing to restore".into());
             };
@@ -1008,7 +1119,7 @@ fn cmd_ledger(args: &[String]) -> Result<(), String> {
 }
 
 /// Copies the known ledger layout (`entries/`, `roster/`, `approvals/`,
-/// the pin file) from a verified copy into a fresh directory.
+/// `proofs/`, the pin file) from a verified copy into a fresh directory.
 fn copy_ledger_tree(from: &Path, to: &Path) -> Result<(), String> {
     fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(to)?;
@@ -1024,7 +1135,7 @@ fn copy_ledger_tree(from: &Path, to: &Path) -> Result<(), String> {
         Ok(())
     }
     std::fs::create_dir_all(to).map_err(|e| format!("{}: {e}", to.display()))?;
-    for name in ["entries", "roster", "approvals"] {
+    for name in ["entries", "roster", "approvals", "proofs"] {
         let src = from.join(name);
         if src.is_dir() {
             copy_dir(&src, &to.join(name)).map_err(|e| format!("{}: {e}", src.display()))?;
@@ -1059,6 +1170,14 @@ fn run(args: &[String]) -> Result<(), String> {
         Some("sign") => cmd_sign(&args[1..]),
         Some("verify") => cmd_verify(&args[1..]),
         Some("ledger") => cmd_ledger(&args[1..]),
+        Some("log-message") => cmd_log_message(&args[1..]),
+        Some("log-attach") => cmd_log_attach(&args[1..]),
+        Some("slot") => cmd_slot(&args[1..]),
+        // M10 plan C4: which trust policy this build carries.
+        Some("--build-info") => {
+            println!("SEAMS={}", u8::from(seams::SEAMS));
+            Ok(())
+        }
         // Not a signing or verification step, just a convenience so a
         // caller (an operator, or the fixture harness) can learn a
         // roster's digest to pin without re-implementing the hash.
@@ -1068,7 +1187,7 @@ fn run(args: &[String]) -> Result<(), String> {
             println!("{}", hex(&Roster::parse(&text)?.digest()));
             Ok(())
         }
-        _ => Err("usage: policy keygen|approver-keygen|fleet|node-digest|render|diff|rp-digest|approve|sign|verify|ledger|roster-digest ...".into()),
+        _ => Err("usage: policy keygen|approver-keygen|fleet|node-digest|render|diff|rp-digest|approve|sign|verify|ledger|log-message|log-attach|slot|roster-digest|--build-info ...".into()),
     }
 }
 

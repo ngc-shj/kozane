@@ -195,7 +195,9 @@ class Ledger:
         rc, out = self.ctx.sign(self.ctx.draft1, [self.ctx.a1, self.ctx.b1], d / "slot1.bin")
         assert rc == 0, out
         self.dir, self.keys, self.fleet_id = self.ctx.ledger, self.ctx.keys, test_policy.FLEET_ID
-        self.head = (self.dir / "entries/0000000001.bin").read_bytes()
+        # The head logged (M10 plan C4): provision writes `slot`'s
+        # composition, the entry with its proof.
+        self.head = test_policy.attach_proof(self.keys, self.dir, 1, d / "slot1.proofed.bin").read_bytes()
         self.body = {v: self.approval_field(v, "body_sha256") for v in (0, 1)}
 
     def approval_field(self, version: int, key: str) -> str:

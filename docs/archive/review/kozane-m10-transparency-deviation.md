@@ -275,3 +275,91 @@ or a group line with no `log=` line before it.
   `transparency-sigsum-version`, `transparency-test-policy`,
   `policy-trailer-bound`, `policy-trailer-tail`, `policy-log-slots`,
   `transparency-quorum-none`, `audit-verify-logged-interleave`: each ok.
+
+## Slice 4: the proof required (C3 in the PD, C4's core, C2's PD rule)
+
+### D-9 — C4 split across slices 4 and 5
+
+- **Slice 4:** what the gateway's proof requirement cannot ship without:
+  `log-attach`, `slot`, `log-message`, `verify --slot` requiring a proof,
+  `verify --ledger`/`ledger restore`/`approve-restore` re-checking every
+  stored proof under `sigsum-submitter.pub`, `proofs/` in the restore
+  copy, the `test-seams` build (`make policy-seams`, `--build-info`), and
+  provision writing the composed head.
+- **Slice 5:** retired submitter keys, the `sigsum-verify` cross-check in
+  `log-attach` (D8), `restore`'s staging directory and
+  `RENAME_NOREPLACE`, provision's `SEAMS` checks on `--policy-bin` and
+  `POLICY_BIN`, `tools/sigsum-submit`, and C4's remaining deny matrix.
+- **Why:** the first half is the minimum every boot fixture needs; the
+  second hardens the tools without changing what a gateway accepts.
+
+### D-10 — `policy log-message`
+
+- **Change:** a command the plan does not list: D2's message for ledger
+  entry v, in hex, after the chain verifies. The submit wrapper (C4) and
+  the fixtures take the message from the tool instead of walking the
+  bundle themselves (run.py's `bundle_message` remains for its hand-built
+  negative slots).
+
+### D-11 — the policy tool's seam lives in `tools/policy/src/seams.rs`
+
+- check-pins P40 keeps `test-seams` cfgs to named files; the policy tool's
+  one seam (which policy text it compiles in) is a third, added to P40's
+  list. `transparency.rs` reads `seams::POLICY_TEXT`.
+
+### D-12 — P43's reach
+
+- **Plan:** no `Policy {` literal in the PD.
+- **Change:** the PD's own handler struct is `Policy`, so the rule names
+  sigsum-wire's by path (`sigsum_wire::Policy {` or `::empty`) and also
+  refuses importing it (an import would make a bare `Policy {` build one).
+  `KZTP` is matched on the raw source, comments and literals included,
+  because the shared Rust scanner blanks literals; the PD's sources never
+  spell the magic.
+- **P44** carries C1's two forbidden patterns (no `ed25519-dalek`, no
+  `extern crate alloc` outside `#[cfg(test)]` in sigsum-wire).
+
+### The PD
+
+`judge` runs split, both signatures, parse, then the proof: D2's message
+over `Unverified::signed()`, `sigsum_wire::verify` under
+`blob::decode(&TRUST)`. No trust (a zero key, an empty policy: `decode`
+refuses both) or no accepted proof is `Reject::Unlogged` with the
+`BadSignature` view. The accepted slot's `Accepted` gives the ten
+`policy logged` records after `ReleaseSeq`. Two const asserts: the
+trailer bound equals `sigsum_wire::PROOF_MAX`, and `MAX_TRUST_LOGS`
+equals `audit_event::POLICY_LOGS`.
+
+### Review finding: the logged values compared by shape only
+
+- **Found by:** an outside review of slice 4 before commit. run.py checked
+  the ten `policy logged` lines by prefix (`root0=`…) and any `lost=`, so
+  the PD passing a zero root (or the size's halves swapped) to
+  `audit_event::policy_logged` stayed green; audit-event's unit test only
+  splits whatever root it is given.
+- **Fix:** `logged_lines(slot)` builds the ten lines from the accepted
+  slot's own proof (`size=`, `root_hash=`, log 0, `lost=0`) and
+  `check_logged` compares them exactly, on every boot that accepts (each
+  C13 boot, the kzc and KVM updates, the first v0 boot) and requires none
+  on a boot that does not. Self-test cases `policy-logged-root-zeroed`
+  and `policy-logged-size-swapped` pin it.
+- **Sweep:** every other value the integration suite reads off a policy
+  line (`accepted version=`, `rejected … version=`, `release_seq=`) is
+  already matched exactly.
+
+### Gate record
+
+- **Unit and lint:** 1665 tests, 41 crates; the policy tool's 31; the PD
+  clippy-clean for the target.
+- **pins:** `POLICY-FIXTURES` 77 (eight for proofs), `PROVISION-FIXTURES`
+  28 with proofed heads, `CHECK-PINS-RULES` 43 (P43, P44),
+  `CHECK-PINS-FIXTURES` 438; MIR-CRATES 20.
+- **Integration** (`make test` on z1mn): 137 cases, `policy unlogged`'s
+  seven boots among them and every accepted boot's logged lines exact.
+  One earlier run failed `cookie boot b`'s flood survival (0.071 against
+  0.167), a load-timing case; the rerun of the same tree passed.
+- **Self-test cases**, each ok: `policy-proof-skipped`,
+  `policy-logged-dropped`, `policy-logged-root-zeroed`,
+  `policy-logged-size-swapped` (test gate), `policy-tool-no-proof-check`,
+  `policy-tool-c1-skipped`, `policy-tool-ledger-proofs-skipped`,
+  `pins-trust-reader` (pins gate).

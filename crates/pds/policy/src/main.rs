@@ -6,6 +6,10 @@
 //! ML-DSA-65 signatures over `DOMAIN ‖ body` (D1) and parses it, then
 //! drives `policy_wire`'s init machine (`after_state`, `after_advance`):
 //! the selection and the one ADVANCE are that machine's, not this PD's.
+//! A slot whose signatures and parse pass must also carry a Sigsum proof
+//! that `sigsum_wire::verify` accepts for its own signed prefix under the
+//! trust policy and submitter key in `TRUST` (M10 plan C3); without one it
+//! is `Unlogged`, judged as a bad signature.
 //! It tells `tpm` Done when a bundle is verified and Failed on every other
 //! exit (F7), so the cap of PCR 8 never waits on it.
 //!
@@ -28,7 +32,7 @@ use layout::policy as ch;
 use layout::tpm as ipc;
 use libcrux_ml_dsa::ml_dsa_65::{self, MLDSA65Signature, MLDSA65VerificationKey};
 use libcrux_sha2::{Digest, Sha256};
-use limits::{BUNDLE_MAX, SPK_LEN};
+use limits::{BUNDLE_MAX, PROOF_MAX, SPK_LEN};
 use policy_wire::{AdvanceReply, DOMAIN, Outcome, Reject, Slot, SlotView, StateReply, Step};
 use release_seq::RELEASE_SEQ;
 use sel4_microkit::{Channel, Handler, Infallible, MessageInfo, memory_region_symbol, protection_domain, with_msg_regs_mut};
@@ -56,6 +60,17 @@ static FAULT_INJECT_VARIANT: [u8; 27] = *b"KOZANE-FAULT-INJECT-VARIANT";
 /// stops without selecting or telling `tpm` Done.
 #[cfg(feature = "fault-inject")]
 pub const FAULT_INJECT_ADVANCED: u32 = 250;
+
+/// The trust policy and submitter key (M10 plan C2), the image's one copy
+/// of `config::TRUST_BLOB`: `release check-image` finds it by its magic.
+/// `judge` reads them only through `sigsum_wire::blob::decode(&TRUST)`.
+#[used]
+static TRUST: [u8; config::TRUST_BLOB.len()] = config::TRUST_BLOB;
+
+// The trailer `policy_wire` walks is the one `sigsum_wire` bounds, and the
+// `policy logged` audit codes name every log the config admits.
+const _: () = assert!(PROOF_MAX == sigsum_wire::PROOF_MAX);
+const _: () = assert!(config::MAX_TRUST_LOGS == audit_event::POLICY_LOGS as usize);
 
 // `audit` names the reasons from its own table; this PD sees both.
 const _: () = assert!(reasons_match());
@@ -161,12 +176,14 @@ fn verify(body: &[u8], sig_ed25519: &[u8; 64], sig_mldsa65: &[u8; 3309]) -> bool
     ed & ml
 }
 
-/// One slot as `init` judged it: the view `select` takes, and why it is
-/// not a signature-verified bundle (the `PolicyRejected` reason), if so.
+/// One slot as `init` judged it: the view `select` takes, why it is not a
+/// verified bundle (the `PolicyRejected` reason), if so, and where its
+/// proof was logged, if it was accepted.
 #[derive(Clone, Copy)]
 struct Judged {
     view: SlotView,
     refused: Option<Reject>,
+    logged: Option<sigsum_wire::Accepted>,
 }
 
 fn rp_digest(public: &[u8; SPK_LEN]) -> [u8; 32] {
@@ -174,9 +191,12 @@ fn rp_digest(public: &[u8; SPK_LEN]) -> [u8; 32] {
 }
 
 /// C5 step 3 for one slot: empty (all zero, as provisioned), else split,
-/// verify (D1), then parse against the compiled node.
-fn judge(slot: &[u8]) -> Judged {
-    let refused = |view, r| Judged { view, refused: Some(r) };
+/// verify (D1), parse against the compiled node, then the Sigsum proof
+/// (M10 plan C3): D2's message over the slot's own signed prefix, under
+/// `trust`. No trust (a zero key, an empty policy: `decode` refuses
+/// both) or no accepted proof is `Unlogged`, with `BadSignature`'s view.
+fn judge(slot: &[u8], trust: Option<&(sigsum_wire::Policy, [u8; 32])>) -> Judged {
+    let refused = |view, r| Judged { view, refused: Some(r), logged: None };
     if slot.iter().all(|b| *b == 0) {
         return refused(SlotView::Empty, Reject::Empty);
     }
@@ -184,17 +204,23 @@ fn judge(slot: &[u8]) -> Judged {
     if !verify(unverified.body(), unverified.sig_ed25519(), unverified.sig_mldsa65()) {
         return refused(SlotView::BadSignature, Reject::BadSignature);
     }
-    match policy_wire::parse(slot, &config::node_config(), &rp_digest) {
-        Ok(b) => Judged {
-            view: SlotView::Valid {
-                version: b.version(),
-                min_release: b.min_release(),
-                prev_sha256: *b.prev_sha256(),
-                body_sha256: sha256(&[unverified.body()]),
-            },
-            refused: None,
+    let b = match policy_wire::parse(slot, &config::node_config(), &rp_digest) {
+        Ok(b) => b,
+        Err(r) => return refused(SlotView::Malformed, r),
+    };
+    let message = sigsum_wire::bundle_message(unverified.signed());
+    let Some(logged) = trust.and_then(|(policy, submitter)| sigsum_wire::verify(unverified.proof(), &message, submitter, policy).ok()) else {
+        return refused(SlotView::BadSignature, Reject::Unlogged);
+    };
+    Judged {
+        view: SlotView::Valid {
+            version: b.version(),
+            min_release: b.min_release(),
+            prev_sha256: *b.prev_sha256(),
+            body_sha256: sha256(&[unverified.body()]),
         },
-        Err(r) => refused(SlotView::Malformed, r),
+        refused: None,
+        logged: Some(logged),
     }
 }
 
@@ -284,7 +310,7 @@ struct Verdict {
 /// C5 steps 1-5: STATE, then (only with a state to judge against) PCR 9
 /// and both slots, then `policy_wire`'s machine, and ADVANCE when it asks.
 fn decide() -> Verdict {
-    let none = Judged { view: SlotView::Empty, refused: None };
+    let none = Judged { view: SlotView::Empty, refused: None, logged: None };
     let reply = state();
     let StateReply::Ok { current, .. } = reply else {
         let outcome = match policy_wire::after_state(reply, &[0; 32], RELEASE_SEQ, none.view, none.view) {
@@ -294,7 +320,8 @@ fn decide() -> Verdict {
         return Verdict { outcome, current: None, slots: [(Slot::A, none), (Slot::B, none)] };
     };
     let pcr9 = expected_pcr9();
-    let (a, b) = (judge(slot_bytes(Slot::A)), judge(slot_bytes(Slot::B)));
+    let trust = sigsum_wire::blob::decode(&TRUST).ok();
+    let (a, b) = (judge(slot_bytes(Slot::A), trust.as_ref()), judge(slot_bytes(Slot::B), trust.as_ref()));
     let outcome = match policy_wire::after_state(reply, &pcr9, RELEASE_SEQ, a.view, b.view) {
         Step::Done(o) => o,
         Step::Advance(pending) => policy_wire::after_advance(pending, advance(current)),
@@ -310,6 +337,14 @@ fn report(log: &mut AuditLog, v: &Verdict) {
         Outcome::Verified { slot, version, .. } => {
             log.record(Event::PolicyAccepted { slot: u16::from(slot.index()), version });
             log.record(Event::ReleaseSeq { seq: RELEASE_SEQ });
+            // M10 plan C3: the log, size and root the accepted proof names,
+            // for the monitor to check against its own view of the log.
+            let logged = v.slots.iter().find(|(s, _)| *s == slot).and_then(|(_, j)| j.logged);
+            if let Some(a) = logged {
+                for ev in audit_event::policy_logged(u16::from(a.log), a.size, &a.root) {
+                    log.record(ev);
+                }
+            }
         }
         Outcome::Unavailable { reason } => {
             log.record(Event::PolicyUnavailable { reason: u16::from(reason.code()), current: v.current.unwrap_or(0) });

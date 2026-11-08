@@ -1336,6 +1336,7 @@ dependencies = [
  "release-seq",
  "secret-blob",
  "sel4-microkit",
+ "sigsum-wire",
 ]
 
 [[package]]

@@ -252,8 +252,10 @@ def ledger_head(a, scratch: pathlib.Path) -> Head:
     accept the copy (every signature, prev link and approval under the
     compiled-in genesis pin); then reads the head from that same copy. The
     head's approvals (each verified, each bound to sha256(body)) give its
-    body_sha256 and fleet_id; `verify --slot` re-checks the head's
-    signatures and version."""
+    body_sha256 and fleet_id. The head's slot is `tools/policy slot`'s
+    composition of the entry and its stored Sigsum proof (M10 plan C4), and
+    `verify --slot` re-checks those composed bytes: signatures, version and
+    the proof. A head without a proof is refused."""
     copy = scratch / "ledger"
     try:
         shutil.copytree(a.ledger, copy, symlinks=False)
@@ -265,7 +267,9 @@ def ledger_head(a, scratch: pathlib.Path) -> Head:
     if not m:
         raise Refused(f"provision: the ledger holds no signed version: {out.strip()}")
     version = int(m.group(1))
-    entry = copy / "entries" / f"{version:010}.bin"
+    entry = scratch / "head.bin"
+    run("ledger head slot", [policy, "slot", "--ledger", str(copy), "--keys-pub", a.keys_pub, "--version", str(version),
+                             "--out", str(entry)])
     out = run("ledger head", [policy, "verify", "--keys-pub", a.keys_pub, "--slot", str(entry)]).decode()
     if f" version={version} " not in out:
         raise Refused(f"provision: the ledger head is not version {version}: {out.strip()}")

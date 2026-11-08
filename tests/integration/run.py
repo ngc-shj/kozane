@@ -1661,6 +1661,10 @@ def test_wireguard(pkg: "Package", deploy: str, passed: list):
         con.wait_for(r"policy: ready\r*\n", strip_ready=True)
         if con.count(r"policy: (unavailable|rejected)") or con.count(r"audit: src=\w+ Halted reason="):
             raise Fail("policy: an unavailable or rejected line, or a PD halted, with a valid v0 in slot A")
+        # M10 plan C3: v0's proof, exactly (log, size, root, lost=0).
+        with con.lock:
+            text = READY_LINE.sub("", con.text)
+        check_logged(text, "policy v0", open(os.path.join(deploy, SLOT_FILES[0]), "rb").read())
         passed.append("policy accepted v0 from slot A")
         print(f"\nPASS [policy: accepted version=0 slot=A, release_seq={release}]")
 
@@ -3551,7 +3555,7 @@ def half_bad(slot: bytes, half: str, ed_pub: bytes) -> bytes:
             return True
         except InvalidSignature:
             return False
-    if not ed_ok(slot) or ed_ok(bytes(bad)) != (half == "mldsa65") or any(slot[start + 64 + 3309:]):
+    if not ed_ok(slot) or ed_ok(bytes(bad)) != (half == "mldsa65") or any(slot[trailer_end(slot, start):]):
         raise Fail(f"half-bad: the {half} byte at {at} is not where bundle_walk puts the signatures")
     return bytes(bad)
 
@@ -3636,9 +3640,33 @@ class PolicyBoot:
             self.inside.sock.close()
 
 
-def policy_outcome(con: Console, what: str, want: str, rejected: set):
+def logged_lines(slot: bytes) -> list:
+    """The ten `policy logged` lines (M10 plan C3) `policy` prints for the
+    accepted `slot`: the log its proof names (the test policy's only one,
+    0), the proof's tree size split low/high and its root_hash in eight
+    big-endian words, each with lost=0. The monitor checks exactly these
+    values, so they are compared exactly, not by shape."""
+    start = bundle_walk(slot)[1]
+    proof = slot[start + 64 + 3309 + 2:trailer_end(slot, start)].decode()
+    fields = dict(line.split("=", 1) for line in proof.splitlines() if line.startswith(("size=", "root_hash=")))
+    size, root = int(fields["size"]), bytes.fromhex(fields["root_hash"])
+    return ([f"policy: logged log=0 size_low={size & 0xffffffff} lost=0", f"policy: logged size_high={size >> 32} lost=0"]
+            + [f"policy: logged root{i}={root[4 * i:4 * i + 4].hex()} lost=0" for i in range(8)])
+
+
+def check_logged(text: str, what: str, accepted: bytes = None):
+    """The console's `policy logged` lines are exactly `accepted`'s (none
+    when no slot was accepted)."""
+    got = re.findall(r"^policy: logged .*?(?=\r*$)", text, re.M)
+    want = logged_lines(accepted) if accepted is not None else []
+    if got != want:
+        raise Fail(f"{what}: the policy logged lines are {got}, want {want}")
+
+
+def policy_outcome(con: Console, what: str, want: str, rejected: set, slots: tuple):
     """`policy`'s verdict line is `want`, then its ready line; the slots it
-    rejected are exactly `rejected` ({(slot, reason)})."""
+    rejected are exactly `rejected` ({(slot, reason)}); the logged lines are
+    exactly the accepted one of `slots` (A, B)'s."""
     m = con.wait_for(POLICY_OUTCOME, timeout=BOOT_TIMEOUT_S, strip_ready=True)
     if m.group("outcome") != want:
         raise Fail(f"{what}: policy {m.group('outcome')}, want {want}")
@@ -3648,6 +3676,8 @@ def policy_outcome(con: Console, what: str, want: str, rejected: set):
     got = set(re.findall(POLICY_REJECTED, text))
     if got != rejected:
         raise Fail(f"{what}: policy rejected {sorted(got)}, want {sorted(rejected)}")
+    accepted = re.fullmatch(r"accepted version=\d+ slot=([AB])", want)
+    check_logged(text, what, slots["AB".index(accepted.group(1))] if accepted else None)
 
 
 def barrier_serves(con: Console, what: str):
@@ -3769,7 +3799,7 @@ def policy_cases(good: Package, fi_policy: Package, deploy: str, tmp: str, passe
         otherwise), `then(boot)`, and the counter check."""
         pb = PolicyBoot(c, pkg, a, b, relay, swallow_pcr9)
         try:
-            policy_outcome(pb.con, what, want, rejected)
+            policy_outcome(pb.con, what, want, rejected, (a, b))
             (barrier_serves if want.startswith("accepted") else barrier_halts)(pb.con, what)
             if then is not None:
                 then(pb)
@@ -3889,6 +3919,45 @@ def policy_cases(good: Package, fi_policy: Package, deploy: str, tmp: str, passe
                   {("A", "RolledBack")}, 2, then=lambda pb: peer_handshakes(pb, deploy, CLIENT_R, what))
         passed.append("policy crash-after-advance: the next boot uses v2 from slot B, R handshakes")
 
+    # M10 plan C3: a signed, well-formed slot without an accepted proof is
+    # Unlogged, judged as a bad signature; the proofed slot beside it wins.
+    def entry(name: str) -> bytes:
+        slot = bundle(name)
+        end = bundle_walk(slot)[1] + 64 + 3309
+        return slot[:end] + bytes(len(slot) - end)
+
+    def proofed(slot: bytes, proof: bytes) -> bytes:
+        end = bundle_walk(slot)[1] + 64 + 3309
+        out = slot[:end] + len(proof).to_bytes(2, "big") + proof
+        return out + bytes(len(slot) - len(out))
+
+    def proof_of(slot: bytes) -> bytes:
+        at = bundle_walk(slot)[1] + 64 + 3309
+        return slot[at + 2:trailer_end(slot, at - 64 - 3309)]
+
+    def unlogged(c, what):
+        v1 = entry("v1")
+        release_message = hashlib.sha256(b"kozane-release-v1\0" + v1[:bundle_walk(v1)[1] + 64 + 3309]).digest()
+        variants = (
+            ("no proof", v1),
+            ("v2's proof", proofed(v1, proof_of(bundle("v2")))),
+            ("one witness short of quorum", proofed(v1, testlog("proof", "--message", bundle_message(v1).hex(), "--cosigners", "0").encode())),
+            ("a release message's proof", proofed(v1, testlog("proof", "--message", release_message.hex()).encode())),
+        )
+        for label, slot in variants:
+            boot_once(c, f"{what}: {label}", slot, empty, "unavailable reason=BadSignature current=1", {("A", "Unlogged")}, 1)
+            passed.append(f"policy unlogged: v1 with {label} refused as Unlogged")
+        boot_once(c, f"{what}: beside v1", bundle("v1"), entry("v2"), "accepted version=1 slot=A", {("B", "Unlogged")}, 1,
+                  then=lambda pb: peer_handshakes(pb, deploy, CLIENT_R, what))
+        passed.append("policy unlogged: a proof-less v2 beside a proofed v1, v1 accepted, R handshakes")
+        ed_pub = bytes.fromhex(open(os.path.join(tmp, "policy/a/keys/ed25519.pub")).read().strip())
+        boot_once(c, f"{what}: tie", half_bad(bundle("v1"), "ed25519", ed_pub), v1, "unavailable reason=BadSignature current=1",
+                  {("A", "BadSignature"), ("B", "Unlogged")}, 1)
+        passed.append("policy unlogged: a bad signature and an unlogged slot tie as BadSignature")
+        boot_once(c, f"{what}: migration", v1, entry("v2"), "unavailable reason=BadSignature current=1",
+                  {("A", "Unlogged"), ("B", "Unlogged")}, 1)
+        passed.append("policy unlogged: an M8 image's proof-less slots both refused")
+
     def measure_mismatch(c, what):
         def unsealed(pb):
             if pb.child.proxy.pcr9_swallowed != 1:
@@ -3915,7 +3984,7 @@ def policy_cases(good: Package, fi_policy: Package, deploy: str, tmp: str, passe
             case("prev-mismatch", 1, prev_mismatch), case("no-anchor", 1, no_anchor),
             case("floor-lowering", 1, floor_lowering), case("half-bad", 1, half_bad_case),
             case("below-floor", 1, below_floor), case("crash-after-advance", 1, crash_after_advance),
-            case("measure-mismatch", 1, measure_mismatch), ("policy wrong-name", wrong_name)]
+            case("measure-mismatch", 1, measure_mismatch), case("unlogged", 1, unlogged), ("policy wrong-name", wrong_name)]
 
 
 # ---------------------------------------------------------------- cookie boots (M2.5 plan C6)
@@ -8478,7 +8547,7 @@ def test_kzc_revocation(pkg: Package, deploy: str, tmp: str, kzc: Kzc, passed: l
         child, con, tap, host, sniffer = tap_boot(Package(pkg.dir, case.dir, slots))
         rp = py = None
         try:
-            policy_outcome(con, what, "accepted version=1 slot=B", set())
+            policy_outcome(con, what, "accepted version=1 slot=B", set(), (v0, v1))
             m = re.search(POLICY_OUTCOME, con.text)
             if m:
                 baseline("policy-verdict-after-qemu-start", con.time_at(m.end()) - con.started, "s")
@@ -8935,7 +9004,7 @@ def test_kvm_policy(pkg: Package, deploy: str, tmp: str, passed: list):
     with PolicyCase(tmp, "kvm-policy", pkg.state, policy_names(deploy), 0) as case:
         child, con = sealed_boot(Package(pkg.dir, case.dir, write_slots(case.dir, v0, v1)))
         try:
-            policy_outcome(con, "kvm policy update", "accepted version=1 slot=B", set())
+            policy_outcome(con, "kvm policy update", "accepted version=1 slot=B", set(), (v0, v1))
             m = re.search(POLICY_OUTCOME, con.text)
             if m:
                 baseline("policy-verdict-after-qemu-start", con.time_at(m.end()) - con.started, "s")
@@ -9238,6 +9307,10 @@ POLICY_TARGET = "build/policy/target-it"
 POLICY_APPROVERS = ("alice", "bob")
 # The ML-DSA-65 public key [policy] names, beside gateway.toml.
 POLICY_MLDSA65_PUB = "policy-mldsa65.pub"
+# The Sigsum submitter's public key (M10 plan D4): in every fleet's keys
+# directory, and beside gateway.toml for [transparency].
+SUBMITTER_PUB = "sigsum-submitter.pub"
+TEST_POLICY = os.path.join(ROOT, "crates/sigsum-wire/policy/test.policy")
 SLOT_FILES = ("slot-a.bin", "slot-b.bin")
 # TPMA_NV_POLICY_DELETE: the attribute the C3 wrong-Name fixture drops.
 NV_POLICY_DELETE = 0x00000400
@@ -9247,8 +9320,11 @@ def policy_build(pin: str = "") -> str:
     env = {k: v for k, v in os.environ.items() if k != "KOZANE_POLICY_GENESIS_PIN"}
     if pin:
         env["KOZANE_POLICY_GENESIS_PIN"] = pin
+    # The test log's trust policy (M10 plan C4): the seams build, in this
+    # run's own target directory.
     r = subprocess.run(["cargo", "build", "--locked", "--release", "--manifest-path", "tools/policy/Cargo.toml",
-                        "--target-dir", POLICY_TARGET], cwd=ROOT, env=env, capture_output=True, text=True)
+                        "--features", "test-seams", "--target-dir", POLICY_TARGET], cwd=ROOT, env=env,
+                       capture_output=True, text=True)
     if r.returncode:
         raise Fail(f"building tools/policy failed:\n{r.stdout[-2000:]}{r.stderr[-2000:]}")
     return os.path.join(ROOT, POLICY_TARGET, "release/policy")
@@ -9324,6 +9400,8 @@ class PolicyFixtures:
         fleet = Fleet(os.path.join(self.root, name), secrets.token_hex(16))
         os.mkdir(fleet.dir, 0o700)
         policy_tool(self.bin, "keygen", "--dir", fleet.keys, "--forbid", ROOT)
+        with open(os.path.join(fleet.keys, SUBMITTER_PUB), "w") as f:
+            f.write(testlog("submitter", "--ssh"))
         policy_tool(self.bin, "fleet", "--out", fleet.fleet_file, "--fleet-id", fleet.fleet_id,
                     os.path.join(deploy, "gateway.toml"))
         policy_tool(self.bin, "ledger", "init", "--dir", fleet.ledger, "--genesis-roster", self.roster)
@@ -9353,8 +9431,22 @@ class PolicyFixtures:
             policy_tool(self.bin, "approve", "--ledger", ledger, "--draft", draft, "--diff-sha256", reviewed, "--approver-key",
                         os.path.join(self.root, a, "ed25519.key"), "--approver-id", a, "--head",
                         os.path.join(ledger_dir, f"{a}.head"), "--out", approvals[-1])
-        policy_tool(self.bin, "sign", "--ledger", ledger, "--draft", draft, "--approvals", *approvals,
-                    "--keys", fleet.keys, "--out", out)
+        signed = policy_tool(self.bin, "sign", "--ledger", ledger, "--draft", draft, "--approvals", *approvals,
+                             "--keys", fleet.keys, "--out", out)
+        self.log(fleet, ledger, int(re.search(r"signed version (\d+) ", signed).group(1)), out)
+
+    def log(self, fleet: Fleet, ledger: str, version: int, out: str):
+        """M10 plan C3, C4: the signed entry logged in the test log, its proof
+        attached to the ledger, and `out` replaced by the slot `slot`
+        composes: every bundle the run boots carries a proof."""
+        entry = open(out, "rb").read()
+        proof = f"{out}.proof"
+        with open(proof, "w") as f:
+            f.write(testlog("proof", "--message", bundle_message(entry).hex()))
+        policy_tool(self.bin, "log-attach", "--ledger", ledger, "--keys-pub", fleet.keys, "--version", version,
+                    "--proof", proof)
+        os.unlink(out)
+        policy_tool(self.bin, "slot", "--ledger", ledger, "--keys-pub", fleet.keys, "--version", version, "--out", out)
 
     def fork(self, fleet: Fleet, to: str) -> str:
         """A copy of the fleet's ledger as it is now, with the approvers'
@@ -9476,10 +9568,12 @@ class PolicyFixtures:
         with open(os.path.join(deploy, POLICY_MLDSA65_PUB), "wb") as f:
             f.write(bytes.fromhex(open(os.path.join(fleet.keys, "ml-dsa-65.pub")).read().strip()))
         ed25519 = open(os.path.join(fleet.keys, "ed25519.pub")).read().strip()
+        shutil.copy2(os.path.join(fleet.keys, SUBMITTER_PUB), os.path.join(deploy, SUBMITTER_PUB))
         with open(os.path.join(deploy, "gateway.toml"), "a") as f:
             f.write(f'\n[policy]\nfleet_id = "{fleet.fleet_id}"\ned25519_pub = "{ed25519}"\n'
                     f'mldsa65_pub = "{POLICY_MLDSA65_PUB}"\nnv_ctr_name = "{printed["nv_ctr_name"]}"\n'
-                    f'nv_base_name = "{printed["nv_base_name"]}"\n')
+                    f'nv_base_name = "{printed["nv_base_name"]}"\n'
+                    f'\n[transparency]\npolicy = "{TEST_POLICY}"\nsubmitter = "{SUBMITTER_PUB}"\n')
         with open(os.path.join(deploy, SLOT_FILES[1]), "wb") as f:
             f.write(bytes(measure.BUNDLE_MAX))
 
@@ -9531,6 +9625,29 @@ def bundle_peers(slot: bytes) -> list:
 
 # policy-wire's RULE_LEN: a prefix (4 + 1), proto, port_lo, port_hi.
 BUNDLE_RULE_LEN = 10
+
+
+def trailer_end(slot: bytes, sig_start: int) -> int:
+    """Where a slot's Sigsum proof trailer ends (M10 plan D3): after the
+    signatures, `proof_len` (big-endian u16) and that many proof bytes."""
+    at = sig_start + 64 + 3309
+    return at + 2 + int.from_bytes(slot[at:at + 2], "big")
+
+
+def bundle_message(slot: bytes) -> bytes:
+    """D2's Sigsum message for a bundle: SHA-256 of the domain and the
+    slot up to the end of its ML-DSA-65 signature."""
+    return hashlib.sha256(b"kozane-bundle-v2\0" + slot[:bundle_walk(slot)[1] + 64 + 3309]).digest()
+
+
+def testlog(*args) -> str:
+    """tools/sigsum-testlog (M10 plan C7): the test log, its witnesses and
+    the test submitter, all from its committed seed."""
+    r = subprocess.run([sys.executable, "-B", os.path.join(ROOT, "tools/sigsum-testlog"), *map(str, args)],
+                       capture_output=True, text=True)
+    if r.returncode:
+        raise Fail(f"sigsum-testlog {args[0]} failed: {r.stderr}")
+    return r.stdout
 
 
 def bundle_walk(slot: bytes) -> tuple:

@@ -45,17 +45,40 @@ def run(*args) -> tuple:
 def build_binary(pin: str = "") -> pathlib.Path:
     """The release binary; with `pin`, a separate build whose compiled-in
     genesis-roster pin is the test roster's digest (a build-time input, as
-    the shipped file is)."""
+    the shipped file is) and whose trust policy is the test log's
+    (`test-seams`, M10 plan C4), so the fixtures' proofs verify."""
     target = "build/policy/target-pinned" if pin else "build/policy/target"
     env = dict(os.environ, KOZANE_POLICY_GENESIS_PIN=pin) if pin else dict(os.environ)
     env.pop("KOZANE_POLICY_GENESIS_PIN", None) if not pin else None
+    seams = ["--features", "test-seams"] if pin else []
     r = subprocess.run(
-        ["cargo", "build", "--locked", "--release", "--manifest-path", "tools/policy/Cargo.toml", "--target-dir", target],
+        ["cargo", "build", "--locked", "--release", "--manifest-path", "tools/policy/Cargo.toml", *seams, "--target-dir", target],
         cwd=ROOT, capture_output=True, text=True, env=env,
     )
     if r.returncode != 0:
         raise SystemExit(f"building tools/policy failed:\n{r.stdout}\n{r.stderr}")
     return ROOT / target / "release/policy"
+
+
+def testlog(*args) -> str:
+    """tools/sigsum-testlog (M10 plan C7): the test log and submitter."""
+    r = subprocess.run([sys.executable, "-B", str(ROOT / "tools/sigsum-testlog"), *map(str, args)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    return r.stdout
+
+
+def attach_proof(keys: pathlib.Path, ledger: pathlib.Path, version: int, out: pathlib.Path, cosigners: str = "0,1,2") -> pathlib.Path:
+    """Logs ledger entry `version` in the test log, attaches the proof
+    (`log-attach`) and composes its slot into `out` (`slot`)."""
+    rc, message = run(BIN, "log-message", "--ledger", ledger, "--keys-pub", keys, "--version", version)
+    assert rc == 0, message
+    proof = out.with_suffix(".proof")
+    proof.write_text(testlog("proof", "--message", message.strip(), "--cosigners", cosigners))
+    rc, o = run(BIN, "log-attach", "--ledger", ledger, "--keys-pub", keys, "--version", version, "--proof", proof)
+    assert rc == 0, o
+    rc, o = run(BIN, "slot", "--ledger", ledger, "--keys-pub", keys, "--version", version, "--out", out)
+    assert rc == 0, o
+    return out
 
 
 def wg_pub(n: int) -> str:
@@ -175,6 +198,8 @@ class Ctx:
         self.d = d
         self.keys = d / "policy-keys"
         run(BIN, "keygen", "--dir", self.keys, "--forbid", ROOT)
+        # The test log's submitter (M10 plan C4): every proof here is its.
+        (self.keys / "sigsum-submitter.pub").write_text(testlog("submitter", "--ssh"))
         # The session's approver keys: one roster, so one compiled-in pin.
         for a in ("alice", "bob", "carol", "dave"):
             shutil.copytree(APPROVERS / a, d / a)
@@ -207,6 +232,9 @@ class Ctx:
         self.slot0 = d / "slot0.bin"
         rc, out = run(BIN, "sign", "--ledger", self.ledger, "--draft", self.draft0, "--approvals", a0, b0, "--keys", self.keys, "--out", self.slot0)
         assert rc == 0, out
+        # v0 logged: the slot a gateway would boot (M10 plan C4).
+        self.slot0.unlink()
+        attach_proof(self.keys, self.ledger, 0, self.slot0)
 
         # A version-1 draft, approved and ready to sign, for most cases.
         self.peers_dir1 = d / "v1"
@@ -257,7 +285,8 @@ def case_allow_sign_v1(d):
     ctx = Ctx(d)
     slot1 = d / "slot1.bin"
     rc, out = ctx.sign(ctx.draft1, [ctx.a1, ctx.b1], slot1)
-    rc2, out2 = run(BIN, "verify", "--keys-pub", ctx.keys, "--slot", slot1, "--fleet", ctx.fleet)
+    proofed = attach_proof(ctx.keys, ctx.ledger, 1, d / "slot1.proofed.bin") if rc == 0 else slot1
+    rc2, out2 = run(BIN, "verify", "--keys-pub", ctx.keys, "--slot", proofed, "--fleet", ctx.fleet)
     rc3, out3 = run(BIN, "verify", "--ledger", ctx.ledger, "--keys-pub", ctx.keys)
     ok = rc == 0 and rc2 == 0 and rc3 == 0 and "version 1" in out3
     return ok, out + out2 + out3
@@ -940,11 +969,12 @@ def case_approve_restore_of_an_unsigned_copy(d):
     ctx.approve("carol", ctx.draft0, head, out=d / "c0.approval")
     rc0, out0 = ctx.sign(ctx.draft1, [ctx.a1, ctx.b1], d / "slot1.bin")
     assert rc0 == 0, out0
+    attach_proof(ctx.keys, ctx.ledger, 1, d / "slot1.proofed.bin")
     copy = d / "copy"
     shutil.copytree(ctx.ledger, copy)
     entry = copy / "entries/0000000001.bin"
     slot = bytearray(entry.read_bytes())
-    rc1, out1 = run(BIN, "verify", "--keys-pub", ctx.keys, "--slot", entry, "--fleet", ctx.fleet)
+    rc1, out1 = run(BIN, "verify", "--keys-pub", ctx.keys, "--slot", d / "slot1.proofed.bin", "--fleet", ctx.fleet)
     assert rc1 == 0, out1
     # The ML-DSA-65 signature ends the slot's non-zero bytes (the tail is
     # zero): flip its last byte, so the structure still walks.
@@ -1200,8 +1230,120 @@ def case_restore_approval_bound_to_another_fleet(d):
     return rc != 0 and "another fleet_id" in out, out
 
 
+# --- M10 plan C4: proofs ----------------------------------------------------
+
+def signed_v1(ctx) -> pathlib.Path:
+    out = ctx.d / "slot1.bin"
+    rc, o = ctx.sign(ctx.draft1, [ctx.a1, ctx.b1], out)
+    assert rc == 0, o
+    return out
+
+
+def case_verify_slot_refuses_a_proofless_slot(d):
+    """The signed entry itself, proof_len 0: refused by name; the same
+    version composed by `slot` verifies."""
+    ctx = Ctx(d)
+    entry = signed_v1(ctx)
+    rc, out = run(BIN, "verify", "--keys-pub", ctx.keys, "--slot", entry, "--fleet", ctx.fleet)
+    rc2, out2 = run(BIN, "verify", "--keys-pub", ctx.keys, "--slot", attach_proof(ctx.keys, ctx.ledger, 1, d / "p.bin"), "--fleet", ctx.fleet)
+    return rc != 0 and "carries no Sigsum proof" in out and rc2 == 0 and "the Sigsum proof verifies" in out2, out + out2
+
+
+def case_verify_slot_refuses_another_versions_proof(d):
+    """v0's stored proof spliced byte for byte under v1's signed prefix:
+    C1's refusal (the leaf signs another message). The signatures end
+    where `slot`'s composition first differs from the proof-less entry
+    (proof_len's high byte is never zero for a test-log proof)."""
+    ctx = Ctx(d)
+    entry = signed_v1(ctx).read_bytes()
+    composed = attach_proof(ctx.keys, ctx.ledger, 1, d / "p1.bin").read_bytes()
+    sig_end = next(i for i, (x, y) in enumerate(zip(entry, composed)) if x != y)
+    p0 = (ctx.ledger / "proofs/0000000000.proof").read_bytes()
+    spliced = entry[:sig_end] + len(p0).to_bytes(2, "big") + p0
+    path = d / "spliced.bin"
+    path.write_bytes(spliced + bytes(len(entry) - len(spliced)))
+    rc, out = run(BIN, "verify", "--keys-pub", ctx.keys, "--slot", path, "--fleet", ctx.fleet)
+    rc2, out2 = run(BIN, "verify", "--keys-pub", ctx.keys, "--slot", d / "p1.bin", "--fleet", ctx.fleet)
+    return rc != 0 and "the Sigsum proof is refused: LeafSignature" in out and rc2 == 0, out + out2
+
+
+def case_slot_refuses_a_version_without_a_proof(d):
+    ctx = Ctx(d)
+    signed_v1(ctx)
+    out_path = d / "none.bin"
+    rc, out = run(BIN, "slot", "--ledger", ctx.ledger, "--keys-pub", ctx.keys, "--version", 1, "--out", out_path)
+    return rc != 0 and "version 1 has no proof attached" in out and not out_path.exists(), out
+
+
+def case_log_attach_refuses_another_versions_proof(d):
+    """v0's stored proof offered for v1: refused, and nothing stored."""
+    ctx = Ctx(d)
+    signed_v1(ctx)
+    proof = ctx.ledger / "proofs/0000000000.proof"
+    rc, out = run(BIN, "log-attach", "--ledger", ctx.ledger, "--keys-pub", ctx.keys, "--version", 1, "--proof", proof)
+    stored = (ctx.ledger / "proofs/0000000001.proof").exists()
+    return rc != 0 and "version 1: the Sigsum proof is refused: LeafSignature" in out and not stored, out
+
+
+def case_log_attach_refuses_a_proof_short_of_quorum(d):
+    ctx = Ctx(d)
+    signed_v1(ctx)
+    rc, message = run(BIN, "log-message", "--ledger", ctx.ledger, "--keys-pub", ctx.keys, "--version", 1)
+    proof = d / "short.proof"
+    proof.write_text(testlog("proof", "--message", message.strip(), "--cosigners", "0"))
+    rc, out = run(BIN, "log-attach", "--ledger", ctx.ledger, "--keys-pub", ctx.keys, "--version", 1, "--proof", proof)
+    return rc != 0 and "the Sigsum proof is refused: Quorum" in out, out
+
+
+def case_verify_ledger_refuses_swapped_proofs(d):
+    """Each stored proof re-checked against its own entry: v0's and v1's
+    proofs swapped is refused; as attached, the ledger verifies."""
+    ctx = Ctx(d)
+    signed_v1(ctx)
+    attach_proof(ctx.keys, ctx.ledger, 1, d / "p1.bin")
+    rc0, out0 = run(BIN, "verify", "--ledger", ctx.ledger, "--keys-pub", ctx.keys)
+    p0, p1 = ctx.ledger / "proofs/0000000000.proof", ctx.ledger / "proofs/0000000001.proof"
+    a, b = p0.read_bytes(), p1.read_bytes()
+    p0.write_bytes(b)
+    p1.write_bytes(a)
+    rc, out = run(BIN, "verify", "--ledger", ctx.ledger, "--keys-pub", ctx.keys)
+    return rc0 == 0 and rc != 0 and "proofs/0000000000.proof: the Sigsum proof is refused: LeafSignature" in out, out0 + out
+
+
+def case_the_submitter_key_is_required(d):
+    """verify --ledger without sigsum-submitter.pub, and with the all-zero
+    placeholder: each refused by name, even where a proof would pass."""
+    ctx = Ctx(d)
+    key = ctx.keys / "sigsum-submitter.pub"
+    good = key.read_text()
+    key.unlink()
+    rc1, out1 = run(BIN, "verify", "--ledger", ctx.ledger, "--keys-pub", ctx.keys)
+    key.write_text((ROOT / "config/placeholder-submitter.pub").read_text())
+    rc2, out2 = run(BIN, "verify", "--ledger", ctx.ledger, "--keys-pub", ctx.keys)
+    key.write_text(good)
+    rc3, out3 = run(BIN, "verify", "--ledger", ctx.ledger, "--keys-pub", ctx.keys)
+    ok = rc1 != 0 and "the submitter key" in out1 and "No such file" in out1 and rc2 != 0 and "all zero" in out2 and rc3 == 0
+    return ok, out1 + out2 + out3
+
+
+def case_build_info_names_the_seams(d):
+    """The pinned fixture build carries the test policy (SEAMS=1); the
+    shipped build the production one (SEAMS=0)."""
+    rc1, out1 = run(BIN, "--build-info")
+    rc2, out2 = run(ROOT / "build/policy/target/release/policy", "--build-info")
+    return rc1 == 0 and out1 == "SEAMS=1\n" and rc2 == 0 and out2 == "SEAMS=0\n", out1 + out2
+
+
 CASES = [
     ("version 1 is drafted, approved, signed and verifies (allow)", case_allow_sign_v1),
+    ("verify --slot refuses a slot without a proof (M10)", case_verify_slot_refuses_a_proofless_slot),
+    ("verify --slot refuses v0's proof under v1's prefix (M10)", case_verify_slot_refuses_another_versions_proof),
+    ("slot refuses a version with no proof attached (M10)", case_slot_refuses_a_version_without_a_proof),
+    ("log-attach refuses another version's proof (M10)", case_log_attach_refuses_another_versions_proof),
+    ("log-attach refuses a proof short of quorum (M10)", case_log_attach_refuses_a_proof_short_of_quorum),
+    ("verify --ledger refuses proofs swapped between versions (M10)", case_verify_ledger_refuses_swapped_proofs),
+    ("the submitter key is required and not the placeholder (M10)", case_the_submitter_key_is_required),
+    ("--build-info names the seams (M10)", case_build_info_names_the_seams),
     ("a payload swapped after approval is refused", case_payload_swapped_after_approval),
     ("the same approver twice is refused", case_same_approver_twice),
     ("one approval only is refused", case_one_approval_only),

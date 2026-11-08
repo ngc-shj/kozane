@@ -222,7 +222,8 @@ KANI_HARNESS = (
 CASES_FOR_GATE = {
     "clean-counts": {"stale-counts", "check-propagation"},
     # pins runs the package checker fixtures; package-debug drives the real target.
-    "pins": {"pins", "audit-verify-logged-interleave", "package-debug", "package-waiver", "package-waiver-removed", "mkcert-constraints",
+    "pins": {"pins", "audit-verify-logged-interleave", "policy-tool-no-proof-check", "policy-tool-c1-skipped",
+             "policy-tool-ledger-proofs-skipped", "pins-trust-reader", "package-debug", "package-waiver", "package-waiver-removed", "mkcert-constraints",
              "l14-constructor", "l14-codepoint", "finished-ct-eq", "c13-pass-due-pin", "cap-barrier-pin",
              "supervisor-allowlist",
              # M9 plan C12, C14, D13 (the package cases drive the real target).
@@ -292,7 +293,10 @@ CASES_FOR_GATE = {
              "c11-fault-inject-serving", "c7-rndr-fault", "audit-trailer-raw", "policy-pcr9-check",
              "policy-advance-unverified", "policy-ed25519-skipped", "policy-mldsa-skipped", "policy-anchor-floor",
              "policy-name-skipped", "policy-equivocation-removed", "policy-prev-removed", "policy-hs-barrier",
-             "pcr0-seal"},
+             "pcr0-seal",
+             # M10 plan C3: the proof check and the logged lines.
+             "policy-proof-skipped", "policy-logged-dropped", "policy-logged-root-zeroed",
+             "policy-logged-size-swapped"},
     "repro": {"repro-path-leak", "repro-uboot", "kernel-config-gicv2"},
     "mir": {"mir-target-split", "mir-env-split", "mir-debug-split", "mir-feature-split"},
     "manifest": {"manifest"},
@@ -1732,6 +1736,48 @@ CASES = {
                        lambda t: append(t, "policy/waivers.toml",
                                         '\n[[waivers]]\nid = "SC99"\nowner = "M9"\nstatus = "open"\n'),
                        "waiver SC99 (owner M9) is open"),
+    # M10 plan C3: an unlogged slot treated as logged is accepted, and the
+    # unlogged case's first boot names it.
+    "policy-proof-skipped": (["test"], lambda t: edit(
+        t, "crates/pds/policy/src/main.rs",
+        "sigsum_wire::verify(unverified.proof(), &message, submitter, policy).ok()) else {",
+        "sigsum_wire::verify(unverified.proof(), &message, submitter, policy).ok())\n"
+        "        .or(Some(sigsum_wire::Accepted { log: 0, size: 4, root: [0; 32] })) else {"),
+                             "no proof: policy accepted version=1 slot=A, want unavailable reason=BadSignature"),
+    # The accepted slot's logged group dropped: the boot's lines name none.
+    "policy-logged-dropped": (["test"], lambda t: edit(
+        t, "crates/pds/policy/src/main.rs", "                for ev in audit_event::policy_logged(u16::from(a.log), a.size, &a.root) {\n"
+        "                    log.record(ev);\n                }\n", "                let _ = a;\n"),
+                              "the policy logged lines are []"),
+    # The logged values are compared exactly with the accepted slot's proof:
+    # a zero root, and the size's halves swapped, each fail the first boot.
+    "policy-logged-root-zeroed": (["test"], lambda t: edit(
+        t, "crates/pds/policy/src/main.rs", "audit_event::policy_logged(u16::from(a.log), a.size, &a.root)",
+        "audit_event::policy_logged(u16::from(a.log), a.size, &[0; 32])"),
+                                  "'policy: logged root0=00000000 lost=0'"),
+    "policy-logged-size-swapped": (["test"], lambda t: edit(
+        t, "crates/pds/policy/src/main.rs", "audit_event::policy_logged(u16::from(a.log), a.size, &a.root)",
+        "audit_event::policy_logged(u16::from(a.log), a.size.rotate_left(32), &a.root)"),
+                                   "'policy: logged log=0 size_low=0 lost=0'"),
+    # M10 plan C4: the policy tool's proof checks, each its own fixture.
+    "policy-tool-no-proof-check": (["pins"], lambda t: edit(
+        t, "tools/policy/src/main.rs", "        if split.proof().is_empty() {\n", "        if false {\n"),
+                                   "FAIL verify --slot refuses a slot without a proof (M10)"),
+    "policy-tool-c1-skipped": (["pins"], lambda t: edit(
+        t, "tools/policy/src/main.rs",
+        "        let accepted = transparency::check(&slot, split.proof(), &submitter, &transparency::trust_policy()?).map_err(|e| format!(\"verify: {e}\"))?;",
+        "        let accepted = sigsum_wire::Accepted { log: 0, size: 0, root: [0; 32] };\n        let _ = &submitter;"),
+                               "FAIL verify --slot refuses v0's proof under v1's prefix (M10)"),
+    "policy-tool-ledger-proofs-skipped": (["pins"], lambda t: edit(
+        t, "tools/policy/src/main.rs",
+        "        transparency::check_stored(Path::new(&dir), &|v| ledger.read_entry(v), &submitter, &transparency::trust_policy()?)\n"
+        "            .map_err(|e| format!(\"verify: {e}\"))?;\n", "        let _ = &submitter;\n"),
+                                          "FAIL verify --ledger refuses proofs swapped between versions (M10)"),
+    # check-pins P43 over the real PD: a decode of another blob.
+    "pins-trust-reader": (["pins"], lambda t: edit(
+        t, "crates/pds/policy/src/main.rs", "let trust = sigsum_wire::blob::decode(&TRUST).ok();",
+        "let trust = sigsum_wire::blob::decode(&config::TRUST_BLOB).ok();"),
+                          "P43 crates/pds/policy/src/main.rs"),
     # M10 plan C3: the trailer's bound and its zero tail, each its own test.
     "policy-trailer-bound": (["unit"], lambda t: edit(
         t, "crates/policy-wire/src/lib.rs", "    if proof_len > max {\n        return Err(Reject::Malformed);\n    }\n", ""),

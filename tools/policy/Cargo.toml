@@ -29,6 +29,12 @@ policy-wire = { path = "../../crates/policy-wire", features = ["render", "verifi
 secret-blob = { path = "../../crates/secret-blob" }
 sigsum-wire = { path = "../../crates/sigsum-wire", features = ["render"] }
 
+[features]
+# M10 plan C4: the test log's trust policy instead of the production one;
+# built by `make policy-seams` into its own target directory, never shipped
+# (`--build-info` prints SEAMS=1).
+test-seams = []
+
 [lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
