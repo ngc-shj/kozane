@@ -3,8 +3,9 @@
 //! verifier's `verify_release` under the operator's pinned release keys and
 //! submitter key (signatures, media, trust blob and Sigsum proof, M10 plan
 //! C5), its `RELEASE_SEQ` must not be below the pinned one, and its
-//! `u-boot.bin` must be the one it signs. Only then is the new pin written,
-//! atomically; any refusal leaves the old pin as it was.
+//! `u-boot.bin` must be the one it signs. Only then is the new pin, which
+//! binds the firmware and the media, written atomically; any refusal leaves
+//! the old pin as it was. An M9 pin gives the floor only (C5's migration).
 
 use std::io::Write;
 use std::os::fd::AsRawFd;
@@ -12,7 +13,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use crate::files::{self, Mode};
-use crate::kv::{self, Pin};
+use crate::kv::{self, Pin, Stored};
 use crate::privs::Sys;
 use crate::resolve::Resolver;
 use crate::{ETC, FIRMWARE_MAX, MEDIUM_MAX, PIN, RELEASE_KEYS};
@@ -20,8 +21,8 @@ use crate::{ETC, FIRMWARE_MAX, MEDIUM_MAX, PIN, RELEASE_KEYS};
 /// A manifest or signature file larger than this is no release.
 const MANIFEST_MAX: u64 = 64 * 1024;
 
-/// The pin as it stands, or `None` before the first one.
-pub fn read_pin(path: &Path, owner: u32) -> Result<Option<Pin>, String> {
+/// The pin as it stands, in either shape, or `None` before the first one.
+pub fn read_pin(path: &Path, owner: u32) -> Result<Option<Stored>, String> {
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("{}: {e}", path.display())),
@@ -30,14 +31,14 @@ pub fn read_pin(path: &Path, owner: u32) -> Result<Option<Pin>, String> {
     let mut f = files::open_checked(path, owner, Mode::Exact(0o600))?;
     let text = files::read_bounded(&mut f, 1024, path)?;
     let text = String::from_utf8(text).map_err(|_| format!("{}: not UTF-8", path.display()))?;
-    Pin::parse(&text).map(Some).map_err(|e| format!("{}: {e}", path.display()))
+    Stored::parse(&text).map(Some).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// A release public key file's bound: ML-DSA-65's 1952 bytes in hex, and room.
 const KEY_FILE_MAX: u64 = 8 << 10;
 
 /// The pin a verified `release` gives, checked against `current`.
-pub fn verified_pin(res: &Resolver, release: &Path, current: Option<&Pin>) -> Result<Pin, String> {
+pub fn verified_pin(res: &Resolver, release: &Path, current: Option<&Stored>) -> Result<Pin, String> {
     let (owner, _) = res.owner();
     let keys_dir = res.path(RELEASE_KEYS);
     files::check_dir(&keys_dir, owner)?;
@@ -72,15 +73,21 @@ pub fn verified_pin(res: &Resolver, release: &Path, current: Option<&Pin>) -> Re
     }
     let seq = kv::parse_seq(get("release_seq")).ok_or("the signed release_seq is not a canonical u32")?;
     if let Some(cur) = current
-        && seq < cur.release_seq
+        && seq < cur.release_seq()
     {
-        return Err(format!("release_seq {seq} is below the pinned {}", cur.release_seq));
+        return Err(format!("release_seq {seq} is below the pinned {}", cur.release_seq()));
     }
     let shipped = files::sha256_hex(&read("u-boot.bin", FIRMWARE_MAX)?);
     if shipped != hash {
         return Err(format!("the release's u-boot.bin is {shipped}, its signed firmware_sha256 is {hash}"));
     }
-    Ok(Pin { firmware_sha256: hash.to_string(), release_seq: seq })
+    // verify_release compared these with the media read above.
+    Ok(Pin {
+        boot_desc_sha256: get("boot_desc_sha256").to_string(),
+        firmware_sha256: hash.to_string(),
+        loader_img_sha256: get("loader_img_sha256").to_string(),
+        release_seq: seq,
+    })
 }
 
 /// Writes `pin` to `dir`/firmware.pin through a new 0600 file given to
@@ -191,7 +198,7 @@ mod tests {
     }
 
     fn pin(seq: u32) -> Pin {
-        Pin { firmware_sha256: "ab".repeat(32), release_seq: seq }
+        Pin { boot_desc_sha256: "cd".repeat(32), firmware_sha256: "ab".repeat(32), loader_img_sha256: "ef".repeat(32), release_seq: seq }
     }
 
     #[test]
@@ -228,17 +235,34 @@ mod tests {
     #[test]
     fn the_pin_parses_only_its_canonical_text() {
         let good = pin(7).render();
-        assert_eq!(good, format!("firmware_sha256={}\nrelease_seq=7\n", "ab".repeat(32)));
+        assert_eq!(
+            good,
+            format!("boot_desc_sha256={}\nfirmware_sha256={}\nloader_img_sha256={}\nrelease_seq=7\n", "cd".repeat(32), "ab".repeat(32), "ef".repeat(32))
+        );
         assert_eq!(Pin::parse(&good).unwrap(), pin(7));
+        assert_eq!(Stored::parse(&good).unwrap(), Stored::Current(pin(7)));
         for bad in [
             good.replace("release_seq=7", "release_seq=07"),
             good.replace("ab", "AB"),
+            good.replace(&"ef".repeat(32), &"ef".repeat(31)),
             good.trim_end().to_string(),
-            format!("release_seq=7\nfirmware_sha256={}\n", "ab".repeat(32)),
+            good.replace("boot_desc_sha256", "boot_desc_sha512"),
             format!("{good}extra=1\n"),
             good.replace("release_seq=7", "release_seq=4294967296"),
+            // Three keys: neither shape.
+            good.replacen(&format!("boot_desc_sha256={}\n", "cd".repeat(32)), "", 1),
         ] {
-            assert!(Pin::parse(&bad).is_err(), "{bad:?}");
+            assert!(Stored::parse(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn an_m9_pin_gives_its_floor_only() {
+        let m9 = format!("firmware_sha256={}\nrelease_seq=4\n", "ab".repeat(32));
+        assert_eq!(Stored::parse(&m9).unwrap(), Stored::M9 { release_seq: 4 });
+        assert!(Pin::parse(&m9).is_err());
+        for bad in [m9.replace("release_seq=4", "release_seq=04"), m9.replace("firmware_sha256", "loader_img_sha256"), m9.replace("ab", "AB")] {
+            assert!(Stored::parse(&bad).is_err(), "{bad:?}");
         }
     }
 }

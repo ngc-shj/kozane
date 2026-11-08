@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Host-binary leak check (M10 plan C2, C11): the shipped `kozane-vm`,
+release verifier and `policy` tool hold no test log or witness key, as raw
+bytes, lowercase hex (policy text) or base64 (OpenSSH key files). The keys
+are read from the test policy in the tree.
+
+The scan is shown able to see them first: the release verifier's seams
+build, which compiles in the test policy, must hold every key's hex. A
+missing binary on either side is a named refusal.
+
+Usage: tools/leak-check   (after host-launcher, release-tool, release-seams
+and policy-tool). Prints "LEAK-CHECK <n>", the binaries scanned clean.
+"""
+
+import base64
+import pathlib
+import struct
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+TEST_POLICY = ROOT / "crates/sigsum-wire/policy/test.policy"
+SHIPPED = [
+    ROOT / "build/host/target/release/kozane-vm",
+    ROOT / "build/release/target/release/release",
+    ROOT / "build/policy/target/release/policy",
+]
+CANARY = ROOT / "build/release-seams/target/release/release"
+
+
+def test_keys() -> dict:
+    """The test policy's keys by name (`log`, `w0`, ...)."""
+    keys = {}
+    for line in TEST_POLICY.read_text().splitlines():
+        words = line.split()
+        if words[:1] == ["log"]:
+            keys["log"] = bytes.fromhex(words[1])
+        elif words[:1] == ["witness"]:
+            keys[words[1]] = bytes.fromhex(words[2])
+    if "log" not in keys or len(keys) < 2 or any(len(k) != 32 for k in keys.values()):
+        sys.exit(f"leak-check: {TEST_POLICY} holds no log key and witness keys")
+    return keys
+
+
+def openssh_b64(key: bytes) -> bytes:
+    blob = struct.pack(">I", 11) + b"ssh-ed25519" + struct.pack(">I", 32) + key
+    return base64.b64encode(blob)
+
+
+def forms(key: bytes) -> dict:
+    return {"raw": key, "hex": key.hex().encode(), "base64": openssh_b64(key)}
+
+
+def read(path: pathlib.Path) -> bytes:
+    try:
+        return path.read_bytes()
+    except OSError as e:
+        sys.exit(f"leak-check: {path.relative_to(ROOT)}: {e} (not built?)")
+
+
+def main() -> int:
+    keys = test_keys()
+    canary = read(CANARY)
+    unseen = [name for name, key in keys.items() if forms(key)["hex"] not in canary]
+    if unseen:
+        print(f"leak-check: the seams build {CANARY.relative_to(ROOT)} does not show {unseen}: the scan sees nothing")
+        return 1
+    leaks = []
+    for path in SHIPPED:
+        data = read(path)
+        for name, key in keys.items():
+            for form, needle in forms(key).items():
+                if needle in data:
+                    leaks.append(f"leak-check: {path.relative_to(ROOT)} holds the test key {name} ({form})")
+    for line in leaks:
+        print(line)
+    if leaks:
+        return 1
+    print(f"LEAK-CHECK {len(SHIPPED)}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

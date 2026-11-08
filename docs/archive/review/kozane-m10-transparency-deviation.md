@@ -461,3 +461,39 @@ equals `audit_event::POLICY_LOGS`.
   `test_release.py` before the release unit tests, so the mutant is caught
   by the shipped verifier's fixture; the needle now names that case, rerun
   alone.
+
+## Slice 7: the pin binds the media; image-check and leak-check
+
+### D-15 — decided while building slice 7
+
+- **The pin's shape is chosen by its line count.** `kv::Stored::parse`
+  reads a two-line pin as M9's (`firmware_sha256`, `release_seq`) and
+  everything else under the four-key rules, so a three-key pin or one with
+  an unknown key is refused with the four-key parser's text by both
+  `pin-firmware` and the launcher. An M9 pin has no `Pin` value: the
+  launcher cannot use it, only name it ("re-pin").
+- **The launcher requires both pinned media among the embedded argv's
+  media** (`vm-args.json names no …`), so a later argv without
+  `published.img` or `boot.desc` refuses rather than skipping the check.
+- **P45** (check-pins) is the plan's "a check-pins rule keeps that call":
+  `pin.rs` calls `release::verify_release` exactly once and names no
+  `release::manifest::`, `release::sig::` or `sigsum_wire::` of its own.
+- **leak-check's canary:** the scan must first find every test-policy
+  key's hex in the seams release verifier, so a scanner that cannot see is
+  a refusal, not a clean pass (self-test `leak-check-blind`).
+- **image-check's refusals are fixtures** (`tests/tools/test_image_check.py`,
+  IMAGE-CHECK-FIXTURES, in `pins`): the self-test's warm tree holds no
+  repro image, so the two image-check self-test cases mutate the script
+  and are caught there. The gate itself runs on repro's real image in
+  `make check`.
+- **Gates (slice 7):** gx10 `make pins` (CHECK-PINS-RULES 44,
+  CHECK-PINS-FIXTURES 441, IMAGE-CHECK-FIXTURES 6), `make host` (UNIT-HOST
+  135), `make leak-check` (LEAK-CHECK 3), `make test-kvm` (KVM-CASES 8,
+  the launcher on the four-key pin); z1mn `make repro image-check`
+  (IMAGE-CHECK 1 on repro's real default-config image) and `make test`
+  (INTEGRATION-CASES 137). Self-test: the nine new or re-anchored cases
+  red. `pin-firmware-older` first missed twice: removing the floor check
+  left `Stored::release_seq` dead, and `.min(0)` is an absurd comparison,
+  both stopped by clippy before the tests; it now zeroes the current
+  shape's floor in `kv.rs`, the twin of `pin-firmware-older-m9`, rerun
+  alone.

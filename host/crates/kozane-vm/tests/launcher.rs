@@ -1,4 +1,5 @@
-//! I4.1 and I4.2 (M9 plan C4): `kozane-vm` boots a node whose QEMU and
+//! I4.1 and I4.2 (M9 plan C4, the media pin of M10 plan C5): `kozane-vm`
+//! boots a node whose QEMU and
 //! swtpm are argv-recording stand-ins, in a user and network namespace
 //! (`unshare -rn`, VE26) where it can create its taps and join them to two
 //! bridges. Runs only in a `test-seams` build:
@@ -86,13 +87,22 @@ fn node(name: &str) -> Node {
     write(&root.join("etc/kozane/swtpm.key"), b"00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\n", 0o600);
     write(&root.join("var/lib/kozane/node/u-boot.bin"), FIRMWARE, 0o644);
     for m in MEDIA {
-        write(&root.join("var/lib/kozane/node").join(m), format!("{m} bytes\n").as_bytes(), 0o644);
+        write(&root.join("var/lib/kozane/node").join(m), &medium(m), 0o644);
     }
     root
 }
 
+fn medium(name: &str) -> Vec<u8> {
+    format!("{name} bytes\n").into_bytes()
+}
+
+/// The pin over firmware `hash` and the node's media as `node()` writes them.
 fn pin_text(hash: &str, seq: u32) -> String {
-    format!("firmware_sha256={hash}\nrelease_seq={seq}\n")
+    format!(
+        "boot_desc_sha256={}\nfirmware_sha256={hash}\nloader_img_sha256={}\nrelease_seq={seq}\n",
+        sha256_hex(&medium("boot.desc")),
+        sha256_hex(&medium("published.img"))
+    )
 }
 
 /// `kozane-vm` as root of a new user and network namespace holding the two
@@ -169,6 +179,40 @@ fn i4_2_a_firmware_file_changed_after_pinning_is_refused() {
     write(&root.join("var/lib/kozane/node/u-boot.bin"), b"u-boot stand-in, one byte changed\n", 0o644);
     let out = boot(&root);
     assert!(!out.status.success() && !ran(&root), "vm-launcher: unpinned firmware ran\n{}", text(&out));
+}
+
+#[test]
+fn a_medium_other_than_the_pinned_one_is_refused() {
+    for name in ["published.img", "boot.desc"] {
+        let root = node(&format!("deny-medium-{name}"));
+        write(&root.join("var/lib/kozane/node").join(name), b"another medium\n", 0o644);
+        let out = boot(&root);
+        assert!(!out.status.success() && !ran(&root), "vm-launcher: unpinned {name} ran\n{}", text(&out));
+        assert!(text(&out).contains(&format!("{name} {} is not the pinned", sha256_hex(b"another medium\n"))), "{}", text(&out));
+    }
+}
+
+#[test]
+fn an_m9_pin_is_refused_by_name() {
+    let root = node("deny-m9-pin");
+    write(&root.join("etc/kozane/firmware.pin"), format!("firmware_sha256={}\nrelease_seq=1\n", sha256_hex(FIRMWARE)).as_bytes(), 0o600);
+    let out = boot(&root);
+    assert!(!out.status.success() && !ran(&root), "vm-launcher: an M9 pin booted\n{}", text(&out));
+    assert!(text(&out).contains("an M9 pin (release_seq 1) does not bind the boot media; re-pin"), "{}", text(&out));
+}
+
+#[test]
+fn a_pin_of_neither_shape_is_refused() {
+    let good = pin_text(&sha256_hex(FIRMWARE), 1);
+    let three = good.lines().skip(1).map(|l| format!("{l}\n")).collect::<String>();
+    let unknown = good.replace("boot_desc_sha256", "boot_desc_sha512");
+    for (name, pin, needle) in [("three", three, "3 lines, expected exactly 4"), ("unknown", unknown, "key `boot_desc_sha512`, expected `boot_desc_sha256`")] {
+        let root = node(&format!("deny-pin-{name}"));
+        write(&root.join("etc/kozane/firmware.pin"), pin.as_bytes(), 0o600);
+        let out = boot(&root);
+        assert!(!out.status.success() && !ran(&root), "vm-launcher: a malformed pin booted\n{}", text(&out));
+        assert!(text(&out).contains(needle), "{}", text(&out));
+    }
 }
 
 #[test]

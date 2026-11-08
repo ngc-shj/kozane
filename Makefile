@@ -38,7 +38,7 @@ kani_variants_policy-wire := --features verifier
 kani_crates := wire ring boot-stage drbg rng-core supervisor-core ingress-core inner-core wg-wire msgs rosenpass-wire tpm2-wire tls-wire http-wire policy-wire audit-event auditkey-core audit-core rosenpass-core sigsum-wire
 
 .PHONY: clean-counts
-.PHONY: all image package run test check check-selftest repro mir audit lint lint-pds unit kani verus ct ct-harness ct-shape rp-residue transparency bolero fuzz-long laws pins manifest kernel-config clean
+.PHONY: all image package run test check check-selftest repro image-check leak-check mir audit lint lint-pds unit kani verus ct ct-harness ct-shape rp-residue transparency bolero fuzz-long laws pins manifest kernel-config clean
 all: image
 
 $(counts):
@@ -432,6 +432,7 @@ pins: release-tool release-seams policy-tool policy-seams | $(counts)
 	python3 tests/tools/test_kernel_config.py >> $(counts)/pins.log || { cat $(counts)/pins.log; exit 1; }
 	python3 tests/tools/test_sdk_repro.py >> $(counts)/pins.log || { cat $(counts)/pins.log; exit 1; }
 	python3 tests/tools/test_release.py >> $(counts)/pins.log || { cat $(counts)/pins.log; exit 1; }
+	python3 -B tests/tools/test_image_check.py >> $(counts)/pins.log || { cat $(counts)/pins.log; exit 1; }
 	python3 tests/tools/test_provision.py >> $(counts)/pins.log || { cat $(counts)/pins.log; exit 1; }
 	python3 tests/tools/test_mkcert.py >> $(counts)/pins.log || { cat $(counts)/pins.log; exit 1; }
 	python3 tests/tools/test_policy.py >> $(counts)/pins.log || { cat $(counts)/pins.log; exit 1; }
@@ -449,7 +450,7 @@ pins: release-tool release-seams policy-tool policy-seams | $(counts)
 		> $(counts)/policy-unit.log 2>&1 || { cat $(counts)/policy-unit.log; exit 1; }
 	awk '/^test result: ok\./ { n += $$4 } END { print "UNIT-POLICY-TOOL", n + 0 }' $(counts)/policy-unit.log >> $(counts)/pins.log
 	tools/verus-pairing >> $(counts)/pins.log || { cat $(counts)/pins.log; exit 1; }
-	grep -E '^(CHECK-(PINS-RULES|PINS-FIXTURES|SELFTEST-FIXTURES)|PACKAGE-FIXTURES|SECCOMP-FIXTURES|CONFIG-BUILD-FIXTURES|CHECK-MANIFEST-FIXTURES|HARNESS-SIGNAL-FIXTURES|AUDIT-GATE-FIXTURES|RP-COOKIE-TWIN-FIXTURES|CT-RECORD-FIXTURES|CT-SHAPE-FIXTURES|STACK-HEADROOM-FIXTURES|UNIT-COUNTS-FIXTURES|PROOF-LOCK-FIXTURES|SELFTEST-SPLIT-FIXTURES|KANI-GUARD-FIXTURES|VERUS-PAIRING-FIXTURES|VERUS-PAIRED|MIR-GATE-FIXTURES|MEASURE-FIXTURES|VM-FIXTURES|TIMER-SCAN-FIXTURES|KERNEL-CONFIG-FIXTURES|SDK-REPRO-FIXTURES|RELEASE-FIXTURES|PROVISION-FIXTURES|MKCERT-FIXTURES|POLICY-FIXTURES|AUDIT-VERIFY-FIXTURES|UNIT-RELEASE-TOOL|UNIT-POLICY-TOOL)' $(counts)/pins.log > $(counts)/pins
+	grep -E '^(CHECK-(PINS-RULES|PINS-FIXTURES|SELFTEST-FIXTURES)|PACKAGE-FIXTURES|SECCOMP-FIXTURES|CONFIG-BUILD-FIXTURES|CHECK-MANIFEST-FIXTURES|HARNESS-SIGNAL-FIXTURES|AUDIT-GATE-FIXTURES|RP-COOKIE-TWIN-FIXTURES|CT-RECORD-FIXTURES|CT-SHAPE-FIXTURES|STACK-HEADROOM-FIXTURES|UNIT-COUNTS-FIXTURES|PROOF-LOCK-FIXTURES|SELFTEST-SPLIT-FIXTURES|KANI-GUARD-FIXTURES|VERUS-PAIRING-FIXTURES|VERUS-PAIRED|MIR-GATE-FIXTURES|MEASURE-FIXTURES|VM-FIXTURES|TIMER-SCAN-FIXTURES|KERNEL-CONFIG-FIXTURES|SDK-REPRO-FIXTURES|RELEASE-FIXTURES|IMAGE-CHECK-FIXTURES|PROVISION-FIXTURES|MKCERT-FIXTURES|POLICY-FIXTURES|AUDIT-VERIFY-FIXTURES|UNIT-RELEASE-TOOL|UNIT-POLICY-TOOL)' $(counts)/pins.log > $(counts)/pins
 
 # Builds its own deployment (fresh keys, generated config, release package);
 # see run.py. Packaging a release kernel needs the C9 pass record, hence
@@ -660,6 +661,20 @@ repro: | $(counts)
 	$(MAKE) image firmware MICROKIT_CONFIG=release
 	tools/repro release $(pds) > $(counts)/repro.log 2>&1 || { cat $(counts)/repro.log; exit 1; }
 	grep '^REPRO-ARTIFACTS ' $(counts)/repro.log > $(counts)/repro
+	# M10 plan C11: the default-config image image-check reads, by digest.
+	mkdir -p $(BUILD)/repro && cp $(BUILD)/loader.img $(BUILD)/repro/loader.img
+	sha256sum $(BUILD)/repro/loader.img | cut -d' ' -f1 > $(BUILD)/repro/loader.img.sha256
+
+# M10 plan C2, C11: repro's image carries the production trust blob for
+# the placeholder submitter key, as the shipped verifier checks it.
+image-check: release-tool | $(counts)
+	python3 -B tools/image-check > $(counts)/image-check.log 2>&1 || { cat $(counts)/image-check.log; exit 1; }
+	grep '^IMAGE-CHECK ' $(counts)/image-check.log > $(counts)/image-check
+
+# M10 plan C2: the shipped host binaries hold no test log or witness key.
+leak-check: host-launcher release-tool release-seams policy-tool | $(counts)
+	python3 -B tools/leak-check > $(counts)/leak-check.log 2>&1 || { cat $(counts)/leak-check.log; exit 1; }
+	grep '^LEAK-CHECK ' $(counts)/leak-check.log > $(counts)/leak-check
 
 manifest:
 	tools/check-manifest tests/manifest.txt $(counts)
@@ -672,7 +687,7 @@ clean-counts:
 
 check:
 	$(MAKE) clean-counts
-	$(MAKE) pins audit lint lint-pds unit client host transparency kani verus ct ct-shape rp-residue bolero laws mir repro test
+	$(MAKE) pins audit lint lint-pds unit client host transparency leak-check kani verus ct ct-shape rp-residue bolero laws mir repro image-check test
 	$(MAKE) manifest
 
 # Requires a prior `make check` (the manifest case reuses build/counts).

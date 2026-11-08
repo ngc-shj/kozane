@@ -1,13 +1,14 @@
 //! `kozane-vm`, the host launcher (M9 plan C4).
 //!
 //!   kozane-vm                         boot the node (as root, from a systemd unit)
-//!   kozane-vm pin-firmware <release>  verify a release and pin its u-boot.bin
+//!   kozane-vm pin-firmware <release>  verify a release and pin its u-boot.bin and media
 //!   kozane-vm --build-info            SEAMS=0|1, and the embedded argv's digest
 //!
 //! The boot starts as root. It opens every input itself and checks it: the
 //! firmware pin, the swtpm key, the node's firmware and boot media. It
-//! copies u-boot.bin into a sealed memfd and refuses to start unless its
-//! digest is the pinned one (I4.2). It creates every cross-uid resource
+//! copies u-boot.bin and the media into sealed memfds and refuses to start
+//! unless the firmware's, `published.img`'s and `boot.desc`'s digests are
+//! the pinned ones (I4.2, M10 plan C5). It creates every cross-uid resource
 //! itself: the TPM's socketpair and the two taps on their bridges. It then
 //! starts swtpm as `kozane-swtpm`, QEMU as `kozane-qemu`, and a serial
 //! reader as `kozane-qemu`, each with no capability and `no_new_privs`,
@@ -39,7 +40,7 @@ use std::process::{Child, ExitCode, Stdio};
 use std::time::Duration;
 
 use files::Mode;
-use kv::{Pin, VmConf};
+use kv::{Stored, VmConf};
 use resolve::{Resolver, Service};
 use vmargs::VmArgs;
 
@@ -169,7 +170,15 @@ fn open_inputs(res: &Resolver, args: &VmArgs) -> Result<Opened, String> {
         files::check_program(Path::new(program), &res.dir_owners(), resolve::SEAMS)?;
     }
     let pin_path = res.path(PIN);
-    let pin = Pin::parse(&read_text(&pin_path, owner, Mode::Exact(0o600))?).map_err(|e| format!("{}: {e}", pin_path.display()))?;
+    let pin = match Stored::parse(&read_text(&pin_path, owner, Mode::Exact(0o600))?).map_err(|e| format!("{}: {e}", pin_path.display()))? {
+        Stored::Current(pin) => pin,
+        Stored::M9 { release_seq } => {
+            return Err(format!(
+                "{}: an M9 pin (release_seq {release_seq}) does not bind the boot media; re-pin with `kozane-vm pin-firmware <release>`",
+                pin_path.display()
+            ));
+        }
+    };
 
     let node = res.path(NODE);
     files::check_dir(&node, owner)?;
@@ -193,6 +202,19 @@ fn open_inputs(res: &Resolver, args: &VmArgs) -> Result<Opened, String> {
             files::sealed_copy(&m.name, &mut files::open_checked(&p, owner, Mode::NotShared)?, MEDIUM_MAX, &p)
         })
         .collect::<Result<Vec<_>, _>>()?;
+    // The pinned media (M10 plan C5), checked like the firmware: each must
+    // be among the media QEMU is given, and its sealed copy the pinned one.
+    for (name, pinned) in [("published.img", &pin.loader_img_sha256), ("boot.desc", &pin.boot_desc_sha256)] {
+        let at = args.media.iter().position(|m| m.name == name).ok_or(format!("vm-args.json names no {name}"))?;
+        let found = files::sha256_hex(&files::read_all_at(&media[at], MEDIUM_MAX)?);
+        if found != *pinned {
+            return Err(format!(
+                "{}: {name} {found} is not the pinned {pinned} (release_seq {}); refusing to start",
+                node.join(name).display(),
+                pin.release_seq
+            ));
+        }
+    }
     let key = files::open_checked(&res.path(SWTPM_KEY), owner, Mode::Exact(0o600))?;
 
     let log_dir = res.path(LOG_DIR);

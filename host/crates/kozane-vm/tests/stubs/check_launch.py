@@ -79,6 +79,9 @@ def child(rec, name):
         fail(f"vm-launcher: {name} inherited environment {rec['env']}")
 
 
+# M10 plan C5: the media the pin binds, by the pin's key.
+PINNED_MEDIA = {"published.img": "loader_img_sha256", "boot.desc": "boot_desc_sha256"}
+
 qemu = record("qemu")
 swtpm = record("swtpm")
 pin = dict(line.split("=", 1) for line in open(path("etc/kozane/firmware.pin")).read().splitlines())
@@ -103,6 +106,9 @@ if qemu:
             fail(f"vm-launcher: {name} fd not sealed")
         if info["sha256"] != sha256(path("var/lib/kozane/node", name)):
             fail(f"vm-launcher: {name} fd holds other bytes")
+        pinned = PINNED_MEDIA.get(name)
+        if pinned and info["sha256"] != pin[pinned]:
+            fail(f"vm-launcher: unpinned {name} ran ({info['sha256']} != {pin[pinned]})")
         media.append((f"/dev/fd/{fd}", ADDRS[name]))
     tpm = only(fds, "a connected AF_UNIX socket", connected_unix)
     if not qemu["tpm_roundtrip"]:

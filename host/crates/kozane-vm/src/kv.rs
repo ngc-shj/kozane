@@ -44,32 +44,80 @@ pub fn parse_seq(v: &str) -> Option<u32> {
     v.parse().ok()
 }
 
-/// The firmware pin: u-boot.bin's digest and the `RELEASE_SEQ` of the
-/// release it was taken from (M9 plan C4).
+/// The firmware pin: the digests of u-boot.bin and of the boot media it
+/// was taken with, and the `RELEASE_SEQ` of that release (M9 plan C4, M10
+/// plan C5).
 #[derive(Debug, PartialEq, Eq)]
 pub struct Pin {
+    pub boot_desc_sha256: String,
     pub firmware_sha256: String,
+    pub loader_img_sha256: String,
     pub release_seq: u32,
 }
 
-pub const PIN_KEYS: [&str; 2] = ["firmware_sha256", "release_seq"];
+pub const PIN_KEYS: [&str; 4] = ["boot_desc_sha256", "firmware_sha256", "loader_img_sha256", "release_seq"];
+
+/// M9's pin: no media digests. Read for its `release_seq` floor only.
+pub const M9_PIN_KEYS: [&str; 2] = ["firmware_sha256", "release_seq"];
+
+/// A pin file as it stands: the current shape, or M9's.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Stored {
+    Current(Pin),
+    M9 { release_seq: u32 },
+}
+
+impl Stored {
+    /// The floor `pin-firmware` keeps, in either shape.
+    pub fn release_seq(&self) -> u32 {
+        match self {
+            Stored::Current(pin) => pin.release_seq,
+            Stored::M9 { release_seq } => *release_seq,
+        }
+    }
+
+    /// M9's two-line shape when the text has two lines; the current shape
+    /// otherwise, so a pin of neither shape is refused by the current one's
+    /// rules.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        if text.split_inclusive('\n').count() == M9_PIN_KEYS.len() {
+            let [hash, seq] = parse(text, &M9_PIN_KEYS)?[..] else {
+                return Err("pin: wrong shape".into());
+            };
+            sha256_field("firmware_sha256", hash)?;
+            return Ok(Stored::M9 { release_seq: parse_seq(seq).ok_or("release_seq is not a canonical u32")? });
+        }
+        Pin::parse(text).map(Stored::Current)
+    }
+}
+
+fn sha256_field(key: &str, v: &str) -> Result<String, String> {
+    if !is_sha256_hex(v) {
+        return Err(format!("{key} is not 64 lowercase hex digits"));
+    }
+    Ok(v.to_string())
+}
 
 impl Pin {
     pub fn parse(text: &str) -> Result<Self, String> {
-        let v = parse(text, &PIN_KEYS)?;
-        let (hash, seq) = match v.as_slice() {
-            [hash, seq] => (*hash, *seq),
-            _ => return Err("pin: wrong shape".into()),
+        let [desc, firmware, image, seq] = parse(text, &PIN_KEYS)?[..] else {
+            return Err("pin: wrong shape".into());
         };
-        if !is_sha256_hex(hash) {
-            return Err("firmware_sha256 is not 64 lowercase hex digits".into());
-        }
-        let release_seq = parse_seq(seq).ok_or("release_seq is not a canonical u32")?;
-        Ok(Self { firmware_sha256: hash.to_string(), release_seq })
+        Ok(Self {
+            boot_desc_sha256: sha256_field("boot_desc_sha256", desc)?,
+            firmware_sha256: sha256_field("firmware_sha256", firmware)?,
+            loader_img_sha256: sha256_field("loader_img_sha256", image)?,
+            release_seq: parse_seq(seq).ok_or("release_seq is not a canonical u32")?,
+        })
     }
 
     pub fn render(&self) -> String {
-        render(&[("firmware_sha256", &self.firmware_sha256), ("release_seq", &self.release_seq.to_string())])
+        render(&[
+            ("boot_desc_sha256", &self.boot_desc_sha256),
+            ("firmware_sha256", &self.firmware_sha256),
+            ("loader_img_sha256", &self.loader_img_sha256),
+            ("release_seq", &self.release_seq.to_string()),
+        ])
     }
 }
 

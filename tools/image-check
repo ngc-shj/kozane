@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""The image-check gate (M10 plan C2, C11): the default-config image
+`repro` built carries the production trust blob for the placeholder
+submitter key, as the shipped release verifier (`--build-info` exactly
+`SEAMS=0`) checks it with `release check-image`.
+
+`repro` copies its image to build/repro/loader.img and records the copy's
+SHA-256 beside it; the copy absent or its digest not the recorded one is a
+named refusal, never a pass. run.py's test image put in its place carries
+the test policy, which the check refuses by its blob.
+
+Usage: tools/image-check   (after repro and release-tool).
+Prints "IMAGE-CHECK 1" when the image holds.
+"""
+
+import hashlib
+import pathlib
+import subprocess
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+RELEASE_BIN = ROOT / "build/release/target/release/release"
+IMAGE = ROOT / "build/repro/loader.img"
+DIGEST = ROOT / "build/repro/loader.img.sha256"
+SUBMITTER = ROOT / "config/placeholder-submitter.pub"
+
+
+def refuse(why: str):
+    sys.exit(f"image-check: {why}")
+
+
+def main() -> int:
+    for path in (RELEASE_BIN, IMAGE, DIGEST, SUBMITTER):
+        if not path.is_file():
+            refuse(f"{path.relative_to(ROOT)} is missing")
+    r = subprocess.run([str(RELEASE_BIN), "--build-info"], capture_output=True, text=True, timeout=30)
+    if r.returncode != 0 or r.stdout != "SEAMS=0\n":
+        refuse(f"{RELEASE_BIN.relative_to(ROOT)} is not the shipped build ({r.stdout.strip() or f'exit {r.returncode}'})")
+    recorded = DIGEST.read_text().strip()
+    found = hashlib.sha256(IMAGE.read_bytes()).hexdigest()
+    if found != recorded:
+        refuse(f"{IMAGE.relative_to(ROOT)} is {found}, not the {recorded} repro recorded")
+    r = subprocess.run([str(RELEASE_BIN), "check-image", "--image", str(IMAGE), "--submitter", str(SUBMITTER)],
+                       capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        refuse(f"release check-image: {(r.stderr or r.stdout).strip()}")
+    print("IMAGE-CHECK 1")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

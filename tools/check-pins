@@ -296,6 +296,11 @@ the only guard for pqkey-core's wrappers. L8's adjudicating control is
      crates/sigsum-wire (one Ed25519 implementation), and its only
      `extern crate alloc` is under `#[cfg(test)]` (no_std without alloc in
      the PD)
+  P45 pin-firmware adjudicates through `verify_release` (M10 plan C5):
+     host/crates/kozane-vm/src/pin.rs calls `release::verify_release(`
+     exactly once and verifies nothing itself (no `release::manifest::`,
+     `release::sig::` or `sigsum_wire::`), so the tool's unit tests on
+     that function cover what the launcher pins
 """
 
 import argparse
@@ -317,7 +322,7 @@ import waivers  # noqa: E402
 RULES = ["P1", "P2", "P3", "P4", "P5", "P6", "P7", "P8", "P9", "P10", "P11", "P12", "P13", "P14", "P15", "P16", "P18",
          "P19", "P20", "P21", "P22", "P23", "P24", "P25", "P26", "P27", "P28", "P29", "P30", "P31",
          "P32", "P33", "P34", "P35", "P36", "P37", "P38", "P39", "P40", "P41", "P42",
-         "P43", "P44"]
+         "P43", "P44", "P45"]
 # Crates whose secrets must not be copied by value (P10).
 COPY_CRATES = ["crates/hs-core", "crates/key-core", "crates/data-core", "crates/wg-core", "crates/tpm2",
                "crates/tls-core", "crates/tlskey-core", "crates/pds/key", "crates/pds/hs", "crates/pds/data",
@@ -2046,6 +2051,20 @@ def check_sigsum_wire(root: pathlib.Path, out: list):
                 out.append(f"P44 {rel}:{n}: extern crate alloc outside #[cfg(test)]: sigsum-wire is no_std without alloc")
 
 
+PIN_RS = "host/crates/kozane-vm/src/pin.rs"
+
+
+def check_pin_adjudicator(root: pathlib.Path, out: list):
+    """P45: pin.rs's one verification is release::verify_release."""
+    code = strip_rust_comments((root / PIN_RS).read_text())
+    calls = len(re.findall(r"\brelease::verify_release\(", code))
+    if calls != 1:
+        out.append(f"P45 {PIN_RS}: {calls} release::verify_release calls, want exactly one")
+    for m in re.finditer(r"\b(release::manifest::|release::sig::|sigsum_wire::)", code):
+        n = code.count("\n", 0, m.start()) + 1
+        out.append(f"P45 {PIN_RS}:{n}: {m.group(1)} in pin.rs: verify_release is the adjudicator")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default=".")
@@ -2099,6 +2118,7 @@ def main() -> int:
     check_client_scrub(root, out)
     check_trust_reader(root, out)
     check_sigsum_wire(root, out)
+    check_pin_adjudicator(root, out)
     failing = [l for l in out if l.split()[0] not in pending]
     for line in out:
         print(line if line in failing else f"pending {line}")

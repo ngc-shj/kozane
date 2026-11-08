@@ -109,10 +109,19 @@ impl Case {
     }
 
     fn set_pin(&self, seq: u32) -> String {
-        let text = format!("firmware_sha256={}\nrelease_seq={seq}\n", "cd".repeat(32));
-        std::fs::write(self.pin_path(), &text).unwrap();
+        let h = "cd".repeat(32);
+        self.set_pin_text(&format!("boot_desc_sha256={h}\nfirmware_sha256={h}\nloader_img_sha256={h}\nrelease_seq={seq}\n"))
+    }
+
+    /// M9's shape: no media digests.
+    fn set_m9_pin(&self, seq: u32) -> String {
+        self.set_pin_text(&format!("firmware_sha256={}\nrelease_seq={seq}\n", "cd".repeat(32)))
+    }
+
+    fn set_pin_text(&self, text: &str) -> String {
+        std::fs::write(self.pin_path(), text).unwrap();
         std::fs::set_permissions(self.pin_path(), std::fs::Permissions::from_mode(0o600)).unwrap();
-        text
+        text.to_string()
     }
 
     fn pin(&self) -> Option<String> {
@@ -170,7 +179,12 @@ fn text(o: &Output) -> String {
 }
 
 fn want_pin(seq: u32) -> String {
-    format!("firmware_sha256={}\nrelease_seq={seq}\n", sha256_hex(FIRMWARE))
+    format!(
+        "boot_desc_sha256={}\nfirmware_sha256={}\nloader_img_sha256={}\nrelease_seq={seq}\n",
+        sha256_hex(DESC),
+        sha256_hex(FIRMWARE),
+        sha256_hex(&image())
+    )
 }
 
 #[test]
@@ -362,4 +376,47 @@ fn m10_deny_the_placeholder_submitter_key() {
     std::fs::copy(format!("{ROOT}/config/placeholder-submitter.pub"), &key).unwrap();
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert_refused(&c, &rel, "all zero (the placeholder)");
+}
+
+#[test]
+fn m10_an_m9_pin_is_replaced_by_the_four_key_pin() {
+    let c = case("m9-migrate");
+    c.set_m9_pin(1);
+    let out = c.pin_firmware(&c.release("rel", 2, &c.keys));
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(c.pin(), Some(want_pin(2)));
+    assert_eq!(std::fs::metadata(c.pin_path()).unwrap().permissions().mode() & 0o7777, 0o600);
+}
+
+#[test]
+fn m10_an_m9_pin_keeps_its_floor() {
+    let c = case("m9-floor");
+    let before = c.set_m9_pin(3);
+    let out = c.pin_firmware(&c.release("rel", 2, &c.keys));
+    assert!(!out.status.success() && c.pin() == Some(before), "pin-firmware: older release pinned over an M9 pin\n{}", text(&out));
+    assert!(text(&out).contains("release_seq 2 is below the pinned 3"), "{}", text(&out));
+    let c = case("m9-equal");
+    c.set_m9_pin(2);
+    let out = c.pin_firmware(&c.release("rel", 2, &c.keys));
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(c.pin(), Some(want_pin(2)));
+}
+
+#[test]
+fn m10_a_pin_of_neither_shape_is_refused() {
+    let h = "cd".repeat(32);
+    for (name, pin, needle) in [
+        ("pin-three", format!("firmware_sha256={h}\nloader_img_sha256={h}\nrelease_seq=1\n"), "3 lines, expected exactly 4"),
+        (
+            "pin-unknown",
+            format!("boot_desc_sha256={h}\nfirmware_sha256={h}\nloader_img_sha512={h}\nrelease_seq=1\n"),
+            "key `loader_img_sha512`, expected `loader_img_sha256`",
+        ),
+    ] {
+        let c = case(name);
+        let before = c.set_pin_text(&pin);
+        let out = c.pin_firmware(&c.release("rel", 2, &c.keys));
+        assert!(!out.status.success() && c.pin() == Some(before), "pin-firmware: replaced a malformed pin\n{}", text(&out));
+        assert!(text(&out).contains(needle), "{}", text(&out));
+    }
 }

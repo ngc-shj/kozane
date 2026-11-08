@@ -1188,6 +1188,15 @@ CASES = [
      lambda t: append(t / "crates/sigsum-wire/Cargo.toml", '\n[dependencies.ed25519-dalek]\nversion = "=2.1.1"\n')),
     ("P44 alloc outside cfg(test) in sigsum-wire", {"P44"},
      lambda t: edit(t / "crates/sigsum-wire/src/lib.rs", "#[cfg(test)]\nextern crate alloc;", "extern crate alloc;")),
+    # P45 (M10 plan C5): pin-firmware's adjudicator.
+    ("P45 pin.rs parses the manifest itself", {"P45"},
+     lambda t: edit(t / "host/crates/kozane-vm/src/pin.rs",
+                    "    let fields = release::verify_release(&keys, &submitter, &r).map_err(|e| format!(\"the release does not verify: {e}\"))?;",
+                    "    let _ = (&keys, &submitter, &r);\n    let fields = release::manifest::parse(&manifest).map_err(|e| e.to_string())?;")),
+    ("P45 a second verify_release call", {"P45"},
+     lambda t: append(t / "host/crates/kozane-vm/src/pin.rs", "\nfn v(k: &release::sig::VerifyingKeys, s: &[u8; 32], r: &release::Release) { let _ = release::verify_release(k, s, r); }\n")),
+    ("P45 a Sigsum check of pin.rs's own", {"P45"},
+     lambda t: append(t / "host/crates/kozane-vm/src/pin.rs", "\nfn p() { let _ = sigsum_wire::PROOF_MAX; }\n")),
     # P40 (M9 plan C4, C10): the seams' two modules.
     ("P40 a test-seams cfg in the launcher's main", {"P40"},
      lambda t: append(t / "host/crates/kozane-vm/src/main.rs", '\n#[cfg(feature = "test-seams")]\nfn seam() {}\n')),

@@ -8789,8 +8789,9 @@ def test_kvm_launcher(pkg: Package, deploy: str, tmp: str, passed: list):
         os.chmod(path, mode)
     put("etc/kozane/vm.conf", f"inside_bridge={VM_INSIDE_BRIDGE}\noutside_bridge={VM_OUTSIDE_BRIDGE}\n"
         f"qemu={qemu}\nswtpm={swtpm}\n".encode(), 0o644)
-    put("etc/kozane/firmware.pin", f"firmware_sha256={fields['firmware_sha256']}\nrelease_seq={fields['release_seq']}\n"
-        .encode(), 0o600)
+    # The M10 pin (plan C5): the firmware and the media, from the manifest.
+    put("etc/kozane/firmware.pin", "".join(f"{k}={fields[k]}\n" for k in (
+        "boot_desc_sha256", "firmware_sha256", "loader_img_sha256", "release_seq")).encode(), 0o600)
     put("etc/kozane/swtpm.key", open(swtpm_key, "rb").read(), 0o600)
     files = {"u-boot.bin": os.path.join(release, "u-boot.bin"), "published.img": os.path.join(release, "published.img"),
              "boot.desc": os.path.join(release, "boot.desc"),

@@ -304,6 +304,11 @@ CASES_FOR_GATE = {
              "policy-proof-skipped", "policy-logged-dropped", "policy-logged-root-zeroed",
              "policy-logged-size-swapped"},
     "repro": {"repro-path-leak", "repro-uboot", "kernel-config-gicv2"},
+    # M10 plan C2, C11: the shipped host binaries and repro's image. The
+    # image-check script's refusals are driven through its fixtures in pins
+    # (the warm tree holds no repro image).
+    "leak-check": {"leak-check-test-key", "leak-check-blind"},
+    "image-check": {"image-check-digest", "image-check-blob"},
     "mir": {"mir-target-split", "mir-env-split", "mir-debug-split", "mir-feature-split"},
     "manifest": {"manifest"},
     # M9 plan C8-C10, C4 (D12): the client and launcher workspaces' gates.
@@ -323,6 +328,8 @@ CASES_FOR_GATE = {
              # M10 plan C5: verify_release's proof and media checks, as
              # pin-firmware runs them.
              "pin-firmware-unlogged", "pin-firmware-media",
+             # M10 plan C5: the pin binds the media; an M9 pin keeps its floor.
+             "vm-launcher-media", "pin-firmware-older-m9",
              # Code review T1: the plain (shipped) configuration's own tests.
              "host-plain-seam-option", "host-plain-owner"},
     # M9 plan C6, C11: the gates `make check` does not run, with their own
@@ -1909,6 +1916,11 @@ CASES = {
                                                  "    if found != pin.firmware_sha256 {",
                                                  "    if found.is_empty() {"),
                         "vm-launcher: unpinned firmware ran"),
+    # M10 plan C5: without the media compare, an image other than the
+    # pinned one boots.
+    "vm-launcher-media": (["host"], lambda t: edit(t, "host/crates/kozane-vm/src/main.rs",
+                                                   "        if found != *pinned {", "        if found.is_empty() {"),
+                          "vm-launcher: unpinned published.img ran"),
     # M9 plan C6: without /dev/kvm the gate fails, never skips (the seam
     # names a missing device).
     "kvm-dev-missing": (["test-kvm"], lambda t: edit(t, "Makefile", "kvm_dev := /dev/kvm\n",
@@ -2090,12 +2102,33 @@ CASES = {
         t, "tools/release.py", '    if r.returncode != 0 or r.stdout != want + "\\n":\n        got = r.stdout.strip() or f"no build info (exit {r.returncode})"',
         '    if False:\n        got = r.stdout.strip() or f"no build info (exit {r.returncode})"'),
                               "FAIL --release-bin refuses the shipped build"),
+    # M10 plan C2: a shipped verifier that compiles in the test policy, and
+    # a scan that cannot see hex (the seams build's canary then fails).
+    "leak-check-test-key": (["leak-check"], lambda t: edit(
+        t, "tools/release/src/seams.rs",
+        '#[cfg(not(feature = "test-seams"))]\npub const POLICY_TEXT: &[u8] = include_bytes!("../../../crates/sigsum-wire/policy/sigsum-generic-2025-1.policy");',
+        '#[cfg(not(feature = "test-seams"))]\npub const POLICY_TEXT: &[u8] = include_bytes!("../../../crates/sigsum-wire/policy/test.policy");'),
+                            "leak-check: build/release/target/release/release holds the test key log (hex)"),
+    "leak-check-blind": (["leak-check"], lambda t: edit(
+        t, "tools/leak-check", '"hex": key.hex().encode()', '"hex": key.hex().upper().encode()'),
+                         "does not show ['log', 'w0', 'w1', 'w2']: the scan sees nothing"),
+    # M10 plan C11: image-check without its digest compare, and without
+    # check-image's verdict.
+    "image-check-digest": (["pins"], lambda t: edit(t, "tools/image-check", "    if found != recorded:", "    if False:"),
+                           "FAIL image-check refuses a copy repro did not record"),
+    "image-check-blob": (["pins"], lambda t: edit(
+        t, "tools/image-check", "    if r.returncode != 0:\n        refuse(f\"release check-image", "    if False:\n        refuse(f\"release check-image"),
+                         "FAIL image-check refuses run.py's test image by its blob"),
     "pin-firmware-older": (["host"], lambda t: edit(
-        t, "host/crates/kozane-vm/src/pin.rs",
-        "    if let Some(cur) = current\n        && seq < cur.release_seq\n    {\n"
-        '        return Err(format!("release_seq {seq} is below the pinned {}", cur.release_seq));\n    }\n',
-        "    let _ = current;\n"),
-                           "pin-firmware: older release pinned"),
+        t, "host/crates/kozane-vm/src/kv.rs", "            Stored::Current(pin) => pin.release_seq,",
+        "            Stored::Current(_) => 0,"),
+                           "---- i4_3_deny_an_older_release stdout ----"),
+    # M10 plan C5: the floor an M9 pin gives, red-proved apart from the
+    # current shape's.
+    "pin-firmware-older-m9": (["host"], lambda t: edit(
+        t, "host/crates/kozane-vm/src/kv.rs", "            Stored::M9 { release_seq } => *release_seq,",
+        "            Stored::M9 { .. } => 0,"),
+                              "pin-firmware: older release pinned over an M9 pin"),
     # The host and client workspaces' own unit tests and clippy (as
     # rp-residue's: `make unit` and `make lint` never see them).
     # Code review T1: the plain `cargo test` in `make host` runs the shipped
