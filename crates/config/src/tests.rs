@@ -599,12 +599,14 @@ fn without_a_transparency_table_the_blob_holds_the_empty_policy_and_a_zero_key()
 }
 
 /// The compiled default configuration is the vendored production policy
-/// with the placeholder key.
+/// with the owner's submitter key (D4), the one `_sigsum_v1.jpng.jp` names.
 #[test]
-fn the_default_config_compiles_in_the_production_policy_and_the_placeholder() {
-    let (policy, key) = decode_zero_key(&crate::TRUST_BLOB);
+fn the_default_config_compiles_in_the_production_policy_and_the_owners_key() {
+    let (policy, key) = sigsum_wire::blob::decode(&crate::TRUST_BLOB).unwrap();
     assert_eq!(policy, sigsum_wire::policy::parse(PROD_POLICY).unwrap());
-    assert_eq!(key, [0; 32]);
+    let owner = sigsum_wire::ssh::parse_openssh_ed25519(include_bytes!("../../../config/sigsum-submitter.pub")).unwrap();
+    assert_eq!(key, owner);
+    assert_ne!(key, [0; 32]);
 }
 
 #[test]

@@ -14,4 +14,4 @@ def relocated() -> str:
         .replace('rp_pub_path = "keys/', f'rp_pub_path = "{ROOT}/config/keys/') \
         .replace('tls_cert = "keys/', f'tls_cert = "{ROOT}/config/keys/') \
         .replace('policy = "../crates/', f'policy = "{ROOT}/crates/') \
-        .replace('submitter = "placeholder', f'submitter = "{ROOT}/config/placeholder')
+        .replace('submitter = "sigsum-submitter', f'submitter = "{ROOT}/config/sigsum-submitter')

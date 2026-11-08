@@ -32,10 +32,11 @@ tls_public = "0479fa8395eb4c1695b78fe7fadd6130e94680031e5fea030b57baa7b2a952ccff
 ip = "10.99.0.2"
 mac = "02:00:00:00:99:02"
 
-# The Sigsum trust policy and submitter key (M10 plan C2, D6): Sigsum's
-# named policy sigsum-generic-2025-1, vendored, and an all-zero placeholder
-# key, which `policy` refuses (no bundle verifies) as do the release tools.
-# A deployment names its own submitter's public key file here.
+# The Sigsum trust policy and submitter key (M10 plan C2, D4, D6): Sigsum's
+# named policy sigsum-generic-2025-1, vendored, and the owner's submitter
+# public key (its private half lives on its own host; `_sigsum_v1.jpng.jp`
+# carries its hex). placeholder-submitter.pub, the all-zero key every tool
+# refuses, stays for the fixtures that prove that refusal.
 [transparency]
 policy = "../crates/sigsum-wire/policy/sigsum-generic-2025-1.policy"
-submitter = "placeholder-submitter.pub"
+submitter = "sigsum-submitter.pub"

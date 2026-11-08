@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """The image-check gate (M10 plan C2, C11): the default-config image
-`repro` built carries the production trust blob for the placeholder
-submitter key, as the shipped release verifier (`--build-info` exactly
-`SEAMS=0`) checks it with `release check-image`.
+`repro` built carries the production trust blob for the submitter key
+config/gateway.toml names, as the shipped release verifier
+(`--build-info` exactly `SEAMS=0`) checks it with `release check-image`.
 
 `repro` copies its image to build/repro/loader.img and records the copy's
 SHA-256 beside it; the copy absent or its digest not the recorded one is a
@@ -17,22 +17,33 @@ import hashlib
 import pathlib
 import subprocess
 import sys
+import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 RELEASE_BIN = ROOT / "build/release/target/release/release"
 IMAGE = ROOT / "build/repro/loader.img"
 DIGEST = ROOT / "build/repro/loader.img.sha256"
-SUBMITTER = ROOT / "config/placeholder-submitter.pub"
+CONFIG = ROOT / "config/gateway.toml"
 
 
 def refuse(why: str):
     sys.exit(f"image-check: {why}")
 
 
+def submitter() -> pathlib.Path:
+    """The key file the default config's [transparency] names, relative to
+    config/ as the config build reads it."""
+    try:
+        name = tomllib.loads(CONFIG.read_text())["transparency"]["submitter"]
+    except (OSError, tomllib.TOMLDecodeError, KeyError, TypeError) as e:
+        refuse(f"{CONFIG.relative_to(ROOT)}: no [transparency] submitter ({e})")
+    return (CONFIG.parent / name).resolve()
+
+
 def main() -> int:
-    for path in (RELEASE_BIN, IMAGE, DIGEST, SUBMITTER):
+    for path in (RELEASE_BIN, IMAGE, DIGEST, CONFIG, submitter()):
         if not path.is_file():
-            refuse(f"{path.relative_to(ROOT)} is missing")
+            refuse(f"{path.relative_to(ROOT) if path.is_relative_to(ROOT) else path} is missing")
     r = subprocess.run([str(RELEASE_BIN), "--build-info"], capture_output=True, text=True, timeout=30)
     if r.returncode != 0 or r.stdout != "SEAMS=0\n":
         refuse(f"{RELEASE_BIN.relative_to(ROOT)} is not the shipped build ({r.stdout.strip() or f'exit {r.returncode}'})")
@@ -40,7 +51,7 @@ def main() -> int:
     found = hashlib.sha256(IMAGE.read_bytes()).hexdigest()
     if found != recorded:
         refuse(f"{IMAGE.relative_to(ROOT)} is {found}, not the {recorded} repro recorded")
-    r = subprocess.run([str(RELEASE_BIN), "check-image", "--image", str(IMAGE), "--submitter", str(SUBMITTER)],
+    r = subprocess.run([str(RELEASE_BIN), "check-image", "--image", str(IMAGE), "--submitter", str(submitter())],
                        capture_output=True, text=True, timeout=60)
     if r.returncode != 0:
         refuse(f"release check-image: {(r.stderr or r.stdout).strip()}")

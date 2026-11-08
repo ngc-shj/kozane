@@ -33,7 +33,7 @@ CASES = [
     ("committed config builds", None, BASE),
     # M10 plan C2: the submitter key file must be an OpenSSH ssh-ed25519 line.
     ("a transparency submitter that is no key line fails the build", "not an OpenSSH ssh-ed25519 public key line",
-     BASE.replace(f'submitter = "{ROOT}/config/placeholder-submitter.pub"',
+     BASE.replace(f'submitter = "{ROOT}/config/sigsum-submitter.pub"',
                   f'submitter = "{ROOT}/crates/sigsum-wire/policy/test.policy"')),
     ("a [[peers]] table fails the build", "unknown field `peers`", BASE + "\n" + PEER),
     ("unknown field fails the build", "unknown field", BASE.replace("[gateway]", "[gateway]\nmtu = 1400")),

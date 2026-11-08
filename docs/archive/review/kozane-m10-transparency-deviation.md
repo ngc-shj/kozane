@@ -547,3 +547,29 @@ equals `audit_event::POLICY_LOGS`.
   `make test` (INTEGRATION-CASES 137). Self-test: the nine monitor cases
   red, `monitor-ack-lookup` after its fixture was added (above), rerun
   alone.
+
+## The owner's submitter key
+
+### D-18 — the default config names the owner's key; image-check follows it
+
+- **Owner step done (2026-11-09):** the submitter key was generated with
+  `sigsum-key` on a host other than gx10 (D4; a first key made on gx10
+  was discarded and deleted before anything was logged), and
+  `_sigsum_v1.jpng.jp` carries its hex,
+  `b41600cb7f791e0cdb5623be9652ad8f11281ec9dcc6fb567721b33983c6a660`,
+  checked against the authoritative servers. The zone's negative TTL is
+  86400 s, so a resolver that asked before publication may answer
+  NXDOMAIN for up to a day; seasalp resolves on its own.
+- **`config/sigsum-submitter.pub`** holds its public line and
+  `config/gateway.toml`'s `[transparency]` names it, so the default image
+  carries the production policy with the owner's key.
+  `placeholder-submitter.pub` stays for the fixtures that prove the
+  all-zero refusal.
+- **`image-check` compares the image with the key the default config
+  names,** not the placeholder (the plan's text predates the key): an
+  image still built for the placeholder is refused by its blob, and a
+  config naming no submitter is a named refusal (IMAGE-CHECK-FIXTURES 8).
+- **Gates:** gx10 `make pins`, `unit` (the config crate's default-config
+  test now pins the owner's key), `lint`; z1mn `make repro image-check`
+  (IMAGE-CHECK 1 on the real default image with the owner's key) and
+  `make test` (INTEGRATION-CASES 137).
