@@ -415,3 +415,49 @@ equals `audit_event::POLICY_LOGS`.
   every `log-attach` cross-checked by sigsum-verify v1.0.0). Self-test: the
   six new cases red; `policy-tool-restore-no-proofs` first missed on a
   needle that did not match the fixture's name, fixed and rerun alone.
+
+## Slice 6: C5's verifier, C2's image check
+
+### D-13 — C5 split across slices 6 and 7
+
+- **Slice 6:** `tools/release`'s `test-seams` build (`make release-seams`,
+  `--build-info`, `src/seams.rs` added to P40's list), the `seams` manifest
+  key, `RELEASE_SEQ` 2, `check_image` and `release check-image`,
+  `verify_release` over the whole release (signatures, `seams`, image and
+  descriptor digests, trust blob, C1 on D2's release message), `release.py
+  attach-proof` with the `sigsum-verify` cross-check, `release.py`'s
+  build-info checks, `pin-firmware` calling the new `verify_release`, and
+  run.py's release steps through the seams verifier with a test-log proof.
+- **Slice 7:** the pin binding the media (four keys), the launcher's media
+  check and the M9-pin migration, the `image-check` gate and `make
+  leak-check`.
+- **Why:** slice 6 changes what a release is; slice 7 changes what a pin is.
+  `pin-firmware` already reads the media in slice 6, because
+  `verify_release` checks them.
+
+### D-14 — what the plan leaves open, decided
+
+- **A seams verifier accepts `seams=1` only.** The plan has the shipped
+  verifier refuse `seams=1`; the converse also holds, so one release
+  directory never verifies under both builds.
+- **`attach-proof` stores the canonical proof and never replaces one**
+  (`os.link` onto the name). The canonical form comes from `release
+  check-proof`, which checks both signatures, then C1 on the canonical
+  bytes; `sigsum-verify` then checks the staged file. A release is an
+  artifact handed on, so a fresher proof means removing the old one by
+  hand.
+- **`release trust-blob`** prints the blob `check-image` expects, so the
+  fixtures' synthetic images carry it without a second encoder in Python.
+- **`release verify` takes `--release DIR`** in place of `--manifest` and
+  `--sig`: the adjudicator needs the whole directory.
+- **The KVM suite's `manifest_fields`** goes through the seams verifier's
+  `verify`, so it now checks the proof and the media too.
+- **Gates (slice 6):** gx10 `make pins` (RELEASE-FIXTURES 43,
+  UNIT-RELEASE-TOOL 26), `make host` (UNIT-HOST 127), clippy clean on both
+  release builds, `make test-kvm` green (KVM-CASES 8, the release made
+  through `release_logged`); z1mn `make test` (INTEGRATION-CASES 137),
+  `unit` and `lint` green. Self-test: the seven new or re-anchored cases
+  red. `release-seams-field` first missed: `make pins` runs
+  `test_release.py` before the release unit tests, so the mutant is caught
+  by the shipped verifier's fixture; the needle now names that case, rerun
+  alone.

@@ -3,7 +3,19 @@
 //!   release keygen --dir <new dir> [--forbid <path>]...
 //!   release render <key=value>...                 (canonical manifest on stdout)
 //!   release sign --keys <dir> --manifest <file> --out <file>
-//!   release verify --pub <dir> --manifest <file> --sig <file>
+//!   release verify --pub <dir> --release <dir>
+//!   release check-image --image <file> --submitter <file>
+//!   release trust-blob --submitter <file>          (the expected blob, hex)
+//!   release check-proof --pub <dir> --release <dir> --proof <file> --out <file>
+//!   release --build-info                           (SEAMS=0, or 1 in a test-seams build)
+//!
+//! `verify` is `verify_release` over a release directory (M10 plan C5):
+//! `manifest`, `manifest.sig`, `manifest.sigsum-proof`, `published.img` and
+//! `boot.desc`, under `--pub`'s keys and its `sigsum-submitter.pub`.
+//! `check-image` is C2's image check against this build's policy and the
+//! given submitter key. `check-proof` checks a Sigsum proof for a signed
+//! release with C1 and writes its canonical form (the policy's witnesses'
+//! cosignatures alone) to a new `--out`, for `release.py attach-proof`.
 //!
 //! Keys are dev keys (owner decision, residual RM5-1): `keygen` refuses a
 //! directory under any `--forbid` root (the Makefile passes the repo, build/
@@ -17,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use libcrux_ml_dsa::ml_dsa_65::MLDSA65SigningKey;
-use release::{load_verifying, manifest, read_hex, sig};
+use release::{SUBMITTER_FILE, load_verifying, manifest, read_hex, seams, sig};
 use zeroize::Zeroizing;
 
 fn urandom(buf: &mut [u8]) -> bool {
@@ -87,8 +99,61 @@ fn load_signing(dir: &Path) -> Result<sig::SigningKeys, String> {
     Ok(keys)
 }
 
+/// A release file, bounded: nothing in a release is near 1 GiB.
+fn read_release_file(dir: &Path, name: &str) -> Result<Vec<u8>, String> {
+    let p = dir.join(name);
+    let f = fs::File::open(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+    let mut bytes = Vec::new();
+    f.take(1 << 30).read_to_end(&mut bytes).map_err(|e| format!("{}: {e}", p.display()))?;
+    Ok(bytes)
+}
+
+fn load_submitter(dir: &Path) -> Result<[u8; 32], String> {
+    let p = dir.join(SUBMITTER_FILE);
+    release::parse_submitter(&fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?)
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
+        Some("--build-info") => {
+            println!("SEAMS={}", u8::from(seams::SEAMS));
+            Ok(())
+        }
+        Some("check-image") => {
+            let image = fs::read(arg(args, "--image")?).map_err(|e| format!("{}: {e}", arg(args, "--image").unwrap_or_default()))?;
+            let submitter = release::parse_submitter(&fs::read(arg(args, "--submitter")?).map_err(|e| e.to_string())?)?;
+            release::check_image(&image, &release::expected_blob(&submitter)?)?;
+            println!("release: the image carries this verifier's trust blob");
+            Ok(())
+        }
+        Some("trust-blob") => {
+            let submitter = release::parse_submitter(&fs::read(arg(args, "--submitter")?).map_err(|e| e.to_string())?)?;
+            println!("{}", sig::hex(&release::expected_blob(&submitter)?));
+            Ok(())
+        }
+        Some("check-proof") => {
+            let keys_dir = PathBuf::from(arg(args, "--pub")?);
+            let keys = load_verifying(&keys_dir)?;
+            let submitter = load_submitter(&keys_dir)?;
+            if submitter == [0; 32] {
+                return Err(format!("{SUBMITTER_FILE} is all zero (the placeholder): no release proof verifies under it"));
+            }
+            let rel = PathBuf::from(arg(args, "--release")?);
+            let (m, s) = (read_release_file(&rel, "manifest")?, read_release_file(&rel, "manifest.sig")?);
+            manifest::parse(&m).map_err(|e| e.to_string())?;
+            sig::verify(&keys, &m, &s).map_err(|e| e.to_string())?;
+            let proof = fs::read(arg(args, "--proof")?).map_err(|e| e.to_string())?;
+            let policy = release::trust_policy()?;
+            let parsed = sigsum_wire::proof::Proof::parse(&proof).map_err(|r| format!("the Sigsum proof is refused: {r:?}"))?;
+            let mut canonical = vec![0u8; sigsum_wire::PROOF_MAX];
+            let n = parsed.canonical(&policy).render(&mut canonical).ok_or("the canonical proof does not fit PROOF_MAX")?;
+            canonical.truncate(n);
+            let accepted = sigsum_wire::verify(&canonical, &sigsum_wire::release_message(&m, &s), &submitter, &policy)
+                .map_err(|r| format!("the Sigsum proof is refused: {r:?}"))?;
+            write_new(Path::new(&arg(args, "--out")?), &canonical, 0o644)?;
+            println!("release: the Sigsum proof verifies; log={} size={} root={}", accepted.log, accepted.size, sig::hex(&accepted.root));
+            Ok(())
+        }
         Some("keygen") => keygen(args),
         Some("render") => {
             let pairs: Vec<(&str, &str)> = args[1..]
@@ -106,17 +171,21 @@ fn run(args: &[String]) -> Result<(), String> {
             write_new(Path::new(&arg(args, "--out")?), &s, 0o644)
         }
         Some("verify") => {
-            let keys = load_verifying(Path::new(&arg(args, "--pub")?))?;
-            let m = fs::read(arg(args, "--manifest")?).map_err(|e| e.to_string())?;
-            let s = fs::read(arg(args, "--sig")?).map_err(|e| e.to_string())?;
-            let fields = release::verify_release(&keys, &m, &s)?;
-            for (k, v) in fields {
+            let keys_dir = PathBuf::from(arg(args, "--pub")?);
+            let keys = load_verifying(&keys_dir)?;
+            let submitter = load_submitter(&keys_dir)?;
+            let rel = PathBuf::from(arg(args, "--release")?);
+            let file = |name: &str| read_release_file(&rel, name);
+            let (manifest, sig, proof) = (file("manifest")?, file("manifest.sig")?, file("manifest.sigsum-proof")?);
+            let (image, desc) = (file("published.img")?, file("boot.desc")?);
+            let r = release::Release { manifest: &manifest, sig: &sig, proof: &proof, image: &image, desc: &desc };
+            for (k, v) in release::verify_release(&keys, &submitter, &r)? {
                 println!("{k}={v}");
             }
-            println!("release: both signatures verify");
+            println!("release: both signatures, the media, the trust blob and the Sigsum proof verify");
             Ok(())
         }
-        _ => Err("usage: release keygen|render|sign|verify ...".into()),
+        _ => Err("usage: release keygen|render|sign|verify|check-image|trust-blob|check-proof|--build-info ...".into()),
     }
 }
 

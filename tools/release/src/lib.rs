@@ -4,6 +4,7 @@
 //! accepts.
 
 pub mod manifest;
+pub mod seams;
 pub mod sig;
 #[cfg(test)]
 mod tests;
@@ -47,10 +48,83 @@ pub fn verifying_from_hex(ed25519: &str, ml_dsa: &str) -> Result<sig::VerifyingK
     Ok(sig::VerifyingKeys { ed25519: ed, ml_dsa: ml })
 }
 
-/// The fields of a canonical manifest whose two signatures both verify
-/// under `keys`; anything else is refused.
-pub fn verify_release(keys: &sig::VerifyingKeys, manifest: &[u8], sig_file: &[u8]) -> Result<Vec<(String, String)>, String> {
-    let fields = manifest::parse(manifest).map_err(|e| e.to_string())?;
-    sig::verify(keys, manifest, sig_file).map_err(|e| e.to_string())?;
+/// The submitter key file's name in a release keys directory (M10 plan C5).
+pub const SUBMITTER_FILE: &str = "sigsum-submitter.pub";
+
+/// A stored release proof's bound: C1's.
+pub const PROOF_MAX: u64 = sigsum_wire::PROOF_MAX as u64;
+
+/// The submitter key from its OpenSSH line. The all-zero placeholder parses
+/// (the image check compares the default config's blob with it);
+/// `verify_release` refuses it.
+pub fn parse_submitter(text: &[u8]) -> Result<[u8; 32], String> {
+    let key = sigsum_wire::ssh::parse_openssh_ed25519(text).ok_or(format!("{SUBMITTER_FILE}: not an OpenSSH ssh-ed25519 public key line"))?;
+    if key != [0; 32] && !sigsum_wire::key_is_sound(&key) {
+        return Err(format!("{SUBMITTER_FILE}: not a sound Ed25519 key"));
+    }
+    Ok(key)
+}
+
+/// The trust policy this build compiled in (M10 plan C5, `seams`).
+pub fn trust_policy() -> Result<sigsum_wire::Policy, String> {
+    sigsum_wire::policy::parse(seams::POLICY_TEXT).map_err(|e| format!("the compiled-in trust policy does not parse: {e:?}"))
+}
+
+/// The trust blob an image built for this verifier must carry: its
+/// compiled-in policy and `submitter`, in `crates/config`'s encoding.
+pub fn expected_blob(submitter: &[u8; 32]) -> Result<Vec<u8>, String> {
+    let mut out = [0u8; 2048];
+    let n = sigsum_wire::blob::encode(&trust_policy()?, submitter, &mut out).ok_or("the trust blob does not fit 2048 bytes")?;
+    Ok(out[..n].to_vec())
+}
+
+/// C2's image check: the image holds the `KZTP` magic exactly once
+/// (overlapping occurrences count), and the blob there is `expected`, byte
+/// for byte. No other rule: the placeholder key compares like any other.
+pub fn check_image(image: &[u8], expected: &[u8]) -> Result<(), String> {
+    let at: Vec<usize> = image.windows(sigsum_wire::blob::MAGIC.len()).enumerate().filter(|(_, w)| w == sigsum_wire::blob::MAGIC).map(|(i, _)| i).collect();
+    match at[..] {
+        [] => Err("the image holds no trust blob (no KZTP magic)".into()),
+        [i] if image.get(i..i + expected.len()) == Some(expected) => Ok(()),
+        [_] => Err("the image's trust blob is not this verifier's (another trust policy or submitter key)".into()),
+        _ => Err(format!("the image holds the KZTP magic {} times, expected once", at.len())),
+    }
+}
+
+/// A release's files, as read by the caller (M10 plan C5).
+pub struct Release<'a> {
+    pub manifest: &'a [u8],
+    pub sig: &'a [u8],
+    pub proof: &'a [u8],
+    pub image: &'a [u8],
+    pub desc: &'a [u8],
+}
+
+/// The fields of a release that holds: a canonical manifest whose two
+/// signatures verify under `keys`, whose `seams` is this build's, whose
+/// media are the ones it signs, whose image carries this verifier's trust
+/// blob for `submitter`, and whose Sigsum proof for D2's release message
+/// passes C1. The one adjudicator: `release verify` and `pin-firmware` both
+/// call it. Anything else is refused.
+pub fn verify_release(keys: &sig::VerifyingKeys, submitter: &[u8; 32], r: &Release) -> Result<Vec<(String, String)>, String> {
+    let fields = manifest::parse(r.manifest).map_err(|e| e.to_string())?;
+    sig::verify(keys, r.manifest, r.sig).map_err(|e| e.to_string())?;
+    let get = |key: &str| fields.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str()).unwrap_or_default();
+    let want = if seams::SEAMS { "1" } else { "0" };
+    if get("seams") != want {
+        return Err(format!("seams={}: this verifier accepts seams={want} only", get("seams")));
+    }
+    for (key, bytes, name) in [("loader_img_sha256", r.image, "published.img"), ("boot_desc_sha256", r.desc, "boot.desc")] {
+        let shipped = sig::hex(&libcrux_sha2::sha256(bytes));
+        if shipped != get(key) {
+            return Err(format!("{key}: the release's {name} is {shipped}, the signed manifest says {}", get(key)));
+        }
+    }
+    if *submitter == [0; 32] {
+        return Err(format!("{SUBMITTER_FILE} is all zero (the placeholder): no release proof verifies under it"));
+    }
+    check_image(r.image, &expected_blob(submitter)?)?;
+    sigsum_wire::verify(r.proof, &sigsum_wire::release_message(r.manifest, r.sig), submitter, &trust_policy()?)
+        .map_err(|e| format!("the Sigsum proof is refused: {e:?}"))?;
     Ok(fields)
 }

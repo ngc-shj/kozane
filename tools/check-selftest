@@ -225,7 +225,10 @@ CASES_FOR_GATE = {
     "pins": {"pins", "audit-verify-logged-interleave", "policy-tool-no-proof-check", "policy-tool-c1-skipped",
              "policy-tool-ledger-proofs-skipped", "pins-trust-reader", "policy-tool-retired-ignored",
              "policy-tool-ambiguity-unchecked", "policy-tool-cross-check-skipped", "policy-tool-restore-no-proofs",
-             "provision-seams-unchecked", "package-debug", "package-waiver", "package-waiver-removed", "mkcert-constraints",
+             "provision-seams-unchecked",
+             # M10 plan C2, C5: the release verifier and release.py.
+             "release-blob-unchecked", "release-seams-field", "release-attach-cross-check", "release-bin-unchecked",
+             "package-debug", "package-waiver", "package-waiver-removed", "mkcert-constraints",
              "l14-constructor", "l14-codepoint", "finished-ct-eq", "c13-pass-due-pin", "cap-barrier-pin",
              "supervisor-allowlist",
              # M9 plan C12, C14, D13 (the package cases drive the real target).
@@ -317,6 +320,9 @@ CASES_FOR_GATE = {
              # Deviation D-20: the test-seams build and I4.1-I4.3.
              "host-seams-shipped", "vm-launcher-argv", "vm-launcher-seals", "pin-firmware-unsigned",
              "pin-firmware-older",
+             # M10 plan C5: verify_release's proof and media checks, as
+             # pin-firmware runs them.
+             "pin-firmware-unlogged", "pin-firmware-media",
              # Code review T1: the plain (shipped) configuration's own tests.
              "host-plain-seam-option", "host-plain-owner"},
     # M9 plan C6, C11: the gates `make check` does not run, with their own
@@ -2057,10 +2063,33 @@ CASES = {
     # without the sequence check.
     "pin-firmware-unsigned": (["host"], lambda t: edit(
         t, "host/crates/kozane-vm/src/pin.rs",
-        '    let fields = release::verify_release(&keys, &manifest, &sig).map_err(|e| format!("the release does not verify: {e}"))?;\n',
-        '    let _ = (&keys, &sig);\n'
+        '    let fields = release::verify_release(&keys, &submitter, &r).map_err(|e| format!("the release does not verify: {e}"))?;\n',
+        '    let _ = (&keys, &submitter, &r);\n'
         '    let fields = release::manifest::parse(&manifest).map_err(|_| "selftest: manifest".to_string())?;\n'),
                               "pin-firmware: unsigned release pinned"),
+    "pin-firmware-unlogged": (["host"], lambda t: edit(
+        t, "tools/release/src/lib.rs",
+        "    sigsum_wire::verify(r.proof, &sigsum_wire::release_message(r.manifest, r.sig), submitter, &trust_policy()?)\n"
+        '        .map_err(|e| format!("the Sigsum proof is refused: {e:?}"))?;\n', ""),
+                              "pin-firmware: pinned a release without the Sigsum proof is refused"),
+    "pin-firmware-media": (["host"], lambda t: edit(
+        t, "tools/release/src/lib.rs", "        if shipped != get(key) {", "        if shipped != get(key) && false {"),
+                           "pin-firmware: pinned a release without loader_img_sha256: the release's published.img is"),
+    "release-blob-unchecked": (["pins"], lambda t: edit(
+        t, "tools/release/src/lib.rs", "    check_image(r.image, &expected_blob(submitter)?)?;\n", ""),
+                               "---- tests::verify_release_refuses_the_other_policys_image_by_blob stdout ----"),
+    "release-seams-field": (["pins"], lambda t: edit(
+        t, "tools/release/src/lib.rs", '    if get("seams") != want {', '    if get("seams") != want && false {'),
+                            "FAIL the shipped verifier refuses a seams=1 release"),
+    "release-attach-cross-check": (["pins"], lambda t: edit(
+        t, "tools/release.py",
+        '        if not sigsum_verify(message, staged, pathlib.Path(a.pub) / SUBMITTER_FILE, POLICIES[seams], seams == "SEAMS=1"):',
+        "        if False:"),
+                                   "FAIL attach-proof needs sigsum-verify to agree"),
+    "release-bin-unchecked": (["pins"], lambda t: edit(
+        t, "tools/release.py", '    if r.returncode != 0 or r.stdout != want + "\\n":\n        got = r.stdout.strip() or f"no build info (exit {r.returncode})"',
+        '    if False:\n        got = r.stdout.strip() or f"no build info (exit {r.returncode})"'),
+                              "FAIL --release-bin refuses the shipped build"),
     "pin-firmware-older": (["host"], lambda t: edit(
         t, "host/crates/kozane-vm/src/pin.rs",
         "    if let Some(cur) = current\n        && seq < cur.release_seq\n    {\n"

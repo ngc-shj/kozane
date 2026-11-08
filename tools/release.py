@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Signed releases and their verification (M5 plan C13, C12).
 
-  release.py make --keys DIR --pkg DIR --out DIR [--version V] [--kozane-vm FILE] [--allow-dirty]
-  release.py verify --pub DIR --release DIR [--envelope FILE --kind key|pq|tls|audit] [--allow-dirty]
+  release.py make --keys DIR --pkg DIR --out DIR [--version V] [--kozane-vm FILE] [--allow-dirty] [--release-bin BIN]
+  release.py attach-proof --pub DIR --release DIR --proof FILE [--release-bin BIN]
+  release.py verify --pub DIR --release DIR [--envelope FILE --kind key|pq|tls|audit] [--allow-dirty] [--release-bin BIN]
 
 `make` writes OUT/{manifest, manifest.sig, published.img, boot.desc,
 u-boot.bin, kozane-vm}. The manifest's image, descriptor and firmware digests and its
@@ -14,9 +15,17 @@ D5), never given on the command line. Its kozane_vm_sha256 is the host
 launcher's (M9 plan C4), taken from the copy the release ships, which must
 report `SEAMS=0` (a build without the test seams). A tree with
 uncommitted changes to tracked files is refused: the commit a release names
-must be the tree it was built from.
+must be the tree it was built from. Before signing, `release check-image`
+checks that the image carries the verifier's trust blob for the keys
+directory's `sigsum-submitter.pub`, which must not be the all-zero
+placeholder (M10 plan C2, C5). `make` stays offline and writes no proof.
 
-`verify` checks both signatures (tools/release), then recomputes every digest
+`attach-proof` adds `manifest.sigsum-proof`, the canonical form of a Sigsum
+proof for D2's release message, once both tools/release (C1) and sigsum-go's
+`sigsum-verify` accept it (M10 plan C5, D8).
+
+`verify` runs tools/release's `verify_release` (both signatures, the
+image and descriptor digests, the trust blob and the Sigsum proof), then recomputes every digest
 and PCRs 0-8 from the shipped files and compares them with the signed
 fields, and refuses a release_seq other than crates/release-seq's: the
 release is checked against the source it claims to be. The shipped
@@ -27,11 +36,18 @@ also checks that the envelope (of --kind: `key`'s,
 `pqkey`'s, `tlskey`'s or `auditkey`'s) has a sealed object that enforces the signed PCRs
 (`mksecrets check-envelope`, the PDs' own parser).
 
+tools/release runs only after its `--build-info` prints exactly `SEAMS=0`
+(the production trust policy). `--release-bin` (the fixtures only) names a
+test-seams build instead, which must print `SEAMS=1`; `make` then signs
+`seams=1`, which no shipped verifier accepts. No flag selects a policy; the
+binary's build does.
+
 Control class: fail-closed verification gate; a missing file, a failing tool
 or any disagreement is a refusal.
 """
 
 import argparse
+import base64
 import fcntl
 import hashlib
 import os
@@ -47,6 +63,14 @@ sys.path.insert(0, str(ROOT / "tools"))
 import measure  # noqa: E402
 
 RELEASE_BIN = ROOT / "build/release/target/release/release"
+# The tools/release build in use, set once its build info is checked.
+release_bin = None
+SUBMITTER_FILE = "sigsum-submitter.pub"
+POLICIES = {"SEAMS=0": ROOT / "crates/sigsum-wire/policy/sigsum-generic-2025-1.policy",
+            "SEAMS=1": ROOT / "crates/sigsum-wire/policy/test.policy"}
+# sigsum-go's verifier and its version record (probe P2).
+SIGSUM_VERIFY = "/opt/sigsum/bin/sigsum-verify"
+SIGSUM_SOURCE = "/opt/sigsum/SOURCE"
 RELEASE_SEQ_SRC = ROOT / "crates/release-seq/src/lib.rs"
 # The launcher's release build: `cargo build --release -p kozane-vm --locked`
 # in host/, no --features (M9 plan C4).
@@ -61,8 +85,37 @@ def sha256(path: pathlib.Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def checked_release_bin(a) -> str:
+    """tools/release, checked by its build info before any use: the shipped
+    build (`SEAMS=0`) at RELEASE_BIN, or the test-seams build (`SEAMS=1`)
+    `--release-bin` names. Returns the build's line."""
+    global release_bin
+    path, want = (a.release_bin, "SEAMS=1") if a.release_bin else (str(RELEASE_BIN), "SEAMS=0")
+    try:
+        r = subprocess.run([path, "--build-info"], cwd=ROOT, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Refused(f"tools/release {path} --build-info: {e}")
+    if r.returncode != 0 or r.stdout != want + "\n":
+        got = r.stdout.strip() or f"no build info (exit {r.returncode})"
+        raise Refused(f"tools/release {path} reports {got!r}, want {want}"
+                      + (" (--release-bin is the test-seams build)" if a.release_bin else " (the shipped build)"))
+    release_bin = path
+    return want
+
+
+def submitter_is_placeholder(path: pathlib.Path) -> bool:
+    """Whether an OpenSSH ssh-ed25519 line holds the all-zero key; anything
+    unparsable is left to tools/release to refuse by name."""
+    parts = path.read_text().split()
+    try:
+        blob = base64.b64decode(parts[1], validate=True) if len(parts) >= 2 else b""
+    except ValueError:
+        return False
+    return len(blob) >= 32 and blob[-32:] == bytes(32)
+
+
 def tool(*args, capture=True) -> str:
-    r = subprocess.run([str(RELEASE_BIN), *args], cwd=ROOT, capture_output=capture, text=True)
+    r = subprocess.run([release_bin, *args], cwd=ROOT, capture_output=capture, text=True)
     if r.returncode != 0:
         raise Refused((r.stderr or r.stdout or "").strip() or f"tools/release {args[0]} failed")
     return r.stdout
@@ -130,6 +183,10 @@ def make(a) -> None:
     pkg, out = pathlib.Path(a.pkg), pathlib.Path(a.out)
     if out.exists():
         raise Refused(f"{out} already exists")
+    seams = checked_release_bin(a)
+    submitter = pathlib.Path(a.keys) / SUBMITTER_FILE
+    if submitter_is_placeholder(submitter):
+        raise Refused(f"{submitter} is all zero (the placeholder): no release proof could verify under it")
     image, desc, firmware = pkg / "published.img", pkg / "boot.desc", pkg / "u-boot.bin"
     try:
         pcrs = [p.hex() for p in measure.expected_pcrs(desc.read_bytes(), image.read_bytes())]
@@ -141,6 +198,7 @@ def make(a) -> None:
         + measure.check_not_fault_inject(image.read_bytes())
     if placeholder:
         raise Refused("; ".join(placeholder))
+    tool("check-image", "--image", str(image), "--submitter", str(submitter))
     dirty = bool(git("status", "--porcelain", "--untracked-files=no"))
     if dirty and not a.allow_dirty:
         raise Refused("the tree has uncommitted changes; a release must name the commit it was built from")
@@ -158,6 +216,7 @@ def make(a) -> None:
         "pcrs": ",".join(pcrs),
         "cargo_lock_sha256": sha256(ROOT / "Cargo.lock"),
         "release_seq": release_seq(),
+        "seams": seams.removeprefix("SEAMS="),
         **versions(),
     }
     # Built in a staging directory beside OUT and renamed into place only
@@ -184,9 +243,56 @@ def make(a) -> None:
     print(f"release: wrote {out}")
 
 
-def verify(a) -> None:
+def sigsum_verify(message: str, proof: pathlib.Path, submitter: pathlib.Path, policy: pathlib.Path, seams: bool) -> bool:
+    """sigsum-go's verdict (M10 plan D8): True accepted, False refused as a
+    proof; a missing tool, another version or a usage error is a refusal of
+    the attach, never a pass. The fixtures' stand-in replaces the tool
+    only with a test-seams tools/release."""
+    tool_path = os.environ.get("KOZANE_SIGSUM_VERIFY", SIGSUM_VERIFY) if seams else SIGSUM_VERIFY
+    source = os.environ.get("KOZANE_SIGSUM_SOURCE", SIGSUM_SOURCE) if seams else SIGSUM_SOURCE
+    try:
+        version = pathlib.Path(source).read_text().rstrip()
+    except OSError as e:
+        raise Refused(f"sigsum-go's version record {source}: {e}")
+    if version != "v1.0.0":
+        raise Refused(f"sigsum-go is {version!r} ({source}), not v1.0.0")
+    try:
+        r = subprocess.run([tool_path, "--raw-hash", "-k", str(submitter), "-p", str(policy), str(proof)],
+                           input=message + "\n", capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Refused(f"sigsum-verify {tool_path}: {e}")
+    if r.returncode == 0:
+        return True
+    if r.returncode == 1 and r.stderr.startswith(("Sigsum proof failed to verify:", "Invalid proof:")):
+        return False
+    raise Refused(f"sigsum-verify did not examine the proof (exit {r.returncode}): {r.stderr.strip()}")
+
+
+def attach_proof(a) -> None:
+    seams = checked_release_bin(a)
     rel = pathlib.Path(a.release)
-    printed = tool("verify", "--pub", a.pub, "--manifest", str(rel / "manifest"), "--sig", str(rel / "manifest.sig"))
+    target = rel / "manifest.sigsum-proof"
+    if os.path.lexists(target):
+        raise Refused(f"{target} already exists")
+    staged = rel / f".manifest.sigsum-proof.{os.getpid()}"
+    try:
+        tool("check-proof", "--pub", a.pub, "--release", str(rel), "--proof", a.proof, "--out", str(staged))
+        message = hashlib.sha256(b"kozane-release-v1\0" + (rel / "manifest").read_bytes()
+                                 + (rel / "manifest.sig").read_bytes()).hexdigest()
+        if not sigsum_verify(message, staged, pathlib.Path(a.pub) / SUBMITTER_FILE, POLICIES[seams], seams == "SEAMS=1"):
+            raise Refused("sigsum-verify refuses a proof tools/release accepts: the verifiers disagree")
+        # A link fails if the name exists: an attach never replaces a proof.
+        os.link(staged, target)
+    finally:
+        if os.path.lexists(staged):
+            os.unlink(staged)
+    print(f"release: attached {target}")
+
+
+def verify(a) -> None:
+    checked_release_bin(a)
+    rel = pathlib.Path(a.release)
+    printed = tool("verify", "--pub", a.pub, "--release", str(rel))
     fields = dict(line.split("=", 1) for line in printed.splitlines() if "=" in line)
     image, desc, firmware = rel / "published.img", rel / "boot.desc", rel / "u-boot.bin"
     if fields.get("commit", "").endswith("-dirty") and not a.allow_dirty:
@@ -199,9 +305,8 @@ def verify(a) -> None:
         pcrs = measure.expected_pcrs(desc.read_bytes(), image.read_bytes())
     except measure.DescriptorError as e:
         raise Refused(str(e))
+    # The image and descriptor digests are verify_release's.
     want = {
-        "loader_img_sha256": sha256(image),
-        "boot_desc_sha256": sha256(desc),
         "firmware_sha256": sha256(firmware),
         "pcrs": ",".join(p.hex() for p in pcrs),
     }
@@ -232,17 +337,24 @@ def main() -> int:
     m.add_argument("--version", default="m5-dev")
     m.add_argument("--kozane-vm", default=str(KOZANE_VM_BIN))
     m.add_argument("--allow-dirty", action="store_true")
+    m.add_argument("--release-bin")
+    ap_attach = sub.add_parser("attach-proof")
+    ap_attach.add_argument("--pub", required=True)
+    ap_attach.add_argument("--release", required=True)
+    ap_attach.add_argument("--proof", required=True)
+    ap_attach.add_argument("--release-bin")
     v = sub.add_parser("verify")
     v.add_argument("--pub", required=True)
     v.add_argument("--release", required=True)
     v.add_argument("--envelope")
     v.add_argument("--kind", choices=("key", "pq", "tls", "audit"))
     v.add_argument("--allow-dirty", action="store_true")
+    v.add_argument("--release-bin")
     a = ap.parse_args()
     if a.cmd == "verify" and bool(a.envelope) != bool(a.kind):
         ap.error("--envelope and --kind go together")
     try:
-        (make if a.cmd == "make" else verify)(a)
+        {"make": make, "attach-proof": attach_proof, "verify": verify}[a.cmd](a)
     except (Refused, measure.DescriptorError, OSError) as e:
         print(f"release: refused: {e}")
         return 1

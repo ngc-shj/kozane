@@ -1,14 +1,19 @@
 """tools/release.py end to end with ephemeral keys and a synthetic package
 (M5 plan C13, C12). The envelope check is mksecrets' own test.
 
-Usage: python3 tests/tools/test_release.py   (after `make release-tool`)
-The launcher is a shell stand-in for `kozane-vm --build-info`.
+Usage: python3 tests/tools/test_release.py   (after `make release-tool release-seams`)
+The launcher is a shell stand-in for `kozane-vm --build-info`. M10 plan C5:
+releases are made and verified with the test-seams verifier
+(`--release-bin`), the synthetic image carries its trust blob for the test
+log's submitter, and the proofs come from tools/sigsum-testlog.
 Prints "RELEASE-FIXTURES <n>" and exits non-zero on any mismatch.
 """
 
 import hashlib
+import os
 import pathlib
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -21,6 +26,8 @@ import measure  # noqa: E402
 RELEASE = [sys.executable, str(ROOT / "tools/release.py")]
 SEQ = re.search(r"^pub const RELEASE_SEQ: u32 = (\d+);$", (ROOT / "crates/release-seq/src/lib.rs").read_text(), re.M)[1]
 BIN = str(ROOT / "build/release/target/release/release")
+SEAMS_BIN = str(ROOT / "build/release-seams/target/release/release")
+TESTLOG = [sys.executable, "-B", str(ROOT / "tools/sigsum-testlog")]
 SLOT = measure.BUNDLE_MAX
 # The four envelopes, then the two bundle slots (descriptor v3).
 # The firmware the release ships (M9 plan C2): U-Boot stand-in bytes.
@@ -39,16 +46,39 @@ def run(*args) -> tuple:
     return r.returncode, r.stdout + r.stderr
 
 
+def testlog(*args) -> bytes:
+    r = subprocess.run([*TESTLOG, *args], capture_output=True)
+    if r.returncode:
+        raise SystemExit(f"sigsum-testlog {args[0]} failed: {r.stderr.decode()}")
+    return r.stdout
+
+
+SUBMITTER = testlog("submitter", "--ssh")
+# Another sound key: the blob it gives is not the test submitter's.
+OTHER_SUBMITTER = testlog("submitter", "--ssh", "--submitter", "1")
+
+
+def trust_blob(submitter: pathlib.Path) -> bytes:
+    rc, out = run(SEAMS_BIN, "trust-blob", "--submitter", str(submitter))
+    if rc:
+        raise SystemExit(f"trust-blob failed: {out}")
+    return bytes.fromhex(out.strip())
+
+
 def setup(d: pathlib.Path) -> None:
     for name in ("keys", "other"):
         rc, out = run(BIN, "keygen", "--dir", str(d / name), "--forbid", str(ROOT))
         if rc:
             raise SystemExit(f"keygen failed: {out}")
+        (d / name / "sigsum-submitter.pub").write_bytes(SUBMITTER)
     pkg = d / "pkg"
     pkg.mkdir()
     # Code-like bytes everywhere except the six ranges, which hold the zero
-    # placeholder as a published image does.
+    # placeholder as a published image does; the trust blob sits in the code
+    # (M10 plan C2), where the `policy` PD's static would.
     image = bytearray(bytes(range(1, 256)) * 65)[:0x4000] + bytes(2 * SLOT) + bytes(range(1, 256))
+    blob = trust_blob(d / "keys/sigsum-submitter.pub")
+    image[0x200:0x200 + len(blob)] = blob
     for at, length in RANGES:
         image[at:at + length] = bytes(length)
     image = bytes(image)
@@ -67,14 +97,36 @@ def write_pcrs(pkg: pathlib.Path):
     (pkg / "pcrs").write_text("".join(p.hex() + "\n" for p in pcrs))
 
 
-def make(d, out="rel", launcher="kozane-vm"):
-    return run(*RELEASE, "make", "--keys", str(d / "keys"), "--pkg", str(d / "pkg"), "--out", str(d / out),
-               "--kozane-vm", str(d / launcher), "--allow-dirty")
+def make(d, out="rel", launcher="kozane-vm", attach=True):
+    """`make`, then (by default) a test-log proof attached as the owner
+    would: `sigsum-submit`'s output through `attach-proof`."""
+    rc, text = run(*RELEASE, "make", "--keys", str(d / "keys"), "--pkg", str(d / "pkg"), "--out", str(d / out),
+                   "--kozane-vm", str(d / launcher), "--allow-dirty", "--release-bin", SEAMS_BIN)
+    if rc == 0 and attach:
+        rc, more = attach_proof(d, out)
+        text += more
+    return rc, text
+
+
+def release_proof(d, rel="rel", domain=b"kozane-release-v1\0", cosigners="0,1,2", submitter="0") -> pathlib.Path:
+    """A test-log proof for D2's message over `rel`'s manifest and signature."""
+    message = hashlib.sha256(domain + (d / rel / "manifest").read_bytes() + (d / rel / "manifest.sig").read_bytes())
+    path = d / f"{rel}.proof"
+    path.write_bytes(testlog("proof", "--message", message.hexdigest(), "--cosigners", cosigners, "--submitter", submitter))
+    return path
+
+
+def attach_proof(d, rel="rel", proof=None, env=None):
+    proof = proof or release_proof(d, rel)
+    r = subprocess.run([*RELEASE, "attach-proof", "--pub", str(d / "keys"), "--release", str(d / rel), "--proof", str(proof),
+                        "--release-bin", SEAMS_BIN], cwd=ROOT, capture_output=True, text=True, env=env)
+    return r.returncode, r.stdout + r.stderr
 
 
 def verify(d, pub="keys", rel="rel", *extra):
     # The test tree may be dirty, so its releases may carry -dirty.
-    return run(*RELEASE, "verify", "--pub", str(d / pub), "--release", str(d / rel), "--allow-dirty", *extra)
+    return run(*RELEASE, "verify", "--pub", str(d / pub), "--release", str(d / rel), "--allow-dirty",
+               "--release-bin", SEAMS_BIN, *extra)
 
 
 def flip(path: pathlib.Path, at: int = 100):
@@ -87,21 +139,22 @@ def case_allow(d):
     rc, out = make(d)
     rc2, out2 = verify(d)
     signed = (d / "rel/manifest").read_text().splitlines() if rc == 0 else []
-    return rc == 0 and rc2 == 0 and "release: verified" in out2 and f"release_seq={SEQ}" in signed, out + out2
+    return rc == 0 and rc2 == 0 and "release: verified" in out2 and f"release_seq={SEQ}" in signed \
+        and "seams=1" in signed, out + out2
 
 
 def case_image(d):
     make(d)
     flip(d / "rel/published.img")
     rc, out = verify(d)
-    return rc == 1 and "loader_img_sha256" in out, out
+    return rc == 1 and "loader_img_sha256: the release's published.img is" in out, out
 
 
 def case_desc(d):
     make(d)
     flip(d / "rel/boot.desc", 20)
     rc, out = verify(d)
-    return rc == 1 and ("boot_desc_sha256" in out or "measure:" in out), out
+    return rc == 1 and "boot_desc_sha256: the release's boot.desc is" in out, out
 
 
 def case_firmware(d):
@@ -212,11 +265,11 @@ def case_keys_in_repo(d):
 def case_sign_fails_leaves_nothing(d):
     bad = d / "badkeys"
     bad.mkdir()
-    for f in ("ed25519.pub", "ml-dsa-65.pub", "ml-dsa-65.key"):
+    for f in ("ed25519.pub", "ml-dsa-65.pub", "ml-dsa-65.key", "sigsum-submitter.pub"):
         (bad / f).write_bytes((d / "keys" / f).read_bytes())
     (bad / "ed25519.key").write_text("00\n")
     rc, out = run(*RELEASE, "make", "--keys", str(bad), "--pkg", str(d / "pkg"), "--out", str(d / "rel"),
-                  "--kozane-vm", str(d / "kozane-vm"), "--allow-dirty")
+                  "--kozane-vm", str(d / "kozane-vm"), "--allow-dirty", "--release-bin", SEAMS_BIN)
     leftovers = [p.name for p in d.iterdir() if p.name.startswith(".rel.")]
     rc2, out2 = make(d)
     return rc == 1 and not leftovers and rc2 == 0 and (d / "rel/manifest.sig").exists(), out + out2
@@ -224,7 +277,7 @@ def case_sign_fails_leaves_nothing(d):
 
 def signed_release(d, commit: str, image: bytes = None, seq: str = SEQ, launcher: bytes = LAUNCHER) -> bool:
     """A release signed by hand, bypassing `make`'s own refusals, so each of
-    verify's checks can be met on its own: OUT is d/rel."""
+    verify's checks can be met on its own: OUT is d/rel, with its proof."""
     rel = d / "rel"
     rel.mkdir()
     img = image if image is not None else (d / "pkg/published.img").read_bytes()
@@ -235,7 +288,7 @@ def signed_release(d, commit: str, image: bytes = None, seq: str = SEQ, launcher
               "firmware_sha256": hashlib.sha256(FIRMWARE).hexdigest(),
               "pcrs": ",".join(p.hex() for p in measure.expected_pcrs(desc, img)),
               "cargo_lock_sha256": "x", "release_seq": seq, "verus": "x", "kani": "x",
-              "kozane_vm_sha256": hashlib.sha256(launcher).hexdigest()}
+              "kozane_vm_sha256": hashlib.sha256(launcher).hexdigest(), "seams": "1"}
     rc, manifest = run(BIN, "render", *(f"{k}={v}" for k, v in fields.items()))
     (rel / "manifest").write_text(manifest)
     rc2, _ = run(BIN, "sign", "--keys", str(d / "keys"), "--manifest", str(rel / "manifest"),
@@ -245,11 +298,12 @@ def signed_release(d, commit: str, image: bytes = None, seq: str = SEQ, launcher
     (rel / "u-boot.bin").write_bytes(FIRMWARE)
     (rel / "kozane-vm").write_bytes(launcher)
     (rel / "kozane-vm").chmod(0o755)
+    (rel / "manifest.sigsum-proof").write_bytes(release_proof(d).read_bytes())
     return rc == 0 and rc2 == 0
 
 
 def verify_default(d):
-    return run(*RELEASE, "verify", "--pub", str(d / "keys"), "--release", str(d / "rel"))
+    return run(*RELEASE, "verify", "--pub", str(d / "keys"), "--release", str(d / "rel"), "--release-bin", SEAMS_BIN)
 
 
 def case_dirty_refused(d):
@@ -343,7 +397,7 @@ def case_release_seq_missing(d):
     signed (the tool's canonical key set)."""
     rc, out = run(BIN, "render", "version=x", "commit=x", "dev_image=x", "loader_img_sha256=x", "boot_desc_sha256=x",
                   "firmware_sha256=x", "pcrs=x", "cargo_lock_sha256=x", "verus=x", "kani=x",
-                  "kozane_vm_sha256=x")
+                  "kozane_vm_sha256=x", "seams=0")
     return rc == 1 and "manifest key release_seq is missing" in out, out
 
 
@@ -356,6 +410,124 @@ def case_kind_tls_audit(d):
     return rc == 2 and "--envelope and --kind go together" in out and rc_audit == 2 \
         and "--envelope and --kind go together" in out_audit and rc2 == 2 and "invalid choice" in out2, \
         out + out_audit + out2
+
+
+# M10 plan C5: the proof, the seams builds and the image check.
+
+def case_no_proof(d):
+    make(d, attach=False)
+    rc, out = verify(d)
+    return rc == 1 and "manifest.sigsum-proof" in out, out
+
+
+def case_attach_other_manifest(d):
+    make(d, attach=False)
+    make(d, out="rel2", attach=False)
+    rc, out = attach_proof(d, proof=release_proof(d, "rel2"))
+    return rc == 1 and "the Sigsum proof is refused" in out and not (d / "rel/manifest.sigsum-proof").exists(), out
+
+
+def case_attach_bundle_proof(d):
+    make(d, attach=False)
+    rc, out = attach_proof(d, proof=release_proof(d, domain=b"kozane-bundle-v2\0"))
+    return rc == 1 and "the Sigsum proof is refused" in out and not (d / "rel/manifest.sigsum-proof").exists(), out
+
+
+def case_attach_below_quorum(d):
+    make(d, attach=False)
+    rc, out = attach_proof(d, proof=release_proof(d, cosigners="0"))
+    return rc == 1 and "the Sigsum proof is refused" in out and not (d / "rel/manifest.sigsum-proof").exists(), out
+
+
+def case_verify_swapped_proof(d):
+    """A proof attached to one release, copied beside another, is refused
+    by verify too."""
+    make(d)
+    make(d, out="rel2", attach=False)
+    shutil.copyfile(d / "rel/manifest.sigsum-proof", d / "rel2/manifest.sigsum-proof")
+    rc, out = verify(d, rel="rel2")
+    return rc == 1 and "the Sigsum proof is refused" in out, out
+
+
+def case_attach_existing(d):
+    make(d)
+    rc, out = attach_proof(d)
+    return rc == 1 and "already exists" in out, out
+
+
+def go_stub(d, verdict: str) -> dict:
+    """A sigsum-verify stand-in and its version record, for the seams
+    verifier only."""
+    stub = d / "sigsum-verify"
+    stub.write_text("#!/bin/sh\ncat > /dev/null\n" + verdict + "\n")
+    stub.chmod(0o755)
+    (d / "SOURCE").write_text("v1.0.0\n")
+    return {**os.environ, "KOZANE_SIGSUM_VERIFY": str(stub), "KOZANE_SIGSUM_SOURCE": str(d / "SOURCE")}
+
+
+def case_attach_disagreement(d):
+    """C1 accepts, sigsum-verify refuses: nothing is attached (D8)."""
+    make(d, attach=False)
+    env = go_stub(d, "echo 'Sigsum proof failed to verify: stub' >&2; exit 1")
+    rc, out = attach_proof(d, env=env)
+    left = [p.name for p in (d / "rel").iterdir() if "sigsum-proof" in p.name]
+    return rc == 1 and "the verifiers disagree" in out and not left, out
+
+
+def case_attach_unusable_go(d):
+    """A sigsum-verify that did not examine the proof is no verdict."""
+    make(d, attach=False)
+    env = go_stub(d, "echo 'usage: sigsum-verify' >&2; exit 2")
+    rc, out = attach_proof(d, env=env)
+    (d / "SOURCE").write_text("v0.9.0\n")
+    rc2, out2 = attach_proof(d, env=env)
+    return rc == 1 and "did not examine the proof" in out and rc2 == 1 and "not v1.0.0" in out2 \
+        and not (d / "rel/manifest.sigsum-proof").exists(), out + out2
+
+
+def case_make_placeholder_key(d):
+    shutil.copyfile(ROOT / "config/placeholder-submitter.pub", d / "keys/sigsum-submitter.pub")
+    rc, out = make(d)
+    return rc == 1 and "all zero (the placeholder)" in out and not (d / "rel").exists(), out
+
+
+def case_make_other_blob(d):
+    """An image built for another submitter key fails `check-image` before
+    anything is signed."""
+    (d / "keys/sigsum-submitter.pub").write_bytes(OTHER_SUBMITTER)
+    rc, out = make(d)
+    return rc == 1 and "not this verifier's" in out and not (d / "rel").exists(), out
+
+
+def case_shipped_refuses_seams_release(d):
+    """The shipped verifier refuses a seams=1 release by its field."""
+    make(d)
+    rc, out = run(BIN, "verify", "--pub", str(d / "keys"), "--release", str(d / "rel"))
+    return rc == 1 and "seams=1: this verifier accepts seams=0 only" in out, out
+
+
+def case_release_bin_shipped(d):
+    """--release-bin names the test-seams build; the shipped one is refused."""
+    rc, out = run(*RELEASE, "make", "--keys", str(d / "keys"), "--pkg", str(d / "pkg"), "--out", str(d / "rel"),
+                  "--kozane-vm", str(d / "kozane-vm"), "--allow-dirty", "--release-bin", BIN)
+    return rc == 1 and "reports 'SEAMS=0', want SEAMS=1" in out and not (d / "rel").exists(), out
+
+
+def case_default_bin_seams(d):
+    """A seams build at RELEASE_BIN is refused: tools/release.py run from a
+    copy of the tree whose shipped path holds the seams binary."""
+    tree = d / "tree"
+    for rel in ("tools/release.py", "tools/measure.py", "crates/release-seq/src/lib.rs", "crates/limits/src/lib.rs"):
+        (tree / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / rel, tree / rel)
+    shipped = tree / "build/release/target/release/release"
+    shipped.parent.mkdir(parents=True)
+    shutil.copyfile(SEAMS_BIN, shipped)
+    shipped.chmod(0o755)
+    make(d)
+    rc, out = run(sys.executable, str(tree / "tools/release.py"), "verify", "--pub", str(d / "keys"),
+                  "--release", str(d / "rel"), "--allow-dirty")
+    return rc == 1 and "reports 'SEAMS=1', want SEAMS=0" in out, out
 
 
 CASES = [
@@ -389,6 +561,19 @@ CASES = [
     ("a bundle slot range over non-zero image bytes is refused", case_slot_over_code),
     ("a version-2 descriptor is refused", case_v2_descriptor),
     ("verify takes --kind tls and --kind audit", case_kind_tls_audit),
+    ("verify refuses a release without a Sigsum proof", case_no_proof),
+    ("attach-proof refuses a proof for another manifest", case_attach_other_manifest),
+    ("attach-proof refuses a bundle proof offered for a release", case_attach_bundle_proof),
+    ("attach-proof refuses a proof below the quorum", case_attach_below_quorum),
+    ("verify refuses another release's proof", case_verify_swapped_proof),
+    ("attach-proof never replaces a proof", case_attach_existing),
+    ("attach-proof needs sigsum-verify to agree", case_attach_disagreement),
+    ("attach-proof refuses an unusable sigsum-verify", case_attach_unusable_go),
+    ("make refuses the placeholder submitter key", case_make_placeholder_key),
+    ("make refuses an image without this verifier's trust blob", case_make_other_blob),
+    ("the shipped verifier refuses a seams=1 release", case_shipped_refuses_seams_release),
+    ("--release-bin refuses the shipped build", case_release_bin_shipped),
+    ("RELEASE_BIN refuses a seams build", case_default_bin_seams),
 ]
 
 

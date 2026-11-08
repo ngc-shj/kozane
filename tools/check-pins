@@ -1851,8 +1851,9 @@ def check_lock_pins(root: pathlib.Path, out: list):
 # P40: the test seams' two modules.
 SEAMS = re.compile(r'feature\s*=\s*"test-seams"')
 SEAM_FILES = {"host/crates/kozane-vm/src/resolve.rs", "client/crates/client-cli/src/seams.rs",
-              # M10 plan C4: the policy tool's compiled-in trust policy.
-              "tools/policy/src/seams.rs"}
+              # M10 plan C4, C5: the policy tool's and the release
+              # verifier's compiled-in trust policy.
+              "tools/policy/src/seams.rs", "tools/release/src/seams.rs"}
 
 
 def check_seams(root: pathlib.Path, out: list):

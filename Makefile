@@ -402,7 +402,7 @@ laws: | $(counts)
 	cargo run --locked -q -p laws -- check --system $(system) --policy $(policy) --search-path $(BUILD) --no-elf-check
 	echo "LAWS-SYSTEMS 1" > $(counts)/laws
 
-pins: release-tool policy-tool policy-seams | $(counts)
+pins: release-tool release-seams policy-tool policy-seams | $(counts)
 	tools/check-pins > $(counts)/pins.log || { cat $(counts)/pins.log; exit 1; }
 	# M7 plan C8: what the supervisor's source may name (RM7-5).
 	cargo run --locked -q -p supervisor-allowlist -- crates/pds/supervisor/src >> $(counts)/pins.log \
@@ -438,6 +438,8 @@ pins: release-tool policy-tool policy-seams | $(counts)
 	python3 tests/tools/test_audit_verify.py >> $(counts)/pins.log || { cat $(counts)/pins.log; exit 1; }
 	cargo clippy --locked --manifest-path tools/release/Cargo.toml --target-dir $(BUILD)/release/target --all-targets -- -D warnings \
 		> $(counts)/release-lint.log 2>&1 || { cat $(counts)/release-lint.log; exit 1; }
+	cargo clippy --locked --manifest-path tools/release/Cargo.toml --features test-seams --target-dir $(BUILD)/release-seams/target \
+		--all-targets -- -D warnings >> $(counts)/release-lint.log 2>&1 || { cat $(counts)/release-lint.log; exit 1; }
 	cargo test --locked --manifest-path tools/release/Cargo.toml --target-dir $(BUILD)/release/target \
 		> $(counts)/release-unit.log 2>&1 || { cat $(counts)/release-unit.log; exit 1; }
 	awk '/^test result: ok\./ { n += $$4 } END { print "UNIT-RELEASE-TOOL", n + 0 }' $(counts)/release-unit.log >> $(counts)/pins.log
@@ -524,17 +526,32 @@ firmware: $(firmware) $(firmware_measure)
 # M5 plan C13: hybrid-signed releases with dev keys (residual RM5-1).
 #   make release-keys KEYS=<new dir outside the repo and cache volumes>
 #   make release KEYS=<dir> PKG=<package OUT> OUT=<new dir>
+#   make release-attach PUB=<keys dir> REL=<release dir> PROOF=<sigsum-submit's proof>
 #   make release-verify PUB=<keys dir> REL=<release dir> [ENVELOPE=<file> KIND=key|pq|tls]
+# M10 plan C5: KEYS and PUB hold sigsum-submitter.pub too; `release` stays
+# offline, and tools/sigsum-submit --release then `release-attach` add the
+# Sigsum proof that `release-verify` and pin-firmware require.
 release_bin := $(BUILD)/release/target/release/release
-.PHONY: release-tool release-keys release release-verify
+.PHONY: release-tool release-seams release-keys release release-attach release-verify
 release-tool:
 	cargo build --locked --release --manifest-path tools/release/Cargo.toml --target-dir $(BUILD)/release/target
+	$(release_bin) --build-info | grep -qx 'SEAMS=0' || { echo "release-tool: the shipped build is not SEAMS=0"; exit 1; }
+# M10 plan C5: the release verifier with the test log's trust policy, in its
+# own target directory, never shipped (tools/release.py --release-bin).
+release_seams_bin = $(BUILD)/release-seams/target/release/release
+release-seams:
+	cargo build --locked --release --manifest-path tools/release/Cargo.toml --features test-seams \
+		--target-dir $(BUILD)/release-seams/target
+	$(release_seams_bin) --build-info | grep -qx 'SEAMS=1' || { echo "release-seams: the seams build is not SEAMS=1"; exit 1; }
 release-keys: release-tool
 	test -n "$(KEYS)" || { echo "release-keys: set KEYS=<dir>"; exit 1; }
 	$(release_bin) keygen --dir $(KEYS) --forbid $(CURDIR) --forbid $(HOME)/.cargo/registry
 release: release-tool host-launcher
 	test -n "$(KEYS)" -a -n "$(PKG)" -a -n "$(OUT)" || { echo "release: set KEYS= PKG= OUT="; exit 1; }
 	python3 tools/release.py make --keys $(KEYS) --pkg $(PKG) --out $(OUT)
+release-attach: release-tool
+	test -n "$(PUB)" -a -n "$(REL)" -a -n "$(PROOF)" || { echo "release-attach: set PUB= REL= PROOF="; exit 1; }
+	python3 tools/release.py attach-proof --pub $(PUB) --release $(REL) --proof $(PROOF)
 release-verify: release-tool
 	test -n "$(PUB)" -a -n "$(REL)" || { echo "release-verify: set PUB= REL="; exit 1; }
 	python3 tools/release.py verify --pub $(PUB) --release $(REL) $(if $(ENVELOPE),--envelope $(ENVELOPE) --kind $(KIND))

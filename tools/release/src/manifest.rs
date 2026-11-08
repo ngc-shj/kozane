@@ -8,8 +8,9 @@
 /// the envelopes are sealed to, comma-separated (M7 plan C4). `release_seq`
 /// is the release's `RELEASE_SEQ` (M8 plan C9, D5), a canonical decimal `u32`.
 /// `kozane_vm_sha256` is the host launcher's, the release build without test
-/// seams (M9 plan C4).
-pub const KEYS: [&str; 12] = [
+/// seams (M9 plan C4). `seams` is `0`, or `1` for a release made with the
+/// test-seams verifier (M10 plan C5), which only that verifier accepts.
+pub const KEYS: [&str; 13] = [
     "boot_desc_sha256",
     "cargo_lock_sha256",
     "commit",
@@ -20,6 +21,7 @@ pub const KEYS: [&str; 12] = [
     "loader_img_sha256",
     "pcrs",
     "release_seq",
+    "seams",
     "verus",
     "version",
 ];
@@ -77,7 +79,7 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<(String, String)>, ManifestError> {
         if !KEYS.contains(&key) {
             return Err(ManifestError::Unknown(key.to_string()));
         }
-        if key == "release_seq" && !is_canonical_u32(value) {
+        if (key == "release_seq" && !is_canonical_u32(value)) || (key == "seams" && value != "0" && value != "1") {
             return Err(ManifestError::BadValue(n));
         }
         if let Some((last, _)) = fields.last() {

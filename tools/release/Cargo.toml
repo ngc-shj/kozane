@@ -11,5 +11,15 @@ license = "BSD-2-Clause"
 [dependencies]
 libcrux-ml-dsa = { version = "=0.0.11", default-features = false, features = ["std", "mldsa65"] }
 libcrux-ed25519 = "=0.0.10"
+# The media digests `verify_release` compares (M10 plan C5).
+libcrux-sha2 = "=0.0.9"
 # Wipes the decode-time copies of the signing keys (L12).
 zeroize = { version = "=1.9.1", features = ["alloc"] }
+# C1 and the trust blob (M10 plan C2, C5): the release proof and the image
+# check, with the encoders host tools use.
+sigsum-wire = { path = "../../crates/sigsum-wire", features = ["render"] }
+
+[features]
+# The test log's trust policy instead of the production one (M10 plan C5),
+# confined to src/seams.rs; `--build-info` prints SEAMS=1. Never shipped.
+test-seams = []

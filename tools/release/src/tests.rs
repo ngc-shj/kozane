@@ -2,7 +2,7 @@
 
 use crate::manifest::{self, ManifestError};
 use crate::sig::{self, SigError};
-use crate::verify_release;
+use crate::{Release, check_image, expected_blob, seams, verify_release};
 
 fn counter_rng() -> impl FnMut(&mut [u8]) -> bool {
     let mut n = 1u8;
@@ -26,6 +26,7 @@ fn good_manifest() -> Vec<u8> {
         ("pcrs", "d0,d1,d2,d3,d4,d5,d6,d7,d8"),
         ("cargo_lock_sha256", "ee"),
         ("release_seq", "1"),
+        ("seams", "0"),
         ("verus", "0.2026.10.04.426d8b0"),
         ("kani", "0.68.0"),
         ("kozane_vm_sha256", "ff"),
@@ -175,7 +176,7 @@ fn uppercase_hex_in_a_signature_file_is_refused() {
 fn release_seq_is_a_signed_canonical_key() {
     let m = good_manifest();
     let text = String::from_utf8(m.clone()).unwrap();
-    assert!(text.contains("\npcrs=d0,d1,d2,d3,d4,d5,d6,d7,d8\nrelease_seq=1\nversion="));
+    assert!(text.contains("\npcrs=d0,d1,d2,d3,d4,d5,d6,d7,d8\nrelease_seq=1\nseams=0\nversion="));
     let (pk, _, s) = signed();
     let raised = text.replace("release_seq=1\n", "release_seq=2\n");
     assert_eq!(sig::verify(&pk, raised.as_bytes(), &s), Err(SigError::Ed25519Invalid));
@@ -205,16 +206,175 @@ fn kozane_vm_sha256_is_a_signed_key() {
     assert_eq!(manifest::parse(&missing), Err(ManifestError::Missing("kozane_vm_sha256".into())));
 }
 
-/// The library entry point the launcher links: the fields of a verified
-/// manifest, and a refusal for a manifest that fails either check.
+/// M10 plan C5: `seams` is a signed key with two spellings, and a manifest
+/// from before it (v0.2.0) is no release.
 #[test]
-fn verify_release_returns_the_fields_only_when_both_hold() {
-    let (pk, m, s) = signed();
-    let fields = verify_release(&pk, &m, &s).unwrap();
-    assert!(fields.iter().any(|(k, v)| k == "release_seq" && v == "1"));
-    let mut forged = m.clone();
-    forged[3] ^= 1;
-    assert!(verify_release(&pk, &forged, &s).is_err());
-    let unparsable = [m.as_slice(), b"zzz=1\n"].concat();
-    assert_eq!(verify_release(&pk, &unparsable, &s), Err("manifest key zzz is unknown".into()));
+fn seams_is_a_signed_key_of_two_values() {
+    let m = good_manifest();
+    let text = String::from_utf8(m.clone()).unwrap();
+    assert!(text.contains("\nrelease_seq=1\nseams=0\nversion="));
+    for bad in ["2", "01", "00", "true", " 0"] {
+        let m = text.replace("seams=0\n", &format!("seams={bad}\n"));
+        assert!(matches!(manifest::parse(m.as_bytes()), Err(ManifestError::BadValue(_))), "{bad}");
+    }
+    assert!(manifest::parse(text.replace("seams=0\n", "seams=1\n").as_bytes()).is_ok());
+    let missing: Vec<u8> = m.split_inclusive(|&b| b == b'\n').filter(|l| !l.starts_with(b"seams=")).flatten().copied().collect();
+    assert_eq!(manifest::parse(&missing), Err(ManifestError::Missing("seams".into())));
+}
+
+/// A sound submitter key (the test's own; no log signs with it).
+fn submitter() -> [u8; 32] {
+    let mut public = [0u8; 32];
+    libcrux_ed25519::secret_to_public(&mut public, &[9u8; 32]);
+    public
+}
+
+/// The blob of the policy this build did not compile in: the test log's in
+/// a shipped build, the production one in a test-seams build.
+fn other_policy_blob(key: &[u8; 32]) -> Vec<u8> {
+    let text: &[u8] = if seams::SEAMS {
+        include_bytes!("../../../crates/sigsum-wire/policy/sigsum-generic-2025-1.policy")
+    } else {
+        include_bytes!("../../../crates/sigsum-wire/policy/test.policy")
+    };
+    let mut out = [0u8; 2048];
+    let n = sigsum_wire::blob::encode(&sigsum_wire::policy::parse(text).unwrap(), key, &mut out).unwrap();
+    out[..n].to_vec()
+}
+
+/// A release over `image` signed with `seams_value`; its proof is the
+/// caller's.
+struct Signed {
+    pk: sig::VerifyingKeys,
+    manifest: Vec<u8>,
+    sig: Vec<u8>,
+    image: Vec<u8>,
+    desc: Vec<u8>,
+}
+
+impl Signed {
+    fn release<'a>(&'a self, proof: &'a [u8]) -> Release<'a> {
+        Release { manifest: &self.manifest, sig: &self.sig, proof, image: &self.image, desc: &self.desc }
+    }
+}
+
+fn signed_release(image: Vec<u8>, seams_value: &str) -> Signed {
+    let desc = b"boot descriptor stand-in".to_vec();
+    let digest = |b: &[u8]| sig::hex(&libcrux_sha2::sha256(b));
+    let (img_hash, desc_hash) = (digest(&image), digest(&desc));
+    let m = manifest::render(&[
+        ("version", "m10-dev"),
+        ("commit", "0123456789abcdef0123456789abcdef01234567"),
+        ("dev_image", "sha256:aa"),
+        ("loader_img_sha256", &img_hash),
+        ("boot_desc_sha256", &desc_hash),
+        ("firmware_sha256", "ab"),
+        ("pcrs", "d0"),
+        ("cargo_lock_sha256", "ee"),
+        ("release_seq", "2"),
+        ("seams", seams_value),
+        ("verus", "x"),
+        ("kani", "x"),
+        ("kozane_vm_sha256", "ff"),
+    ])
+    .unwrap();
+    let mut rng = counter_rng();
+    let (sk, pk) = sig::keygen(&mut rng).unwrap();
+    let s = sig::sign(&sk, &m, &mut rng).unwrap();
+    Signed { pk, manifest: m, sig: s, image, desc }
+}
+
+fn this_seams() -> &'static str {
+    if seams::SEAMS { "1" } else { "0" }
+}
+
+fn image_with(blob: &[u8]) -> Vec<u8> {
+    [b"code before ".as_slice(), blob, b" code after"].concat()
+}
+
+/// Every check before the proof holds, so the refusal is C1's: no proof.
+#[test]
+fn verify_release_reaches_the_proof_only_when_the_rest_holds() {
+    let key = submitter();
+    let r = signed_release(image_with(&expected_blob(&key).unwrap()), this_seams());
+    let err = verify_release(&r.pk, &key, &r.release(b"")).unwrap_err();
+    assert!(err.starts_with("the Sigsum proof is refused"), "{err}");
+}
+
+#[test]
+fn verify_release_refuses_the_other_seams_value_by_field() {
+    let key = submitter();
+    let other = if seams::SEAMS { "0" } else { "1" };
+    let r = signed_release(image_with(&expected_blob(&key).unwrap()), other);
+    let err = verify_release(&r.pk, &key, &r.release(b"")).unwrap_err();
+    assert_eq!(err, format!("seams={other}: this verifier accepts seams={} only", this_seams()));
+}
+
+#[test]
+fn verify_release_refuses_the_other_policys_image_by_blob() {
+    let key = submitter();
+    let r = signed_release(image_with(&other_policy_blob(&key)), this_seams());
+    let err = verify_release(&r.pk, &key, &r.release(b"")).unwrap_err();
+    assert!(err.contains("trust blob is not this verifier's"), "{err}");
+}
+
+#[test]
+fn verify_release_refuses_media_other_than_the_signed() {
+    let key = submitter();
+    let mut r = signed_release(image_with(&expected_blob(&key).unwrap()), this_seams());
+    r.image.push(0);
+    let err = verify_release(&r.pk, &key, &r.release(b"")).unwrap_err();
+    assert!(err.starts_with("loader_img_sha256: the release's published.img is"), "{err}");
+    r.image.pop();
+    r.desc[0] ^= 1;
+    let err = verify_release(&r.pk, &key, &r.release(b"")).unwrap_err();
+    assert!(err.starts_with("boot_desc_sha256: the release's boot.desc is"), "{err}");
+}
+
+#[test]
+fn verify_release_refuses_the_placeholder_submitter() {
+    let r = signed_release(image_with(&expected_blob(&[0; 32]).unwrap()), this_seams());
+    let err = verify_release(&r.pk, &[0; 32], &r.release(b"")).unwrap_err();
+    assert!(err.contains("all zero (the placeholder)"), "{err}");
+}
+
+#[test]
+fn verify_release_refuses_a_forged_or_unparsable_manifest() {
+    let key = submitter();
+    let mut r = signed_release(image_with(&expected_blob(&key).unwrap()), this_seams());
+    // The last value byte: still canonical, no longer what was signed.
+    let at = r.manifest.len() - 2;
+    r.manifest[at] ^= 1;
+    assert!(verify_release(&r.pk, &key, &r.release(b"")).unwrap_err().contains("Ed25519"));
+    r.manifest[at] ^= 1;
+    r.manifest.extend_from_slice(b"zzz=1\n");
+    assert_eq!(verify_release(&r.pk, &key, &r.release(b"")), Err("manifest key zzz is unknown".into()));
+}
+
+/// C2's image check: the magic once, and the expected bytes there.
+#[test]
+fn check_image_wants_the_expected_blob_exactly_once() {
+    let key = submitter();
+    let blob = expected_blob(&key).unwrap();
+    assert_eq!(check_image(&image_with(&blob), &blob), Ok(()));
+    assert_eq!(check_image(b"no magic here", &blob), Err("the image holds no trust blob (no KZTP magic)".into()));
+    let twice = [image_with(&blob), blob.clone()].concat();
+    assert_eq!(check_image(&twice, &blob), Err("the image holds the KZTP magic 2 times, expected once".into()));
+    let mut flipped = image_with(&blob);
+    let last = 12 + blob.len() - 1;
+    flipped[last] ^= 1;
+    assert!(check_image(&flipped, &blob).unwrap_err().contains("not this verifier's"));
+    let other_key = expected_blob(&[0; 32]).unwrap();
+    assert!(check_image(&image_with(&other_key), &blob).unwrap_err().contains("not this verifier's"));
+    // A blob cut short by the image's end is not the expected one either.
+    assert!(check_image(&[b"code ".as_slice(), &blob[..blob.len() - 1]].concat(), &blob).is_err());
+}
+
+/// C2: a decoder without the magic check would accept this; the blob
+/// decoder does not.
+#[test]
+fn a_blob_without_its_magic_does_not_decode() {
+    let mut blob = expected_blob(&submitter()).unwrap();
+    blob[0] = b'X';
+    assert!(sigsum_wire::blob::decode(&blob).is_err());
 }

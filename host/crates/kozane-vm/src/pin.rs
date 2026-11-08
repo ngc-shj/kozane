@@ -1,9 +1,10 @@
 //! `kozane-vm pin-firmware <release>` (M9 plan C4, I4.3): the only writer
-//! of `/etc/kozane/firmware.pin`. The release's manifest must verify under
-//! the operator's pinned release keys with the linked verifier, its
-//! `RELEASE_SEQ` must not be below the pinned one, and its `u-boot.bin` must
-//! be the one it signs. Only then is the new pin written, atomically; any
-//! refusal leaves the old pin as it was.
+//! of `/etc/kozane/firmware.pin`. The release must pass the linked
+//! verifier's `verify_release` under the operator's pinned release keys and
+//! submitter key (signatures, media, trust blob and Sigsum proof, M10 plan
+//! C5), its `RELEASE_SEQ` must not be below the pinned one, and its
+//! `u-boot.bin` must be the one it signs. Only then is the new pin written,
+//! atomically; any refusal leaves the old pin as it was.
 
 use std::io::Write;
 use std::os::fd::AsRawFd;
@@ -14,7 +15,7 @@ use crate::files::{self, Mode};
 use crate::kv::{self, Pin};
 use crate::privs::Sys;
 use crate::resolve::Resolver;
-use crate::{ETC, FIRMWARE_MAX, PIN, RELEASE_KEYS};
+use crate::{ETC, FIRMWARE_MAX, MEDIUM_MAX, PIN, RELEASE_KEYS};
 
 /// A manifest or signature file larger than this is no release.
 const MANIFEST_MAX: u64 = 64 * 1024;
@@ -56,9 +57,14 @@ pub fn verified_pin(res: &Resolver, release: &Path, current: Option<&Pin>) -> Re
             .map_err(|e| format!("{}: {e}", p.display()))?;
         files::read_bounded(&mut f, max, &p)
     };
+    let submitter = release::parse_submitter(key_text(release::SUBMITTER_FILE)?.as_bytes())?;
     let manifest = read("manifest", MANIFEST_MAX)?;
     let sig = read("manifest.sig", MANIFEST_MAX)?;
-    let fields = release::verify_release(&keys, &manifest, &sig).map_err(|e| format!("the release does not verify: {e}"))?;
+    let proof = read("manifest.sigsum-proof", release::PROOF_MAX)?;
+    let image = read("published.img", MEDIUM_MAX)?;
+    let desc = read("boot.desc", MANIFEST_MAX)?;
+    let r = release::Release { manifest: &manifest, sig: &sig, proof: &proof, image: &image, desc: &desc };
+    let fields = release::verify_release(&keys, &submitter, &r).map_err(|e| format!("the release does not verify: {e}"))?;
     let get = |key: &str| fields.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str()).unwrap_or_default();
     let hash = get("firmware_sha256");
     if !kv::is_sha256_hex(hash) {

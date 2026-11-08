@@ -7,7 +7,7 @@
 /// Only the `policy` PD reads it: a bundle whose `min_release` is above it
 /// is refused (`BelowFloor`), so a signed older release keeps every parsing
 /// PD closed once the fleet's bundle raises the floor.
-pub const RELEASE_SEQ: u32 = 1;
+pub const RELEASE_SEQ: u32 = 2;
 
 #[cfg(test)]
 mod tests;

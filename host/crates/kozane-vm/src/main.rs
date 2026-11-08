@@ -64,7 +64,7 @@ const INSIDE_TAP: &str = "kozane-in";
 
 pub const FIRMWARE_MAX: u64 = 64 << 20;
 /// tools/measure.py's MAX_IMAGE: U-Boot refuses a larger image.
-const MEDIUM_MAX: u64 = 0x1000_0000;
+pub const MEDIUM_MAX: u64 = 0x1000_0000;
 
 /// How long a child gets to exit on its own, then after SIGTERM.
 const GRACE: Duration = Duration::from_secs(5);

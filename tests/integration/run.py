@@ -3333,8 +3333,7 @@ def manifest_fields(release: str) -> dict:
     """The signed manifest's fields, read through the release tool's own
     verify (which checks the signature first)."""
     keys = os.path.join(os.path.dirname(os.path.dirname(release)), "release-keys")
-    out = release_tool("verify", "--pub", keys, "--manifest", os.path.join(release, "manifest"),
-                       "--sig", os.path.join(release, "manifest.sig"))
+    out = release_tool("verify", "--pub", keys, "--release", release)
     return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
 
 
@@ -8188,10 +8187,8 @@ def build_suite(tmp: str):
     make("package", *secrets_args, f"OUT={deploy}/pkg", env=env)
     pkgs = ["a/pkg"]
     if SUITE == "kvm":
-        make("release-tool")
         keys = os.path.join(tmp, "release-keys")
-        release_tool("keygen", "--dir", keys, "--forbid", ROOT)
-        release_py("make", "--keys", keys, "--pkg", f"{deploy}/pkg", "--out", f"{deploy}/release", "--allow-dirty")
+        release_logged(keys, f"{deploy}/pkg", f"{deploy}/release")
         make("package-fault-inject-net", *secrets_args, f"OUT={deploy}/pkg-fi-net", env=env)
         pkgs.append("a/pkg-fi-net")
     for pkg in pkgs:
@@ -9755,13 +9752,11 @@ def build(tmp: str):
             raise Fail(f"{name}'s package node digest passed against fleet {other}: {r.stdout}{r.stderr}")
     # M7 plan C11: A's package released and verified as a deployer would,
     # each envelope's policy checked against the signed PCRs.
-    make("release-tool")
     keys = os.path.join(tmp, "release-keys")
-    release_tool("keygen", "--dir", keys, "--forbid", ROOT)
-    release_py("make", "--keys", keys, "--pkg", f"{tmp}/a/pkg", "--out", f"{tmp}/a/release", "--allow-dirty")
+    release_logged(keys, f"{tmp}/a/pkg", f"{tmp}/a/release")
     for envelope, kind in zip(ENVELOPE_FILES, ("key", "pq", "tls", "audit"), strict=True):
         release_py("verify", "--pub", keys, "--release", f"{tmp}/a/release", "--allow-dirty",
-                   "--envelope", f"{tmp}/a/pkg/{envelope}", "--kind", kind)
+                   "--envelope", f"{tmp}/a/pkg/{envelope}", "--kind", kind, "--release-bin", RELEASE_BIN)
     # M7 plan C8: the fault-inject selftest variants of A's package.
     for variant in FAULT_INJECT_VARIANTS:
         make(f"package-fault-inject-{variant}", f"SECRETS={tmp}/a/secrets.bin",
@@ -9774,7 +9769,9 @@ def build(tmp: str):
         check_oracle_not_in_image(os.path.join(tmp, pkg, "published.img"))
 
 
-RELEASE_BIN = os.path.join(ROOT, "build/release/target/release/release")
+# M10 plan C5: the test-seams verifier, which compiles in the test log's
+# policy the packages here are configured with (`make release-seams`).
+RELEASE_BIN = os.path.join(ROOT, "build/release-seams/target/release/release")
 
 
 def release_tool(*args) -> str:
@@ -9789,6 +9786,28 @@ def release_py(*args):
                        capture_output=True, text=True)
     if r.returncode:
         raise Fail(f"tools/release.py {args[0]} failed: {r.stdout}{r.stderr}")
+
+
+def release_logged(keys: str, pkg: str, out: str):
+    """A release of `pkg` as the owner makes one (M10 plan C5), against the
+    test log: fresh release keys with the test submitter's public key,
+    `make` (offline), a test-log proof for D2's release message, and
+    `attach-proof`, which sigsum-verify cross-checks."""
+    make("release-seams")
+    release_tool("keygen", "--dir", keys, "--forbid", ROOT)
+    with open(os.path.join(keys, SUBMITTER_PUB), "w") as f:
+        f.write(testlog("submitter", "--ssh"))
+    release_py("make", "--keys", keys, "--pkg", pkg, "--out", out, "--allow-dirty", "--release-bin", RELEASE_BIN)
+    signed = open(os.path.join(out, "manifest"), "rb").read() + open(os.path.join(out, "manifest.sig"), "rb").read()
+    message = hashlib.sha256(b"kozane-release-v1\0" + signed).hexdigest()
+    proof = os.path.join(os.path.dirname(out), "release.proof")
+    r = subprocess.run([sys.executable, "-B", os.path.join(ROOT, "tools/sigsum-testlog"), "proof", "--message", message],
+                       capture_output=True)
+    if r.returncode:
+        raise Fail(f"sigsum-testlog proof failed: {r.stderr.decode()}")
+    with open(proof, "wb") as f:
+        f.write(r.stdout)
+    release_py("attach-proof", "--pub", keys, "--release", out, "--proof", proof, "--release-bin", RELEASE_BIN)
 
 
 # What tools/package writes: no image with a secret in it (M5 plan C8 F2),
