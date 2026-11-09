@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 /// The secret forms; a failure line names one.
-pub const FORMS: [&str; 8] = ["cookie", "esk", "ck", "kyber-ss", "mce-ss", "txkt", "reply-cookie", "control"];
+pub const FORMS: [&str; 9] = ["cookie", "esk", "ck", "kyber-ss", "mce-ss", "txkt", "reply-cookie", "control", "osk"];
 
 #[derive(Clone, Copy)]
 pub enum Form {
@@ -25,6 +25,8 @@ pub enum Form {
     ReplyCookie,
     /// The positive control's kept secret.
     Control,
+    /// The OSK a whole client's RespHello installs (M10 plan C9).
+    Osk,
 }
 
 pub struct Needles {

@@ -148,7 +148,7 @@ UNIT-CT-HARNESS 11
 # The identity and shape gate (M4 plan C10).
 CT-SHAPE-SYMBOLS 178
 # The initiator's residue cases (M9 plan C7, I7.2, deviation D-16).
-RP-RESIDUE-CASES 24
+RP-RESIDUE-CASES 27
 UNIT-RP-RESIDUE 4
 UNIT-HOST 135
 UNIT-CLIENT 14

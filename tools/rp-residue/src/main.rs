@@ -26,10 +26,16 @@
 //! checked against the messages' tags and the OSK. The real KEMs, which
 //! the client calls, reach deeper: two more cases measure `start` and
 //! `handle_resp_hello` with them, against the scrub's depth.
+//!
+//! Three more drive a whole client through an accepted RespHello
+//! (`client.rs`, M10 plan C9): the C ABI's and `kzc`'s entry points, which
+//! hold the scrubs, must leave none of the OSK on the stack; the core's
+//! `on_datagram` alone, which no outer scrub follows, must leave some.
 
 #![deny(unsafe_code)]
 
 mod arena;
+mod client;
 mod scan;
 mod stack;
 
@@ -65,9 +71,9 @@ const FLOOR: usize = 64;
 const _: () = assert!(SCRUB_DEPTH + PAD < STACK, "the scrub must fit on the scanned stack");
 
 /// The start cases (4 refused draws and the accepted call), RespHello (8),
-/// EmptyData (4), CookieReply (3), the expiry tick, the control, and the
-/// two with the real KEMs.
-const CASES: usize = 5 + 8 + 4 + 3 + 1 + 1 + 2;
+/// EmptyData (4), CookieReply (3), the expiry tick, the control, the two
+/// with the real KEMs, and the whole client's three.
+const CASES: usize = 5 + 8 + 4 + 3 + 1 + 1 + 2 + 3;
 
 
 // ---- known values ----
@@ -395,9 +401,12 @@ impl Scan {
         }
     }
 
-    /// The matches `e` has in what the last run left on the stack.
+    /// The matches `e` has in what the last run left on the stack, below
+    /// the pad: the frames above it are glibc's thread start, which spills
+    /// the registers the thread inherited from the main thread at `clone`,
+    /// and so can hold a needle the main thread just computed.
     fn left(&self, e: &Expect<'_>, depth: usize) -> [usize; FORMS.len()] {
-        counts(&e.needles(), &self.stack.bytes()[STACK - depth..])
+        counts(&e.needles(), &self.stack.bytes()[STACK - depth.max(self.base)..STACK - self.base])
     }
 
     /// The unscrubbed run: how deep `f` reaches below its caller, which the
@@ -585,6 +594,87 @@ fn real_key(label: &'static str) -> (&'static [u8; SPK_LEN], &'static [u8; mce46
         .expect("keygen thread")
         .join()
         .expect("keygen")
+}
+
+/// Windows of `osk` in what the last run left on the stack.
+fn osk_left(scan: &Scan, depth: usize, osk: &[u8; 32]) -> usize {
+    let e = Expect { forms: vec![(Form::Osk, &osk[..])], ..Expect::default() };
+    scan.left(&e, depth)[Form::Osk as usize]
+}
+
+/// The whole client's cases (M10 plan C9). Each checks that the OSK was
+/// really handled: the PSK the entry point hands on is the gateway's OSK.
+fn whole_client(scan: &mut Scan) {
+    let pairs = client::Pairs::new();
+
+    // The control: the core's `on_datagram`, which no outer scrub follows,
+    // leaves the OSK on the stack (its actions are returned through this
+    // frame), so the search below can see one there.
+    {
+        let mut gw = client::Gateway::new(&pairs);
+        let (mut core, ih) = client::core(&pairs, "192.0.2.1:9999".parse().expect("addr"));
+        let rh = gw.respond(&ih);
+        let mut out = None;
+        let depth = scan.run(|| out = Some(core.on_datagram(client::NOW, &*rh)));
+        let Some(Ok(acts)) = out else {
+            fail("client.control: the core refused the RespHello");
+        };
+        let (mut psk, mut ic) = (None, None);
+        for a in acts.iter() {
+            match a {
+                kozane_client::Action::InstallPsk(p) => psk = Some(*p.expose()),
+                kozane_client::Action::Send(d) => ic = Some(d.as_bytes().to_vec()),
+                kozane_client::Action::Scrub => {}
+            }
+        }
+        let osk = gw.osk(&ic.unwrap_or_else(|| fail("client.control: no InitConf")));
+        scan.check("client.control: the PSK is not the gateway's OSK", psk == Some(osk));
+        scan.check("client.control: the OSK not found in stack without the scrub", osk_left(scan, depth, &osk) > 0);
+        scan.cases += 1;
+    }
+
+    // The C ABI's `kz_client_on_datagram`.
+    {
+        let mut gw = client::Gateway::new(&pairs);
+        let (ffi, ih) = client::Ffi::new(&pairs);
+        let rh = gw.respond(&ih);
+        let mut code = None;
+        let depth = scan.run(|| code = Some(ffi.on_datagram(&*rh)));
+        scan.check(&format!("client.ffi: returned {code:?}, want KZ_OK"), code == Some(kozane_client_ffi::KZ_OK));
+        let (psk, ic) = ffi.installed();
+        let osk = gw.osk(&ic);
+        scan.check("client.ffi: the PSK is not the gateway's OSK", psk == osk);
+        let n = osk_left(scan, depth, &osk);
+        if n > 0 {
+            scan.miss(format!("client.ffi left osk in stack (windows={n})"));
+        }
+        scan.cases += 1;
+    }
+
+    // `kzc`'s `net::on_datagram`, its PSK to a `kzc-psk` end over a
+    // socketpair and its InitConf over loopback UDP.
+    {
+        let mut gw = client::Gateway::new(&pairs);
+        let (udp, gw_sock) = client::udp_pair();
+        let to = gw_sock.local_addr().unwrap_or_else(|e| fail(&format!("client: udp address: {e}")));
+        let (mut core, ih) = client::core(&pairs, to);
+        let rh = gw.respond(&ih);
+        let end = client::PskEnd::new();
+        let mut rec = Box::new([0u8; kozane_client_cli::ipc::INSTALL_LEN]);
+        let mut r = None;
+        let depth = scan.run(|| {
+            r = Some(kozane_client_cli::net::on_datagram(&mut core, client::NOW, &*rh, &udp, to, &end.kzc, &mut rec).map(|e| e.is_none()))
+        });
+        scan.check(&format!("client.kzc: returned {r:?}, want Ok(None)"), r == Some(Ok(true)));
+        let installs = end.finish();
+        let osk = gw.osk(&client::received(&gw_sock));
+        scan.check(&format!("client.kzc: kzc-psk received {} installs, want the OSK once", installs.len()), installs == [osk]);
+        let n = osk_left(scan, depth, &osk);
+        if n > 0 {
+            scan.miss(format!("client.kzc left osk in stack (windows={n})"));
+        }
+        scan.cases += 1;
+    }
 }
 
 fn main() {
@@ -786,6 +876,8 @@ fn main() {
         });
         scan.check("real.resp-hello: refused", s == Some(true));
     }
+
+    whole_client(&mut scan);
 
     // The second control: without the scrub, the same calls leave residue.
     println!("RP-RESIDUE-DEEPEST {}", scan.deepest);

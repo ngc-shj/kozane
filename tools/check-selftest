@@ -283,7 +283,9 @@ CASES_FOR_GATE = {
                      "monitor-resume-rotated", "monitor-record-signature", "monitor-srk-differ",
                      "monitor-above-head", "monitor-enrol-resets-logs", "monitor-partial-advance"},
     "rp-residue": {"rp-residue-state-wipe", "rp-residue-scrub", "rp-residue-control", "rp-residue-unscrubbed",
-                   "rp-residue-unit", "rp-residue-lint"},
+                   "rp-residue-unit", "rp-residue-lint",
+                   # M10 plan C9: the whole client's entry points.
+                   "rp-residue-kzc-scrub", "rp-residue-ffi-scrub", "rp-residue-client-control"},
     "verus": {"verus-cache", "verus-trusted", "verus-trusted-item", "verus-no-cheating", "verus-required", "verus-required-site",
               "verus-required-member", "verus-wg-wire-window",
               "verus-wg-wire-roundtrip", "verus-rp-wire-roundtrip",
@@ -1944,10 +1946,9 @@ CASES = {
     # Code review TN3: the shells' scrubs after each client call.
     "client-shell-scrub-net": (["pins"], lambda t: edit(
         t, "client/crates/client-cli/src/net.rs",
-        "                    let r = step(|| client.on_datagram(now, msg), udp, to, conn, &mut rec);\n"
-        "                    kozane_client::scrub_stack();\n",
-        "                    let r = step(|| client.on_datagram(now, msg), udp, to, conn, &mut rec);\n"),
-                               "net.rs:178: a step not followed by kozane_client::scrub_stack()"),
+        "    let r = step(|| client.on_datagram(now, msg), udp, to, conn, rec);\n    kozane_client::scrub_stack();\n",
+        "    let r = step(|| client.on_datagram(now, msg), udp, to, conn, rec);\n"),
+                               "net.rs:134: a step not followed by kozane_client::scrub_stack()"),
     "client-shell-scrub-ffi": (["pins"], lambda t: edit(
         t, "client/crates/client-ffi/src/lib.rs",
         "    // dead frames below this one still hold copies (code review S5).\n    kozane_client::scrub_stack();\n",
@@ -1969,6 +1970,25 @@ CASES = {
                                                              "            black_box(call(ini));\n",
                                                              "            black_box(call(ini));\n            scrub_stack();\n"),
                               "rp-residue: unscrubbed: no residue without the scrub"),
+    # M10 plan C9: the scrub in each whole-client entry point removed, the
+    # production code itself (not the P42 tripwire, which `pins` runs).
+    "rp-residue-kzc-scrub": (["rp-residue"], lambda t: edit(
+        t, "client/crates/client-cli/src/net.rs",
+        "    let r = step(|| client.on_datagram(now, msg), udp, to, conn, rec);\n    kozane_client::scrub_stack();\n",
+        "    let r = step(|| client.on_datagram(now, msg), udp, to, conn, rec);\n"),
+                             "rp-residue: client.kzc left osk in stack"),
+    "rp-residue-ffi-scrub": (["rp-residue"], lambda t: edit(
+        t, "client/crates/client-ffi/src/lib.rs",
+        "    // dead frames below this one still hold copies (code review S5).\n    kozane_client::scrub_stack();\n",
+        "    // dead frames below this one still hold copies (code review S5).\n"),
+                             "rp-residue: client.ffi left osk in stack"),
+    # The OSK search made blind (an empty region): the entry points'
+    # cases pass on it, the whole client's control does not.
+    "rp-residue-client-control": (["rp-residue"], lambda t: edit(
+        t, "tools/rp-residue/src/main.rs",
+        "    scan.left(&e, depth)[Form::Osk as usize]\n",
+        "    scan.left(&e, 0)[Form::Osk as usize]\n"),
+                                  "rp-residue: client.control: the OSK not found in stack without the scrub"),
     # Its own unit tests and clippy, run by `make rp-residue` (its own
     # workspace, so `make unit` and `make lint` never see it).
     "rp-residue-unit": (["rp-residue"], lambda t: edit(t, "tools/rp-residue/src/scan.rs", "mod tests {\n",

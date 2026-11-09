@@ -19,6 +19,13 @@ rosenpass-wire = { path = "../../crates/rosenpass-wire" }
 # The client's stack scrub, called after each case as the client calls it
 # after each initiator call.
 kozane-client = { path = "../../client/crates/client" }
+# The whole client's entry points (M10 plan C9): the C ABI's
+# `kz_client_on_datagram` and `kzc`'s `net::on_datagram`, the production
+# code that holds the scrubs.
+kozane-client-ffi = { path = "../../client/crates/client-ffi" }
+kozane-client-cli = { path = "../../client/crates/client-cli" }
+# rp.sk's liboqs layout, from the client's McEliece secret key.
+secret-blob = { path = "../../crates/secret-blob" }
 # The real McEliece, for the depth the client's calls reach.
 mce460896 = { path = "../../crates/mce460896" }
 # The owned scan stack (mmap, pthread), at the root lock's version.

@@ -385,6 +385,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "kozane-client-cli"
+version = "0.1.0"
+dependencies = [
+ "getrandom",
+ "kozane-client",
+ "libc",
+ "mce460896",
+ "secret",
+ "secret-blob",
+ "wg-core",
+]
+
+[[package]]
+name = "kozane-client-ffi"
+version = "0.1.0"
+dependencies = [
+ "kozane-client",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -752,10 +772,13 @@ name = "rp-residue"
 version = "0.1.0"
 dependencies = [
  "kozane-client",
+ "kozane-client-cli",
+ "kozane-client-ffi",
  "libc",
  "mce460896",
  "rosenpass-core",
  "rosenpass-wire",
+ "secret-blob",
 ]
 
 [[package]]

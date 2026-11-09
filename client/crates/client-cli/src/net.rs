@@ -54,7 +54,7 @@ fn load(env: &Env, checker: &Checker) -> Result<(Material, u16), String> {
     Ok((m, conf.rp_listen_port))
 }
 
-enum End {
+pub enum End {
     /// `kzc-psk` closed the connection: reconnect.
     Closed,
     /// A signal: exit.
@@ -118,6 +118,24 @@ fn step(
     }
 }
 
+/// A datagram from the gateway, through `step`, then the scrub from this
+/// frame: the session's only path for one, and the entry point
+/// tools/rp-residue scans (M10 plan C9), so this is the scrub it proves.
+#[inline(never)]
+pub fn on_datagram(
+    client: &mut Client,
+    now: u64,
+    msg: &[u8],
+    udp: &UdpSocket,
+    to: SocketAddr,
+    conn: &OwnedFd,
+    rec: &mut [u8; INSTALL_LEN],
+) -> Result<Option<End>, String> {
+    let r = step(|| client.on_datagram(now, msg), udp, to, conn, rec);
+    kozane_client::scrub_stack();
+    r
+}
+
 fn fatal(e: Error) -> String {
     format!("client: {e:?}")
 }
@@ -175,9 +193,7 @@ fn session(m: &Material, udp: &UdpSocket, conn: &OwnedFd) -> Result<End, String>
                     }
                     let now = sys::boottime_ns().map_err(|e| format!("clock: {e}"))?;
                     let msg = buf.get(..n).unwrap_or(&[]);
-                    let r = step(|| client.on_datagram(now, msg), udp, to, conn, &mut rec);
-                    kozane_client::scrub_stack();
-                    if let Some(end) = r? {
+                    if let Some(end) = on_datagram(&mut client, now, msg, udp, to, conn, &mut rec)? {
                         return Ok(end);
                     }
                 }

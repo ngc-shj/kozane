@@ -642,3 +642,43 @@ equals `audit_event::POLICY_LOGS`.
 - **Gates:** documentation only. `tools/check-pins` (which reads the unit
   blocks of `docs/operations/*.md`) prints the same output before and
   after the edit.
+
+## Slice 11: the whole client's residue (C9)
+
+### D-21 — decided while building slice 11
+
+- **`kzc`'s wrapper is `net::on_datagram`**, which `session`'s datagram
+  arm now calls: `step`, then the scrub from its own frame. The session
+  holds no datagram scrub of its own, so the scrub the case proves is the
+  one the shipped loop runs. P42 counts its `step` among kzc's three.
+- **The OSK is the needle, known only afterwards.** `Client::new` draws
+  from the OS RNG, so the OSK is read after the scanned call, from the
+  gateway's `handle_init_conf` (the responder's own value). The entry
+  point really handled it: the FFI queued it as its `InstallPsk` and the
+  `kzc-psk` end received it as one install record. The stack is scanned
+  for it after the join.
+- **The positive control is the core's `Client::on_datagram`**, which no
+  outer scrub follows: it leaves the OSK on the stack, at least in the
+  frame its actions return through. Its self-test case blinds the OSK
+  search (an empty region), which the two entry-point cases pass on.
+  Scrubbing inside the control's closure was the first mutant and stayed
+  green for that reason: the copy above the scrub is the returned value's.
+- **The cases with the real KEMs** run on the 1 MiB scanned stack, the
+  keys from `real_key` labels, the responder's draws deterministic, the
+  client's from the OS.
+- **The residue scan now stops at the pad.** In the dev container the
+  six refused-RespHello cases first failed with two windows of tkr after
+  the scrub, a call that never computes tkr; the host's glibc passed the
+  same binary. A dump (an `LD_PRELOAD` `write` hook, since stopping the
+  process under gdb hid it) placed both windows in glibc's `start_thread`
+  frames above the pad, next to a pointer into the main thread's stack:
+  the main thread had just built the needles, and a callee-saved register
+  that `clone` hands the child was spilled there. `left` now scans from
+  the run's depth to the pad's bottom (`base`), where the call ran; the
+  frames above it were never the call's. RP-RESIDUE-UNSCRUBBED is
+  unchanged (8430).
+- **Gates:** gx10 `make rp-residue` (RP-RESIDUE-CASES 27, UNIT-RP-RESIDUE
+  4), `make client` (UNIT-CLIENT 14, UNIT-CLIENT-CLI 66, UNIT-CLIENT-FFI
+  10), `make pins` (P39 on the new lock entries, P42 on the wrapper).
+  Self-test: the three new cases and the six existing rp-residue cases
+  red, and `client-shell-scrub-net` re-anchored on the wrapper.
