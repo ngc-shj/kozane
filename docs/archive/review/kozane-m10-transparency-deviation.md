@@ -621,3 +621,24 @@ equals `audit_event::POLICY_LOGS`.
   31) and `make transparency` (MONITOR-CASES 69); z1mn `make test`
   (INTEGRATION-CASES 139, the two group-reader cases on the audit-export
   boot). Self-test: the nine gateway-side cases red.
+
+## Slice 10: libvirt (C8) and the host's pin
+
+### D-20 — C8 takes P6's fallback branch; host.md's C10 items ride along
+
+- **C8:** `docs/operations/host.md` gains a libvirt section: why libvirt
+  is not a supported way to run Kozane (its QMP capability probe refuses
+  `kozane-vm` before a domain is defined, P6; a domain running QEMU itself
+  would bypass the launcher's pin, sealed copies, swtpm key and dropped
+  privileges) and how libvirt coexists on a host (outside the unit, off
+  the Kozane bridges and cores, KSM off). SC51 closes with that reason. No
+  `host/dist/kozane.xml`, no `virt-xml-validate`, no lifecycle walk (VE21
+  falls with the branch).
+- **C10's host.md item done here:** the pin's four values, `pin-firmware`
+  verifying the whole release (proof and media) under
+  `/etc/kozane/release-keys/` with `sigsum-submitter.pub` beside the
+  release keys, the launcher's media check, and the re-pin of an M9 pin.
+  The migration order itself stays with the runbook (C10).
+- **Gates:** documentation only. `tools/check-pins` (which reads the unit
+  blocks of `docs/operations/*.md`) prints the same output before and
+  after the edit.

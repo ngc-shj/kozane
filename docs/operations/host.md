@@ -4,7 +4,8 @@ For the operators of a Kozane KVM host. It states the one supported host
 configuration and how `kozane-vm`, the host launcher, is installed, pinned
 and run. Contract IDs (C1–C15, D1–D13, H1–H3, A17–A20, RM9-n) are those of
 [the M9 plan](../archive/review/kozane-m9-kvm-client-plan.md), as amended by
-[its deviation log](../archive/review/kozane-m9-kvm-client-deviation.md).
+[its deviation log](../archive/review/kozane-m9-kvm-client-deviation.md);
+C5 and RM10-n are [the M10 plan](../archive/review/kozane-m10-transparency-plan.md)'s.
 Provisioning and policy updates follow
 [the peer-policy runbook](peer-policy-runbook.md).
 
@@ -71,7 +72,7 @@ mode 0600. `kozane-vm` refuses to start otherwise.
 | `/etc/kozane/vm.conf` | root, 0644 or tighter | the launcher's settings (below) |
 | `/etc/kozane/firmware.pin` | root, 0600 | written only by `kozane-vm pin-firmware` |
 | `/etc/kozane/swtpm.key` | root, 0600 | the swtpm state key: 64 hex digits (D-6) |
-| `/etc/kozane/release-keys/` | root, 0755 or tighter | the release keys' public halves, `ed25519.pub` and `ml-dsa-65.pub`, as `make release-keys` writes them |
+| `/etc/kozane/release-keys/` | root, 0755 or tighter | the release keys' public halves, `ed25519.pub` and `ml-dsa-65.pub`, as `make release-keys` writes them, and the Sigsum submitter's public key `sigsum-submitter.pub` (the owner's `config/sigsum-submitter.pub`, which `make release-keys` does not write) |
 | `/var/lib/kozane/node/` | root, 0755 or tighter | `u-boot.bin`, `published.img`, `boot.desc` (from the release); `secrets.env`, `pq_secrets.env`, `tls_secrets.env`, `audit_secrets.env` (from the node's package); `slot-a.bin`, `slot-b.bin` (the policy slots, runbook) |
 | `/var/lib/kozane/swtpm/` | `kozane-swtpm`, 0700 | the encrypted TPM state |
 | `/var/log/kozane/` | root, 0700 | `console.log`, mode 0600 |
@@ -117,7 +118,8 @@ signed git tag.
 3. Install the release's `kozane-vm` as `/usr/local/sbin/kozane-vm`,
    root-owned, mode 0755. `kozane-vm --build-info` must print `SEAMS=0`
    (no test seams) and `sha256sum` must equal `kozane_vm_sha256`.
-4. Copy the release keys' public halves to `/etc/kozane/release-keys/`.
+4. Copy the release keys' public halves and `config/sigsum-submitter.pub`
+   to `/etc/kozane/release-keys/`.
 
 To rebuild it instead of installing the shipped binary: `make host` builds
 it with `cargo build --release -p kozane-vm --locked` in `host/`, without
@@ -128,16 +130,29 @@ it with `cargo build --release -p kozane-vm --locked` in `host/`, without
 `kozane-vm pin-firmware <release dir>` is the only writer of
 `/etc/kozane/firmware.pin`. It:
 
-1. verifies the release's `manifest` and `manifest.sig` with the linked
-   release verifier and `/etc/kozane/release-keys/` (both signatures,
-   Ed25519 and ML-DSA-65);
+1. verifies the whole release with the linked release verifier and
+   `/etc/kozane/release-keys/`: `manifest.sig`'s two signatures (Ed25519
+   and ML-DSA-65), `manifest.sigsum-proof` under the policy's log and
+   witnesses and `sigsum-submitter.pub`, and `published.img` and
+   `boot.desc` against their signed digests;
 2. refuses a release whose signed `release_seq` is below the pinned one;
 3. checks the release's `u-boot.bin` against the signed `firmware_sha256`;
-4. writes the hash and `release_seq` to a new 0600 file and renames it over
-   the old pin.
+4. writes the pin, four values (`boot_desc_sha256`, `firmware_sha256`,
+   `loader_img_sha256`, `release_seq`), to a new 0600 file and renames it
+   over the old pin.
 
 Any refusal leaves the old pin in place. Copy the release's `u-boot.bin`,
 `published.img` and `boot.desc` into `/var/lib/kozane/node/` after pinning.
+The launcher checks all three against the pin (C5): a firmware, image or
+descriptor other than the pinned release's refuses the start, so a host
+cannot boot an older image under a current firmware.
+
+**Re-pin after upgrading from M9.** An M9 pin holds only the firmware
+digest and `release_seq`. The launcher refuses it (`an M9 pin … does not
+bind the boot media; re-pin`). Run `kozane-vm
+pin-firmware` on the M10 release, which reads the M9 pin's `release_seq` as
+the floor, then copy the release's files as above. The full migration order
+is in [the peer-policy runbook](peer-policy-runbook.md).
 
 ## The swtpm key and provisioning
 
@@ -231,3 +246,29 @@ prints:
 
 Refusals print `kozane-vm: …` on stderr (the journal) and exit non-zero;
 the message names the file and the check that failed.
+
+## libvirt
+
+libvirt is not a supported way to run Kozane. libvirt runs its emulator
+itself and drives it over QMP: it probes every emulator's capabilities
+over QMP before it will even define a domain. `kozane-vm` has no QMP and
+renders its own argv, so libvirt cannot run it. A domain running
+`qemu-system-aarch64` directly would bypass the launcher, and with it the
+checks above: the firmware and media pin, the sealed copies, the
+encrypted swtpm state with its root-only key, the dropped privileges and
+`mem-lock`. (Probe P6 of the M10 plan: `virsh define` with a stand-in for
+`kozane-vm` as `<emulator>` fails on libvirt's QMP probe.)
+
+libvirt can coexist on the host if the host cannot be dedicated (see
+"The host" for what sharing costs):
+
+- Kozane stays under its systemd unit, outside libvirt; `virsh` does not
+  list or manage it.
+- Keep libvirt's guests off the Kozane bridges. Its default network makes
+  its own bridge (`virbr0`); do not attach a libvirt guest to the bridges
+  `vm.conf` names, or to the taps `kozane-out` and `kozane-in`.
+- Pin libvirt's guests away from Kozane's cores (`<vcpupin>`,
+  `<emulatorpin>`), and keep KSM off: disable `ksmtuned`, which libvirt
+  hosts often run and which turns KSM back on.
+- The H2 rules above (swap, hibernation) are host-wide and hold for
+  libvirt's guests too.
