@@ -335,16 +335,19 @@ def spki_of(path: str, private: bool) -> bytes:
     return run("key", args)
 
 
-def pinned_record_keys(fleet_id: str) -> set:
-    """The fleet's record keys (SPKI), from RECORD_KEYS."""
+def pinned_record_keys(fleet_id: str, path: pathlib.Path = None) -> set:
+    """The fleet's record keys (SPKI), from RECORD_KEYS (or the monitor's
+    copy of it, M10 plan C6). Read at call time: test_provision's wrapper
+    rebinds RECORD_KEYS."""
+    path = path or RECORD_KEYS
     keys = set()
-    for n, line in enumerate(RECORD_KEYS.read_text().splitlines(), 1):
+    for n, line in enumerate(path.read_text().splitlines(), 1):
         line = line.strip()
         if not line or line.startswith("#"):
             continue
         parts = line.split()
         if len(parts) != 2 or not re.fullmatch(r"[0-9a-f]{32}", parts[0]) or not re.fullmatch(r"[0-9a-f]{64}", parts[1]):
-            raise Refused(f"provision: {RECORD_KEYS.name} line {n} is not `<fleet_id> <ed25519 public key>`")
+            raise Refused(f"provision: {path.name} line {n} is not `<fleet_id> <ed25519 public key>`")
         if parts[0] == fleet_id:
             keys.add(ED25519_SPKI + bytes.fromhex(parts[1]))
     if len(keys) < 2:

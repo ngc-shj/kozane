@@ -277,7 +277,11 @@ CASES_FOR_GATE = {
                      # M10 plan C6: the monitor's log side, ack and clear.
                      "monitor-ack-lookup", "monitor-ack-removal", "monitor-cleared-log", "monitor-reason",
                      "monitor-ack-identity", "monitor-global-freeze", "monitor-finding-not-persisted",
-                     "monitor-window", "monitor-consistency"},
+                     "monitor-window", "monitor-consistency",
+                     # M10 plan C6: the gateway side.
+                     "monitor-downgrade-order", "monitor-rotation-successor", "monitor-anchor-new-key",
+                     "monitor-resume-rotated", "monitor-record-signature", "monitor-srk-differ",
+                     "monitor-above-head", "monitor-enrol-resets-logs", "monitor-partial-advance"},
     "rp-residue": {"rp-residue-state-wipe", "rp-residue-scrub", "rp-residue-control", "rp-residue-unscrubbed",
                    "rp-residue-unit", "rp-residue-lint"},
     "verus": {"verus-cache", "verus-trusted", "verus-trusted-item", "verus-no-cheating", "verus-required", "verus-required-site",
@@ -1879,6 +1883,40 @@ CASES = {
         t, "tools/sigsum-monitor", "        if not consistent(size, head[\"size\"], root, head[\"root\"], proof):\n",
         "        if False:\n"),
                             "FAIL a tampered consistency proof is not examinable"),
+    "monitor-downgrade-order": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", "        elif acc[\"release_seq\"] < M10_RELEASE_SEQ:\n",
+        "        elif acc[\"group\"] is None:\n            held.append(where)\n"
+        "        elif acc[\"release_seq\"] < M10_RELEASE_SEQ:\n"),
+                                "FAIL a downgrade in the M9 shape is a finding"),
+    "monitor-rotation-successor": (["transparency"], lambda t: edit(
+        t, "tools/audit-verify", "        elif cp is not None and (why := successor(after, cp)):\n",
+        "        elif False:\n"),
+                                   "FAIL a rotation whose first boot is reset + 2 is not examinable"),
+    "monitor-anchor-new-key": (["transparency"], lambda t: edit(
+        t, "tools/audit-verify", "        if not after.verifies(anchor_key):\n", "        if not after.verifies(key):\n"),
+                               "FAIL a rotation, then a new-key capture at reset + 1"),
+    "monitor-resume-rotated": (["transparency"], lambda t: edit(
+        t, "tools/audit-verify", "        if rotated and first.start_seq != 0:\n", "        if False:\n"),
+                               "FAIL a same-boot resume across a key change is not examinable"),
+    "monitor-record-signature": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor",
+        "            prov.verify_record(record.encode(), a.record_sigs, pinned, [], pathlib.Path(s))\n",
+        "            pass\n"),
+                                 "FAIL reprovision refuses a record signed by another fleet's keys"),
+    "monitor-srk-differ": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", "    if fields[\"srk_name\"] == anchor_srk(g):\n", "    if False:\n"),
+                           "FAIL reprovision refuses the anchor's srk"),
+    "monitor-above-head": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor",
+        "    elif quorum_met(policy, policy[\"quorum\"], {w for w, t in view[\"cosigs\"].items() if t >= receipt}):\n",
+        "    elif False:\n"),
+                           "FAIL a size above a head cosigned after receipt is a split view"),
+    "monitor-enrol-resets-logs": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", "    state[\"gateways\"][gw] = g\n", "    state[\"gateways\"][gw] = g\n    state[\"logs\"] = {}\n"),
+                                  "FAIL enrol leaves the logs, acks and other gateways unchanged"),
+    "monitor-partial-advance": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", "    if held or anchor is None:\n", "    if anchor is None:\n"),
+                                "FAIL one log unreachable, the gateway naming the other advances"),
     "transparency-r-check": (["transparency"], lambda t: edit(
         t, "crates/sigsum-wire/src/lib.rs", "    key_is_sound(key) && sound_r && libcrux_ed25519::verify(",
         "    let _ = sound_r;\n    key_is_sound(key) && libcrux_ed25519::verify("),

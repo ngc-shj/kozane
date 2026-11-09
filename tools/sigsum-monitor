@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """The fleet's Sigsum monitor (M10 plan C6, D9): a report, not a gate, run
 on a host neither the signing-key nor the submitter-key custodians can
-write. Its custodian alone runs `init`, `ack` and `clear`.
+write. Its custodian alone runs `init`, `enrol`, `ack` and `clear`.
 
 Usage:
   sigsum-monitor init --state DIR --release-keys DIR --ack-signers FILE
-                      --fleet NAME KEYS_PUB LEDGER [--fleet ...]
-                      [--checkpoint LOG=SIZE:ROOT]...
+                      --record-keys FILE --fleet NAME KEYS_PUB LEDGER
+                      [--fleet ...] [--checkpoint LOG=SIZE:ROOT]...
+  sigsum-monitor enrol --state DIR GATEWAY --pub AUDIT_PUB
+                       (--from-provisioning RECORD | --rotate
+                        | --reprovision RECORD --record-sigs SIG SIG)
+  sigsum-monitor receive --state DIR GATEWAY CAPTURE
   sigsum-monitor run --state DIR
   sigsum-monitor ack --state DIR RELEASE_DIR ACK_SIG
   sigsum-monitor clear --state DIR FINDING --reason TEXT
@@ -26,6 +30,29 @@ monitor state, or an acked release. Anything else is a finding, persisted
 and reported on every run until `ack` accounts for it or the custodian
 `clear`s it with a reason (kept in the cleared log every run prints).
 
+Each run, per gateway: `tools/audit-verify --events` over the captures
+received since its anchor (`--after` the anchor line, with `--anchor-pub`
+after a rotation, or `--from-provisioning` its record). Each acceptance
+in the signed part: `release_seq` below 2 is a downgrade finding;
+otherwise its `policy logged` group must be whole, and its (size, root)
+agree with the log's view: the checkpoint's root at its size, a
+consistency proof below it, and above it a split view only once the head
+was cosigned by a quorum at or after the capture's receipt (else not yet
+examinable). A FAILED capture, a gap, an incomplete group or a log not
+examined this run is exit 2, and so is no capture for more than 24 h.
+The anchor advances only when the captures pass and every acceptance in
+them was decided.
+
+`enrol GATEWAY`, one gateway at a time, the logs and the other gateways
+untouched: `--from-provisioning` a new gateway from tools/provision's
+record; `--rotate` a new audit key on the same TPM, the anchor current
+and kept under the old key; `--reprovision` after a TPM2_Clear, the
+record signed by two of its fleet's record keys in state (tools/provision's
+`verify_record`), for this fleet and node, a new SRK and reset 0, every
+capture since the anchor examined: a fresh anchor, with a discontinuity
+finding and one per FAILED capture. `receive GATEWAY CAPTURE` stores a
+capture with its receipt time.
+
 `ack RELEASE_DIR ACK_SIG`: the release verifies under the release keys in
 monitor state (`release verify`: signatures, proof, media, trust blob),
 and ACK_SIG is the owner ack key's `ssh-keygen -Y sign -n
@@ -33,9 +60,11 @@ kozane-release-ack` signature over the release's checksum (32 bytes),
 checked against the allowed-signers file in state. The checksum joins the
 ack list and its findings go, in one write.
 
-State: DIR/state.json (checkpoints, ack list, findings, cleared log),
-replaced by rename, so the ack list and the findings change in one atomic
-step; the key directories are written once, at `init`.
+State: DIR/state.json (checkpoints, gateways, ack list, findings, cleared
+log), replaced by rename, so the ack list and the findings change in one
+atomic step; the key directories and record keys are written once, at
+`init`; captures are written once under DIR/gateways/, named by digest,
+before state.json names them.
 
 Exit: 1 when any finding stands (listed, with any exit-2 causes); else 2
 when any subject could not be examined, each with its cause; else 0.
@@ -45,12 +74,16 @@ Control class: detection or audit only.
 import argparse
 import base64
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 
@@ -60,6 +93,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 RELEASE_BIN = ROOT / "build/release/target/release/release"
 POLICY_BIN = ROOT / "build/policy/target/release/policy"
+AUDIT_VERIFY = ROOT / "tools/audit-verify"
+PROVISION = ROOT / "tools/provision"
 POLICIES = {"SEAMS=0": ROOT / "crates/sigsum-wire/policy/sigsum-generic-2025-1.policy",
             "SEAMS=1": ROOT / "crates/sigsum-wire/policy/test.policy"}
 SUBMITTER_FILE = "sigsum-submitter.pub"
@@ -67,6 +102,12 @@ ACK_NAMESPACE = "kozane-release-ack"
 WINDOW_PAST, WINDOW_FUTURE = 24 * 3600, 5 * 60
 RESPONSE_MAX = 4 << 20
 HEAD_MAX = 64 << 10
+CAPTURE_MAX = 64 << 20
+# The first release whose `policy` PD requires a proof (M10): an acceptance
+# reporting an older release_seq came from an image that does not.
+M10_RELEASE_SEQ = 2
+GATEWAY = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")
+STATE_KEYS = {"logs", "fleets", "gateways", "acks", "findings", "cleared"}
 
 
 class Unexaminable(Exception):
@@ -233,21 +274,34 @@ def checkpoint(log_key: bytes, size: int, root: bytes) -> bytes:
     return f"sigsum.org/v1/tree/{sha256(log_key).hex()}\n{size}\n{base64.b64encode(root).decode()}\n".encode()
 
 
-def check_head(head: dict, log_key: bytes, policy: dict, now: int):
+def check_head(head: dict, log_key: bytes, policy: dict, now: int) -> dict:
+    """The witnesses whose cosignature in the window verifies, with its
+    time; refused without a quorum of them."""
     cp = checkpoint(log_key, head["size"], head["root"])
     if not verified(log_key, head["sig"], cp):
         raise Unexaminable("the tree head's log signature does not verify")
     by_hash = {sha256(pub): name for name, pub in policy["witnesses"].items()}
-    signed = set()
+    signed = {}
     for keyhash, t, sig in head["cosigs"]:
         name = by_hash.get(keyhash)
         if name is None or not now - WINDOW_PAST <= t <= now + WINDOW_FUTURE:
             continue
         if verified(policy["witnesses"][name], sig, f"cosignature/v1\ntime {t}\n".encode() + cp):
-            signed.add(name)
-    if not quorum_met(policy, policy["quorum"], signed):
+            signed[name] = max(t, signed.get(name, t))
+    if not quorum_met(policy, policy["quorum"], set(signed)):
         raise Unexaminable(f"the tree head lacks a quorum of cosignatures timed within 24 h before and 5 min "
                            f"after now ({sorted(signed)} count)")
+    return signed
+
+
+def consistency_proof(base: str, m: int, n: int) -> list:
+    text = fetch(base, f"get-consistency-proof/{m}/{n}", RESPONSE_MAX)
+    proof = []
+    for line in text.splitlines():
+        if not line.startswith("node_hash="):
+            raise Unexaminable(f"get-consistency-proof: {line!r} is not a node_hash line")
+        proof.append(hex_field(line[10:], 32, "consistency node_hash"))
+    return proof
 
 
 def fetch_leaves(base: str, start: int, end: int) -> list:
@@ -276,10 +330,9 @@ def load_state(d: pathlib.Path) -> dict:
         state = json.loads((d / "state.json").read_text())
     except (OSError, ValueError) as e:
         raise Unexaminable(f"the monitor state {d}/state.json: {e}")
-    if not isinstance(state, dict) or set(state) != {"logs", "fleets", "acks", "findings", "cleared"} \
+    if not isinstance(state, dict) or set(state) != STATE_KEYS \
             or not isinstance(state["findings"], list) or not all(isinstance(f, dict) and "id" in f for f in state["findings"]):
-        raise Unexaminable(f"the monitor state {d}/state.json: not the monitor's shape (logs, fleets, acks, findings, "
-                           "cleared)")
+        raise Unexaminable(f"the monitor state {d}/state.json: not the monitor's shape ({', '.join(sorted(STATE_KEYS))})")
     return state
 
 
@@ -388,7 +441,7 @@ def examine_log(a, log_hex: str, url: str, entry: dict, policy: dict, now: int, 
     """The log's new state entry and its findings; Unexaminable leaves it."""
     log_key = bytes.fromhex(log_hex)
     head = parse_head(fetch(url, "get-tree-head", HEAD_MAX))
-    check_head(head, log_key, policy, now)
+    cosigs = check_head(head, log_key, policy, now)
     size, root = entry["size"], bytes.fromhex(entry["root"])
     frontier = [(h, bytes.fromhex(x)) for h, x in entry["frontier"]] if entry["frontier"] is not None else None
     if head["size"] < size:
@@ -398,14 +451,9 @@ def examine_log(a, log_hex: str, url: str, entry: dict, policy: dict, now: int, 
             return entry, [finding("split-view", log=log_hex, size=size, root=head["root"].hex(),
                                    detail=f"the log's head at the checkpoint's size {size} has another root")]
         if frontier is not None:
-            return entry, []
+            return {**entry, "cosigs": cosigs}, []
     elif size:
-        text = fetch(url, f"get-consistency-proof/{size}/{head['size']}", RESPONSE_MAX)
-        proof = []
-        for line in text.splitlines():
-            if not line.startswith("node_hash="):
-                raise Unexaminable(f"get-consistency-proof: {line!r} is not a node_hash line")
-            proof.append(hex_field(line[10:], 32, "consistency node_hash"))
+        proof = consistency_proof(url, size, head["size"])
         if not consistent(size, head["size"], root, head["root"], proof):
             raise Unexaminable(f"the consistency proof from {size} to {head['size']} does not verify")
     # An owner-recorded checkpoint has no frontier yet: its leaves give it,
@@ -425,7 +473,8 @@ def examine_log(a, log_hex: str, url: str, entry: dict, policy: dict, now: int, 
     if frontier_root(frontier) != head["root"]:
         raise Unexaminable(f"the leaves give root {frontier_root(frontier).hex()}, the tree head says "
                            f"{head['root'].hex()}")
-    new = {"size": head["size"], "root": head["root"].hex(), "frontier": [[h, x.hex()] for h, x in frontier]}
+    new = {"size": head["size"], "root": head["root"].hex(), "frontier": [[h, x.hex()] for h, x in frontier],
+           "cosigs": cosigs}
     return new, found
 
 
@@ -444,8 +493,9 @@ def cmd_run(a, d: pathlib.Path) -> int:
         # Without the accounted set no leaf can be decided: no log advances.
         causes.append(f"accounting: {e}")
         watched = sums = None
+    views = {}
     for log_hex in sorted(policy["logs"]):
-        entry = state["logs"].get(log_hex, {"size": 0, "root": sha256().hex(), "frontier": []})
+        entry = state["logs"].get(log_hex, {"size": 0, "root": sha256().hex(), "frontier": [], "cosigs": {}})
         if sums is None:
             continue
         if not urls.get(log_hex):
@@ -456,11 +506,165 @@ def cmd_run(a, d: pathlib.Path) -> int:
         except Unexaminable as e:
             causes.append(f"log {log_hex}: {e}")
             continue
-        state["logs"][log_hex] = new
+        state["logs"][log_hex] = views[log_hex] = new
+        known = {f["id"] for f in state["findings"]}
+        state["findings"] += [f for f in found if f["id"] not in known]
+    spent = []
+    for gw in sorted(state["gateways"]):
+        g = state["gateways"][gw]
+        try:
+            new, found, why = examine_gateway(d, gw, g, policy, urls, views, now)
+        except Unexaminable as e:
+            new, found, why = g, [], [str(e)]
+        if g["captures"] and not new["captures"]:
+            spent += [d / "gateways" / gw / c["file"] for c in g["captures"]]
+        state["gateways"][gw] = new
+        causes += [f"gateway {gw}: {c}" for c in why]
         known = {f["id"] for f in state["findings"]}
         state["findings"] += [f for f in found if f["id"] not in known]
     save_state(d, state)
+    for path in spent:
+        path.unlink(missing_ok=True)
     return report(state, causes)
+
+
+# --- gateways --------------------------------------------------------------
+
+EVENT = re.compile(r"^event boot=(\d+) seq=(\d+) verified=(yes|no): (.*)$", re.M)
+ACCEPTED = re.compile(r"policy: accepted version=\d+ slot=[AB] lost=\d+")
+RELEASE_SEQ = re.compile(r"policy: release_seq=(\d+) lost=\d+")
+LOGGED_LOG = re.compile(r"policy: logged log=(\d+) size_low=(\d+) lost=\d+")
+LOGGED_HIGH = re.compile(r"policy: logged size_high=(\d+) lost=\d+")
+LOGGED_ROOT = re.compile(r"policy: logged root([0-7])=([0-9a-f]{8}) lost=\d+")
+BOOT = re.compile(r"^boot (\d+): (.*) seq=\S+ signed checkpoints=(\d+)$", re.M)
+
+
+def group_of(lines: list):
+    """(log, size, root) from the ten `policy logged` lines in C3's order,
+    or None when any is missing or out of place."""
+    m = [LOGGED_LOG.fullmatch(lines[0] or ""), LOGGED_HIGH.fullmatch(lines[1] or "")]
+    roots = [LOGGED_ROOT.fullmatch(line or "") for line in lines[2:]]
+    if not all(m) or not all(r and int(r[1]) == i for i, r in enumerate(roots)):
+        return None
+    return int(m[0][1]), int(m[1][1]) << 32 | int(m[0][2]), bytes.fromhex("".join(r[2] for r in roots))
+
+
+def acceptances(events: str) -> list:
+    """The group reader (M10 plan C3, C6), over `audit-verify --events`
+    output: each `policy: accepted` line with what `policy` writes right
+    after it, each at the next seq of the same boot: its release_seq line
+    (None when absent), then the `policy logged` group (None when
+    incomplete). An acceptance is verified when every line it was judged
+    from is."""
+    lines = {(int(b), int(s)): (v == "yes", body) for b, s, v, body in EVENT.findall(events)}
+    out = []
+    for (boot, seq), (ok, body) in sorted(lines.items()):
+        if not ACCEPTED.fullmatch(body):
+            continue
+        after = [lines.get((boot, seq + i)) for i in range(1, 12)]
+        release = RELEASE_SEQ.fullmatch(after[0][1]) if after[0] else None
+        group = group_of([x[1] if x else None for x in after[1:]]) if release else None
+        used = [after[0]] + (after[1:] if group else []) if release else []
+        out.append({"boot": boot, "seq": seq, "release_seq": int(release[1]) if release else None, "group": group,
+                    "verified": ok and all(x[0] for x in used)})
+    return out
+
+
+def check_group(acc: dict, where: str, policy: dict, urls: dict, views: dict, receipt: int):
+    """('finding', detail), ('cause', detail) or None when the group's
+    (size, root) agrees with the log's view."""
+    log, size, root = acc["group"]
+    names = list(policy["logs"])
+    if log >= len(names):
+        return "cause", f"{where}: names log {log}; the trust policy has {len(names)}"
+    log_hex = names[log]
+    view = views.get(log_hex)
+    if view is None:
+        return "cause", f"{where}: log {log_hex} was not examined this run"
+    vsize, vroot = view["size"], bytes.fromhex(view["root"])
+    if size == vsize:
+        ok = root == vroot
+    elif size < vsize:
+        try:
+            ok = consistent(size, vsize, root, vroot, consistency_proof(urls[log_hex], size, vsize))
+        except Unexaminable as e:
+            return "cause", f"{where}: {e}"
+    elif quorum_met(policy, policy["quorum"], {w for w, t in view["cosigs"].items() if t >= receipt}):
+        return "finding", (f"{where}: size {size} is above log {log_hex}'s head {vsize}, cosigned by a quorum at or "
+                           f"after the capture's receipt ({receipt})")
+    else:
+        return "cause", f"{where}: size {size} is above log {log_hex}'s head {vsize}: not yet examinable"
+    if not ok:
+        return "finding", f"{where}: root {root.hex()} at size {size} is not in log {log_hex}'s view (head {vsize})"
+    return None
+
+
+def examine_gateway(d: pathlib.Path, gw: str, g: dict, policy: dict, urls: dict, views: dict, now: int) -> tuple:
+    """(the gateway's new entry, findings, causes)."""
+    causes = []
+    if now - g["last_received"] > WINDOW_PAST:
+        causes.append(f"no capture received for more than 24 h (the last at {g['last_received']})")
+    if not g["captures"]:
+        return g, [], causes
+    try:
+        data = b"".join((d / "gateways" / gw / c["file"]).read_bytes() for c in g["captures"])
+    except OSError as e:
+        raise Unexaminable(f"a capture: {e}")
+    with tempfile.TemporaryDirectory(prefix="sigsum-monitor-") as s:
+        s = pathlib.Path(s)
+        (s / "capture").write_bytes(data)
+        (s / "audit.pub").write_text(g["pub"] + "\n")
+        args = [sys.executable, "-B", str(AUDIT_VERIFY), "--events", "--pub", str(s / "audit.pub")]
+        if g["anchor"] is not None:
+            args += ["--after", g["anchor"]]
+            if g["anchor_pub"] is not None:
+                (s / "anchor.pub").write_text(g["anchor_pub"] + "\n")
+                args += ["--anchor-pub", str(s / "anchor.pub")]
+        else:
+            (s / "record").write_text(g["record"])
+            args += ["--from-provisioning", str(s / "record")]
+        r = subprocess.run([*args, str(s / "capture")], capture_output=True, text=True, timeout=600)
+    out, failed = r.stdout, r.returncode == 1
+    if r.returncode not in (0, 1):
+        raise Unexaminable(f"audit-verify: {(r.stdout + r.stderr).strip()}")
+    if "the --after anchor's signature does not verify under the device key" in out:
+        raise Unexaminable("audit key changed; enrol (the stored anchor does not verify under its audit.pub)")
+    boots = {int(i): (desc, int(n)) for i, desc, n in BOOT.findall(out)}
+    last_signed = max((i for i, (_, n) in boots.items() if n), default=-1)
+    receipt = max(c["received"] for c in g["captures"])
+    found, held = [], []
+    for acc in acceptances(out):
+        desc = boots.get(acc["boot"], ("",))[0]
+        where = f"boot {desc} seq={acc['seq']}"
+        if not acc["verified"]:
+            # Lines after the last signed checkpoint come again in the next
+            # capture; an earlier boot's never will.
+            if not failed and acc["boot"] < last_signed:
+                held.append(f"{where}: an acceptance after its boot's last signed checkpoint")
+            continue
+        if acc["release_seq"] is None:
+            held.append(f"{where}: no release_seq line right after the acceptance")
+        elif acc["release_seq"] < M10_RELEASE_SEQ:
+            found.append(finding("downgrade", gateway=gw, detail=f"{where}: release_seq={acc['release_seq']} "
+                                                                f"(below {M10_RELEASE_SEQ}): an image without the "
+                                                                "proof check accepted a bundle"))
+        elif acc["group"] is None:
+            held.append(f"{where}: its policy logged group is incomplete")
+        elif verdict := check_group(acc, where, policy, urls, views, receipt):
+            kind, detail = verdict
+            if kind == "finding":
+                found.append(finding("split-view", gateway=gw, detail=detail))
+            else:
+                held.append(detail)
+    if failed:
+        fails = [line[6:] for line in out.splitlines() if line.startswith("FAIL: ")]
+        held.append("audit-verify FAILED: " + "; ".join(fails))
+    anchor = next((line[8:] for line in out.splitlines() if line.startswith("anchor: ")), None)
+    if held or anchor is None:
+        outcome = "failed" if failed else "held"
+        new = {**g, "captures": [{**c, "examined": outcome} for c in g["captures"]]}
+        return new, found, causes + held + ([] if held else ["the captures have no signed checkpoint"])
+    return {**g, "anchor": anchor, "record": None, "anchor_pub": None, "captures": []}, found, causes
 
 
 def report(state: dict, causes: list) -> int:
@@ -490,18 +694,19 @@ def cmd_init(a, d: pathlib.Path) -> int:
         log_hex, _, rest = item.partition("=")
         size, _, root = rest.partition(":")
         logs[log_hex] = {"size": decimal(size, "--checkpoint size"), "root": hex_field(root, 32, "--checkpoint root").hex(),
-                         "frontier": None}
+                         "frontier": None, "cosigs": {}}
     try:
         tmp.mkdir(mode=0o700)
         shutil.copytree(a.release_keys, tmp / "release-keys")
         shutil.copyfile(a.ack_signers, tmp / "ack.allowed-signers")
+        shutil.copyfile(a.record_keys, tmp / "record-keys")
         for name, keys, _ in a.fleet:
             shutil.copytree(keys, tmp / "fleets" / name / "keys-pub")
     except OSError as e:
         shutil.rmtree(tmp, ignore_errors=True)
         raise Unexaminable(f"init: {e}")
     state = {"logs": logs, "fleets": {n: {"ledger": str(pathlib.Path(l).resolve())} for n, _, l in a.fleet},
-             "acks": [], "findings": [], "cleared": []}
+             "gateways": {}, "acks": [], "findings": [], "cleared": []}
     try:
         watched_keys(tmp, state)
         ack_principal(tmp)
@@ -552,6 +757,151 @@ def cmd_ack(a, d: pathlib.Path) -> int:
     return 0
 
 
+def provision_module():
+    """tools/provision, imported: its record parser and `verify_record`,
+    not copies of them."""
+    loader = importlib.machinery.SourceFileLoader("provision", str(PROVISION))
+    spec = importlib.util.spec_from_loader("provision", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def audit_pub(path: str) -> str:
+    try:
+        text = pathlib.Path(path).read_text()
+    except OSError as e:
+        raise Unexaminable(f"enrol: {e}")
+    if not re.fullmatch(r"[0-9a-f]{64}\n", text):
+        raise Unexaminable(f"enrol: {path} is not 64 lowercase hex digits and a newline (tools/package's audit.pub)")
+    return text.strip()
+
+
+def read_record(prov, path: str) -> tuple:
+    """(the record's text, its fields), canonical as tools/provision and
+    tools/audit-verify read it."""
+    try:
+        data = pathlib.Path(path).read_bytes()
+        fields = prov.parse_record(data)
+    except OSError as e:
+        raise Unexaminable(f"enrol: {e}")
+    except prov.Refused as e:
+        raise Unexaminable(f"enrol: {path}: {e}")
+    if not re.fullmatch(r"[0-9a-f]{68}", fields["srk_name"]) or not fields["reset_at_provision"].isdigit():
+        raise Unexaminable(f"enrol: {path}: srk_name or reset_at_provision is malformed")
+    return data.decode(), fields
+
+
+def anchor_srk(g: dict) -> str:
+    """The SRK Name the gateway is anchored to: its anchor line's, or its
+    record's before the first capture is examined."""
+    if g["anchor"] is None:
+        return re.search(r"^srk_name=(\S+)$", g["record"], re.M)[1]
+    return re.search(r" srk=([0-9a-f]+) ", g["anchor"])[1]
+
+
+def fresh_gateway(pub: str, fields: dict, record: str, now: int) -> dict:
+    return {"pub": pub, "anchor_pub": None, "fleet_id": fields["fleet_id"], "node": fields["node"], "anchor": None,
+            "record": record, "captures": [], "last_received": now}
+
+
+def reprovision(a, d: pathlib.Path, gw: str, g: dict, prov) -> tuple:
+    """The record's fields once its two signatures, by record keys of its
+    fleet in monitor state, verify and it names this gateway's fleet and
+    node, a new SRK and reset 0; and the findings the re-anchoring leaves."""
+    unexamined = [c["file"] for c in g["captures"] if c["examined"] is None]
+    if unexamined:
+        raise Unexaminable(f"enrol --reprovision: {len(unexamined)} capture(s) since the anchor not examined; run first")
+    record, fields = read_record(prov, a.reprovision)
+    try:
+        pinned = prov.pinned_record_keys(fields["fleet_id"], d / "record-keys")
+        with tempfile.TemporaryDirectory(prefix="sigsum-monitor-") as s:
+            prov.verify_record(record.encode(), a.record_sigs, pinned, [], pathlib.Path(s))
+    except prov.Refused as e:
+        raise Unexaminable(f"enrol --reprovision: {e}")
+    except OSError as e:
+        raise Unexaminable(f"enrol --reprovision: {e}")
+    if (fields["fleet_id"], fields["node"]) != (g["fleet_id"], g["node"]):
+        raise Unexaminable(f"enrol --reprovision: the record is for fleet {fields['fleet_id']} node {fields['node']}, "
+                           f"gateway {gw} is fleet {g['fleet_id']} node {g['node']}")
+    if fields["srk_name"] == anchor_srk(g):
+        raise Unexaminable("enrol --reprovision: the record's srk_name is the anchor's (no TPM2_Clear between them)")
+    if fields["reset_at_provision"] != "0":
+        raise Unexaminable(f"enrol --reprovision: reset_at_provision={fields['reset_at_provision']}, want 0 (a record "
+                           "follows a TPM2_Clear)")
+    found = [finding("discontinuity", gateway=gw, srk=fields["srk_name"],
+                     detail=f"gateway {gw} re-provisioned (srk {fields['srk_name']}): no chain spans the TPM2_Clear, "
+                            "the old TPM's boots after the anchor are unbounded")]
+    found += [finding("failed-capture", gateway=gw, capture=c["file"],
+                      detail=f"gateway {gw}: capture {c['file']} failed audit-verify before the re-provisioning")
+              for c in g["captures"] if c["examined"] == "failed"]
+    return record, fields, found
+
+
+def cmd_enrol(a, d: pathlib.Path) -> int:
+    state = load_state(d)
+    gw = a.args[0]
+    if not GATEWAY.fullmatch(gw):
+        raise Unexaminable(f"enrol: gateway name {gw!r} is not [a-z0-9_-]+")
+    if not a.pub or sum(map(bool, (a.from_provisioning, a.rotate, a.reprovision))) != 1:
+        raise Unexaminable("enrol needs --pub and one of --from-provisioning, --rotate, --reprovision")
+    pub, g, found = audit_pub(a.pub), state["gateways"].get(gw), []
+    now = int(time.time()) if a.now is None else a.now
+    if a.from_provisioning:
+        if g is not None:
+            raise Unexaminable(f"enrol: gateway {gw} is already enrolled (--rotate or --reprovision)")
+        record, fields = read_record(provision_module(), a.from_provisioning)
+        g = fresh_gateway(pub, fields, record, now)
+    elif g is None:
+        raise Unexaminable(f"enrol: gateway {gw} is not enrolled")
+    elif a.rotate:
+        if g["anchor"] is None:
+            raise Unexaminable(f"enrol --rotate: gateway {gw} has no anchor line yet (its first capture is not examined)")
+        if g["captures"]:
+            raise Unexaminable(f"enrol --rotate: the anchor is not current ({len(g['captures'])} capture(s) since it)")
+        g = {**g, "pub": pub, "anchor_pub": g["anchor_pub"] or g["pub"]}
+    else:
+        if not a.record_sigs:
+            raise Unexaminable("enrol --reprovision needs --record-sigs")
+        record, fields, found = reprovision(a, d, gw, g, provision_module())
+        g = fresh_gateway(pub, fields, record, now)
+    state["gateways"][gw] = g
+    known = {f["id"] for f in state["findings"]}
+    state["findings"] += [f for f in found if f["id"] not in known]
+    save_state(d, state)
+    print(f"sigsum-monitor: enrolled gateway {gw}" + "".join(f"\nFINDING {f['id']} {f['kind']}: {f['detail']}" for f in found))
+    return 0
+
+
+def cmd_receive(a, d: pathlib.Path) -> int:
+    state = load_state(d)
+    gw, path = a.args
+    g = state["gateways"].get(gw)
+    if g is None:
+        raise Unexaminable(f"receive: gateway {gw} is not enrolled")
+    try:
+        with open(path, "rb") as f:
+            data = f.read(CAPTURE_MAX + 1)
+    except OSError as e:
+        raise Unexaminable(f"receive: {e}")
+    if len(data) > CAPTURE_MAX:
+        raise Unexaminable(f"receive: {path} is more than {CAPTURE_MAX} bytes")
+    name = sha256(data).hex() + ".cap"
+    if any(c["file"] == name for c in g["captures"]):
+        raise Unexaminable(f"receive: {path} was already received since the anchor")
+    now = int(time.time()) if a.now is None else a.now
+    target = d / "gateways" / gw / name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix(".new")
+    tmp.write_bytes(data)
+    os.replace(tmp, target)
+    g["captures"].append({"file": name, "received": now, "examined": None})
+    g["last_received"] = now
+    save_state(d, state)
+    print(f"sigsum-monitor: received {name} for gateway {gw}")
+    return 0
+
+
 def cmd_clear(a, d: pathlib.Path) -> int:
     state = load_state(d)
     if not a.reason or not a.reason.strip():
@@ -569,13 +919,19 @@ def cmd_clear(a, d: pathlib.Path) -> int:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="sigsum-monitor", description=__doc__.split("\n\n")[0])
-    ap.add_argument("command", choices=["init", "run", "ack", "clear"])
+    ap.add_argument("command", choices=["init", "enrol", "receive", "run", "ack", "clear"])
     ap.add_argument("args", nargs="*")
     ap.add_argument("--state", required=True)
     ap.add_argument("--release-keys")
     ap.add_argument("--ack-signers")
     ap.add_argument("--fleet", nargs=3, action="append", default=[])
     ap.add_argument("--checkpoint", action="append", default=[])
+    ap.add_argument("--record-keys")
+    ap.add_argument("--pub")
+    ap.add_argument("--from-provisioning")
+    ap.add_argument("--rotate", action="store_true")
+    ap.add_argument("--reprovision")
+    ap.add_argument("--record-sigs", nargs="+")
     ap.add_argument("--reason")
     ap.add_argument("--release-bin")
     ap.add_argument("--policy-bin")
@@ -584,7 +940,7 @@ def main(argv=None) -> int:
     ap.add_argument("--policy")
     a = ap.parse_args(argv)
     d = pathlib.Path(a.state)
-    want = {"init": 0, "run": 0, "ack": 2, "clear": 1}[a.command]
+    want = {"init": 0, "enrol": 1, "receive": 2, "run": 0, "ack": 2, "clear": 1}[a.command]
     try:
         if len(a.args) != want:
             raise Unexaminable(f"{a.command} takes {want} positional arguments")
@@ -593,9 +949,13 @@ def main(argv=None) -> int:
         a.policy_bin_path = a.policy_bin or str(POLICY_BIN)
         a.policy_text = pathlib.Path(a.policy or POLICIES[seams]).read_text()
         if a.command == "init":
-            if not (a.release_keys and a.ack_signers):
-                raise Unexaminable("init needs --release-keys and --ack-signers")
+            if not (a.release_keys and a.ack_signers and a.record_keys):
+                raise Unexaminable("init needs --release-keys, --ack-signers and --record-keys")
             return cmd_init(a, d)
+        if a.command == "enrol":
+            return cmd_enrol(a, d)
+        if a.command == "receive":
+            return cmd_receive(a, d)
         if a.command == "run":
             return cmd_run(a, d)
         if a.command == "ack":

@@ -573,3 +573,51 @@ equals `audit_event::POLICY_LOGS`.
   test now pins the owner's key), `lint`; z1mn `make repro image-check`
   (IMAGE-CHECK 1 on the real default image with the owner's key) and
   `make test` (INTEGRATION-CASES 137).
+
+## Slice 9: C6's monitor, the gateway side
+
+### D-19 — decided while building slice 9
+
+- **`receive GATEWAY CAPTURE` is a command.** The plan's state holds "the
+  captures received since that anchor" and their receipt times but names
+  no way in; `receive` stores a capture under its digest with the
+  monitor's clock, refusing one already received since the anchor.
+- **The record keys are one file at `init` (`--record-keys`),** in
+  `tools/provision-record-keys`' format, so `pinned_record_keys` reads the
+  monitor's copy (it gained a path parameter; its default is unchanged)
+  and `verify_record` is imported from `tools/provision`, not copied.
+- **The group reader reads `audit-verify --events`,** so an acceptance is
+  judged from the lines `policy` writes in one report: `policy: accepted`,
+  its `release_seq` at the next seq, then the ten-line group. A missing
+  `release_seq` line or group line is "incomplete" (exit 2), except that
+  `release_seq` below 2 is a downgrade whatever follows.
+- **Receipt time for a size above the head is the latest receipt** among
+  the captures examined together (they are verified as one stream): a
+  head cosigned before it is "not yet examinable", never a false split
+  view.
+- **An acceptance after its boot's last signed checkpoint** in the last
+  boot comes again in the next capture (captures restart after the
+  anchor) and is not judged yet; in an earlier boot it never will be, so
+  it is exit 2 and the anchor does not advance.
+- **`--rotate` needs an anchor line and no captures since it** ("the
+  anchor is current"); a gateway still anchored to its record is refused
+  until its first capture is examined. A second rotation before the
+  anchor advances keeps the first key as the anchor's.
+- **The `--reprovision` record for the swtpm-made case is hand-written and
+  signed with `tools/provision record-sign`;** `tools/provision record` on
+  swtpm stays covered by test_provision.py, and the monitor checks only
+  the record's signatures and fields.
+- **A stored anchor that fails under the current key** with no rotation
+  pending is "audit key changed; enrol"; under `--anchor-pub` it is
+  audit-verify's FAILED naming the old key.
+- **Found while gating:** `pinned_record_keys`' new path parameter first
+  defaulted to `RECORD_KEYS` at definition time, which test_provision's
+  wrapper rebinds afterwards; z1mn's `make test` failed provisioning on
+  it. The default is now read at call time. Slice 8's tampered-proof
+  fixture flipped a bit of a proof that differs per run (the ledger's
+  keys are made per run), sometimes into a non-hex byte; it now writes
+  another hex digit.
+- **Gates:** gx10 `make pins` (AUDIT-VERIFY-FIXTURES 56, PROVISION-FIXTURES
+  31) and `make transparency` (MONITOR-CASES 69); z1mn `make test`
+  (INTEGRATION-CASES 139, the two group-reader cases on the audit-export
+  boot). Self-test: the nine gateway-side cases red.

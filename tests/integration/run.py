@@ -85,6 +85,8 @@ import ctypes
 import errno
 import hashlib
 import hmac
+import importlib.machinery
+import importlib.util
 import itertools
 import json
 import math
@@ -3400,6 +3402,9 @@ def test_audit_export(good: Package, fi_net: Package, record: str, passed: list)
             raise Fail(f"audit export: tools/audit-verify refused the capture (rc {r.returncode}):\n{r.stdout}{r.stderr}")
         print(f"\naudit export: boot {m.group('boot')} reset={m.group('reset')} verified from provisioning", flush=True)
         passed.append("audit export: one boot verifies end to end from provisioning")
+        group_reader(good, capture, record)
+        passed.append("monitor group reader: the boot's accepted proof is its (log, size, root)")
+        passed.append("monitor group reader: root record 7 dropped is an incomplete group")
 
         again, _, _ = first_checkpoint(good)
         if again.group("boot") is None or again.group("boot") == m.group("boot"):
@@ -3420,6 +3425,31 @@ def test_audit_export(good: Package, fi_net: Package, record: str, passed: list)
         passed.append("audit export: an audit envelope sealed to other PCRs prints the unsigned checkpoint")
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
+
+
+def group_reader(good: Package, capture: str, record: str):
+    """M10 plan C6: the monitor's group reader over `audit-verify --events`
+    of a real boot gives the (log, size, root) of the proof `policy`
+    accepted, verified; with root record 7's event line dropped, the same
+    acceptance has no group."""
+    loader = importlib.machinery.SourceFileLoader("sigsum_monitor", os.path.join(ROOT, "tools/sigsum-monitor"))
+    spec = importlib.util.spec_from_loader("sigsum_monitor", loader)
+    monitor = importlib.util.module_from_spec(spec)
+    loader.exec_module(monitor)
+    r = subprocess.run([sys.executable, os.path.join(ROOT, "tools/audit-verify"), "--pub", good.path("audit.pub"),
+                        "--from-provisioning", record, "--events", capture], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise Fail(f"group reader: audit-verify --events refused the capture (rc {r.returncode}):\n{r.stdout}{r.stderr}")
+    words = [line.rsplit(" ", 1)[0].split("=")[-1] for line in logged_lines(good.slot_bytes()[0])]
+    want = (0, int(words[1]) << 32 | int(words[0]), bytes.fromhex("".join(words[2:])))
+    got = monitor.acceptances(r.stdout)
+    if [(a["group"], a["release_seq"], a["verified"]) for a in got] != [(want, rust_usize("crates/release-seq/src/lib.rs",
+                                                                                          "RELEASE_SEQ"), True)]:
+        raise Fail(f"group reader: the acceptances are {got}, want one verified with group {want}")
+    dropped = "\n".join(line for line in r.stdout.splitlines() if not re.search(r": policy: logged root7=", line))
+    got = monitor.acceptances(dropped)
+    if len(got) != 1 or got[0]["group"] is not None:
+        raise Fail(f"group reader: without root record 7 the acceptances are {got}, want one with no group")
 
 
 def test_release_boot(pkg: Package, release: str, deploy: str, fault_inject: dict, passed: list):

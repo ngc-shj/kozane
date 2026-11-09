@@ -138,15 +138,18 @@ class Run:
         self.key, self.other = Key(), Key()
 
     def verify(self, data: bytes, pub: str = None, rec: str = None, after: bytes = None, flag: bool = True,
-               events: bool = False) -> tuple:
+               events: bool = False, anchor_pub: str = None) -> tuple:
         self.n += 1
-        cap, pubf, recf = (self.dir / f"{self.n}.{x}" for x in ("cap", "pub", "rec"))
+        cap, pubf, recf, oldf = (self.dir / f"{self.n}.{x}" for x in ("cap", "pub", "rec", "old"))
         cap.write_bytes(data)
         pubf.write_text(pub or self.key.pub)
         args = [sys.executable, str(TOOL), "--pub", str(pubf)]
         if after is not None:
             args += ["--after", after.decode()]
-        elif flag:
+        if anchor_pub is not None:
+            oldf.write_text(anchor_pub)
+            args += ["--anchor-pub", str(oldf)]
+        if after is None and flag:
             recf.write_text(rec or record())
             args += ["--from-provisioning", str(recf)]
         if events:
@@ -348,6 +351,31 @@ def cases(run: Run) -> list:
          (rc_resumed, "no note" if "may have continued past" not in out_resumed else out_resumed), 0, "no note")
     case("allow: the next capture's anchor is printed", run.verify(capture(rest.lines), after=anchor), 0,
          f"anchor: {rest.lines[-1].decode()}")
+
+    # M10 plan C6: --anchor-pub, a key rotation on the same TPM. The anchor
+    # is under the old key (run.key), the capture under the new (run.other).
+    new = run.other
+    rotated = ready_boot(new, boot_id(2), RESET_AT_PROVISION + 2)
+    case("allow: --anchor-pub, the new key's first boot is a TPM Reset successor",
+         run.verify(capture(rotated), pub=new.pub, after=anchor, anchor_pub=k.pub), 0, "audit-verify: ok")
+    case("deny: --anchor-pub, a capture still under the old key",
+         run.verify(capture(reset), pub=new.pub, after=anchor, anchor_pub=k.pub), 1,
+         "the signature does not verify under the device key")
+    case("deny: --anchor-pub, the new key's first boot is reset + 2",
+         run.verify(capture(ready_boot(new, boot_id(2), RESET_AT_PROVISION + 3)), pub=new.pub, after=anchor,
+                    anchor_pub=k.pub), 1, "gap after the anchor: reset=7 restart=0 after reset=5 restart=0")
+    case("deny: --anchor-pub, the anchor not under the old key",
+         run.verify(capture(rotated), pub=new.pub, after=anchor, anchor_pub=new.pub), 1,
+         "the --after anchor's signature does not verify under the old key (--anchor-pub)")
+    resumed = Device(new, boot_id(1), RESET_AT_PROVISION + 1, start=13,
+                     chain=hashlib.sha256(anchor_chain + anchor).digest())
+    resumed.events(4)
+    resumed.checkpoint()
+    case("deny: --anchor-pub, the same boot resumed across the key change",
+         run.verify(capture(resumed.lines), pub=new.pub, after=anchor, anchor_pub=k.pub), 1,
+         "resumes the anchor's boot (first seq=13) across a key change")
+    case("deny: --anchor-pub without --after", run.verify(capture(rotated), pub=new.pub, anchor_pub=k.pub), 2,
+         "--anchor-pub needs --after")
     return out
 
 

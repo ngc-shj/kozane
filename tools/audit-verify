@@ -2,7 +2,8 @@
 """Verifies a captured audit stream (M8 plan C10): the SIEM's side of the
 export, run over the raw UART capture.
 
-Usage: audit-verify --pub AUDIT_PUB (--after LINE | --from-provisioning RECORD) [--events] CAPTURE
+Usage: audit-verify --pub AUDIT_PUB (--after LINE [--anchor-pub OLD_PUB] | --from-provisioning RECORD)
+                    [--events] CAPTURE
 
 AUDIT_PUB is the device's audit public key as tools/package exports it
 (audit.pub: 64 hex digits and a newline). CAPTURE is the raw console text,
@@ -41,6 +42,11 @@ Continuity (C10 [S31, S32, F46, F48]): every capture is anchored.
     anchor's + 1 and the chain resumes from SHA-256(anchor chain ‖ anchor
     line)); a TPM Reset (a new boot ID, reset + 1, restart 0); a TPM
     Restart (a new boot ID, the same reset, restart + 1).
+  --anchor-pub OLD_PUB (with --after; M10 plan C6, a key rotation on the
+    same TPM): LINE is verified under OLD_PUB and the capture under
+    AUDIT_PUB. The capture's first boot must be a TPM Reset or Restart
+    successor of the anchor; the same boot resumed is refused, since no
+    boot's chain is signed by two keys.
   --from-provisioning RECORD: the first capture after provisioning, with
     tools/provision's record. Its srk_name must be the capture's, and its
     first boot must start at seq 0 with reset = reset_at_provision + 1,
@@ -229,7 +235,7 @@ def load_record(path: str) -> dict:
 
 
 def verify(capture: bytes, key: Ed25519PublicKey, after: Checkpoint = None, record: dict = None,
-           events: bool = False) -> tuple:
+           events: bool = False, rotated: bool = False) -> tuple:
     """(output lines, failure count)."""
     out, fails = [], []
 
@@ -311,7 +317,7 @@ def verify(capture: bytes, key: Ed25519PublicKey, after: Checkpoint = None, reco
             ok = b.verified_cp is not None and seq < b.verified_cp
             out.append(f"event boot={b.index} seq={seq} verified={'yes' if ok else 'no'}: {body.decode(errors='replace')}")
 
-    continuity(boots, after, record, fail, note)
+    continuity(boots, after, record, fail, note, rotated)
     last = next((b.signed[-1] for b in reversed(boots) if b.signed), None)
     if last is not None:
         out.append(f"anchor: {last.line.decode()}")
@@ -376,13 +382,16 @@ def check_checkpoint(b: Boot, body: bytes, seq: int, line: bytes, key, fail, not
         b.verified_cp = seq
 
 
-def continuity(boots: list, after: Checkpoint, record: dict, fail, note):
+def continuity(boots: list, after: Checkpoint, record: dict, fail, note, rotated: bool = False):
     if not boots:
         return
     first = boots[0]
     cp = first.signed[0] if first.signed else None
     if after is not None:
-        if first.start_seq != 0:
+        if rotated and first.start_seq != 0:
+            fail(f"the capture resumes the anchor's boot (first seq={first.start_seq}) across a key change "
+                 "(--anchor-pub): its first boot must be a TPM Reset or Restart successor of the anchor")
+        elif first.start_seq != 0:
             if first.start_seq != after.seq + 1:
                 fail(f"the capture does not resume at the anchor: first seq={first.start_seq}, "
                      f"want seq={after.seq + 1}")
@@ -422,11 +431,16 @@ def main(argv=None) -> int:
     anchor = ap.add_mutually_exclusive_group(required=True)
     anchor.add_argument("--after")
     anchor.add_argument("--from-provisioning")
+    ap.add_argument("--anchor-pub")
     ap.add_argument("--events", action="store_true")
     ap.add_argument("capture")
     a = ap.parse_args(argv)
+    if a.anchor_pub is not None and a.after is None:
+        print("audit-verify: --anchor-pub needs --after")
+        return 2
     try:
         key = load_pub(a.pub)
+        anchor_key = load_pub(a.anchor_pub) if a.anchor_pub is not None else key
         record = load_record(a.from_provisioning) if a.from_provisioning else None
         capture = pathlib.Path(a.capture).read_bytes()
     except (Usage, OSError) as e:
@@ -438,11 +452,12 @@ def main(argv=None) -> int:
         if after is None:
             print("audit-verify: --after is not a signed checkpoint line with its seq trailer")
             return 2
-        if not after.verifies(key):
-            print("FAIL: the --after anchor's signature does not verify under the device key")
+        if not after.verifies(anchor_key):
+            print("FAIL: the --after anchor's signature does not verify under the "
+                  + ("old key (--anchor-pub)" if a.anchor_pub is not None else "device key"))
             print("audit-verify: FAILED (1)")
             return 1
-    out, failed = verify(capture, key, after, record, a.events)
+    out, failed = verify(capture, key, after, record, a.events, a.anchor_pub is not None)
     print("\n".join(out))
     return 1 if failed else 0
 

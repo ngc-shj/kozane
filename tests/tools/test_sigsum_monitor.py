@@ -1,8 +1,10 @@
-"""tools/sigsum-monitor's log side, `ack` and `clear` (M10 plan C6): logs
-served from directories tools/sigsum-testlog writes (`file://` base URLs),
-a ledger from test_policy's fixture under its genesis-pinned test-seams
-`policy`, releases from test_release's fixture under the seams verifier,
-and an owner ack key made with ssh-keygen.
+"""tools/sigsum-monitor (M10 plan C6): logs served from directories
+tools/sigsum-testlog writes (`file://` base URLs), a ledger from
+test_policy's fixture under its genesis-pinned test-seams `policy`,
+releases from test_release's fixture under the seams verifier, an owner
+ack key made with ssh-keygen, and gateway captures from
+test_audit_verify's device model, with provisioning records signed by
+`tools/provision record-sign` under record keys made for the run.
 
 Usage: python3 -B tests/tools/test_sigsum_monitor.py
   (after `make release-tool release-seams policy-tool policy-seams`)
@@ -12,6 +14,7 @@ Prints "MONITOR-CASES <n>" and exits non-zero on any mismatch.
 import hashlib
 import importlib.machinery
 import importlib.util
+import json
 import os
 import pathlib
 import shutil
@@ -21,6 +24,7 @@ import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/tools"))
+import test_audit_verify as AV  # noqa: E402  (its signed-capture builder)
 import test_policy  # noqa: E402  (its pinned tools/policy build and ledger fixture)
 import test_release  # noqa: E402  (its release fixture and the seams verifier)
 
@@ -34,6 +38,8 @@ NOW = TL.TIME + 3600
 DAY = 24 * 3600
 LOG2 = TL.Key("log-2")
 OTHER = TL.Key("unwatched-submitter")
+FLEET, OTHER_FLEET = "cd" * 16, "ef" * 16
+NEW_SRK = bytes.fromhex("000b") + hashlib.sha256(b"srk after a clear").digest()
 
 
 class World:
@@ -91,6 +97,18 @@ class World:
         self.signers = d / "allowed-signers"
         self.signers.write_text("owner " + (d / "owner.pub").read_text())
 
+        # Record keys: two for FLEET, two for OTHER_FLEET.
+        self.record_pems, lines = [], []
+        for i, fleet in enumerate((FLEET, FLEET, OTHER_FLEET, OTHER_FLEET)):
+            pem = d / f"record-{i}.pem"
+            subprocess.run(["openssl", "genpkey", "-algorithm", "ed25519", "-out", str(pem)], check=True)
+            der = subprocess.run(["openssl", "pkey", "-in", str(pem), "-pubout", "-outform", "DER"], check=True,
+                                 capture_output=True).stdout
+            self.record_pems.append(pem)
+            lines.append(f"{fleet} {der[-32:].hex()}")
+        self.record_keys = d / "record-keys"
+        self.record_keys.write_text("\n".join(lines) + "\n")
+
 
 W: World = None  # set in main()
 
@@ -122,7 +140,7 @@ class Case:
         self.state = d / "state"
         extra = ["--checkpoint", checkpoint] if checkpoint else []
         rc, out = self.monitor("init", "--release-keys", release_keys or W.rel_dir / "keys", "--ack-signers", W.signers,
-                               "--fleet", "f1", keys_pub or W.keys_pub, self.ledger, *extra)
+                               "--record-keys", W.record_keys, "--fleet", "f1", keys_pub or W.keys_pub, self.ledger, *extra)
         assert rc == 0, out
 
     def monitor(self, *args, env=None, now=NOW, seams=True) -> tuple:
@@ -140,6 +158,9 @@ class Case:
 
     def snapshot(self) -> bytes:
         return (self.state / "state.json").read_bytes()
+
+    def gateway(self, name: str) -> dict:
+            return json.loads(self.snapshot())["gateways"][name]
 
     def regrow(self, entries: list, **kw):
         shutil.rmtree(self.log_dir)
@@ -159,6 +180,86 @@ def two_logs(d: pathlib.Path) -> pathlib.Path:
     p = d / "two-logs.policy"
     p.write_text(TL.policy_text().replace(f"log {TL.LOG.pub.hex()}\n", f"log {TL.LOG.pub.hex()}\nlog {LOG2.pub.hex()}\n"))
     return p
+
+
+def group(entries: list, size: int = None, root: bytes = None, log: int = 0) -> list:
+    """The `policy logged` lines for the tree of `entries`' first `size`
+    leaves (all by default)."""
+    leaves = [TL.leaf_hash(m, key=k) for m, k in entries]
+    size = len(leaves) if size is None else size
+    return AV.logged_lines(size, log, TL.mth(leaves[:size]) if root is None else root)
+
+
+def boot(key, n: int, reset: int, lines: list = None, release: int = 2, tail: int = 2, srk: bytes = AV.SRK):
+    """One boot: `policy`'s acceptance, release_seq and `lines` (a logged
+    group), then the ready checkpoint and `tail` unsigned events."""
+    dev = AV.Device(key, AV.boot_id(n), reset, srk=srk)
+    dev.line("audit: ready")
+    dev.line("policy: accepted version=0 slot=A lost=0")
+    dev.line(f"policy: release_seq={release} lost=0")
+    for text in lines or []:
+        dev.line(text)
+    dev.line("policy: ready")
+    dev.checkpoint()
+    dev.events(tail)
+    return dev
+
+
+def record(srk: bytes = AV.SRK, reset: int = AV.RESET_AT_PROVISION, fleet: str = FLEET, node: str = "n1") -> str:
+    return (f"body_sha256={'ab' * 32}\nfleet_id={fleet}\nnode={node}\nreset_at_provision={reset}\n"
+            f"srk_name={srk.hex()}\nv0=0\n")
+
+
+class Gw:
+    """One gateway of a Case: its audit key, captures and records."""
+
+    def __init__(self, c: Case, name: str = "gw1"):
+        self.c, self.name, self.key, self.n = c, name, AV.Key(), 0
+
+    def file(self, data, suffix: str) -> pathlib.Path:
+        self.n += 1
+        path = self.c.d / f"{self.name}-{self.n}.{suffix}"
+        (path.write_bytes if isinstance(data, bytes) else path.write_text)(data)
+        return path
+
+    def enrol(self, *flags, key=None, now=NOW) -> tuple:
+        return self.c.monitor("enrol", self.name, "--pub", self.file((key or self.key).pub, "pub"), *flags, now=now)
+
+    def enrol_new(self, now=NOW) -> tuple:
+        return self.enrol("--from-provisioning", self.file(record(), "rec"), now=now)
+
+    def receive(self, *boots, raw: bytes = None, now=NOW) -> tuple:
+        return self.c.monitor("receive", self.name, self.file(raw if raw is not None else AV.capture(*boots), "cap"),
+                              now=now)
+
+    def sign(self, text: str, *signers: int) -> list:
+        rec = self.file(text, "rec")
+        sigs = []
+        for i in signers:
+            out = self.c.d / f"{self.name}-{self.n}-sig{i}"
+            r = subprocess.run([sys.executable, "-B", str(ROOT / "tools/provision"), "record-sign", "--record", str(rec),
+                                "--key", str(W.record_pems[i]), "--out", str(out)], capture_output=True, text=True)
+            assert r.returncode == 0, r.stdout + r.stderr
+            sigs.append(out)
+        return [rec, "--record-sigs", *sigs]
+
+    def reprovision(self, text: str = None, signers=(0, 1), key=None) -> tuple:
+        rec, *sigs = self.sign(text or record(srk=NEW_SRK, reset=0), *signers)
+        return self.enrol("--reprovision", rec, *sigs, key=key)
+
+
+def anchored(d, entries=None) -> tuple:
+    """A case whose gateway gw1 is enrolled and anchored by one examined
+    capture (reset 5): (case, gateway, the first boot)."""
+    entries = entries or bundles()
+    c = Case(d, entries)
+    g = Gw(c)
+    g.enrol_new()
+    first = boot(g.key, 1, AV.RESET_AT_PROVISION + 1, group(entries))
+    g.receive(first)
+    rc, out = c.run()
+    assert rc == 0, out
+    return c, g, first
 
 
 # --- exit 0 ----------------------------------------------------------------
@@ -241,6 +342,108 @@ def case_per_log_advance(d):
         and '"size": 2' in state and LOG2.pub.hex() not in state, out
 
 
+def case_gateway_first_capture(d):
+    c = Case(d, bundles())
+    g = Gw(c)
+    rc1, out1 = g.enrol_new()
+    g.receive(boot(g.key, 1, AV.RESET_AT_PROVISION + 1, group(bundles())))
+    rc2, out2 = c.run()
+    gw = c.gateway("gw1")
+    return rc1 == 0 and rc2 == 0 and gw["anchor"] is not None and gw["record"] is None and not gw["captures"], out1 + out2
+
+
+def case_gateway_old_size_root(d):
+    c = Case(d, bundles())
+    g = Gw(c)
+    g.enrol_new()
+    g.receive(boot(g.key, 1, AV.RESET_AT_PROVISION + 1, group(bundles(), size=1)))
+    rc, out = c.run()
+    return rc == 0 and c.gateway("gw1")["anchor"] is not None, out
+
+
+def case_gateway_above_the_head_then_within(d):
+    """The gateway saw a newer head than the monitor's, cosigned before the
+    receipt: an honest race, exit 2; once the log has grown, exit 0."""
+    entries = bundles()
+    c = Case(d, entries[:1])
+    g = Gw(c)
+    g.enrol_new()
+    g.receive(boot(g.key, 1, AV.RESET_AT_PROVISION + 1, group(entries)))
+    rc1, out1 = c.run()
+    c.regrow(entries)
+    rc2, out2 = c.run()
+    return rc1 == 2 and "not yet examinable" in out1 and rc2 == 0, out1 + out2
+
+
+def case_gateway_capture_exactly_a_day_after(d):
+    c = Case(d, bundles())
+    Gw(c).enrol_new(now=NOW - DAY)
+    rc, out = c.run()
+    return rc == 0, out
+
+
+def case_gateway_rotation(d):
+    c, g, _ = anchored(d)
+    new = AV.Key()
+    rc1, out1 = g.enrol("--rotate", key=new)
+    g.key = new
+    g.receive(boot(new, 2, AV.RESET_AT_PROVISION + 2, group(bundles())))
+    rc2, out2 = c.run()
+    gw = c.gateway("gw1")
+    return rc1 == 0 and rc2 == 0 and gw["anchor_pub"] is None and not gw["captures"], out1 + out2
+
+
+def case_gateway_reprovision(d):
+    """A two-signature record: exit 1 with only the discontinuity finding,
+    then 0 once it is cleared."""
+    c, g, _ = anchored(d)
+    rc1, out1 = g.reprovision()
+    rc2, out2 = c.run()
+    found = [line for line in out2.splitlines() if line.startswith("FINDING")]
+    ident = found[0].split()[1] if found else "-"
+    c.monitor("clear", ident, "--reason", "the TPM was cleared and re-provisioned by the operators")
+    rc3, out3 = c.run()
+    return (rc1 == 0 and rc2 == 1 and len(found) == 1 and "discontinuity" in found[0] and rc3 == 0,
+            out1 + out2 + out3)
+
+
+def case_gateway_reprovision_after_a_failed_capture(d):
+    c, g, first = anchored(d)
+    edited = list(boot(g.key, 2, AV.RESET_AT_PROVISION + 2, group(bundles())).lines)
+    edited[0] = edited[0].replace(b"audit: ready", b"audit: Ready")
+    g.receive(raw=AV.capture(edited))
+    rc1, out1 = c.run()
+    rc2, out2 = g.reprovision()
+    rc3, out3 = c.run()
+    return (rc1 == 2 and rc2 == 0 and rc3 == 1 and "discontinuity" in out3 and "failed-capture" in out3,
+            out1 + out2 + out3)
+
+
+def case_gateway_per_log_advance(d):
+    """Log 1 unreachable: the gateway naming only log 0 advances; the one
+    naming log 1 does not."""
+    c = Case(d, bundles(), policy=two_logs(d))
+    c.urls[LOG2.pub.hex()] = d / "log2-absent"
+    a, b = Gw(c, "gwa"), Gw(c, "gwb")
+    for g, log in ((a, 0), (b, 1)):
+        g.enrol_new()
+        g.receive(boot(g.key, 1, AV.RESET_AT_PROVISION + 1, group(bundles(), log=log)))
+    rc, out = c.run()
+    return (rc == 2 and c.gateway("gwa")["anchor"] is not None and c.gateway("gwb")["anchor"] is None
+            and f"gateway gwb: boot" in out and "gateway gwa" not in out, out)
+
+
+def case_enrol_leaves_the_rest(d):
+    """`enrol` changes its own gateway only: the logs, acks and other
+    gateways are byte-identical."""
+    c, g, _ = anchored(d)
+    before = json.loads(c.snapshot())
+    rc, out = Gw(c, "gw2").enrol_new()
+    after = json.loads(c.snapshot())
+    del after["gateways"]["gw2"]
+    return rc == 0 and after == before, out
+
+
 # --- exit 1 ----------------------------------------------------------------
 
 
@@ -285,6 +488,48 @@ def case_ack_of_another_release_leaves_the_finding(d):
     return rc1 == 0 and rc2 == 1 and f"checksum={checksum(W.release_msgs['rel'])}" in out2, out1 + out2
 
 
+def case_gateway_downgrade(d):
+    """The M9 shape: release_seq 1, accepted, no group."""
+    c = Case(d, bundles())
+    g = Gw(c)
+    g.enrol_new()
+    g.receive(boot(g.key, 1, AV.RESET_AT_PROVISION + 1, release=1))
+    rc, out = c.run()
+    return rc == 1 and "downgrade: boot boot=" in out and "release_seq=1 (below 2)" in out, out
+
+
+def case_gateway_downgrade_inside_a_failed_capture(d):
+    c = Case(d, bundles())
+    g = Gw(c)
+    g.enrol_new()
+    g.receive(boot(g.key, 1, AV.RESET_AT_PROVISION + 1, release=1),
+              boot(g.key, 2, AV.RESET_AT_PROVISION + 3, group(bundles())))
+    rc, out = c.run()
+    return rc == 1 and "release_seq=1 (below 2)" in out and "audit-verify FAILED" in out, out
+
+
+def split_view(d, lines, needle, received=NOW):
+    c = Case(d, bundles())
+    g = Gw(c)
+    g.enrol_new(now=min(received, NOW))
+    g.receive(boot(g.key, 1, AV.RESET_AT_PROVISION + 1, lines), now=received)
+    rc, out = c.run()
+    return rc == 1 and needle in out, out
+
+
+def case_gateway_fork_at_the_head(d):
+    return split_view(d, group(bundles(), root=bytes(32)), "split-view: boot boot=")
+
+
+def case_gateway_fork_at_an_old_size(d):
+    return split_view(d, group(bundles(), size=1, root=bytes(32)), "at size 1 is not in log")
+
+
+def case_gateway_fork_above_the_head(d):
+    """Size 5 above a head of 2 cosigned after the capture was received."""
+    return split_view(d, group(bundles(), size=5, root=bytes(32)), "is above log", received=TL.TIME - 60)
+
+
 # --- exit 2 ----------------------------------------------------------------
 
 
@@ -327,8 +572,11 @@ def case_tampered_consistency(d):
     c.run()
     before = c.snapshot()
     c.regrow(bundles())
+    # Another hex digit, never a non-hex byte: the ledger's keys, and so
+    # the proof, differ per run.
     proof = c.log_dir / "get-consistency-proof/1/2"
-    test_release.flip(proof, 12)
+    text = proof.read_text()
+    proof.write_text(text[:12] + ("1" if text[12] == "0" else "0") + text[13:])
     rc, out = c.run()
     return unchanged(c, before, rc, out, "the consistency proof from 1 to 2 does not verify")
 
@@ -373,6 +621,157 @@ def case_ledger_under_other_bundle_keys(d):
     c = Case(d, bundles(), keys_pub=other)
     before = c.snapshot()
     return unchanged(c, before, *c.run(), "accounting: policy verify")
+
+
+def gateway_refused(d, needle, *boots, raw=None, case=None):
+    c, g = case or (lambda c: (c, Gw(c)))(Case(d, bundles()))
+    if not case:
+        g.enrol_new()
+    g.receive(*boots, raw=raw)
+    rc, out = c.run()
+    return rc == 2 and needle in out, out
+
+
+def case_gateway_missing_root_record_7(d):
+    c = Case(d, bundles())
+    g = Gw(c)
+    g.enrol_new()
+    return gateway_refused(d, "its policy logged group is incomplete",
+                           boot(g.key, 1, AV.RESET_AT_PROVISION + 1, group(bundles())[:-1]), case=(c, g))
+
+
+def case_gateway_failed_capture(d):
+    c = Case(d, bundles())
+    g = Gw(c)
+    g.enrol_new()
+    lines = list(boot(g.key, 1, AV.RESET_AT_PROVISION + 1, group(bundles())).lines)
+    lines[0] = lines[0].replace(b"audit: ready", b"audit: Ready")
+    ok, out = gateway_refused(d, "audit-verify FAILED", raw=AV.capture(lines), case=(c, g))
+    return ok and "FINDING" not in out, out
+
+
+def case_gateway_gap(d):
+    c, g, _ = anchored(d)
+    return gateway_refused(d, "gap after the anchor", boot(g.key, 2, AV.RESET_AT_PROVISION + 3, group(bundles())),
+                           case=(c, g))
+
+
+def case_gateway_no_capture_for_a_day(d):
+    c = Case(d, bundles())
+    Gw(c).enrol_new(now=NOW - DAY - 1)
+    rc, out = c.run()
+    return rc == 2 and "no capture received for more than 24 h" in out, out
+
+
+def case_gateway_old_key_after_rotation(d):
+    c, g, _ = anchored(d)
+    g.enrol("--rotate", key=AV.Key())
+    return gateway_refused(d, "does not verify under the device key",
+                           boot(g.key, 2, AV.RESET_AT_PROVISION + 2, group(bundles())), case=(c, g))
+
+
+def case_gateway_rotation_reset_jump(d):
+    c, g, _ = anchored(d)
+    new = AV.Key()
+    g.enrol("--rotate", key=new)
+    return gateway_refused(d, "gap after the anchor", boot(new, 2, AV.RESET_AT_PROVISION + 3, group(bundles())),
+                           case=(c, g))
+
+
+def case_gateway_resume_across_rotation(d):
+    """The anchor's boot continued under the new key: same boot ID, seq + 1,
+    the chain resumed."""
+    entries = bundles()
+    c = Case(d, entries)
+    g = Gw(c)
+    g.enrol_new()
+    dev = boot(g.key, 1, AV.RESET_AT_PROVISION + 1, group(entries), tail=0)
+    g.receive(dev)
+    c.run()
+    new = AV.Key()
+    g.enrol("--rotate", key=new)
+    start = len(dev.lines)
+    dev.key = new
+    dev.events(2)
+    dev.checkpoint()
+    return gateway_refused(d, "across a key change", raw=AV.capture(dev.lines[start:]), case=(c, g))
+
+
+def tamper_gateway(c: Case, **fields):
+    state = json.loads(c.snapshot())
+    state["gateways"]["gw1"].update(fields)
+    (c.state / "state.json").write_text(json.dumps(state))
+
+
+def case_gateway_anchor_not_under_the_old_key(d):
+    c, g, _ = anchored(d)
+    new = AV.Key()
+    g.enrol("--rotate", key=new)
+    tamper_gateway(c, anchor_pub=AV.Key().pub.strip())
+    return gateway_refused(d, "does not verify under the old key", boot(new, 2, AV.RESET_AT_PROVISION + 2,
+                                                                         group(bundles())), case=(c, g))
+
+
+def case_gateway_audit_key_changed(d):
+    c, g, _ = anchored(d)
+    tamper_gateway(c, pub=AV.Key().pub.strip())
+    return gateway_refused(d, "audit key changed; enrol", boot(g.key, 2, AV.RESET_AT_PROVISION + 2, group(bundles())),
+                           case=(c, g))
+
+
+def enrol_refused(d, needle, act, setup=None) -> tuple:
+    c, g, first = anchored(d)
+    if setup:
+        setup(c, g)
+    before = c.snapshot()
+    return unchanged(c, before, *act(c, g), needle)
+
+
+def case_reprovision_one_signature(d):
+    return enrol_refused(d, "needs two signatures, has 1", lambda c, g: g.reprovision(signers=(0,)))
+
+
+def case_reprovision_same_srk(d):
+    return enrol_refused(d, "srk_name is the anchor's", lambda c, g: g.reprovision(record(reset=0)))
+
+
+def case_reprovision_reset_one(d):
+    return enrol_refused(d, "reset_at_provision=1, want 0", lambda c, g: g.reprovision(record(srk=NEW_SRK, reset=1)))
+
+
+def case_reprovision_another_node(d):
+    return enrol_refused(d, "node n2", lambda c, g: g.reprovision(record(srk=NEW_SRK, reset=0, node="n2")))
+
+
+def case_reprovision_another_fleet(d):
+    return enrol_refused(d, f"fleet {OTHER_FLEET}",
+                         lambda c, g: g.reprovision(record(srk=NEW_SRK, reset=0, fleet=OTHER_FLEET), signers=(2, 3)))
+
+
+def case_reprovision_unpinned_signer(d):
+    """FLEET's record signed by OTHER_FLEET's keys."""
+    return enrol_refused(d, "not a pinned record key", lambda c, g: g.reprovision(signers=(2, 3)))
+
+
+def case_enrol_new_for_an_enrolled_gateway(d):
+    return enrol_refused(d, "already enrolled", lambda c, g: g.enrol_new())
+
+
+def failed_capture(c, g):
+    lines = list(boot(g.key, 2, AV.RESET_AT_PROVISION + 2, group(bundles())).lines)
+    lines[0] = lines[0].replace(b"audit: ready", b"audit: Ready")
+    g.receive(raw=AV.capture(lines))
+    c.run()
+
+
+def case_rotate_with_the_anchor_not_current(d):
+    return enrol_refused(d, "the anchor is not current", lambda c, g: g.enrol("--rotate", key=AV.Key()),
+                         setup=failed_capture)
+
+
+def case_reprovision_with_an_unexamined_capture(d):
+    return enrol_refused(d, "not examined; run first", lambda c, g: g.reprovision(),
+                         setup=lambda c, g: g.receive(boot(g.key, 2, AV.RESET_AT_PROVISION + 2, group(bundles()))))
 
 
 def ack_refused(d, needle, rel="rel", sig=None, release_keys=None, env=None):
@@ -466,12 +865,44 @@ CASES = [
     ("a release acked before it is logged is accounted", case_release_acked_before_it_is_logged),
     ("clear with a reason removes the finding, the cleared log reports it", case_clear_with_reason),
     ("one log unreachable, the other still advances", case_per_log_advance),
+    ("a new gateway from its record, then its first capture at reset 1", case_gateway_first_capture),
+    ("an old-size honest root is consistent", case_gateway_old_size_root),
+    ("a size above the head, cosigned before receipt: exit 2, then 0", case_gateway_above_the_head_then_within),
+    ("a capture exactly 24 h ago is in time", case_gateway_capture_exactly_a_day_after),
+    ("a rotation, then a new-key capture at reset + 1", case_gateway_rotation),
+    ("a reprovision leaves only the discontinuity, cleared to 0", case_gateway_reprovision),
+    ("a reprovision after a FAILED capture leaves both findings", case_gateway_reprovision_after_a_failed_capture),
+    ("one log unreachable, the gateway naming the other advances", case_gateway_per_log_advance),
+    ("enrol leaves the logs, acks and other gateways unchanged", case_enrol_leaves_the_rest),
     ("an unaccounted entry is a finding", case_unaccounted),
     ("an entry under a retired, watched key is a finding", case_retired_key_watched),
     ("an un-acked logged release is a finding", case_unacked_release),
     ("another root at the checkpoint's size is a split view", case_split_view_at_the_checkpoint),
     ("a finding is reported again until cleared", case_finding_reported_until_cleared),
     ("an ack for another checksum leaves the finding", case_ack_of_another_release_leaves_the_finding),
+    ("a downgrade in the M9 shape is a finding", case_gateway_downgrade),
+    ("a downgrade inside a FAILED capture's verified part is a finding", case_gateway_downgrade_inside_a_failed_capture),
+    ("a forked root at the head's size is a split view", case_gateway_fork_at_the_head),
+    ("a forked root at an old size is a split view", case_gateway_fork_at_an_old_size),
+    ("a size above a head cosigned after receipt is a split view", case_gateway_fork_above_the_head),
+    ("an M10 acceptance missing root record 7 is not examinable", case_gateway_missing_root_record_7),
+    ("a FAILED capture with no verified finding is not examinable", case_gateway_failed_capture),
+    ("a continuity gap is not examinable", case_gateway_gap),
+    ("no capture for 24 h + 1 s is not examinable", case_gateway_no_capture_for_a_day),
+    ("an old-key capture after a rotation is not examinable", case_gateway_old_key_after_rotation),
+    ("a rotation whose first boot is reset + 2 is not examinable", case_gateway_rotation_reset_jump),
+    ("a same-boot resume across a key change is not examinable", case_gateway_resume_across_rotation),
+    ("a stored anchor not under the old key is not examinable", case_gateway_anchor_not_under_the_old_key),
+    ("a stored anchor under a changed audit.pub: audit key changed", case_gateway_audit_key_changed),
+    ("reprovision refuses a record with one signature", case_reprovision_one_signature),
+    ("reprovision refuses the anchor's srk", case_reprovision_same_srk),
+    ("reprovision refuses reset_at_provision 1", case_reprovision_reset_one),
+    ("reprovision refuses a record for another node", case_reprovision_another_node),
+    ("reprovision refuses another fleet's record signed by its keys", case_reprovision_another_fleet),
+    ("reprovision refuses a record signed by another fleet's keys", case_reprovision_unpinned_signer),
+    ("enrol refuses a new gateway already enrolled", case_enrol_new_for_an_enrolled_gateway),
+    ("rotate refuses while the anchor is not current", case_rotate_with_the_anchor_not_current),
+    ("reprovision refuses with a capture not examined", case_reprovision_with_an_unexamined_capture),
     ("missing state is not examinable", case_missing_state),
     ("an unreadable findings list is not examinable", case_unreadable_findings),
     ("cosignatures 24 h + 1 s old do not count", case_cosignatures_a_day_and_a_second_old),
