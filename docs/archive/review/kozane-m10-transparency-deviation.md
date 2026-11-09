@@ -711,3 +711,21 @@ equals `audit_event::POLICY_LOGS`.
 - **Gates:** documents only, plus a docstring in `tools/sigsum-submit`
   (SUBMIT-CASES 8 green) and the Dockerfile (built). check-pins (P32 over
   the audit map's new row) prints what it printed before.
+
+## Slice 13: C11's remainder
+
+### D-23 — C11 against what the slices built
+
+- **Manifest keys under other names.** The plan's keys landed as:
+  POLICY-TEXT-CASES in UNIT-SIGSUM-WIRE (the policy-text refusals are
+  `sigsum-wire` unit tests); ATTACH-CASES in RELEASE-FIXTURES
+  (`attach-proof`) and POLICY-FIXTURES (`log-attach`); IMAGE-CHECK-CASES
+  as IMAGE-CHECK-FIXTURES (the refusals, in `pins`) and IMAGE-CHECK 1 (the
+  gate on repro's image); LEAK-CASES as LEAK-CHECK; KVM-CASES in
+  `tests/manifest-kvm.txt` (`make test-kvm` is outside `make check`).
+  Each count is gated where its suite runs.
+- **"The shipped tools print `SEAMS=0`"** is a Make check, not a
+  check-pins rule: `release-tool` and `policy-tool` refuse a shipped build
+  that does not, and `pins` now asks both again after the tool suites, so
+  a suite that leaves a seams build at a shipped path fails there
+  (self-test `pins-shipped-after-suites`).

@@ -222,7 +222,7 @@ KANI_HARNESS = (
 CASES_FOR_GATE = {
     "clean-counts": {"stale-counts", "check-propagation"},
     # pins runs the package checker fixtures; package-debug drives the real target.
-    "pins": {"pins", "audit-verify-logged-interleave", "policy-tool-no-proof-check", "policy-tool-c1-skipped",
+    "pins": {"pins", "pins-shipped-after-suites", "audit-verify-logged-interleave", "policy-tool-no-proof-check", "policy-tool-c1-skipped",
              "policy-tool-ledger-proofs-skipped", "pins-trust-reader", "policy-tool-retired-ignored",
              "policy-tool-ambiguity-unchecked", "policy-tool-cross-check-skipped", "policy-tool-restore-no-proofs",
              "provision-seams-unchecked",
@@ -1970,6 +1970,12 @@ CASES = {
                                                              "            black_box(call(ini));\n",
                                                              "            black_box(call(ini));\n            scrub_stack();\n"),
                               "rp-residue: unscrubbed: no residue without the scrub"),
+    # M10 plan C11: a suite that leaves the seams verifier at the shipped
+    # path is caught after the suites, not by the next gate that runs it.
+    "pins-shipped-after-suites": (["pins"], lambda t: edit(
+        t, "tests/tools/test_image_check.py", '    print(f"IMAGE-CHECK-FIXTURES {len(CASES)}")\n',
+        '    shutil.copyfile(SEAMS_BIN, BIN)\n    print(f"IMAGE-CHECK-FIXTURES {len(CASES)}")\n'),
+                                  "is not the shipped build after the tool suites"),
     # M10 plan C9: the scrub in each whole-client entry point removed, the
     # production code itself (not the P42 tripwire, which `pins` runs).
     "rp-residue-kzc-scrub": (["rp-residue"], lambda t: edit(
