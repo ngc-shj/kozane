@@ -439,6 +439,8 @@ ARG CARGO_BOLERO_VERSION=0.13.5
 ARG CARGO_AUDIT_VERSION=0.22.2
 ARG CBINDGEN_VERSION=0.29.4
 # Host tools are built with a pinned stable toolchain (no rust-toolchain.toml at build time).
+# client/ and host/ pin the same one with rustfmt and clippy for `make client`
+# and `make host`, which run without a network: the components come here.
 ARG TOOLS_RUST=1.97.1
 RUN set -eux; \
     case "$TARGETARCH" in \
@@ -446,7 +448,7 @@ RUN set -eux; \
         amd64) host=x86_64-unknown-linux-gnu KANI_BUNDLE_SHA256="$KANI_BUNDLE_SHA256_AMD64";; \
         *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1;; \
     esac; \
-    rustup toolchain install "$TOOLS_RUST" --profile minimal; \
+    rustup toolchain install "$TOOLS_RUST" --profile minimal --component rustfmt,clippy; \
     cargo +"$TOOLS_RUST" install --locked kani-verifier --version "$KANI_VERSION"; \
     curl -sSfL -o /tmp/kani.tar.gz "https://github.com/model-checking/kani/releases/download/kani-${KANI_VERSION}/kani-${KANI_VERSION}-${host}.tar.gz"; \
     echo "$KANI_BUNDLE_SHA256  /tmp/kani.tar.gz" | sha256sum -c -; \

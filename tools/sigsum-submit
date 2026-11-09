@@ -17,7 +17,8 @@ private key file and, optionally, the DNS token domain:
   domain = "jpng.jp"                    _sigsum_v1.<domain> holds the token
 
 The key must lie outside this repository. The proof goes to PROOF; attach
-it with `policy log-attach` (a bundle) or keep it beside the release.
+it with `policy log-attach` (a bundle) or `release.py attach-proof` (a
+release).
 """
 
 import argparse

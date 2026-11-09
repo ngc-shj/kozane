@@ -6,6 +6,9 @@ a code patch reaches every node within 15 minutes, and how to recover from
 each refusal the gateway prints. Contract IDs (C1–C13, D1–D11, RM8-n) are
 those of [the M8 plan](../archive/review/kozane-m8-peer-policy-plan.md), as
 amended by [its deviation log](../archive/review/kozane-m8-peer-policy-deviation.md).
+Sigsum transparency (D1–D9, RM10-n, here C4–C6) is
+[the M10 plan](../archive/review/kozane-m10-transparency-plan.md)'s, as amended by
+[its deviation log](../archive/review/kozane-m10-transparency-deviation.md).
 Auditors start from [the audit map](audit-map.md).
 
 `policy` below is the binary `make policy-tool` builds
@@ -27,7 +30,10 @@ SIEM.
 | Record operator 1, record operator 2 | one Ed25519 provisioning-record key each (PEM) | each on their own device; public halves pinned per fleet in `tools/provision-record-keys` | `tools/provision record-sign` |
 | Delete operator 1, delete operator 2 | one ECC P-256 NV delete key each (PEM) | each on their own device; never a record key, never used for anything else | the indices' delete policy; `tools/provision nv --delete-keys` at re-provisioning |
 | Release operator | the release signing keys (`make release-keys`), separate from the bundle keys (D1) | as today (RM5-1) | `make release` |
-| SIEM | each node's `audit.pub` (from `make package`) and provisioning record | the SIEM | `tools/audit-verify` |
+| Submitter custodian | the Sigsum submitter key (`sigsum-key`), and with it the DNS rate-limit token | its own host: never the signing or approval hosts, never the repository (M10 D4) | `tools/sigsum-submit`, for every bundle and every release |
+| Owner | the release ack key (an OpenSSH Ed25519 key) | apart from the release signing and submitter keys | signing each built release's checksum for the monitor |
+| Monitor custodian | the monitor's state: a ledger copy per fleet, the release keys, the ack allowed-signers file, the record keys | a host none of the signing, approval or submitter custodians can write (M10 D9) | `tools/sigsum-monitor` |
+| SIEM | each node's `audit.pub` (from `make package`) and provisioning record | the SIEM | `tools/audit-verify`; ships every capture to the monitor |
 
 No person holds two of these roles for the same fleet. The two approvers,
 the two record operators and the two delete operators are distinct people
@@ -54,7 +60,11 @@ on distinct devices: every collusion of a pair is residual RM8-7.
    shipped all-zero file makes every command fail closed, and no flag
    replaces it.
 4. The signing operator: `policy keygen --dir <new dir> --forbid
-   <repository>` (dev keys; on an HSM, the HSM's ceremony instead).
+   <repository>` (dev keys; on an HSM, the HSM's ceremony instead). Then
+   copy the submitter's public key into the public-key directory as
+   `sigsum-submitter.pub` (keygen never writes it); every command that
+   checks a proof refuses a directory without it, or with the all-zero
+   placeholder.
 5. The fleet file, from every node's `gateway.toml` (the file stem is the
    node's name):
    `policy fleet --out fleet.toml --fleet-id <32 hex> <gateway.toml>...`.
@@ -177,10 +187,233 @@ is "a bundle without that peer", nothing faster.
    ledger's current roster: an approver whose key was rotated since
    cannot hand back an older approval (D-24).
 5. The signing operator:
-   `policy sign --ledger <ledger> --draft draft.bin --approvals A B --keys <keys> --out v<n>.bin`,
-   then `policy verify --keys-pub <keys> --slot v<n>.bin --fleet fleet.toml`,
+   `policy sign --ledger <ledger> --draft draft.bin --approvals A B --keys <keys> --out v<n>.bin`.
+   `v<n>.bin` has no proof yet, and no gateway accepts it.
+6. The new ledger is replicated to every approver and to the monitor's
+   copy, then logged ("Logging a bundle" below).
+7. The slot media, after the proof is attached:
+   `policy slot --ledger <ledger> --keys-pub <keys> --version <n> --out v<n>.slot`,
+   then `policy verify --keys-pub <keys> --slot v<n>.slot --fleet fleet.toml`,
    with `--package-node <package>/node.sha256` for each node's package.
-6. The new ledger is replicated to every approver.
+   Every slot written to a node comes from `policy slot`; a ledger entry
+   (`entries/`) alone is refused as `Unlogged`.
+
+## Transparency (Sigsum)
+
+A node accepts a bundle only with a Sigsum proof that the entry is in a
+public log, cosigned by a witness quorum, under the trust policy and
+submitter key compiled into its image (M10 C3). A release verifies only
+with one too (C5). The logs, the witnesses and the monitor make a signed
+bundle or release visible; they do not stop the signers. What stops an
+entry nobody approved is the monitor reporting it (C6).
+
+The tools run from the repository at the release's tag:
+`tools/sigsum-submit` on the submitter's host, `tools/sigsum-monitor` on
+the monitor's, each with sigsum-go v1.0.0 in `/opt/sigsum/bin` (the dev
+image builds it).
+
+### The submitter key and the DNS token
+
+- The submitter custodian generates the key once, with `sigsum-key
+  generate -o <file>` on the submitter host, outside any checkout of the
+  repository (`tools/sigsum-submit` refuses a key inside it). The host
+  holds no signing or approval key.
+- The rate-limit token: the TXT record `_sigsum_v1.<domain>` holds the
+  submitter's public key in hex (`sigsum-key to-hex -k <file>.pub`), and
+  `sigsum-submit` signs a token with the same key. seasalp accepts 288
+  entries per 24 h per domain (RM10-5).
+- `/etc/kozane/sigsum-submit.toml` on the submitter host:
+  `key = "<file>"` and `domain = "<domain>"` (default `jpng.jp`).
+- The public half, `<file>.pub`, goes to four places, each named
+  `sigsum-submitter.pub`:
+  - `config/sigsum-submitter.pub`, named by `[transparency]` in each
+    node's `gateway.toml`, so the image carries it;
+  - each fleet's `policy` public-key directory (`--keys-pub`);
+  - the release keys' directory (`KEYS`; `make release-keys` writes only
+    the release keys), and every copy of its public halves used as `PUB`;
+  - `/etc/kozane/release-keys/` on every KVM host ([host.md](host.md)).
+
+### Logging a bundle
+
+After `policy sign` (step 5 of "Issuing a policy change"):
+
+1. Replicate the ledger to the monitor's copy of it first. An entry the
+   monitor's ledger copy does not hold when the log does is an
+   unaccounted finding.
+2. The submitter custodian, with a ledger replica and the fleet's public
+   keys:
+   `tools/sigsum-submit --bundle <ledger> <n> --keys-pub <keys> --out v<n>.proof`.
+   It verifies the ledger, computes D2's message for version `n` and waits
+   for a proof the trust policy accepts. A non-zero exit means nothing is
+   assumed logged; run it again.
+3. The signing operator attaches it:
+   `policy log-attach --ledger <ledger> --keys-pub <keys> --version <n> --proof v<n>.proof`.
+   It refuses a proof that sigsum-go's `sigsum-verify` and the gateway's
+   own verifier do not both accept, and never replaces an attached proof.
+4. Replicate the ledger again, then make the slot (step 7).
+
+The same steps log an existing version that has no proof yet. A node
+uses `n + 1` only with version `n` in its other slot, and on an M10 node
+that slot needs its proof too: an unlogged `n` leaves `n + 1` without its
+anchor (PrevMismatch).
+
+### Logging a release
+
+After `make release` (Code patches, step 1):
+
+1. `tools/sigsum-submit --release <release dir> --out release.proof`.
+2. `make release-attach PUB=<release keys> REL=<release dir> PROOF=release.proof`,
+   which writes `manifest.sigsum-proof` once both verifiers accept it.
+3. The owner signs the release's checksum with the ack key and sends
+   `ack.sig` to the monitor custodian:
+
+   ```
+   { printf 'kozane-release-v1\0'; cat manifest manifest.sig; } \
+     | openssl dgst -sha256 -binary | openssl dgst -sha256 -binary \
+     | ssh-keygen -Y sign -f <ack key> -n kozane-release-ack > ack.sig
+   ```
+
+4. The monitor custodian:
+   `sigsum-monitor ack --state <dir> <release dir> ack.sig`. Until then
+   the release's log entry is an unaccounted finding.
+
+### The monitor
+
+One monitor per deployment, on a host none of the signing, approval or
+submitter custodians can write, run on demand or from cron, at least
+daily. It is a report, not a gate: nothing waits for it.
+
+- **Set up, once:**
+  `sigsum-monitor init --state <dir> --release-keys <release keys> --ack-signers <allowed signers> --record-keys tools/provision-record-keys --fleet <name> <keys> <ledger copy> [--fleet ...]`.
+  `--release-keys` and each fleet's `<keys>` hold `sigsum-submitter.pub`;
+  the allowed-signers file is one line naming the owner's ack key. Each
+  log's first run fetches every leaf from 0 to recompute its root, which
+  takes long on a public log; a tree head recorded earlier
+  (`--checkpoint <log>=<size>:<root>`) must then be reached exactly.
+- **Each node, once:** `sigsum-monitor enrol --state <dir> <node> --pub audit.pub --from-provisioning <node>.record`.
+- **Captures:** `sigsum-monitor receive --state <dir> <node> <capture>`,
+  for every capture the SIEM takes ("SIEM operations").
+- **Each run:** `sigsum-monitor run --state <dir>`. For every log it
+  requires a tree head cosigned by a quorum within the last 24 h, checks
+  consistency with its stored checkpoint and accounts for every leaf
+  under a watched submitter key. For every node it verifies the captures
+  received since its anchor and checks each acceptance's `policy logged`
+  root against its own view of the log.
+
+Exit codes and what to do:
+
+- **0:** everything is accounted for.
+- **1, a finding:** each is printed on every run until accounted for.
+  - An unaccounted log entry: a bundle or release was signed and logged
+    that the ledger copy or the ack list does not hold. Check the ledger
+    replication and pending acks first. Otherwise a signing key and the
+    submitter key are compromised: incident response, as for
+    Equivocation.
+  - A split view: a node accepted a root the monitor's log view does not
+    contain. Incident response, and keep the node's captures (RM10-1).
+  - A downgrade: a node accepted a bundle while running a release below
+    `RELEASE_SEQ` 2 (RM10-7). Take it out of service and check its host.
+  - A finding that turns out to be explained is cleared, with the reason
+    kept in the cleared log every run prints:
+    `sigsum-monitor clear --state <dir> <finding> --reason "<text>"`.
+- **2, not examinable:** a log head without a fresh quorum, a failed or
+  missing consistency proof, a FAILED or missing capture (more than 24 h),
+  an incomplete `policy logged` group, or a root above the log's head not
+  yet cosigned. Fix the input (fetch, ship the capture) and run again. A
+  node's checks stay pending until it can be examined: its anchor does not
+  advance.
+
+A node re-keyed or re-provisioned is enrolled again ("Moving a fleet to
+M10" and "Provisioning a node"):
+
+- a new `audit.pub` on the same TPM, after the old key's last capture
+  was examined and the anchor advanced, and before the first capture
+  under the new key: `sigsum-monitor enrol --state <dir> <node> --pub <new audit.pub> --rotate`.
+  The first boot under the new key must be a successor of the anchor
+  (the next TPM Reset with Restart 0, or the same Reset with the next
+  Restart);
+- after a re-provisioning (`TPM2_Clear`), every capture before it
+  examined: `sigsum-monitor enrol --state <dir> <node> --pub <audit.pub> --reprovision <node>.record --record-sigs <sig1> <sig2>`.
+  It records a discontinuity finding to review and clear.
+
+### Moving a fleet to M10
+
+An M8 or M9 node reads a slot with a proof as Malformed and keeps serving
+its other slot. An M10 node refuses every slot without one. Per fleet, in
+this order:
+
+1. Set up the monitor and enrol every node under its current
+   `audit.pub`. Ship captures until each node's anchor is current.
+2. Log the current head version `n` and attach its proof ("Logging a
+   bundle"). Do not issue `n + 1` before the move: a node that cannot
+   use `n` refuses `n + 1` as PrevMismatch.
+3. Write `policy slot --version <n>` into each node's inactive slot (the
+   one not last accepted). The node keeps serving the active slot.
+4. Build the M10 release with fresh secrets for every node: a new audit
+   key above all, and new WireGuard, Rosenpass and TLS keys. Log it and
+   have it acked ("Logging a release").
+5. On each KVM host, re-pin to the M10 release (`kozane-vm pin-firmware`,
+   [host.md](host.md)): the pin now binds the boot media, and the launcher
+   refuses an M9 pin.
+6. Node by node, as in "Rolling out": once the old image's last capture
+   was examined and the node's anchor advanced, run `enrol --rotate` with
+   the new `audit.pub`; then install the M10 image and package and
+   reboot. Check `policy: accepted version=<n> slot=<the slot written>`,
+   `policy: release_seq=2` and the `policy logged` lines after it.
+7. Clients: install the gateway's new WireGuard and Rosenpass public keys
+   on each client (`kzc`'s configuration) before the node returns to
+   service; the old keys stop working at the reboot.
+
+A host administrator can still boot the old image outside the launcher
+(RM10-7): fresh secrets make its captures fail under the new `audit.pub`
+and its keys untrusted by clients, as long as the host neither edits the
+captures nor rolls back its swtpm state.
+
+### When no proof can be obtained
+
+A log or witness outage, or a burned quota, stops every new bundle,
+revocations included: nodes keep enforcing the bundle they last accepted
+(RM10-6). There is no unlogged bypass. Meanwhile, revoke operationally as
+M8 D6 allows:
+
+- drain the node from the load balancer, or cut the revoked peer's
+  traffic there, until the revocation is logged and rolled out;
+- a burned quota (288 entries per 24 h, RM10-5) means the token was
+  replayed or the submitter loops: rotate the submitter key, which also
+  rotates the token (below).
+
+### Rotating the submitter key
+
+A node trusts one submitter key, the one its image carries, and a ledger
+version holds one proof. So the current head is logged again under the
+new key before any node boots an image that carries it. In this order,
+each step complete before the next:
+
+1. A new key, as above; its hex replaces the old in the TXT record (the
+   old token stops working).
+2. The public keys:
+   - every policy `--keys-pub` directory (the operators', the approvers'
+     and each fleet's copy in the monitor's state,
+     `<state>/fleets/<name>/keys-pub/`) and the monitor's
+     `<state>/release-keys/`: the new key as `sigsum-submitter.pub`, the
+     old one as `sigsum-submitter.retired-<n>.pub`. Stored proofs under a
+     retired key still verify in `verify --ledger` and a restore; `slot`
+     and `log-attach` take the current key only. The monitor watches both
+     keys while the retired file stays;
+   - every KVM host's `/etc/kozane/release-keys/sigsum-submitter.pub`:
+     the new key. Only a release logged under it pins from now on.
+3. Each fleet's head version `n`: move the ledger's
+   `proofs/<n, ten digits>.proof` aside (`log-attach` never replaces a
+   proof), log `n` under the new key ("Logging a bundle") and replicate
+   the ledger. Write `policy slot --version <n>` into each node's inactive
+   slot. The running image refuses that slot as `Unlogged` and keeps
+   serving its active one.
+4. A release whose image's `[transparency]` names the new key, logged
+   under the new key and acked; re-pin each host and roll it out. Each
+   node then accepts `n` from the slot written in step 3.
+5. Once no node runs an image with the old key, remove
+   `sigsum-submitter.retired-<n>.pub` from the monitor's state only after
+   every entry under it is accounted for.
 
 ## Rolling out under the 15-minute SLA
 
@@ -195,7 +428,7 @@ For each node, from its last verified `policy:` line in the SIEM:
 |---|---|
 | `policy: accepted version=<v> slot=A` | the new bundle into slot B |
 | `policy: accepted version=<v> slot=B` | the new bundle into slot A |
-| `policy: unavailable reason=<r> current=<n>` | slot A: version `n` from the ledger (`entries/<n, ten digits>.bin`); slot B: the new bundle, if it is version `n + 1` (otherwise see Skipped) |
+| `policy: unavailable reason=<r> current=<n>` | slot A: version `n` (`policy slot --version <n>`); slot B: the new bundle, if it is version `n + 1` (otherwise see Skipped) |
 | `policy: unavailable reason=StateRefused current=unknown` | nothing; see StateRefused |
 
 Never overwrite the slot the node last accepted: the newer bundle is used
@@ -236,9 +469,11 @@ and the same slot satisfies it (I5.1). Do not rewrite its slots.
 A code patch uses the same procedure, with `release_seq` as the version:
 
 1. Raise `RELEASE_SEQ` in `crates/release-seq/src/lib.rs`, build, package
-   each node, `make release KEYS=<dir> PKG=<package> OUT=<dir>` and
-   `make release-verify PUB=<dir> REL=<dir>`. `release.py` signs the
-   source's value; check-pins P30 keeps it the only source.
+   each node and `make release KEYS=<dir> PKG=<package> OUT=<dir>`.
+   `release.py` signs the source's value; check-pins P30 keeps it the only
+   source. Log the release and attach its proof ("Logging a release"
+   below), then `make release-verify PUB=<dir> REL=<dir>`, which refuses a
+   release without one. The owner acks it to the monitor.
 2. Roll the release out as above; the version check is
    `policy: release_seq=<new>`.
 3. To fence the old release (D5): issue a bundle whose `min_release` is the
@@ -256,7 +491,8 @@ The older release still needs a package sealed to its own PCRs.
 ## Recovery
 
 Each case starts from the node's `policy:` lines. Every bundle written to a
-slot comes from the ledger (`entries/`) and is checked with
+slot comes from the ledger through `policy slot` (the entry with its
+proof) and is checked with
 `policy verify --keys-pub <keys> --slot <file> --fleet fleet.toml` first.
 
 - **Skipped** (`rejected slot=<s> reason=Skipped`, or
@@ -278,6 +514,15 @@ slot comes from the ledger (`entries/`) and is checked with
 - **BadSignature, Malformed, WrongFleet** in a `rejected` or `unavailable`
   line: the slot bytes are not the ledger's. Rewrite them from the ledger
   and find out how the media changed.
+- **Unlogged** (`rejected slot=<s> reason=Unlogged`; when no slot is
+  left, the `unavailable` line reads `reason=BadSignature`): the slot's
+  bundle verifies but carries no proof that the node's compiled trust
+  policy and submitter key accept (no proof, a proof for another bundle,
+  too few cosignatures, another submitter key).
+  Write the slot again from `policy slot`. If `policy slot` refuses the
+  version, it was never logged: log it first. If the slot held a proof
+  `policy verify --slot` accepts and the node still refuses it, compare
+  the node's `[transparency]` key with the submitter's current key.
 - **BelowFloor**: the node runs a release older than the bundle's
   `min_release`. Update the node's release.
 - **MeasureMismatch**: PCR 9 is not the measurement of the two slots as
@@ -373,6 +618,9 @@ anchored:
   (`audit-verify` notes it): keep that tail from the previous capture.
 - After a re-provisioning, the next capture starts again with
   `--from-provisioning` and the new record.
+- Every capture also goes to the monitor, at least once a day:
+  `sigsum-monitor receive --state <dir> <node> <capture>` on the monitor
+  host. More than 24 h without one is the monitor's exit 2.
 
 Output: a `FAIL:` line means `audit-verify: FAILED` and exit 1: a sequence
 hole (deleted, reordered or inserted lines), a chain mismatch (an edited
@@ -440,3 +688,18 @@ Who connected, from where, and when (C12):
   `srk_name`: provision on a controlled host.
 - **RM8-12** The first capture after provisioning rests on its
   custodian's word: capture from the first power-on.
+- **RM10-1** A node does not prevent a split view; the monitor detects
+  one afterwards: run it and act on exit 1.
+- **RM10-2** The transparency layer is Ed25519 only; the bundle and
+  release signatures stay hybrid.
+- **RM10-3** Both logs and all three witnesses of the pinned policy share
+  one parent company: the quorum is not independent of the logs.
+- **RM10-4** Detection needs the monitor run, on a host the signers
+  cannot write.
+- **RM10-5** The DNS token is static and replayable: a captured one can
+  burn the quota until the key is rotated.
+- **RM10-6** A log or witness outage stops every new bundle, revocations
+  included: revoke operationally meanwhile.
+- **RM10-7** A host administrator with the signing keys and the old
+  package can boot a pre-M10 image, which accepts unlogged bundles;
+  M10 neither prevents nor reliably detects it.

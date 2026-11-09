@@ -17,7 +17,10 @@ Which peers may connect, and what each may reach behind the gateway, comes
 from a signed peer-policy bundle rather than from the image. A bundle is
 approved by two people and signed with Ed25519 + ML-DSA-65. It is
 installed without a rebuild, and a TPM NV counter refuses any rollback to
-an older one. The audit stream on the console is hash-chained, with
+an older one. Every bundle and every release must also be recorded in a
+public [Sigsum](https://www.sigsum.org/) log, cosigned by witnesses, before
+a gateway or a host accepts it, and a monitor reports any entry that the
+fleet's ledger or the owner did not account for. The audit stream on the console is hash-chained, with
 checkpoints signed inside the gateway, so a log collector can check that it
 is complete and unaltered.
 
@@ -56,6 +59,7 @@ clients on other platforms.
 | The client: PQ-mandatory on its side (a random PSK at start and at the L8 bound), the privilege split, key file checks | CHECKED | `make client`, `make test-kzc` (kernel WireGuard against the gateway), interop with upstream Rosenpass |
 | Peer-policy bundles: two-person approval, an append-only approval ledger, slots measured into PCR 9 (not sealed), anti-rollback through a TPM NV counter | CHECKED (QEMU + swtpm) | `tools/policy` fixtures, `make test` (the policy cases), the self-test's injected faults |
 | Audit export: every line numbered and hash-chained, checkpoints signed by a separate `auditkey` PD | CHECKED | `tools/audit-verify` and its fixtures, `make test` |
+| Transparency: a bundle or release is accepted only with a Sigsum proof under the pinned trust policy and submitter key, checked by an in-tree no_std verifier; the gateway reports the tree it accepted, and a monitor checks it and every logged entry | CHECKED | `make transparency` (the verifier against sigsum-go on every test proof, the monitor's fixtures), `make test` (the unlogged-slot cases), `make image-check` |
 | seL4 enforces isolation for this configuration | ASSUMED | The kernel runs at EL1 with MCS on QEMU `virt`. seL4's verified AArch64 configurations run it in EL2, MCS proofs are in progress, and QEMU `virt` is not a verified platform |
 | The host: hypervisor, QEMU, swtpm and its state, the launcher, the host admin | ASSUMED | A host admin can read guest memory and unseal. See [docs/operations/host.md](docs/operations/host.md) |
 | The launcher's first install | ASSUMED | The operator builds `tools/release` from the signed tag and checks `kozane_vm_sha256` |
@@ -95,6 +99,14 @@ These are known and accepted, not oversights:
   refused, and an older release refuses a bundle whose `min_release` is
   above it, so it stops serving. But an older signed release still boots
   until a bundle raises that floor.
+- **Transparency detects; it does not prevent.** A signer who also holds
+  the submitter key can still publish a bundle; the monitor reports it
+  afterwards, if someone runs it. Both logs and all three witnesses of
+  the pinned Sigsum policy share one parent company, so one party can show
+  a gateway a split view, which only the monitor can catch. A log outage
+  stops every new bundle, revocations included. A host administrator with
+  the signing keys can boot a pre-transparency image. Details: RM10-1 to
+  RM10-7 in the [M10 plan](docs/archive/review/kozane-m10-transparency-plan.md).
 - **Human procedures.** Two-person approval, provisioning and ledger
   restore depend on the operators following the runbook. What each step
   catches, and what it does not, is listed in the M8 deviation log (D-24).
@@ -171,8 +183,10 @@ it must hold all of the following:
 
 - [docs/PLAN.md](docs/PLAN.md): milestones and status
 - [docs/operations/peer-policy-runbook.md](docs/operations/peer-policy-runbook.md):
-  key custody, provisioning, issuing and rolling out a policy change,
-  recovery
+  key custody, provisioning, issuing, logging and rolling out a policy
+  change, the Sigsum monitor, recovery
+- [docs/operations/host.md](docs/operations/host.md): the KVM host and the
+  launcher
 - [docs/operations/audit-map.md](docs/operations/audit-map.md): who, from
   where, when and under which policy, mapped to the mechanism and the test
 - [docs/research/2026-10-scope.md](docs/research/2026-10-scope.md): why this scope

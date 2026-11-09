@@ -682,3 +682,32 @@ equals `audit_event::POLICY_LOGS`.
   10), `make pins` (P39 on the new lock entries, P42 on the wrapper).
   Self-test: the three new cases and the six existing rp-residue cases
   red, and `client-shell-scrub-net` re-anchored on the wrapper.
+
+## Slice 12: documents (C10)
+
+### D-22 — the runbook's procedures, as written against the tools
+
+- **Submitter key rotation re-logs the head.** C10's order (host keys,
+  then the release, then the gateway config and image) leaves every node
+  booting the new image with only proofs under the old key in its slots:
+  both refused as `Unlogged`, no bundle in force. A node trusts one key
+  and a ledger version holds one proof, and `log-attach` never replaces
+  one (D-14). So the runbook rotates the `--keys-pub` copies first, moves
+  the head's stored proof aside by hand, logs the head under the new key
+  and writes it into each node's inactive slot (refused by the running
+  image, which keeps its active slot) before the new release boots.
+- **The monitor's first run reads each log from leaf 0**, with or
+  without `--checkpoint` (D-17): the runbook says so rather than
+  promising a start at the current head.
+- **The release ack** is computed in the shell (`openssl dgst` twice over
+  D2's input, then `ssh-keygen -Y sign`); no tool prints the checksum.
+- **The dev image's `TOOLS_RUST` gains rustfmt and clippy:** client/ and
+  host/ pin 1.97.1 with both, and `make client` and `make host` run
+  without a network; z1mn had them copied in by hand. A build with the
+  fix (`kozane-dev:c10check`, `--network host`) lists both components.
+- **The SC53 request** is a draft in
+  `kozane-m10-sc53-witness-request.md`, for the owner to send; nothing was
+  sent.
+- **Gates:** documents only, plus a docstring in `tools/sigsum-submit`
+  (SUBMIT-CASES 8 green) and the Dockerfile (built). check-pins (P32 over
+  the audit map's new row) prints what it printed before.
