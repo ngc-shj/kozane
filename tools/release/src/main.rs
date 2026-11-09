@@ -99,13 +99,25 @@ fn load_signing(dir: &Path) -> Result<sig::SigningKeys, String> {
     Ok(keys)
 }
 
-/// A release file, bounded: nothing in a release is near 1 GiB.
-fn read_release_file(dir: &Path, name: &str) -> Result<Vec<u8>, String> {
-    let p = dir.join(name);
-    let f = fs::File::open(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+/// A manifest, signature or descriptor larger than this is no release; the
+/// same bound as kozane-vm's pin.rs MANIFEST_MAX.
+const MANIFEST_MAX: u64 = 64 * 1024;
+/// The published image's bound: kozane-vm's MEDIUM_MAX.
+const IMAGE_MAX: u64 = 0x1000_0000;
+
+/// A file of at most `max` bytes; a larger one is refused, not truncated.
+fn read_bounded(p: &Path, max: u64) -> Result<Vec<u8>, String> {
+    let f = fs::File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
     let mut bytes = Vec::new();
-    f.take(1 << 30).read_to_end(&mut bytes).map_err(|e| format!("{}: {e}", p.display()))?;
+    f.take(max.saturating_add(1)).read_to_end(&mut bytes).map_err(|e| format!("{}: {e}", p.display()))?;
+    if bytes.len() as u64 > max {
+        return Err(format!("{}: larger than {max} bytes", p.display()));
+    }
     Ok(bytes)
+}
+
+fn read_release_file(dir: &Path, name: &str, max: u64) -> Result<Vec<u8>, String> {
+    read_bounded(&dir.join(name), max)
 }
 
 fn load_submitter(dir: &Path) -> Result<[u8; 32], String> {
@@ -139,10 +151,10 @@ fn run(args: &[String]) -> Result<(), String> {
                 return Err(format!("{SUBMITTER_FILE} is all zero (the placeholder): no release proof verifies under it"));
             }
             let rel = PathBuf::from(arg(args, "--release")?);
-            let (m, s) = (read_release_file(&rel, "manifest")?, read_release_file(&rel, "manifest.sig")?);
+            let (m, s) = (read_release_file(&rel, "manifest", MANIFEST_MAX)?, read_release_file(&rel, "manifest.sig", MANIFEST_MAX)?);
             manifest::parse(&m).map_err(|e| e.to_string())?;
             sig::verify(&keys, &m, &s).map_err(|e| e.to_string())?;
-            let proof = fs::read(arg(args, "--proof")?).map_err(|e| e.to_string())?;
+            let proof = read_bounded(Path::new(&arg(args, "--proof")?), release::PROOF_MAX)?;
             let policy = release::trust_policy()?;
             let parsed = sigsum_wire::proof::Proof::parse(&proof).map_err(|r| format!("the Sigsum proof is refused: {r:?}"))?;
             let mut canonical = vec![0u8; sigsum_wire::PROOF_MAX];
@@ -175,9 +187,10 @@ fn run(args: &[String]) -> Result<(), String> {
             let keys = load_verifying(&keys_dir)?;
             let submitter = load_submitter(&keys_dir)?;
             let rel = PathBuf::from(arg(args, "--release")?);
-            let file = |name: &str| read_release_file(&rel, name);
-            let (manifest, sig, proof) = (file("manifest")?, file("manifest.sig")?, file("manifest.sigsum-proof")?);
-            let (image, desc) = (file("published.img")?, file("boot.desc")?);
+            let file = |name: &str, max: u64| read_release_file(&rel, name, max);
+            let (manifest, sig) = (file("manifest", MANIFEST_MAX)?, file("manifest.sig", MANIFEST_MAX)?);
+            let proof = file("manifest.sigsum-proof", release::PROOF_MAX)?;
+            let (image, desc) = (file("published.img", IMAGE_MAX)?, file("boot.desc", MANIFEST_MAX)?);
             let r = release::Release { manifest: &manifest, sig: &sig, proof: &proof, image: &image, desc: &desc };
             for (k, v) in release::verify_release(&keys, &submitter, &r)? {
                 println!("{k}={v}");

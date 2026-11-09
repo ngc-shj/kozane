@@ -18,7 +18,8 @@ use crate::privs::Sys;
 use crate::resolve::Resolver;
 use crate::{ETC, FIRMWARE_MAX, MEDIUM_MAX, PIN, RELEASE_KEYS};
 
-/// A manifest or signature file larger than this is no release.
+/// A manifest or signature file larger than this is no release; tools/release
+/// bounds its verify by the same value.
 const MANIFEST_MAX: u64 = 64 * 1024;
 
 /// The pin as it stands, in either shape, or `None` before the first one.

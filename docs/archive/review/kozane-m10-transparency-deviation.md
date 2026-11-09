@@ -729,3 +729,44 @@ equals `audit_event::POLICY_LOGS`.
   that does not, and `pins` now asks both again after the tool suites, so
   a suite that leaves a seams build at a shipped path fails there
   (self-test `pins-shipped-after-suites`).
+
+## Slice 14: an outside review's four findings
+
+### D-24 — image-check's freshness, release file bounds, P45 aliases, leak-check's forms
+
+An independent review of the branch raised four findings; all four held
+against the code.
+
+- **image-check could read a stale image (Major).** Its only prerequisite
+  was `release-tool`; `check` listing `repro image-check` in order is not a
+  Make edge, so `make image-check` alone, or `make -j check`, could pass on
+  the previous run's `build/repro` pair. `image-check` now depends on
+  `repro`, and `repro` removes `build/repro` before it builds, so a failed
+  repro leaves nothing to pass on. Proved by `make -n image-check`
+  (repro's removal and build come first); no self-test case: the defect is
+  an ordering one that a sequential `make check` never shows.
+- **`release verify` truncated at 1 GiB (Minor).** `read_release_file`
+  took 1 GiB from every file and never read past it, so a larger file was
+  verified as its prefix, and five files could hold ~5 GiB before any
+  signature check. Each file now has its own bound, the ones pin.rs uses
+  (manifest, signature, descriptor 64 KiB; proof PROOF_MAX; image
+  kozane-vm's MEDIUM_MAX), read as `max + 1` and refused past it;
+  `check-proof --proof` takes the same bound. RELEASE-FIXTURES 44
+  (oversized proof); self-test `release-file-truncated`. Sweep: the
+  `policy` tool's `fs::read` calls read whole files (no truncation), of
+  the operator's own files on the signing host; left as they are.
+- **P45 matched one spelling (Minor).** `use release::manifest;`,
+  `use release as r;` or a re-export from `main.rs` passed it. P45 now
+  scans every kozane-vm source: each `release::` path must name one of
+  PIN_RELEASE_NAMES (no group, glob, `manifest` or `sig`), no `use` binds
+  or renames the crate, and `sigsum_wire` never appears.
+  CHECK-PINS-FIXTURES 446 (five alias shapes).
+- **leak-check proved only hex (Minor).** The canary is the seams build,
+  which holds the keys as hex, so a broken raw or base64 search passed.
+  The scan now first finds each form of a fixed key in samples written
+  out literally; self-test `leak-check-blind-{hex,raw,base64}`, and
+  `leak-check-blind` now aims the canary at the shipped build.
+- **Not taken:** streaming the image's hash. The bound caps the memory at
+  the medium's size, which the launcher holds anyway.
+- **Already done:** the review saw no monitor and no OWN fixture; the
+  monitor landed in slices 8–9, and OWN is the owner's first submission.

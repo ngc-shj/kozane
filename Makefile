@@ -663,6 +663,7 @@ mir: | $(counts)
 # M5 plan C3: the published (release) image rebuilt from a copy of the tree
 # at another path, from a cold PD target directory, equals this one.
 repro: | $(counts)
+	rm -rf $(BUILD)/repro
 	$(MAKE) image firmware MICROKIT_CONFIG=release
 	tools/repro release $(pds) > $(counts)/repro.log 2>&1 || { cat $(counts)/repro.log; exit 1; }
 	grep '^REPRO-ARTIFACTS ' $(counts)/repro.log > $(counts)/repro
@@ -671,8 +672,10 @@ repro: | $(counts)
 	sha256sum $(BUILD)/repro/loader.img | cut -d' ' -f1 > $(BUILD)/repro/loader.img.sha256
 
 # M10 plan C2, C11: repro's image carries the production trust blob for
-# the placeholder submitter key, as the shipped verifier checks it.
-image-check: release-tool | $(counts)
+# the placeholder submitter key, as the shipped verifier checks it. The
+# prerequisite, not check's goal order, makes the copy this run's: repro
+# removes the last one first, and -j or `make image-check` alone waits for it.
+image-check: repro release-tool | $(counts)
 	python3 -B tools/image-check > $(counts)/image-check.log 2>&1 || { cat $(counts)/image-check.log; exit 1; }
 	grep '^IMAGE-CHECK ' $(counts)/image-check.log > $(counts)/image-check
 

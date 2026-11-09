@@ -4,9 +4,11 @@ release verifier and `policy` tool hold no test log or witness key, as raw
 bytes, lowercase hex (policy text) or base64 (OpenSSH key files). The keys
 are read from the test policy in the tree.
 
-The scan is shown able to see them first: the release verifier's seams
-build, which compiles in the test policy, must hold every key's hex. A
-missing binary on either side is a named refusal.
+The scan is shown able to see them first, in two ways: it must find each
+form of a fixed key in samples written out literally here (not by the
+encoders the scan uses), and the release verifier's seams build, which
+compiles in the test policy, must hold every key's hex. A missing binary
+on either side is a named refusal.
 
 Usage: tools/leak-check   (after host-launcher, release-tool, release-seams
 and policy-tool). Prints "LEAK-CHECK <n>", the binaries scanned clean.
@@ -50,6 +52,20 @@ def forms(key: bytes) -> dict:
     return {"raw": key, "hex": key.hex().encode(), "base64": openssh_b64(key)}
 
 
+# A known answer for every form: bytes 0..31, as each appears in a file.
+KNOWN_KEY = bytes(range(32))
+KNOWN_SAMPLES = {
+    "raw": b"\x7fELF..." + bytes(range(32)) + b"...",
+    "hex": b'log 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\n',
+    "base64": b"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f test\n",
+}
+
+
+def found(data: bytes, keys: dict) -> list:
+    """Every (key name, form) whose bytes appear in `data`."""
+    return [(name, form) for name, key in keys.items() for form, needle in forms(key).items() if needle in data]
+
+
 def read(path: pathlib.Path) -> bytes:
     try:
         return path.read_bytes()
@@ -59,6 +75,10 @@ def read(path: pathlib.Path) -> bytes:
 
 def main() -> int:
     keys = test_keys()
+    blind = [form for form, sample in KNOWN_SAMPLES.items() if ("known", form) not in found(sample, {"known": KNOWN_KEY})]
+    if blind:
+        print(f"leak-check: the scan does not find the known key's {blind} form: the scan sees nothing")
+        return 1
     canary = read(CANARY)
     unseen = [name for name, key in keys.items() if forms(key)["hex"] not in canary]
     if unseen:
@@ -66,11 +86,8 @@ def main() -> int:
         return 1
     leaks = []
     for path in SHIPPED:
-        data = read(path)
-        for name, key in keys.items():
-            for form, needle in forms(key).items():
-                if needle in data:
-                    leaks.append(f"leak-check: {path.relative_to(ROOT)} holds the test key {name} ({form})")
+        for name, form in found(read(path), keys):
+            leaks.append(f"leak-check: {path.relative_to(ROOT)} holds the test key {name} ({form})")
     for line in leaks:
         print(line)
     if leaks:

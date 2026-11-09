@@ -420,6 +420,15 @@ def case_no_proof(d):
     return rc == 1 and "manifest.sigsum-proof" in out, out
 
 
+def case_verify_proof_oversize(d):
+    """A proof past PROOF_MAX is refused by its size, not truncated to it."""
+    make(d)
+    with open(d / "rel/manifest.sigsum-proof", "ab") as f:
+        f.write(b"\n" * (1 << 20))
+    rc, out = verify(d)
+    return rc == 1 and "manifest.sigsum-proof: larger than" in out, out
+
+
 def case_attach_other_manifest(d):
     make(d, attach=False)
     make(d, out="rel2", attach=False)
@@ -562,6 +571,7 @@ CASES = [
     ("a version-2 descriptor is refused", case_v2_descriptor),
     ("verify takes --kind tls and --kind audit", case_kind_tls_audit),
     ("verify refuses a release without a Sigsum proof", case_no_proof),
+    ("verify refuses an oversized proof by its size", case_verify_proof_oversize),
     ("attach-proof refuses a proof for another manifest", case_attach_other_manifest),
     ("attach-proof refuses a bundle proof offered for a release", case_attach_bundle_proof),
     ("attach-proof refuses a proof below the quorum", case_attach_below_quorum),

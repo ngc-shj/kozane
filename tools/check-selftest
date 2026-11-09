@@ -222,7 +222,7 @@ KANI_HARNESS = (
 CASES_FOR_GATE = {
     "clean-counts": {"stale-counts", "check-propagation"},
     # pins runs the package checker fixtures; package-debug drives the real target.
-    "pins": {"pins", "pins-shipped-after-suites", "audit-verify-logged-interleave", "policy-tool-no-proof-check", "policy-tool-c1-skipped",
+    "pins": {"pins", "pins-shipped-after-suites", "release-file-truncated", "audit-verify-logged-interleave", "policy-tool-no-proof-check", "policy-tool-c1-skipped",
              "policy-tool-ledger-proofs-skipped", "pins-trust-reader", "policy-tool-retired-ignored",
              "policy-tool-ambiguity-unchecked", "policy-tool-cross-check-skipped", "policy-tool-restore-no-proofs",
              "provision-seams-unchecked",
@@ -317,7 +317,8 @@ CASES_FOR_GATE = {
     # M10 plan C2, C11: the shipped host binaries and repro's image. The
     # image-check script's refusals are driven through its fixtures in pins
     # (the warm tree holds no repro image).
-    "leak-check": {"leak-check-test-key", "leak-check-blind"},
+    "leak-check": {"leak-check-test-key", "leak-check-blind", "leak-check-blind-hex", "leak-check-blind-raw",
+                   "leak-check-blind-base64"},
     "image-check": {"image-check-digest", "image-check-blob"},
     "mir": {"mir-target-split", "mir-env-split", "mir-debug-split", "mir-feature-split"},
     "manifest": {"manifest"},
@@ -2211,10 +2212,26 @@ CASES = {
         '#[cfg(not(feature = "test-seams"))]\npub const POLICY_TEXT: &[u8] = include_bytes!("../../../crates/sigsum-wire/policy/test.policy");'),
                             "leak-check: build/release/target/release/release holds the test key log (hex)"),
     "leak-check-blind": (["leak-check"], lambda t: edit(
-        t, "tools/leak-check", '"hex": key.hex().encode()', '"hex": key.hex().upper().encode()'),
+        t, "tools/leak-check", 'CANARY = ROOT / "build/release-seams/target/release/release"',
+        'CANARY = ROOT / "build/release/target/release/release"'),
                          "does not show ['log', 'w0', 'w1', 'w2']: the scan sees nothing"),
+    # Each form's search broken in turn: the known-answer samples catch it.
+    "leak-check-blind-hex": (["leak-check"], lambda t: edit(
+        t, "tools/leak-check", '"hex": key.hex().encode()', '"hex": key.hex().upper().encode()'),
+                             "the known key's ['hex'] form"),
+    "leak-check-blind-raw": (["leak-check"], lambda t: edit(
+        t, "tools/leak-check", '"raw": key,', '"raw": key[::-1],'),
+                             "the known key's ['raw'] form"),
+    "leak-check-blind-base64": (["leak-check"], lambda t: edit(
+        t, "tools/leak-check", 'struct.pack(">I", 11) + b"ssh-ed25519"', 'struct.pack(">I", 11) + b"ssh-ed25518"'),
+                                "the known key's ['base64'] form"),
     # M10 plan C11: image-check without its digest compare, and without
     # check-image's verdict.
+    # A release file past its bound is refused, not truncated to it.
+    "release-file-truncated": (["pins"], lambda t: edit(
+        t, "tools/release/src/main.rs", "    if bytes.len() as u64 > max {\n        return Err(",
+        "    bytes.truncate(max as usize);\n    if bytes.len() as u64 > max {\n        return Err("),
+                               "FAIL verify refuses an oversized proof by its size"),
     "image-check-digest": (["pins"], lambda t: edit(t, "tools/image-check", "    if found != recorded:", "    if False:"),
                            "FAIL image-check refuses a copy repro did not record"),
     "image-check-blob": (["pins"], lambda t: edit(

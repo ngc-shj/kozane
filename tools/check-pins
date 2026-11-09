@@ -298,9 +298,12 @@ the only guard for pqkey-core's wrappers. L8's adjudicating control is
      the PD)
   P45 pin-firmware adjudicates through `verify_release` (M10 plan C5):
      host/crates/kozane-vm/src/pin.rs calls `release::verify_release(`
-     exactly once and verifies nothing itself (no `release::manifest::`,
-     `release::sig::` or `sigsum_wire::`), so the tool's unit tests on
-     that function cover what the launcher pins
+     exactly once, and the launcher verifies nothing itself: across
+     host/crates/kozane-vm/src, every `release::` path names one of
+     PIN_RELEASE_NAMES (no `manifest`, `sig`, group or glob), no `use`
+     binds the crate itself or renames it, and `sigsum_wire` never
+     appears, so an import or alias cannot carry a second adjudicator;
+     the tool's unit tests on that function cover what the launcher pins
 """
 
 import argparse
@@ -2054,15 +2057,30 @@ def check_sigsum_wire(root: pathlib.Path, out: list):
 PIN_RS = "host/crates/kozane-vm/src/pin.rs"
 
 
+# What the launcher may name in the release crate: the adjudicator, its
+# input and the bounds and key parsing around it.
+PIN_RELEASE_NAMES = {"verify_release", "Release", "verifying_from_hex", "parse_submitter", "SUBMITTER_FILE",
+                     "PROOF_MAX"}
+
+
 def check_pin_adjudicator(root: pathlib.Path, out: list):
-    """P45: pin.rs's one verification is release::verify_release."""
+    """P45: pin.rs's one verification is release::verify_release, and no
+    launcher source reaches the release or Sigsum code another way."""
     code = strip_rust_comments((root / PIN_RS).read_text())
-    calls = len(re.findall(r"\brelease::verify_release\(", code))
+    calls = len(re.findall(r"\brelease\s*::\s*verify_release\s*\(", code))
     if calls != 1:
         out.append(f"P45 {PIN_RS}: {calls} release::verify_release calls, want exactly one")
-    for m in re.finditer(r"\b(release::manifest::|release::sig::|sigsum_wire::)", code):
-        n = code.count("\n", 0, m.start()) + 1
-        out.append(f"P45 {PIN_RS}:{n}: {m.group(1)} in pin.rs: verify_release is the adjudicator")
+    for path in sorted((root / "host/crates/kozane-vm/src").rglob("*.rs")):
+        rel = path.relative_to(root).as_posix()
+        code = strip_rust_comments(path.read_text())
+        line = lambda m: code.count("\n", 0, m.start()) + 1
+        for m in re.finditer(r"\brelease\s*::\s*(\{|\*|\w+)", code):
+            if m.group(1) not in PIN_RELEASE_NAMES:
+                out.append(f"P45 {rel}:{line(m)}: release::{m.group(1)}: verify_release is the adjudicator")
+        for m in re.finditer(r"\b(?:use|crate)\s+(?:::\s*)?release\b(?!\s*::)|\brelease\s+as\b", code):
+            out.append(f"P45 {rel}:{line(m)}: `{m.group(0)}` binds the release crate under another name")
+        for m in re.finditer(r"\bsigsum_wire\b", code):
+            out.append(f"P45 {rel}:{line(m)}: sigsum_wire in the launcher: verify_release is the adjudicator")
 
 
 def main() -> int:
