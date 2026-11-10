@@ -1797,8 +1797,8 @@ CASES = {
                                "FAIL verify --slot refuses v0's proof under v1's prefix (M10)"),
     "policy-tool-ledger-proofs-skipped": (["pins"], lambda t: edit(
         t, "tools/policy/src/main.rs",
-        "        transparency::check_stored(Path::new(&dir), &|v| ledger.read_entry(v), &submitter, &transparency::trust_policy()?)\n"
-        "            .map_err(|e| format!(\"verify: {e}\"))?;\n", "        let _ = &submitter;\n"),
+        "        transparency::check_stored(Path::new(&dir), &|v| ledger.read_entry(v), &submitters, &transparency::trust_policy()?)\n"
+        "            .map_err(|e| format!(\"verify: {e}\"))?;\n", "        let _ = &submitters;\n"),
                                           "FAIL verify --ledger refuses proofs swapped between versions (M10)"),
     # M10 plan C4 (slice 5): retired keys, the ambiguity check, sigsum-go's
     # verdict, restore's proofs and provision's build check, each red alone.
@@ -1871,11 +1871,14 @@ CASES = {
         t, "tools/sigsum-monitor", '"-Y", "verify", "-f", str(d / "ack.allowed-signers"), "-I", ack_principal(d),', '"-Y", "check-novalidate",'),
                              "FAIL ack refuses an ack.sig by a key other than the owner ack key"),
     "monitor-global-freeze": (["transparency"], lambda t: edit(
-        t, "tools/sigsum-monitor", "    save_state(d, state)\n    return report(state, causes)\n",
-        "    if not causes:\n        save_state(d, state)\n    return report(state, causes)\n"),
+        t, "tools/sigsum-monitor", "    save_state(d, state)\n    for path in spent:\n",
+        "    if not causes:\n        save_state(d, state)\n    for path in spent:\n"),
                               "FAIL one log unreachable, the other still advances"),
     "monitor-finding-not-persisted": (["transparency"], lambda t: edit(
-        t, "tools/sigsum-monitor", '        state["findings"] += [f for f in found if f["id"] not in known]\n',
+        t, "tools/sigsum-monitor",
+        '        state["logs"][log_hex] = views[log_hex] = new\n        known = {f["id"] for f in state["findings"]}\n'
+        '        state["findings"] += [f for f in found if f["id"] not in known]\n',
+        '        state["logs"][log_hex] = views[log_hex] = new\n        known = {f["id"] for f in state["findings"]}\n'
         '        print("".join(f"FINDING {f[\'id\']}\\n" for f in found if f["id"] not in known), end="")\n'),
                                       "FAIL a finding is reported again until cleared"),
     "monitor-window": (["transparency"], lambda t: edit(

@@ -798,3 +798,36 @@ against the code.
   without the source being rebuilt by `cargo test`'s own mtime check —
   the same mtime weakness; they are rebuilt from a clean tree by `repro`
   and the self-test's scratch trees, which start without `target/`.
+
+## Slice 16: the self-test's drifted controls
+
+### D-26 — five cases the full self-test found blind
+
+The split self-test at 2b2cca2 ran 379 cases; 374 passed. The five that
+did not were not broken controls but cases that no longer reached them:
+
+- **Three anchors drifted.** Later slices changed the code the mutants
+  edit: `monitor-finding-not-persisted`'s line now appears twice (slice 9
+  added the gateway side's copy), so it is anchored on the log side's
+  preceding lines; `monitor-global-freeze`'s anchor lost its
+  `return report(...)` neighbour (slice 9 moved the capture cleanup
+  between), so it is anchored on `save_state` before that loop;
+  `policy-tool-ledger-proofs-skipped` named `&submitter`, which slice 5
+  made `&submitters` (retired keys).
+- **Two red-proofs hidden by C3.** `policy-ed25519-skipped` and
+  `policy-mldsa-skipped` skip one signature check and expect the
+  half-bad v2 slot to be accepted. Since slice 4 the slot carries v2's
+  own proof, which the flipped signature byte no longer matches (D2's
+  message covers the signatures), so the PD refused it as Unlogged and
+  the skipped check went unseen. The integration case now logs the
+  half-bad slot as it stands (a test-log proof over its own message), so
+  the signature alone refuses it: unmutated it is still BadSignature
+  (`make test` green, INTEGRATION-CASES 139), and each mutant now accepts
+  v2.
+- **Why slice gates missed them:** each slice ran its own cases; these
+  five belonged to earlier slices' partitions. The full split run is what
+  catches drift, which is why it is the closing gate.
+- **Evidence:** the five cases at the fix commit, all red as named; the
+  other 374 at 2b2cca2, where these files differ only in the five cases'
+  anchors and the half-bad case. The full split self-test is run again
+  at the end of Phase 3.

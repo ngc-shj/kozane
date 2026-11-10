@@ -3924,7 +3924,12 @@ def policy_cases(good: Package, fi_policy: Package, deploy: str, tmp: str, passe
     def half_bad_case(c, what):
         ed_pub = bytes.fromhex(open(os.path.join(tmp, "policy/a/keys/ed25519.pub")).read().strip())
         for half, label in (("mldsa65", "bad ML-DSA"), ("ed25519", "bad Ed25519")):
-            boot_once(c, f"half-bad ({label})", bundle("v1"), half_bad(bundle("v2"), half, ed_pub),
+            # Logged as it stands, so the signature alone refuses it: v2's own
+            # proof no longer matches the flipped bytes, and Unlogged would
+            # hide a skipped signature check (M10 deviation D-26).
+            bad = half_bad(bundle("v2"), half, ed_pub)
+            bad = proofed(bad, testlog("proof", "--message", bundle_message(bad).hex()).encode())
+            boot_once(c, f"half-bad ({label})", bundle("v1"), bad,
                       "accepted version=1 slot=A", {("B", "BadSignature")}, 1)
             passed.append(f"policy half-bad: v2 with a {label} signature rejected")
 
