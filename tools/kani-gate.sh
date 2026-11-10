@@ -8,7 +8,8 @@
 # can change the result (sources of the crate and its path dependencies,
 # Cargo.lock, toolchain files, the
 # Kani version, this script, and the arguments). Proofs are deterministic, so
-# an identical key means an identical result; any change re-runs the proof.
+# an identical key means an identical result; any change re-runs the proof,
+# from a fresh target directory.
 set -euo pipefail
 shopt -s inherit_errexit
 
@@ -64,9 +65,14 @@ if [ -f "$cache" ]; then
 fi
 
 log=$(mktemp)
-trap 'rm -f "$log"' EXIT
+# A miss proves from a fresh target directory. Cargo judges freshness by
+# mtime, so a shared target/kani can hold GOTO built from other bytes than
+# the sources hashed into the key (a work-tree edit restored under an old
+# mtime): the proof would then be of code that is not there (M10 D-25).
+target=$(mktemp -d "$root/build/kani-target.XXXXXX")
+trap 'rm -rf "$log" "$target"' EXIT
 
-if ! cargo kani "$@" >"$log" 2>&1; then
+if ! cargo kani --target-dir "$target" "$@" >"$log" 2>&1; then
     cat "$log"
     echo "kani-gate: cargo kani failed" >&2
     exit 1

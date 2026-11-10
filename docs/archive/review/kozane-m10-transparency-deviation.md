@@ -770,3 +770,31 @@ against the code.
   the medium's size, which the launcher holds anyway.
 - **Already done:** the review saw no monitor and no OWN fixture; the
   monitor landed in slices 8–9, and OWN is the owner's first submission.
+
+## Slice 15: the Kani gate's target directory
+
+### D-25 — a cache miss proves from a fresh build
+
+- **Found by the final `make check`** (at 2f06720): boot-stage's two
+  `should_panic` harnesses reported no panic. The source has not changed
+  since M7; `target/kani` held boot-stage's GOTO from 2026-10-28 00:06,
+  built within a second of `lib.rs`'s mtime from other bytes than it holds
+  now (an M7-era edit of the work tree, restored under that mtime). Cargo
+  judges freshness by mtime, so every later `cargo kani` reused it. M7–M9
+  never saw it: boot-stage's key hit the cache until M10 changed
+  `Cargo.lock`. The same sources proved 3/3 from a fresh target directory.
+- **Why it matters beyond this crate:** the gate's key hashes the sources,
+  but the proof ran on whatever `target/kani` held. A stale build can as
+  well make a broken proof pass.
+- **Fix:** `tools/kani-gate.sh` proves each miss with `--target-dir` set to
+  a new `build/kani-target.XXXXXX`, removed on exit. The script is in the
+  key, so every crate was re-proved from scratch in the `make check` that
+  followed (green). No self-test case: a red-proof needs a planted stale
+  build, which the fresh directory makes unreachable; the failing run and
+  the fresh 3/3 are the evidence.
+- **Sweep:** the other cargo gates either pass their own `--target-dir`
+  under `build/` that a fresh run recreates per crate (ct, rp-residue, the
+  tools) or are compiled tests whose result a stale build cannot change
+  without the source being rebuilt by `cargo test`'s own mtime check —
+  the same mtime weakness; they are rebuilt from a clean tree by `repro`
+  and the self-test's scratch trees, which start without `target/`.
