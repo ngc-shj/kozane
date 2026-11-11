@@ -332,7 +332,9 @@ rp-residue: | $(counts)
 
 # M10 plan C7, D8: the differential oracle (sigsum-wire against sigsum-go
 # v1.0.0, each against its own expected verdicts) and the test log's tests.
-transparency: release-tool release-seams | $(counts)
+# policy-tool: sigsum-submit's and the monitor's default-path cases run the
+# shipped policy build, which a fresh tree does not have yet.
+transparency: release-tool release-seams policy-tool | $(counts)
 	cargo build --locked -p sigsum-wire --bin sigsum-wire-check > $(counts)/transparency-build.log 2>&1 \
 		|| { cat $(counts)/transparency-build.log; exit 1; }
 	python3 -B tools/sigsum-oracle --wire-check target/debug/sigsum-wire-check > $(counts)/transparency.log 2>&1 \
@@ -672,7 +674,8 @@ repro: | $(counts)
 	sha256sum $(BUILD)/repro/loader.img | cut -d' ' -f1 > $(BUILD)/repro/loader.img.sha256
 
 # M10 plan C2, C11: repro's image carries the production trust blob for
-# the placeholder submitter key, as the shipped verifier checks it. The
+# the submitter key config/gateway.toml names (D-18), as the shipped
+# verifier checks it. The
 # prerequisite, not check's goal order, makes the copy this run's: repro
 # removes the last one first, and -j or `make image-check` alone waits for it.
 image-check: repro release-tool | $(counts)

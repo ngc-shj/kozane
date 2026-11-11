@@ -13,7 +13,7 @@
 //!   policy sign --ledger <dir> --draft draft.bin --approvals A B ... --keys <dir> --out slot.bin [--new-roster <file>]
 //!   policy verify --keys-pub <dir> --slot slot.bin [--fleet <file> [--package-node <file>]]
 //!   policy verify --fleet <file> --package-node <file>
-//!   policy verify --ledger <dir> --keys-pub <dir>
+//!   policy verify --ledger <dir> --keys-pub <dir> [--messages]
 //!   policy log-message --ledger <dir> --keys-pub <dir> --version <v>   (D2's Sigsum message, hex, to submit)
 //!   policy log-attach --ledger <dir> --keys-pub <dir> --version <v> --proof <file>
 //!   policy slot --ledger <dir> --keys-pub <dir> --version <v> --out <file>
@@ -827,6 +827,17 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
         let state = ledger.verify_chain(&keys_pub, pinned)?;
         transparency::check_stored(Path::new(&dir), &|v| ledger.read_entry(v), &submitters, &transparency::trust_policy()?)
             .map_err(|e| format!("verify: {e}"))?;
+        // `--messages`: every version's `log-message` value from this one
+        // verified read, so the monitor runs one command per fleet.
+        if args.iter().any(|a| a == "--messages") {
+            let mut lines = String::new();
+            for v in state.height.map(|h| 0..=h).into_iter().flatten() {
+                let entry = ledger.read_entry(v)?;
+                let signed = policy_wire::split(&entry).map_err(|e| format!("verify: version {v}: {e:?}"))?.signed();
+                lines += &format!("message {v} {}\n", hex(&sigsum_wire::bundle_message(signed)));
+            }
+            print!("{lines}");
+        }
         match state.height {
             None => println!("policy: ledger verifies (genesis, empty)"),
             Some(h) => println!("policy: ledger verifies up to version {h}"),
@@ -879,8 +890,8 @@ fn cmd_log_message(args: &[String]) -> Result<(), String> {
 /// Checks a Sigsum proof against ledger entry v (C1, D2's message), and
 /// with sigsum-go's `sigsum-verify` too (D8: both must accept), and stores
 /// its canonical form, the policy witnesses' cosignatures alone, as
-/// `proofs/<v:010>.proof`. A fresher proof replaces an older one; the
-/// entry itself is never rewritten.
+/// `proofs/<v:010>.proof`. An attached proof is never replaced (the
+/// rotation procedure moves it aside first), nor is the entry rewritten.
 fn cmd_log_attach(args: &[String]) -> Result<(), String> {
     let ProofInputs { dir, keys_dir, version, entry, policy, submitter } = proof_inputs(args, "log-attach")?;
     let proof_file = arg(args, "--proof")?;
@@ -902,7 +913,14 @@ fn cmd_log_attach(args: &[String]) -> Result<(), String> {
     let staged = parent.join(format!(".{version:010}.proof.attach"));
     let _ = fs::remove_file(&staged);
     write_new(&staged, &canonical, 0o644)?;
-    fs::rename(&staged, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if let Err(e) = rename_noreplace(&staged, &path) {
+        let _ = fs::remove_file(&staged);
+        return Err(if e.kind() == std::io::ErrorKind::AlreadyExists {
+            format!("log-attach: version {version} already has a proof: {} is never replaced (move it aside first)", path.display())
+        } else {
+            format!("{}: {e}", path.display())
+        });
+    }
     println!("policy: proof for version {version} attached; log={} size={} root={}", accepted.log, accepted.size, hex(&accepted.root));
     Ok(())
 }
@@ -1123,6 +1141,11 @@ fn cmd_ledger(args: &[String]) -> Result<(), String> {
             // `--dir` never exists.
             let name = dir.file_name().ok_or("ledger restore: --dir has no name")?.to_string_lossy().into_owned();
             let staging = dir.with_file_name(format!(".{name}.restore-{}", std::process::id()));
+            // Made here, not by the copy's create_dir_all: a staging path
+            // that already exists (a planted directory or symlink) is
+            // refused and left alone, so nothing outside this copy can
+            // reach the restored tree.
+            fs::create_dir(&staging).map_err(|e| format!("ledger restore: staging {}: {e}", staging.display()))?;
             let staged = || -> Result<(), String> {
                 copy_ledger_tree(&from, &staging)?;
                 let copied = ledger::Ledger::open(&staging);

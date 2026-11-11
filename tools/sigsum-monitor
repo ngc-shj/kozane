@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
 """The fleet's Sigsum monitor (M10 plan C6, D9): a report, not a gate, run
 on a host neither the signing-key nor the submitter-key custodians can
-write. Its custodian alone runs `init`, `enrol`, `ack` and `clear`.
+write. Its custodian alone runs `init`, `enrol`, `ack`, `clear` and
+`drop-capture`.
 
 Usage:
   sigsum-monitor init --state DIR --release-keys DIR --ack-signers FILE
                       --record-keys FILE --fleet NAME KEYS_PUB LEDGER
                       [--fleet ...] [--checkpoint LOG=SIZE:ROOT]...
   sigsum-monitor enrol --state DIR GATEWAY --pub AUDIT_PUB
-                       (--from-provisioning RECORD | --rotate
+                       (--from-provisioning RECORD --record-sigs SIG SIG
+                          [--from-anchor LINE]
+                        | --rotate
                         | --reprovision RECORD --record-sigs SIG SIG)
   sigsum-monitor receive --state DIR GATEWAY CAPTURE
   sigsum-monitor run --state DIR
   sigsum-monitor ack --state DIR RELEASE_DIR ACK_SIG
   sigsum-monitor clear --state DIR FINDING --reason TEXT
+  sigsum-monitor drop-capture --state DIR GATEWAY CAPTURE_FILE --reason TEXT
 Seams (tests only, refused unless both tool binaries are test-seams
 builds): --release-bin BIN --policy-bin BIN --now SECONDS
 --log-url LOG=URL --policy FILE.
@@ -30,27 +34,40 @@ monitor state, or an acked release. Anything else is a finding, persisted
 and reported on every run until `ack` accounts for it or the custodian
 `clear`s it with a reason (kept in the cleared log every run prints).
 
-Each run, per gateway: `tools/audit-verify --events` over the captures
-received since its anchor (`--after` the anchor line, with `--anchor-pub`
-after a rotation, or `--from-provisioning` its record). Each acceptance
-in the signed part: `release_seq` below 2 is a downgrade finding;
-otherwise its `policy logged` group must be whole, and its (size, root)
-agree with the log's view: the checkpoint's root at its size, a
-consistency proof below it, and above it a split view only once the head
-was cosigned by a quorum at or after the capture's receipt (else not yet
-examinable). A FAILED capture, a gap, an incomplete group or a log not
-examined this run is exit 2, and so is no capture for more than 24 h.
-The anchor advances only when the captures pass and every acceptance in
-them was decided.
+Each run, per gateway, each capture on its own in receipt order:
+`tools/audit-verify --events` from the chain anchor (`--after` the anchor
+line, with `--anchor-pub` after a rotation, or `--from-provisioning` its
+record). A capture that passes moves the chain anchor to its `anchor:`
+line and is deleted; its acceptances join the gateway's pending ones. A
+FAILED capture stays (exit 2), its signed part judged, and the captures
+behind it wait. A capture that does not resume at the chain anchor
+changes nothing (exit 2) and stays until `drop-capture` removes it with a
+reason (kept in the cleared log). Every pending acceptance is judged each
+run: `release_seq` below 2 is a downgrade finding; otherwise its `policy
+logged` group must be whole, and its (size, root) agree with the log's
+view: the checkpoint's root at its size, a consistency proof below it,
+and above it a split view only once the head was cosigned by a quorum at
+or after the capture's receipt (else not yet examinable). One after its
+boot's last signed checkpoint waits while that boot may resume; once a
+later capture shows another boot, it can never be signed. Decided ones
+leave; the rest stay pending, each exit 2 with its id, until decided or
+`clear`ed (an incomplete group, no release_seq line, a log not examined
+this run, a boot that ended unsigned). No capture for more than 24 h is
+exit 2.
 
 `enrol GATEWAY`, one gateway at a time, the logs and the other gateways
 untouched: `--from-provisioning` a new gateway from tools/provision's
-record; `--rotate` a new audit key on the same TPM, the anchor current
-and kept under the old key; `--reprovision` after a TPM2_Clear, the
+record, signed by two of its fleet's record keys in state, and with
+`--from-anchor` a node already running, from the SIEM's current anchor
+line (its signature verified under AUDIT_PUB by audit-verify's own check,
+its srk the record's; custodian-attested); `--rotate` a new audit key on
+the same TPM, the anchor current (no capture since it) and kept under the
+old key, pending acceptances carried; `--reprovision` after a TPM2_Clear, the
 record signed by two of its fleet's record keys in state (tools/provision's
 `verify_record`), for this fleet and node, a new SRK and reset 0, every
-capture since the anchor examined: a fresh anchor, with a discontinuity
-finding and one per FAILED capture. `receive GATEWAY CAPTURE` stores a
+capture since the anchor examined up to the first FAILED one: a fresh
+anchor, with a discontinuity finding, one per FAILED capture and one per
+capture behind it. `receive GATEWAY CAPTURE` stores a
 capture with its receipt time.
 
 `ack RELEASE_DIR ACK_SIG`: the release verifies under the release keys in
@@ -60,20 +77,23 @@ kozane-release-ack` signature over the release's checksum (32 bytes),
 checked against the allowed-signers file in state. The checksum joins the
 ack list and its findings go, in one write.
 
-State: DIR/state.json (checkpoints, gateways, ack list, findings, cleared
-log), replaced by rename, so the ack list and the findings change in one
+State: DIR/state.json (checkpoints, gateways with their chain anchor,
+captures and pending acceptances, ack list, findings, cleared log),
+replaced by rename, so the ack list and the findings change in one
 atomic step; the key directories and record keys are written once, at
 `init`; captures are written once under DIR/gateways/, named by digest,
 before state.json names them.
 
 Exit: 1 when any finding stands (listed, with any exit-2 causes); else 2
-when any subject could not be examined, each with its cause; else 0.
+when any subject could not be examined, each with its cause, and for
+every refused command or internal error; else 0.
 Control class: detection or audit only.
 """
 
 import argparse
 import base64
 import hashlib
+import http.client
 import importlib.machinery
 import importlib.util
 import json
@@ -103,6 +123,9 @@ WINDOW_PAST, WINDOW_FUTURE = 24 * 3600, 5 * 60
 RESPONSE_MAX = 4 << 20
 HEAD_MAX = 64 << 10
 CAPTURE_MAX = 64 << 20
+TOOL_TIMEOUT = 600
+# What `release verify` reads of a release directory; `ack` copies these.
+RELEASE_FILES = ("manifest", "manifest.sig", "manifest.sigsum-proof", "published.img", "boot.desc")
 # The first release whose `policy` PD requires a proof (M10): an acceptance
 # reporting an older release_seq came from an image that does not.
 M10_RELEASE_SEQ = 2
@@ -224,8 +247,8 @@ def fetch(base: str, path: str, limit: int) -> str:
     try:
         with urllib.request.urlopen(url, timeout=30) as r:
             body = r.read(limit + 1)
-    except OSError as e:
-        raise Unexaminable(f"{url}: {e}")
+    except (OSError, http.client.HTTPException) as e:
+        raise Unexaminable(f"{url}: {e!r}" if isinstance(e, http.client.HTTPException) else f"{url}: {e}")
     if len(body) > limit:
         raise Unexaminable(f"{url}: more than {limit} bytes")
     if not body:
@@ -333,6 +356,13 @@ def load_state(d: pathlib.Path) -> dict:
     if not isinstance(state, dict) or set(state) != STATE_KEYS \
             or not isinstance(state["findings"], list) or not all(isinstance(f, dict) and "id" in f for f in state["findings"]):
         raise Unexaminable(f"the monitor state {d}/state.json: not the monitor's shape ({', '.join(sorted(STATE_KEYS))})")
+    # A state written before captures were verified one by one: no pending
+    # acceptances, and a held capture is read again from the anchor.
+    for g in state["gateways"].values():
+        g.setdefault("pending", [])
+        for c in g["captures"]:
+            if c["examined"] == "held":
+                c["examined"] = None
     return state
 
 
@@ -365,7 +395,7 @@ def openssh_key(path: pathlib.Path) -> bytes:
 def watched_keys(d: pathlib.Path, state: dict) -> set:
     """Key hashes of every submitter key a deployed gateway or host pins:
     each fleet's current and retired keys, and the releases'."""
-    files = [d / "release-keys" / SUBMITTER_FILE]
+    files = sorted((d / "release-keys").glob("sigsum-submitter*.pub"))
     for name in state["fleets"]:
         keys = d / "fleets" / name / "keys-pub"
         files += sorted(keys.glob("sigsum-submitter*.pub"))
@@ -409,7 +439,10 @@ def tools(a) -> str:
 
 
 def run_tool(binary: str, args: list) -> str:
-    r = subprocess.run([binary, *args], capture_output=True, text=True, timeout=600)
+    try:
+        r = subprocess.run([binary, *args], capture_output=True, text=True, timeout=TOOL_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Unexaminable(f"{pathlib.Path(binary).name} {args[0]}: {e}")
     if r.returncode != 0:
         raise Unexaminable(f"{pathlib.Path(binary).name} {args[0]}: {(r.stderr or r.stdout).strip()}")
     return r.stdout
@@ -424,16 +457,22 @@ def accounted(a, d: pathlib.Path, state: dict) -> set:
     sums = set(state["acks"])
     for name, fleet in sorted(state["fleets"].items()):
         keys = str(d / "fleets" / name / "keys-pub")
-        out = run_tool(a.policy_bin_path, ["verify", "--ledger", fleet["ledger"], "--keys-pub", keys])
-        if "ledger verifies (genesis, empty)" in out:
-            continue
-        head = out.strip().rsplit(" ", 1)[-1]
-        if "ledger verifies up to version" not in out or not head.isdigit():
+        # One verified read gives every version's message (review F4).
+        out = run_tool(a.policy_bin_path, ["verify", "--ledger", fleet["ledger"], "--keys-pub", keys, "--messages"])
+        *lines, last = out.splitlines() or [""]
+        if last == "policy: ledger verifies (genesis, empty)":
+            height = -1
+        elif (m := re.fullmatch(r"policy: ledger verifies up to version (\d+)", last)):
+            height = int(m[1])
+        else:
             raise Unexaminable(f"fleet {name}: policy verify --ledger printed {out.strip()!r}")
-        for v in range(int(head) + 1):
-            message = run_tool(a.policy_bin_path, ["log-message", "--ledger", fleet["ledger"], "--keys-pub", keys,
-                                                   "--version", str(v)]).strip()
-            sums.add(sha256(hex_field(message, 32, f"fleet {name} version {v}'s message")).hex())
+        if len(lines) != height + 1:
+            raise Unexaminable(f"fleet {name}: policy verify --messages printed {len(lines)} messages for {height + 1} versions")
+        for v, line in enumerate(lines):
+            m = re.fullmatch(r"message (\d+) (\S+)", line)
+            if not m or int(m[1]) != v:
+                raise Unexaminable(f"fleet {name}: policy verify --messages printed {line!r} for version {v}")
+            sums.add(sha256(hex_field(m[2], 32, f"fleet {name} version {v}'s message")).hex())
     return sums
 
 
@@ -516,8 +555,8 @@ def cmd_run(a, d: pathlib.Path) -> int:
             new, found, why = examine_gateway(d, gw, g, policy, urls, views, now)
         except Unexaminable as e:
             new, found, why = g, [], [str(e)]
-        if g["captures"] and not new["captures"]:
-            spent += [d / "gateways" / gw / c["file"] for c in g["captures"]]
+        kept = {c["file"] for c in new["captures"]}
+        spent += [d / "gateways" / gw / c["file"] for c in g["captures"] if c["file"] not in kept]
         state["gateways"][gw] = new
         causes += [f"gateway {gw}: {c}" for c in why]
         known = {f["id"] for f in state["findings"]}
@@ -599,20 +638,19 @@ def check_group(acc: dict, where: str, policy: dict, urls: dict, views: dict, re
     return None
 
 
-def examine_gateway(d: pathlib.Path, gw: str, g: dict, policy: dict, urls: dict, views: dict, now: int) -> tuple:
-    """(the gateway's new entry, findings, causes)."""
-    causes = []
-    if now - g["last_received"] > WINDOW_PAST:
-        causes.append(f"no capture received for more than 24 h (the last at {g['last_received']})")
-    if not g["captures"]:
-        return g, [], causes
-    try:
-        data = b"".join((d / "gateways" / gw / c["file"]).read_bytes() for c in g["captures"])
-    except OSError as e:
-        raise Unexaminable(f"a capture: {e}")
+# audit-verify's FAILs that say a capture does not start where the chain
+# anchor (or the record) left off: continuity's checks of its first boot.
+NOT_RESUMED = re.compile(r"^FAIL: (the capture does not resume at the anchor|the capture's first boot is not the "
+                         r"anchor's|gap after the anchor|the capture resumes the anchor's boot|the capture starts "
+                         r"inside a boot|the first boot after provisioning|the first boot's first checkpoint|srk_name "
+                         r"\S+ does not match the provisioning record)", re.M)
+
+
+def audit_verify(g: dict, capture: pathlib.Path) -> tuple:
+    """`audit-verify --events` over one capture, from the chain anchor (or
+    the record): (exit code, output)."""
     with tempfile.TemporaryDirectory(prefix="sigsum-monitor-") as s:
         s = pathlib.Path(s)
-        (s / "capture").write_bytes(data)
         (s / "audit.pub").write_text(g["pub"] + "\n")
         args = [sys.executable, "-B", str(AUDIT_VERIFY), "--events", "--pub", str(s / "audit.pub")]
         if g["anchor"] is not None:
@@ -623,48 +661,121 @@ def examine_gateway(d: pathlib.Path, gw: str, g: dict, policy: dict, urls: dict,
         else:
             (s / "record").write_text(g["record"])
             args += ["--from-provisioning", str(s / "record")]
-        r = subprocess.run([*args, str(s / "capture")], capture_output=True, text=True, timeout=600)
-    out, failed = r.stdout, r.returncode == 1
+        try:
+            r = subprocess.run([*args, str(capture)], capture_output=True, text=True, timeout=TOOL_TIMEOUT)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise Unexaminable(f"audit-verify: {e}")
     if r.returncode not in (0, 1):
         raise Unexaminable(f"audit-verify: {(r.stdout + r.stderr).strip()}")
-    if "the --after anchor's signature does not verify under the device key" in out:
+    if "the --after anchor's signature does not verify under the device key" in r.stdout:
         raise Unexaminable("audit key changed; enrol (the stored anchor does not verify under its audit.pub)")
-    boots = {int(i): (desc, int(n)) for i, desc, n in BOOT.findall(out)}
-    last_signed = max((i for i, (_, n) in boots.items() if n), default=-1)
-    receipt = max(c["received"] for c in g["captures"])
-    found, held = [], []
+    if "the --after anchor's signature does not verify" in r.stdout:
+        raise Unexaminable("audit-verify: the stored anchor's signature does not verify under the old key (--anchor-pub)")
+    return r.returncode, r.stdout
+
+
+def anchor_boot(g: dict):
+    """The boot ID of the chain anchor's boot: the boot a next capture may
+    resume, so its lines after the anchor may still come signed."""
+    m = re.search(r" boot=([0-9a-f]{32}) ", g["anchor"] or "")
+    return m[1] if m else None
+
+
+def judge(gw: str, acc: dict, open_boot, policy: dict, urls: dict, views: dict):
+    """One acceptance: ('finding', finding), ('cause', detail), ('wait',
+    None) while its boot may still resume, or None once decided clean."""
+    where = acc["where"]
+    if not acc["verified"]:
+        if acc["boot"] == open_boot:
+            return "wait", None
+        return "cause", f"{where}: an acceptance after its boot's last signed checkpoint, and that boot ended unsigned"
+    if acc["release_seq"] is None:
+        return "cause", f"{where}: no release_seq line right after the acceptance"
+    if acc["release_seq"] < M10_RELEASE_SEQ:
+        return "finding", finding("downgrade", gateway=gw, detail=f"{where}: release_seq={acc['release_seq']} "
+                                                                  f"(below {M10_RELEASE_SEQ}): an image without the "
+                                                                  "proof check accepted a bundle")
+    if acc["group"] is None:
+        return "cause", f"{where}: its policy logged group is incomplete"
+    log, size, root = acc["group"]
+    verdict = check_group({"group": (log, size, bytes.fromhex(root))}, where, policy, urls, views, acc["receipt"])
+    if verdict and verdict[0] == "finding":
+        return "finding", finding("split-view", gateway=gw, detail=verdict[1])
+    return verdict
+
+
+def read_capture(gw: str, out: str, receipt: int) -> list:
+    """The acceptances in audit-verify's output, as `judge` and the state's
+    pending list take them."""
+    boots = {int(i): desc for i, desc, _ in BOOT.findall(out)}
+    out_accs = []
     for acc in acceptances(out):
-        desc = boots.get(acc["boot"], ("",))[0]
-        where = f"boot {desc} seq={acc['seq']}"
-        if not acc["verified"]:
-            # Lines after the last signed checkpoint come again in the next
-            # capture; an earlier boot's never will.
-            if not failed and acc["boot"] < last_signed:
-                held.append(f"{where}: an acceptance after its boot's last signed checkpoint")
-            continue
-        if acc["release_seq"] is None:
-            held.append(f"{where}: no release_seq line right after the acceptance")
-        elif acc["release_seq"] < M10_RELEASE_SEQ:
-            found.append(finding("downgrade", gateway=gw, detail=f"{where}: release_seq={acc['release_seq']} "
-                                                                f"(below {M10_RELEASE_SEQ}): an image without the "
-                                                                "proof check accepted a bundle"))
-        elif acc["group"] is None:
-            held.append(f"{where}: its policy logged group is incomplete")
-        elif verdict := check_group(acc, where, policy, urls, views, receipt):
-            kind, detail = verdict
-            if kind == "finding":
-                found.append(finding("split-view", gateway=gw, detail=detail))
-            else:
-                held.append(detail)
-    if failed:
+        desc = boots.get(acc["boot"], "")
+        boot_id = re.search(r"boot=([0-9a-f]{32})", desc)
+        boot_id = boot_id[1] if boot_id else None
+        group = acc["group"] and [acc["group"][0], acc["group"][1], acc["group"][2].hex()]
+        out_accs.append({"id": sha256(json.dumps(["pending", gw, boot_id, acc["seq"]]).encode()).hex()[:16],
+                         "boot": boot_id, "seq": acc["seq"], "where": f"boot {desc} seq={acc['seq']}",
+                         "release_seq": acc["release_seq"], "group": group, "verified": acc["verified"],
+                         "receipt": receipt})
+    return out_accs
+
+
+def examine_gateway(d: pathlib.Path, gw: str, g: dict, policy: dict, urls: dict, views: dict, now: int) -> tuple:
+    """(the gateway's new entry, findings, causes). Each capture, in receipt
+    order, is verified on its own from the chain anchor, which advances to
+    its `anchor:` line once audit-verify passes; its acceptances join the
+    pending ones, and every pending acceptance is judged again each run."""
+    causes, found = [], []
+    if now - g["last_received"] > WINDOW_PAST:
+        causes.append(f"no capture received for more than 24 h (the last at {g['last_received']})")
+    pending = {p["id"]: p for p in g["pending"]}
+    while g["captures"]:
+        c = g["captures"][0]
+        try:
+            rc, out = audit_verify(g, d / "gateways" / gw / c["file"])
+        except Unexaminable as e:
+            causes.append(f"capture {c['file']}: {e}")
+            break
         fails = [line[6:] for line in out.splitlines() if line.startswith("FAIL: ")]
-        held.append("audit-verify FAILED: " + "; ".join(fails))
-    anchor = next((line[8:] for line in out.splitlines() if line.startswith("anchor: ")), None)
-    if held or anchor is None:
-        outcome = "failed" if failed else "held"
-        new = {**g, "captures": [{**c, "examined": outcome} for c in g["captures"]]}
-        return new, found, causes + held + ([] if held else ["the captures have no signed checkpoint"])
-    return {**g, "anchor": anchor, "record": None, "anchor_pub": None, "captures": []}, found, causes
+        if NOT_RESUMED.search(out):
+            # Not this chain's next capture: nothing of it is judged, and it
+            # stays until the custodian drops it.
+            causes.append(f"capture {c['file']} does not resume at the chain anchor ({'; '.join(fails)}); it stays "
+                          f"until `drop-capture {gw} {c['file']} --reason <text>`")
+            break
+        accs = read_capture(gw, out, c["received"])
+        if rc == 1:
+            # The capture stays and is read again next run: its verified
+            # part is judged now, its undecided acceptances are not kept.
+            for acc in accs:
+                verdict = judge(gw, acc, None, policy, urls, views) if acc["verified"] else None
+                if verdict and verdict[0] == "finding":
+                    found.append(verdict[1])
+                elif verdict:
+                    causes.append(verdict[1])
+            causes.append(f"capture {c['file']}: audit-verify FAILED: " + "; ".join(fails))
+            g = {**g, "captures": [{**c, "examined": "failed"}, *g["captures"][1:]]}
+            break
+        anchor = next((line[8:] for line in out.splitlines() if line.startswith("anchor: ")), None)
+        if anchor is None:
+            causes.append(f"capture {c['file']}: no signed checkpoint")
+            break
+        pending.update((acc["id"], acc) for acc in accs)
+        g = {**g, "anchor": anchor, "record": None, "anchor_pub": None, "captures": g["captures"][1:]}
+    keep = []
+    for acc in pending.values():
+        verdict = judge(gw, acc, anchor_boot(g), policy, urls, views)
+        if verdict is None:
+            continue
+        kind, detail = verdict
+        if kind == "finding":
+            found.append(detail)
+            continue
+        keep.append(acc)
+        if kind == "cause":
+            causes.append(f"{detail} (pending {acc['id']})")
+    return {**g, "pending": keep}, found, causes
 
 
 def report(state: dict, causes: list) -> int:
@@ -731,21 +842,29 @@ def ack_principal(d: pathlib.Path) -> str:
 
 def cmd_ack(a, d: pathlib.Path) -> int:
     state = load_state(d)
-    release = pathlib.Path(a.release)
-    run_tool(a.release_bin_path, ["verify", "--pub", str(d / "release-keys"), "--release", str(release)])
-    try:
+    sig = pathlib.Path(a.ack_sig)
+    if not sig.is_file():
+        raise Unexaminable(f"ack: {sig} is not a file")
+    # The bytes verified are the bytes acked: one private copy serves both.
+    with tempfile.TemporaryDirectory(prefix="sigsum-monitor-") as s:
+        release = pathlib.Path(s) / "release"
+        try:
+            release.mkdir()
+            for name in RELEASE_FILES:
+                shutil.copyfile(pathlib.Path(a.release) / name, release / name)
+        except OSError as e:
+            raise Unexaminable(f"ack: {e}")
+        run_tool(a.release_bin_path, ["verify", "--pub", str(d / "release-keys"), "--release", str(release)])
         message = sha256(b"kozane-release-v1\0", (release / "manifest").read_bytes(), (release / "manifest.sig").read_bytes())
-        sig = pathlib.Path(a.ack_sig)
-        if not sig.is_file():
-            raise Unexaminable(f"ack: {sig} is not a file")
-    except OSError as e:
-        raise Unexaminable(f"ack: {e}")
     checksum = sha256(message)
     keygen = shutil.which("ssh-keygen")
     if keygen is None:
         raise Unexaminable("ack: ssh-keygen is not on PATH")
-    r = subprocess.run([keygen, "-Y", "verify", "-f", str(d / "ack.allowed-signers"), "-I", ack_principal(d),
-                        "-n", ACK_NAMESPACE, "-s", str(sig)], input=checksum, capture_output=True, timeout=60)
+    try:
+        r = subprocess.run([keygen, "-Y", "verify", "-f", str(d / "ack.allowed-signers"), "-I", ack_principal(d),
+                            "-n", ACK_NAMESPACE, "-s", str(sig)], input=checksum, capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Unexaminable(f"ack: ssh-keygen: {e}")
     if r.returncode != 0:
         raise Unexaminable(f"ack: the ack signature is not the owner ack key's over this release's checksum "
                            f"({(r.stderr or r.stdout).decode(errors='replace').strip()})")
@@ -757,14 +876,18 @@ def cmd_ack(a, d: pathlib.Path) -> int:
     return 0
 
 
-def provision_module():
-    """tools/provision, imported: its record parser and `verify_record`,
-    not copies of them."""
-    loader = importlib.machinery.SourceFileLoader("provision", str(PROVISION))
-    spec = importlib.util.spec_from_loader("provision", loader)
+def tool_module(name: str, path: pathlib.Path):
+    """A tool, imported: tools/provision's record parser and
+    `verify_record`, audit-verify's checkpoint check, not copies of them."""
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
     module = importlib.util.module_from_spec(spec)
     loader.exec_module(module)
     return module
+
+
+def provision_module():
+    return tool_module("provision", PROVISION)
 
 
 def audit_pub(path: str) -> str:
@@ -802,25 +925,54 @@ def anchor_srk(g: dict) -> str:
 
 def fresh_gateway(pub: str, fields: dict, record: str, now: int) -> dict:
     return {"pub": pub, "anchor_pub": None, "fleet_id": fields["fleet_id"], "node": fields["node"], "anchor": None,
-            "record": record, "captures": [], "last_received": now}
+            "record": record, "captures": [], "pending": [], "last_received": now}
+
+
+def signed_record(a, d: pathlib.Path, path: str, prov, what: str) -> tuple:
+    """(the record's text, its fields) once its two signatures, by record
+    keys pinned for its own fleet in monitor state, verify."""
+    if not a.record_sigs:
+        raise Unexaminable(f"enrol {what} needs --record-sigs")
+    record, fields = read_record(prov, path)
+    try:
+        pinned = prov.pinned_record_keys(fields["fleet_id"], d / "record-keys")
+        with tempfile.TemporaryDirectory(prefix="sigsum-monitor-") as s:
+            prov.verify_record(record.encode(), a.record_sigs, pinned, [], pathlib.Path(s))
+    except prov.Refused as e:
+        raise Unexaminable(f"enrol {what}: {e}")
+    except OSError as e:
+        raise Unexaminable(f"enrol {what}: {e}")
+    return record, fields
+
+
+def from_anchor(line: str, pub: str, fields: dict) -> str:
+    """The anchor line of a node already running, once audit-verify's own
+    parser and signature check accept it under `pub` and it names the
+    record's TPM after provisioning."""
+    av = tool_module("audit_verify", AUDIT_VERIFY)
+    cp = av.parse_signed(line.encode().rstrip(b"\r\n"))
+    if cp is None:
+        raise Unexaminable("enrol --from-anchor: not a signed checkpoint line with its seq trailer")
+    if not cp.verifies(Ed25519PublicKey.from_public_bytes(bytes.fromhex(pub))):
+        raise Unexaminable("enrol --from-anchor: the anchor line's signature does not verify under --pub")
+    if cp.srk.hex() != fields["srk_name"]:
+        raise Unexaminable(f"enrol --from-anchor: the anchor's srk {cp.srk.hex()} is not the record's "
+                           f"{fields['srk_name']}")
+    if cp.reset <= int(fields["reset_at_provision"]):
+        raise Unexaminable(f"enrol --from-anchor: the anchor's reset={cp.reset} is not after provisioning")
+    return cp.line.decode()
 
 
 def reprovision(a, d: pathlib.Path, gw: str, g: dict, prov) -> tuple:
     """The record's fields once its two signatures, by record keys of its
     fleet in monitor state, verify and it names this gateway's fleet and
     node, a new SRK and reset 0; and the findings the re-anchoring leaves."""
-    unexamined = [c["file"] for c in g["captures"] if c["examined"] is None]
-    if unexamined:
-        raise Unexaminable(f"enrol --reprovision: {len(unexamined)} capture(s) since the anchor not examined; run first")
-    record, fields = read_record(prov, a.reprovision)
-    try:
-        pinned = prov.pinned_record_keys(fields["fleet_id"], d / "record-keys")
-        with tempfile.TemporaryDirectory(prefix="sigsum-monitor-") as s:
-            prov.verify_record(record.encode(), a.record_sigs, pinned, [], pathlib.Path(s))
-    except prov.Refused as e:
-        raise Unexaminable(f"enrol --reprovision: {e}")
-    except OSError as e:
-        raise Unexaminable(f"enrol --reprovision: {e}")
+    # A run examines captures in order up to the first FAILED one; the
+    # ones behind it cannot be until it goes.
+    if g["captures"] and g["captures"][0]["examined"] is None:
+        raise Unexaminable(f"enrol --reprovision: capture {g['captures'][0]['file']} since the anchor not examined; "
+                           "run first (a capture that does not resume at the anchor is removed with drop-capture)")
+    record, fields = signed_record(a, d, a.reprovision, prov, "--reprovision")
     if (fields["fleet_id"], fields["node"]) != (g["fleet_id"], g["node"]):
         raise Unexaminable(f"enrol --reprovision: the record is for fleet {fields['fleet_id']} node {fields['node']}, "
                            f"gateway {gw} is fleet {g['fleet_id']} node {g['node']}")
@@ -835,6 +987,10 @@ def reprovision(a, d: pathlib.Path, gw: str, g: dict, prov) -> tuple:
     found += [finding("failed-capture", gateway=gw, capture=c["file"],
                       detail=f"gateway {gw}: capture {c['file']} failed audit-verify before the re-provisioning")
               for c in g["captures"] if c["examined"] == "failed"]
+    found += [finding("unexamined-capture", gateway=gw, capture=c["file"],
+                      detail=f"gateway {gw}: capture {c['file']}, behind a FAILED capture, was never examined before "
+                             "the re-provisioning")
+              for c in g["captures"] if c["examined"] is None]
     return record, fields, found
 
 
@@ -845,13 +1001,17 @@ def cmd_enrol(a, d: pathlib.Path) -> int:
         raise Unexaminable(f"enrol: gateway name {gw!r} is not [a-z0-9_-]+")
     if not a.pub or sum(map(bool, (a.from_provisioning, a.rotate, a.reprovision))) != 1:
         raise Unexaminable("enrol needs --pub and one of --from-provisioning, --rotate, --reprovision")
-    pub, g, found = audit_pub(a.pub), state["gateways"].get(gw), []
+    if a.from_anchor is not None and not a.from_provisioning:
+        raise Unexaminable("enrol --from-anchor goes with --from-provisioning (the node's record)")
+    pub, g, found, discarded = audit_pub(a.pub), state["gateways"].get(gw), [], []
     now = int(time.time()) if a.now is None else a.now
     if a.from_provisioning:
         if g is not None:
             raise Unexaminable(f"enrol: gateway {gw} is already enrolled (--rotate or --reprovision)")
-        record, fields = read_record(provision_module(), a.from_provisioning)
+        record, fields = signed_record(a, d, a.from_provisioning, provision_module(), "--from-provisioning")
         g = fresh_gateway(pub, fields, record, now)
+        if a.from_anchor is not None:
+            g = {**g, "anchor": from_anchor(a.from_anchor, pub, fields), "record": None}
     elif g is None:
         raise Unexaminable(f"enrol: gateway {gw} is not enrolled")
     elif a.rotate:
@@ -861,14 +1021,16 @@ def cmd_enrol(a, d: pathlib.Path) -> int:
             raise Unexaminable(f"enrol --rotate: the anchor is not current ({len(g['captures'])} capture(s) since it)")
         g = {**g, "pub": pub, "anchor_pub": g["anchor_pub"] or g["pub"]}
     else:
-        if not a.record_sigs:
-            raise Unexaminable("enrol --reprovision needs --record-sigs")
         record, fields, found = reprovision(a, d, gw, g, provision_module())
-        g = fresh_gateway(pub, fields, record, now)
+        discarded = [d / "gateways" / gw / c["file"] for c in g["captures"]]
+        # The old TPM's undecided acceptances stay to be judged or cleared.
+        g = {**fresh_gateway(pub, fields, record, now), "pending": g["pending"]}
     state["gateways"][gw] = g
     known = {f["id"] for f in state["findings"]}
     state["findings"] += [f for f in found if f["id"] not in known]
     save_state(d, state)
+    for path in discarded:
+        path.unlink(missing_ok=True)
     print(f"sigsum-monitor: enrolled gateway {gw}" + "".join(f"\nFINDING {f['id']} {f['kind']}: {f['detail']}" for f in found))
     return 0
 
@@ -907,19 +1069,45 @@ def cmd_clear(a, d: pathlib.Path) -> int:
     if not a.reason or not a.reason.strip():
         raise Unexaminable("clear needs a non-empty --reason")
     match = [f for f in state["findings"] if f["id"] == a.finding]
-    if not match:
+    # An acceptance pending for good (its boot ended unsigned, a signed
+    # one without its lines) is cleared the same way, by its id.
+    held = [(gw, p) for gw, g in state["gateways"].items() for p in g["pending"] if p["id"] == a.finding]
+    if not match and not held:
         raise Unexaminable(f"clear: no finding {a.finding}")
     state["findings"] = [f for f in state["findings"] if f["id"] != a.finding]
+    for g in state["gateways"].values():
+        g["pending"] = [p for p in g["pending"] if p["id"] != a.finding]
     now = int(time.time()) if a.now is None else a.now
-    state["cleared"].append({"id": a.finding, "time": now, "reason": a.reason.strip(), "finding": match[0]})
+    entry = {"finding": match[0]} if match else {"pending": {"gateway": held[0][0], **held[0][1]}}
+    state["cleared"].append({"id": a.finding, "time": now, "reason": a.reason.strip(), **entry})
     save_state(d, state)
     print(f"sigsum-monitor: cleared {a.finding}")
     return 0
 
 
+def cmd_drop_capture(a, d: pathlib.Path) -> int:
+    state = load_state(d)
+    if not (a.reason or "").strip():
+        raise Unexaminable("drop-capture needs a non-empty --reason")
+    gw, name = a.args
+    g = state["gateways"].get(gw)
+    if g is None:
+        raise Unexaminable(f"drop-capture: gateway {gw} is not enrolled")
+    match = [c for c in g["captures"] if c["file"] == name]
+    if not match:
+        raise Unexaminable(f"drop-capture: gateway {gw} has no capture {name}")
+    g["captures"] = [c for c in g["captures"] if c["file"] != name]
+    now = int(time.time()) if a.now is None else a.now
+    state["cleared"] += [{"id": name, "time": now, "reason": a.reason.strip(), "capture": {"gateway": gw, **match[0]}}]
+    save_state(d, state)
+    (d / "gateways" / gw / name).unlink(missing_ok=True)
+    print(f"sigsum-monitor: dropped capture {name} of gateway {gw}")
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="sigsum-monitor", description=__doc__.split("\n\n")[0])
-    ap.add_argument("command", choices=["init", "enrol", "receive", "run", "ack", "clear"])
+    ap.add_argument("command", choices=["init", "enrol", "receive", "run", "ack", "clear", "drop-capture"])
     ap.add_argument("args", nargs="*")
     ap.add_argument("--state", required=True)
     ap.add_argument("--release-keys")
@@ -929,6 +1117,7 @@ def main(argv=None) -> int:
     ap.add_argument("--record-keys")
     ap.add_argument("--pub")
     ap.add_argument("--from-provisioning")
+    ap.add_argument("--from-anchor")
     ap.add_argument("--rotate", action="store_true")
     ap.add_argument("--reprovision")
     ap.add_argument("--record-sigs", nargs="+")
@@ -940,7 +1129,7 @@ def main(argv=None) -> int:
     ap.add_argument("--policy")
     a = ap.parse_args(argv)
     d = pathlib.Path(a.state)
-    want = {"init": 0, "enrol": 1, "receive": 2, "run": 0, "ack": 2, "clear": 1}[a.command]
+    want = {"init": 0, "enrol": 1, "receive": 2, "run": 0, "ack": 2, "clear": 1, "drop-capture": 2}[a.command]
     try:
         if len(a.args) != want:
             raise Unexaminable(f"{a.command} takes {want} positional arguments")
@@ -961,10 +1150,15 @@ def main(argv=None) -> int:
         if a.command == "ack":
             a.release, a.ack_sig = a.args
             return cmd_ack(a, d)
+        if a.command == "drop-capture":
+            return cmd_drop_capture(a, d)
         a.finding = a.args[0]
         return cmd_clear(a, d)
     except Unexaminable as e:
         print(f"sigsum-monitor: {e}", file=sys.stderr)
+        return 2
+    except Exception as e:  # noqa: BLE001  exit 1 is D9's findings code alone
+        print(f"sigsum-monitor: internal error: {type(e).__name__}: {e}", file=sys.stderr)
         return 2
 
 

@@ -7,8 +7,15 @@ host (D4); never inside `make check` (VE29: it needs the network and the
 owner's DNS token).
 
 Usage:
-  sigsum-submit --bundle LEDGER VERSION --keys-pub DIR --out PROOF [--config FILE] [--policy-bin BIN]
-  sigsum-submit --release DIR --out PROOF [--config FILE]
+  sigsum-submit --bundle LEDGER VERSION --keys-pub DIR --out PROOF [--config FILE]
+  sigsum-submit --release DIR --keys-pub DIR --out PROOF [--config FILE]
+
+Before anything is logged, a bundle's ledger is verified (`policy
+log-message` runs the chain check) and a release's manifest and both
+signatures are (`release check-sig` under the release keys in --keys-pub).
+The tools are the shipped builds (SEAMS=0); the fixtures' stand-ins
+(--policy-bin, --release-bin, KOZANE_SIGSUM_SUBMIT) are accepted only
+together, and only when the stand-in tools report SEAMS=1.
 
 The config (default /etc/kozane/sigsum-submit.toml) names the submitter's
 private key file and, optionally, the DNS token domain:
@@ -27,6 +34,7 @@ import os
 import pathlib
 import subprocess
 import sys
+import tempfile
 import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -34,13 +42,22 @@ CONFIG = pathlib.Path("/etc/kozane/sigsum-submit.toml")
 DEFAULT_DOMAIN = "jpng.jp"
 POLICY_FILE = ROOT / "crates/sigsum-wire/policy/sigsum-generic-2025-1.policy"
 POLICY_BIN = ROOT / "build/policy/target/release/policy"
+RELEASE_BIN = ROOT / "build/release/target/release/release"
 # sigsum-go's tool (probe P2); KOZANE_SIGSUM_SUBMIT names a stand-in for
 # the fixtures (tests/tools/test_sigsum_submit.py).
-SIGSUM_SUBMIT = os.environ.get("KOZANE_SIGSUM_SUBMIT", "/opt/sigsum/bin/sigsum-submit")
+SIGSUM_SUBMIT = "/opt/sigsum/bin/sigsum-submit"
 
 
 class Refused(Exception):
     pass
+
+
+def run(cmd: list, timeout=600, **kw) -> subprocess.CompletedProcess:
+    """`cmd`, with a missing binary or a hang refused like a failure."""
+    try:
+        return subprocess.run([str(c) for c in cmd], text=True, timeout=timeout, **kw)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Refused(f"sigsum-submit: {pathlib.Path(str(cmd[0])).name}: {e}")
 
 
 def load_config(path: pathlib.Path) -> tuple:
@@ -62,11 +79,30 @@ def load_config(path: pathlib.Path) -> tuple:
     return key, domain
 
 
+def tools(a) -> str:
+    """The sigsum-submit binary, after the policy and release builds are
+    checked: the shipped ones (SEAMS=0), or all three stand-ins at once
+    with test-seams builds (SEAMS=1), as tools/release.py and the monitor
+    require of theirs."""
+    env = os.environ.get("KOZANE_SIGSUM_SUBMIT")
+    seams = [env is not None, a.policy_bin is not None, a.release_bin is not None]
+    if any(seams) and not all(seams):
+        raise Refused("sigsum-submit: --policy-bin, --release-bin and KOZANE_SIGSUM_SUBMIT are test seams; give all three or none")
+    want = "SEAMS=1" if all(seams) else "SEAMS=0"
+    a.policy_bin = a.policy_bin or str(POLICY_BIN)
+    a.release_bin = a.release_bin or str(RELEASE_BIN)
+    for binary in (a.policy_bin, a.release_bin):
+        r = run([binary, "--build-info"], timeout=60, capture_output=True)
+        if r.stdout.strip() != want:
+            raise Refused(f"sigsum-submit: {binary} reports {r.stdout.strip() or '?'!s}, want {want}")
+    return env or SIGSUM_SUBMIT
+
+
 def bundle_message(a) -> str:
     """D2's bundle message, from the ledger through tools/policy (which
     verifies the chain first)."""
-    r = subprocess.run([str(a.policy_bin), "log-message", "--ledger", a.bundle[0], "--keys-pub", a.keys_pub,
-                        "--version", a.bundle[1]], capture_output=True, text=True)
+    r = run([a.policy_bin, "log-message", "--ledger", a.bundle[0], "--keys-pub", a.keys_pub, "--version", a.bundle[1]],
+            capture_output=True)
     if r.returncode != 0:
         raise Refused(f"sigsum-submit: tools/policy log-message: {(r.stderr or r.stdout).strip()}")
     message = r.stdout.strip()
@@ -75,13 +111,21 @@ def bundle_message(a) -> str:
     return message
 
 
-def release_message(directory: str) -> str:
-    """D2's release message: SHA-256("kozane-release-v1\\0" ‖ manifest ‖ manifest.sig)."""
-    d = pathlib.Path(directory)
-    try:
-        parts = [(d / "manifest").read_bytes(), (d / "manifest.sig").read_bytes()]
-    except OSError as e:
-        raise Refused(f"sigsum-submit: the release {d}: {e}")
+def release_message(a) -> str:
+    """D2's release message: SHA-256("kozane-release-v1\\0" ‖ manifest ‖ manifest.sig),
+    after `release check-sig` accepts the pair. Both are copied first, so
+    the bytes checked are the bytes hashed (as the monitor's `ack` does)."""
+    d = pathlib.Path(a.release)
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            parts = [(d / "manifest").read_bytes(), (d / "manifest.sig").read_bytes()]
+        except OSError as e:
+            raise Refused(f"sigsum-submit: the release {d}: {e}")
+        (pathlib.Path(tmp) / "manifest").write_bytes(parts[0])
+        (pathlib.Path(tmp) / "manifest.sig").write_bytes(parts[1])
+        r = run([a.release_bin, "check-sig", "--pub", a.keys_pub, "--release", tmp], capture_output=True)
+    if r.returncode != 0:
+        raise Refused(f"sigsum-submit: release check-sig: {(r.stderr or r.stdout).strip()}")
     return hashlib.sha256(b"kozane-release-v1\0" + b"".join(parts)).hexdigest()
 
 
@@ -93,18 +137,21 @@ def main(argv=None) -> int:
     ap.add_argument("--keys-pub")
     ap.add_argument("--out", required=True)
     ap.add_argument("--config", default=str(CONFIG))
-    ap.add_argument("--policy-bin", default=str(POLICY_BIN))
+    ap.add_argument("--policy-bin")
+    ap.add_argument("--release-bin")
     a = ap.parse_args(argv)
     try:
-        if a.bundle and not a.keys_pub:
-            raise Refused("sigsum-submit: --bundle needs --keys-pub (the ledger is verified first)")
+        if not a.keys_pub:
+            raise Refused("sigsum-submit: --keys-pub is required (the ledger or the release is verified first)")
         if os.path.lexists(a.out):
             raise Refused(f"sigsum-submit: {a.out} already exists")
         key, domain = load_config(pathlib.Path(a.config))
-        message = bundle_message(a) if a.bundle else release_message(a.release)
-        cmd = [SIGSUM_SUBMIT, "--raw-hash", "-k", str(key), "-a", str(key), "-d", domain, "-p", str(POLICY_FILE),
+        submit = tools(a)
+        message = bundle_message(a) if a.bundle else release_message(a)
+        cmd = [submit, "--raw-hash", "-k", str(key), "-a", str(key), "-d", domain, "-p", str(POLICY_FILE),
                "-o", a.out]
-        r = subprocess.run(cmd, input=message + "\n", text=True)
+        # No timeout: sigsum-submit waits for the log and its witnesses.
+        r = run(cmd, timeout=None, input=message + "\n")
         if r.returncode != 0:
             raise Refused(f"sigsum-submit: sigsum-submit exited {r.returncode}; nothing logged is assumed")
     except Refused as e:

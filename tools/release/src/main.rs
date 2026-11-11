@@ -104,6 +104,9 @@ fn load_signing(dir: &Path) -> Result<sig::SigningKeys, String> {
 const MANIFEST_MAX: u64 = 64 * 1024;
 /// The published image's bound: kozane-vm's MEDIUM_MAX.
 const IMAGE_MAX: u64 = 0x1000_0000;
+/// A submitter key file's bound: one OpenSSH public key line, and room
+/// (kozane-vm's pin.rs KEY_FILE_MAX).
+const KEY_FILE_MAX: u64 = 8 << 10;
 
 /// A file of at most `max` bytes; a larger one is refused, not truncated.
 fn read_bounded(p: &Path, max: u64) -> Result<Vec<u8>, String> {
@@ -121,8 +124,7 @@ fn read_release_file(dir: &Path, name: &str, max: u64) -> Result<Vec<u8>, String
 }
 
 fn load_submitter(dir: &Path) -> Result<[u8; 32], String> {
-    let p = dir.join(SUBMITTER_FILE);
-    release::parse_submitter(&fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?)
+    release::parse_submitter(&read_bounded(&dir.join(SUBMITTER_FILE), KEY_FILE_MAX)?)
 }
 
 fn run(args: &[String]) -> Result<(), String> {
@@ -132,15 +134,27 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("check-image") => {
-            let image = fs::read(arg(args, "--image")?).map_err(|e| format!("{}: {e}", arg(args, "--image").unwrap_or_default()))?;
-            let submitter = release::parse_submitter(&fs::read(arg(args, "--submitter")?).map_err(|e| e.to_string())?)?;
+            let image = read_bounded(Path::new(&arg(args, "--image")?), IMAGE_MAX)?;
+            let submitter = release::parse_submitter(&read_bounded(Path::new(&arg(args, "--submitter")?), KEY_FILE_MAX)?)?;
             release::check_image(&image, &release::expected_blob(&submitter)?)?;
             println!("release: the image carries this verifier's trust blob");
             Ok(())
         }
         Some("trust-blob") => {
-            let submitter = release::parse_submitter(&fs::read(arg(args, "--submitter")?).map_err(|e| e.to_string())?)?;
+            let submitter = release::parse_submitter(&read_bounded(Path::new(&arg(args, "--submitter")?), KEY_FILE_MAX)?)?;
             println!("{}", sig::hex(&release::expected_blob(&submitter)?));
+            Ok(())
+        }
+        // M10 review S6: what `sigsum-submit --release` checks before it
+        // logs a release: its manifest and both signatures, nothing else
+        // (the proof does not exist yet).
+        Some("check-sig") => {
+            let keys = load_verifying(&PathBuf::from(arg(args, "--pub")?))?;
+            let rel = PathBuf::from(arg(args, "--release")?);
+            let (m, s) = (read_release_file(&rel, "manifest", MANIFEST_MAX)?, read_release_file(&rel, "manifest.sig", MANIFEST_MAX)?);
+            manifest::parse(&m).map_err(|e| e.to_string())?;
+            sig::verify(&keys, &m, &s).map_err(|e| e.to_string())?;
+            println!("release: the manifest and both signatures verify");
             Ok(())
         }
         Some("check-proof") => {
@@ -177,7 +191,7 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         Some("sign") => {
             let keys = load_signing(Path::new(&arg(args, "--keys")?))?;
-            let m = fs::read(arg(args, "--manifest")?).map_err(|e| e.to_string())?;
+            let m = read_bounded(Path::new(&arg(args, "--manifest")?), MANIFEST_MAX)?;
             manifest::parse(&m).map_err(|e| e.to_string())?;
             let s = sig::sign(&keys, &m, &mut urandom).map_err(|e| e.to_string())?;
             write_new(Path::new(&arg(args, "--out")?), &s, 0o644)
@@ -198,7 +212,7 @@ fn run(args: &[String]) -> Result<(), String> {
             println!("release: both signatures, the media, the trust blob and the Sigsum proof verify");
             Ok(())
         }
-        _ => Err("usage: release keygen|render|sign|verify|check-image|trust-blob|check-proof|--build-info ...".into()),
+        _ => Err("usage: release keygen|render|sign|verify|check-image|trust-blob|check-sig|check-proof|--build-info ...".into()),
     }
 }
 

@@ -261,7 +261,9 @@ anchor (PrevMismatch).
 
 After `make release` (Code patches, step 1):
 
-1. `tools/sigsum-submit --release <release dir> --out release.proof`.
+1. `tools/sigsum-submit --release <release dir> --keys-pub <release public keys> --out release.proof`:
+   the manifest and both signatures are checked (`release check-sig`)
+   before anything is logged.
 2. `make release-attach PUB=<release keys> REL=<release dir> PROOF=release.proof`,
    which writes `manifest.sigsum-proof` once both verifiers accept it.
 3. The owner signs the release's checksum with the ack key and sends
@@ -285,20 +287,31 @@ daily. It is a report, not a gate: nothing waits for it.
 
 - **Set up, once:**
   `sigsum-monitor init --state <dir> --release-keys <release keys> --ack-signers <allowed signers> --record-keys tools/provision-record-keys --fleet <name> <keys> <ledger copy> [--fleet ...]`.
-  `--release-keys` and each fleet's `<keys>` hold `sigsum-submitter.pub`;
+  `--release-keys` and each fleet's `<keys>` hold `sigsum-submitter.pub`
+  (and `sigsum-submitter.retired-<n>.pub` while one is watched);
   the allowed-signers file is one line naming the owner's ack key. Each
   log's first run fetches every leaf from 0 to recompute its root, which
   takes long on a public log; a tree head recorded earlier
   (`--checkpoint <log>=<size>:<root>`) must then be reached exactly.
-- **Each node, once:** `sigsum-monitor enrol --state <dir> <node> --pub audit.pub --from-provisioning <node>.record`.
+- **Each node, once:** `sigsum-monitor enrol --state <dir> <node> --pub audit.pub --from-provisioning <node>.record --record-sigs <sig1> <sig2>`,
+  before its first boot after provisioning. The record must carry the
+  two record operators' signatures by its own fleet's record keys, as
+  for `--reprovision`, so its `fleet_id` and node cannot be forged. A
+  node already running (the M10 move) adds
+  `--from-anchor '<anchor line>'` ("Moving a fleet to M10").
 - **Captures:** `sigsum-monitor receive --state <dir> <node> <capture>`,
-  for every capture the SIEM takes ("SIEM operations").
+  for every capture the SIEM takes, in the order taken ("SIEM
+  operations").
 - **Each run:** `sigsum-monitor run --state <dir>`. For every log it
   requires a tree head cosigned by a quorum within the last 24 h, checks
   consistency with its stored checkpoint and accounts for every leaf
-  under a watched submitter key. For every node it verifies the captures
-  received since its anchor and checks each acceptance's `policy logged`
-  root against its own view of the log.
+  under a watched submitter key. For every node it verifies each capture
+  on its own, in the order received, from the node's chain anchor: a
+  capture that passes `audit-verify` moves the anchor to its `anchor:`
+  line and is deleted, so the SIEM's next capture, which repeats the
+  unsigned tail, resumes from it. Each acceptance's `policy logged` root
+  is checked against the monitor's own view of the log; one it cannot
+  decide yet stays pending, with an id, and is judged again every run.
 
 Exit codes and what to do:
 
@@ -317,24 +330,50 @@ Exit codes and what to do:
     kept in the cleared log every run prints:
     `sigsum-monitor clear --state <dir> <finding> --reason "<text>"`.
 - **2, not examinable:** a log head without a fresh quorum, a failed or
-  missing consistency proof, a FAILED or missing capture (more than 24 h),
-  an incomplete `policy logged` group, or a root above the log's head not
-  yet cosigned. Fix the input (fetch, ship the capture) and run again. A
-  node's checks stay pending until it can be examined: its anchor does not
-  advance.
+  missing consistency proof, a missing capture (more than 24 h), or a
+  pending acceptance. Fix the input (fetch, ship the capture) and run
+  again. Every refused command and any internal error of the monitor is
+  exit 2 too; exit 1 is only ever a finding.
+  - A root above the log's head not yet cosigned (the node saw a newer
+    head than the monitor): it is decided on a later run once the log's
+    view reaches it, with or without another capture.
+  - An acceptance after its boot's last signed checkpoint waits silently
+    for the next capture, which repeats it. If that capture starts a new
+    boot instead, the old boot's tail can never be signed (`audit-verify`
+    notes it as unverifiable; the SIEM keeps it). That, an incomplete
+    group, a missing `release_seq` line, or a log not examined this run
+    is printed with `(pending <id>)` on every run until it is decided or
+    cleared: check the SIEM's copy of the lines, then
+    `sigsum-monitor clear --state <dir> <id> --reason "<text>"`.
+  - A FAILED capture (an edited, deleted or forged line) stays, and the
+    captures received after it wait behind it. It is an incident, as in
+    "SIEM operations". Either obtain an unaltered copy, drop the bad one
+    (below) and receive the copy, or re-provision the node.
+  - A capture that does not resume at the chain anchor (a gap, a capture
+    that skips or repeats lines, one from another boot or TPM, one
+    received out of order) changes nothing and stays. Find the missing
+    capture or the cause, then remove it with
+    `sigsum-monitor drop-capture --state <dir> <node> <capture file> --reason "<text>"`
+    (the file name the run prints; the reason is kept in the cleared
+    log) and receive the captures again in order.
 
 A node re-keyed or re-provisioned is enrolled again ("Moving a fleet to
 M10" and "Provisioning a node"):
 
 - a new `audit.pub` on the same TPM, after the old key's last capture
-  was examined and the anchor advanced, and before the first capture
-  under the new key: `sigsum-monitor enrol --state <dir> <node> --pub <new audit.pub> --rotate`.
-  The first boot under the new key must be a successor of the anchor
-  (the next TPM Reset with Restart 0, or the same Reset with the next
-  Restart);
+  passed and no capture is waiting, and before the first capture under
+  the new key: `sigsum-monitor enrol --state <dir> <node> --pub <new audit.pub> --rotate`.
+  Pending acceptances do not block it: they keep being judged. The first
+  boot under the new key must be a successor of the anchor (the next TPM
+  Reset with Restart 0, or the same Reset with the next Restart), so the
+  first capture under the new key starts at that boot's seq 0, not after
+  the anchor; the old boot's lines after the anchor stay with the SIEM;
 - after a re-provisioning (`TPM2_Clear`), every capture before it
-  examined: `sigsum-monitor enrol --state <dir> <node> --pub <audit.pub> --reprovision <node>.record --record-sigs <sig1> <sig2>`.
-  It records a discontinuity finding to review and clear.
+  examined (a capture that does not resume is dropped first; captures
+  waiting behind a FAILED one are recorded as findings):
+  `sigsum-monitor enrol --state <dir> <node> --pub <audit.pub> --reprovision <node>.record --record-sigs <sig1> <sig2>`.
+  It records a discontinuity finding to review and clear. Receive the
+  first capture under the new record only after this.
 
 ### Moving a fleet to M10
 
@@ -343,7 +382,16 @@ its other slot. An M10 node refuses every slot without one. Per fleet, in
 this order:
 
 1. Set up the monitor and enrol every node under its current
-   `audit.pub`. Ship captures until each node's anchor is current.
+   `audit.pub`, from the SIEM's current anchor:
+   `sigsum-monitor enrol --state <dir> <node> --pub audit.pub --from-provisioning <node>.record --record-sigs <sig1> <sig2> --from-anchor '<anchor line>'`,
+   the record being the node's latest (signed, as in "Provisioning a
+   node") and the anchor line the `anchor:` line of the last capture the
+   SIEM verified. The monitor checks the line's signature under
+   `audit.pub` with `audit-verify`'s own check and that it names the
+   record's TPM; that it is this node's latest is the custodian's word
+   (custodian-attested, as the first capture after provisioning is,
+   RM8-12). Then receive each later capture until the node's anchor is
+   current.
 2. Log the current head version `n` and attach its proof ("Logging a
    bundle"). Do not issue `n + 1` before the move: a node that cannot
    use `n` refuses `n + 1` as PrevMismatch.
@@ -352,15 +400,21 @@ this order:
 4. Build the M10 release with fresh secrets for every node: a new audit
    key above all, and new WireGuard, Rosenpass and TLS keys. Log it and
    have it acked ("Logging a release").
-5. On each KVM host, re-pin to the M10 release (`kozane-vm pin-firmware`,
-   [host.md](host.md)): the pin now binds the boot media, and the launcher
-   refuses an M9 pin.
-6. Node by node, as in "Rolling out": once the old image's last capture
-   was examined and the node's anchor advanced, run `enrol --rotate` with
-   the new `audit.pub`; then install the M10 image and package and
-   reboot. Check `policy: accepted version=<n> slot=<the slot written>`,
-   `policy: release_seq=2` and the `policy logged` lines after it.
-7. Clients: install the gateway's new WireGuard and Rosenpass public keys
+5. Node by node, as in "Rolling out", each step for one node before the
+   next node starts:
+   1. once the old image's last capture passed and the node's anchor is
+      current, run `enrol --rotate` with the new `audit.pub`;
+   2. on its KVM host, re-pin to the M10 release (`kozane-vm
+      pin-firmware`, [host.md](host.md)) and copy the release's media
+      and the node's package. Not before: an M10 pin binds the boot
+      media, so the M10 launcher refuses the M9 media beside it, and the
+      M9 launcher cannot read it; a node restarted between the re-pin
+      and its upgrade would not start;
+   3. reboot it on the M10 image. Check `policy: accepted version=<n>
+      slot=<the slot written>`, `policy: release_seq=2` and the `policy
+      logged` lines after it. Its first capture under the new key starts
+      at that boot's seq 0.
+6. Clients: install the gateway's new WireGuard and Rosenpass public keys
    on each client (`kzc`'s configuration) before the node returns to
    service; the old keys stop working at the reboot.
 
@@ -618,9 +672,15 @@ anchored:
   (`audit-verify` notes it): keep that tail from the previous capture.
 - After a re-provisioning, the next capture starts again with
   `--from-provisioning` and the new record.
-- Every capture also goes to the monitor, at least once a day:
+- Every capture also goes to the monitor, at least once a day and in the
+  order taken, exactly as verified here:
   `sigsum-monitor receive --state <dir> <node> <capture>` on the monitor
-  host. More than 24 h without one is the monitor's exit 2.
+  host. The monitor keeps its own chain anchor, which moves with each
+  capture that passes, as the SIEM's does. More than 24 h without one is
+  the monitor's exit 2.
+- After a key rotation (`--anchor-pub`), the first capture under the new
+  key starts at the new boot's seq 0; the old boot's lines after the
+  anchor stay with the SIEM, unverifiable.
 
 Output: a `FAIL:` line means `audit-verify: FAILED` and exit 1: a sequence
 hole (deleted, reordered or inserted lines), a chain mismatch (an edited

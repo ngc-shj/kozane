@@ -250,6 +250,9 @@ def cases():
     p = make(m, cosigners=(0, 1))
     p["cosigs"].append(cosign(Key("stranger"), checkpoint(LOG, p["size"], p["root"])))
     add("unknown-witness-skipped", render(p), "accept", "accept")
+    p = make(m, cosigners=(1,))
+    p["cosigs"].append(cosign(Key("stranger"), checkpoint(LOG, p["size"], p["root"])))
+    add("unknown-witness-not-counted", render(p), "refuse Quorum", "refuse")
     p = make(m)
     k, t, s = p["cosigs"][2]
     p["cosigs"][2] = (k, t, bytes([s[0] ^ 1]) + s[1:])
@@ -333,6 +336,22 @@ def cases():
         p = make(m, cosigners=(0,))
         p["cosigs"].append((sha256(a_enc), TIME, _enc(B) + (1).to_bytes(32, "little")))
         add(name, render(p), "refuse BadPolicy(BadKey)", "refuse", policy=policy)
+
+    # Policy shapes the flat test policy never reaches (review T3): nested
+    # groups, `any` and `all`, and a witness named as the quorum.
+    def shaped(*lines):
+        head = [f"log {LOG.pub.hex()}"] + [f"witness w{i} {w.pub.hex()}" for i, w in enumerate(WITNESSES)]
+        return "\n".join(head + list(lines)) + "\n"
+    nested = shaped("group g1 any w0 w1", "group g2 all w2", "group top 2 g1 g2", "quorum top")
+    add("nested-both-met", render(make(m, cosigners=(0, 2))), "accept", "accept", policy=nested)
+    add("nested-all-group-short", render(make(m, cosigners=(0, 1))), "refuse Quorum", "refuse", policy=nested)
+    add("nested-any-group-short", render(make(m, cosigners=(2,))), "refuse Quorum", "refuse", policy=nested)
+    every = shaped("group g all w0 w1 w2", "quorum g")
+    add("all-every-member", render(make(m, cosigners=(0, 1, 2))), "accept", "accept", policy=every)
+    add("all-one-short", render(make(m, cosigners=(0, 2))), "refuse Quorum", "refuse", policy=every)
+    lone = shaped("quorum w1")
+    add("witness-quorum-met", render(make(m, cosigners=(1,))), "accept", "accept", policy=lone)
+    add("witness-quorum-absent", render(make(m, cosigners=(0, 2))), "refuse Quorum", "refuse", policy=lone)
     return out
 
 

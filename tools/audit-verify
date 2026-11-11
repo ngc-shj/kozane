@@ -293,7 +293,15 @@ def verify(capture: bytes, key: Ed25519PublicKey, after: Checkpoint = None, reco
     if not boots:
         fail("no audit lines (no ` seq=` trailer) in the capture")
     for b in boots:
-        if b.group is not None:
+        if b.group is None:
+            continue
+        # A group open at the end of the last boot lies in its unsigned
+        # tail (no checkpoint follows its first line): the capture was cut
+        # there, and the next capture repeats it. A boot that ended with
+        # one open can never complete it.
+        if b is boots[-1]:
+            note(f"boot {b.index}: policy logged group at seq={b.group.start}: cut by the capture's end")
+        else:
             fail(f"boot {b.index}: policy logged group at seq={b.group.start}: incomplete")
 
 

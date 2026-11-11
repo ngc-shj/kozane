@@ -1290,6 +1290,21 @@ def case_log_attach_refuses_another_versions_proof(d):
     return rc != 0 and "version 1: the Sigsum proof is refused: LeafSignature" in out and not stored, out
 
 
+def case_log_attach_never_replaces_a_proof(d):
+    """A second, valid proof for v0 (another quorum of cosigners): refused
+    by name, the stored proof byte-identical and no staged file left."""
+    ctx = Ctx(d)
+    stored = ctx.ledger / "proofs/0000000000.proof"
+    was = stored.read_bytes()
+    rc, message = run(BIN, "log-message", "--ledger", ctx.ledger, "--keys-pub", ctx.keys, "--version", 0)
+    proof = d / "again.proof"
+    proof.write_text(testlog("proof", "--message", message.strip(), "--cosigners", "1,2"))
+    rc, out = run(BIN, "log-attach", "--ledger", ctx.ledger, "--keys-pub", ctx.keys, "--version", 0, "--proof", proof)
+    left = sorted(p.name for p in stored.parent.iterdir())
+    return rc != 0 and "version 0 already has a proof" in out and stored.read_bytes() == was \
+        and left == ["0000000000.proof"], out + str(left)
+
+
 def case_log_attach_refuses_a_proof_short_of_quorum(d):
     ctx = Ctx(d)
     signed_v1(ctx)
@@ -1313,6 +1328,22 @@ def case_verify_ledger_refuses_swapped_proofs(d):
     p1.write_bytes(a)
     rc, out = run(BIN, "verify", "--ledger", ctx.ledger, "--keys-pub", ctx.keys)
     return rc0 == 0 and rc != 0 and "proofs/0000000000.proof: the Sigsum proof is refused: LeafSignature" in out, out0 + out
+
+
+def case_verify_ledger_messages(d):
+    """--messages prints every version's log-message value, ascending,
+    before the usual line; a ledger that fails prints nothing on stdout."""
+    ctx = Ctx(d)
+    signed_v1(ctx)
+    attach_proof(ctx.keys, ctx.ledger, 1, d / "p1.bin")
+    want = "".join(f"message {v} " + run(BIN, "log-message", "--ledger", ctx.ledger, "--keys-pub", ctx.keys,
+                                         "--version", v)[1] for v in (0, 1))
+    argv = [str(a) for a in (BIN, "verify", "--ledger", ctx.ledger, "--keys-pub", ctx.keys, "--messages")]
+    ok = subprocess.run(argv, cwd=ROOT, capture_output=True, text=True)
+    (ctx.ledger / "proofs/0000000001.proof").write_bytes((ctx.ledger / "proofs/0000000000.proof").read_bytes())
+    bad = subprocess.run(argv, cwd=ROOT, capture_output=True, text=True)
+    return ok.returncode == 0 and ok.stdout == want + "policy: ledger verifies up to version 1\n" \
+        and bad.returncode != 0 and bad.stdout == "", ok.stdout + ok.stderr + bad.stdout + bad.stderr
 
 
 def case_the_submitter_key_is_required(d):
@@ -1346,6 +1377,8 @@ def rotated(ctx, d) -> pathlib.Path:
     and logged under submitter 0, the current key. Returns v1's slot."""
     key = ctx.keys / "sigsum-submitter.pub"
     key.write_text(testlog("submitter", "--ssh", "--submitter", 1))
+    # log-attach never replaces a proof: Ctx's v0 proof is moved aside first.
+    (ctx.ledger / "proofs/0000000000.proof").unlink()
     attach_proof(ctx.keys, ctx.ledger, 0, d / "v0-retired.bin", submitter=1)
     (ctx.keys / "sigsum-submitter.retired-1.pub").write_text(key.read_text())
     key.write_text(testlog("submitter", "--ssh"))
@@ -1527,6 +1560,38 @@ def case_every_proof_command_needs_the_submitter_key(d):
     return not problems, "\n".join(problems)
 
 
+def case_proofless_ledger_still_needs_the_submitter_key(d):
+    """A ledger with no proofs at all (M10 plan C4): with the key absent,
+    verify --ledger, restore and approve-restore are refused by the key's
+    own text and write nothing; with the key present, verify --ledger
+    accepts the same proof-less history."""
+    ctx = Ctx(d)
+    shutil.rmtree(ctx.ledger / "proofs")
+    head = approver_head(ctx, d, "alice", ctx.ledger, "proofless.head")
+    head_was = head.read_bytes()
+    outs = {name: d / f"proofless-{name}" for name in ("dir", "approval")}
+    commands = {
+        "verify --ledger": ["verify", "--ledger", ctx.ledger, "--keys-pub", ctx.keys],
+        "restore": ["ledger", "restore", "--from", ctx.ledger, "--dir", outs["dir"], "--approvals", ctx.a1, ctx.b1,
+                    "--keys-pub", ctx.keys],
+        "approve-restore": ["ledger", "approve-restore", "--keys-pub", ctx.keys, "--head", head, "--from", ctx.ledger,
+                            "--approver-key", ctx.approver_key["alice"], "--approver-id", "alice", "--out", outs["approval"]],
+    }
+    key = ctx.keys / "sigsum-submitter.pub"
+    good = key.read_text()
+    key.unlink()
+    problems = []
+    for name, args in commands.items():
+        rc, out = run(BIN, *args)
+        wrote = any(o.exists() for o in outs.values()) or head.read_bytes() != head_was
+        if rc == 0 or "submitter key" not in out or "No such file" not in out or wrote:
+            problems.append(f"{name} with the key absent: rc={rc} wrote={wrote}: {out.strip()[-200:]}")
+    key.write_text(good)
+    rc, out = run(BIN, "verify", "--ledger", ctx.ledger, "--keys-pub", ctx.keys)
+    if rc != 0:
+        problems.append(f"verify --ledger with the key present: rc={rc}: {out.strip()[-200:]}")
+    return not problems, "\n".join(problems)
+
 CASES = [
     ("version 1 is drafted, approved, signed and verifies (allow)", case_allow_sign_v1),
     ("every proof command needs the submitter key (M10)", case_every_proof_command_needs_the_submitter_key),
@@ -1542,7 +1607,10 @@ CASES = [
     ("slot refuses a version with no proof attached (M10)", case_slot_refuses_a_version_without_a_proof),
     ("log-attach refuses another version's proof (M10)", case_log_attach_refuses_another_versions_proof),
     ("log-attach refuses a proof short of quorum (M10)", case_log_attach_refuses_a_proof_short_of_quorum),
+    ("log-attach never replaces an attached proof (M10)", case_log_attach_never_replaces_a_proof),
+    ("a proof-less ledger still needs the submitter key (M10)", case_proofless_ledger_still_needs_the_submitter_key),
     ("verify --ledger refuses proofs swapped between versions (M10)", case_verify_ledger_refuses_swapped_proofs),
+    ("verify --ledger --messages prints each version's log message (M10)", case_verify_ledger_messages),
     ("the submitter key is required and not the placeholder (M10)", case_the_submitter_key_is_required),
     ("--build-info names the seams (M10)", case_build_info_names_the_seams),
     ("a payload swapped after approval is refused", case_payload_swapped_after_approval),

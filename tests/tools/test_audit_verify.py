@@ -186,9 +186,15 @@ def cases(run: Run) -> list:
     case("deny: a policy logged group missing its last root line",
          run.verify(capture(logged_boot(k, boot_id(1), reset, whole[:-1]))), 1,
          "policy logged group at seq=11: interleaved at seq=20")
-    case("deny: a policy logged group cut by the capture's end",
-         run.verify(capture(logged_boot(k, boot_id(1), reset, whole).lines[:20])), 1,
-         "policy logged group at seq=11: incomplete")
+    # Cut in the last boot's unsigned tail: the next capture repeats it.
+    cut = ready_boot(k, boot_id(1), reset, tail=0)
+    for text in whole[:5]:
+        cut.line(text)
+    case("allow: a policy logged group cut by the capture's end",
+         run.verify(capture(cut)), 0, "boot 0: policy logged group at seq=13: cut by the capture's end")
+    case("deny: a policy logged group in a boot that ended",
+         run.verify(capture(cut, ready_boot(k, boot_id(2), reset + 1))), 1,
+         "boot 0: policy logged group at seq=13: incomplete")
     case("deny: another line inside a policy logged group",
          run.verify(capture(logged_boot(k, boot_id(1), reset, whole[:5] + ["audit: src=ingress ArpReplied total=1 lost=0"]
                                          + whole[5:]))), 1,

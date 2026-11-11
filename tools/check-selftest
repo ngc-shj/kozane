@@ -222,7 +222,8 @@ KANI_HARNESS = (
 CASES_FOR_GATE = {
     "clean-counts": {"stale-counts", "check-propagation"},
     # pins runs the package checker fixtures; package-debug drives the real target.
-    "pins": {"pins", "pins-shipped-after-suites", "release-file-truncated", "audit-verify-logged-interleave", "policy-tool-no-proof-check", "policy-tool-c1-skipped",
+    "pins": {"pins", "pins-shipped-after-suites", "release-file-truncated", "policy-tool-key-only-with-proofs", "policy-tool-proof-replaced", "audit-verify-logged-interleave",
+             "policy-tool-messages-short", "audit-verify-logged-incomplete", "audit-verify-logged-cut", "audit-verify-logged-root-order", "audit-verify-logged-orphan", "policy-tool-no-proof-check", "policy-tool-c1-skipped",
              "policy-tool-ledger-proofs-skipped", "pins-trust-reader", "policy-tool-retired-ignored",
              "policy-tool-ambiguity-unchecked", "policy-tool-cross-check-skipped", "policy-tool-restore-no-proofs",
              "provision-seams-unchecked",
@@ -241,7 +242,7 @@ CASES_FOR_GATE = {
     "lint": {"lint"},
     "audit": {"audit"},
     "lint-pds": {"lint-pds", "tls-audit-names"},
-    "unit": {"unit",
+    "unit": {"unit", "c1-too-long", "c1-unsound-submitter", "c1-decimal-2-63", "d2-bundle-domain", "d2-release-domain",
              # M10 plan C2, C3: the trailer, the log page, `[transparency]`.
              "policy-trailer-bound", "policy-trailer-tail", "policy-log-slots", "transparency-quorum-none",
              "c5-forward-burst", "c5-backlog", "c5-interval", "c5-key-calls",
@@ -273,6 +274,8 @@ CASES_FOR_GATE = {
     # M9 plan C7, I7.2 (deviation D-16): the initiator's residue cases.
     # M10 plan C7: the differential oracle and the test log's own checks.
     "transparency": {"transparency-r-check", "transparency-sigsum-version", "transparency-test-policy",
+                     # Review T1: one per C1 check the oracle reaches.
+                     "c1-subgroup-counted", "c1-all-threshold", "submit-release-unchecked", "submit-seams-partial", "submit-release-copy", "c1-unknown-log", "c1-submitter-mismatch", "c1-leaf-signature", "c1-tree-head-signature", "c1-bad-cosignature-counted", "c1-unknown-witness-counted", "c1-quorum", "c1-index-range", "c1-root", "c1-small-order-key", "c1-duplicate-cosignature", "c1-too-many-nodes", "c1-uppercase-hex", "c1-path-length",
                      "transparency-submit-inside-repo",
                      # M10 plan C6: the monitor's log side, ack and clear.
                      "monitor-ack-lookup", "monitor-ack-removal", "monitor-cleared-log", "monitor-reason",
@@ -281,7 +284,14 @@ CASES_FOR_GATE = {
                      # M10 plan C6: the gateway side.
                      "monitor-downgrade-order", "monitor-rotation-successor", "monitor-anchor-new-key",
                      "monitor-resume-rotated", "monitor-record-signature", "monitor-srk-differ",
-                     "monitor-above-head", "monitor-enrol-resets-logs", "monitor-partial-advance"},
+                     "monitor-above-head", "monitor-enrol-resets-logs",
+                     "monitor-chain-per-capture", "monitor-not-resumed-unchanged", "monitor-drop-reason",
+                     "monitor-drop-cleared-log", "monitor-pending-rejudged", "monitor-ended-boot",
+                     "monitor-pending-kept", "monitor-from-anchor-signature",
+                     "monitor-from-anchor-srk", "monitor-enrol-record-signature", "monitor-enrol-record-sigs-needed",
+                     "monitor-internal-error", "monitor-http-exception", "monitor-tool-timeout",
+                     "monitor-retired-release-key", "monitor-ack-copy", "monitor-window-future-edge",
+                     "monitor-default-path-shipped"},
     "rp-residue": {"rp-residue-state-wipe", "rp-residue-scrub", "rp-residue-control", "rp-residue-unscrubbed",
                    "rp-residue-unit", "rp-residue-lint",
                    # M10 plan C9: the whole client's entry points.
@@ -1847,6 +1857,18 @@ CASES = {
         t, "crates/config/src/validate.rs", "if policy.quorum() == sigsum_wire::policy::Quorum::None {", "if false {"),
                                  "a_bad_transparency_table_is_refused ... FAILED"),
     # audit-verify joins a `policy logged` group only from consecutive lines.
+    # Review T1: the rest of C3's audit clauses (slice 3's one-off runs).
+    "audit-verify-logged-incomplete": (["pins"], lambda t: edit(
+        t, "tools/audit-verify", '            fail(f"boot {b.index}: policy logged group at seq={b.group.start}: incomplete")\n',
+        "            pass\n"),
+        "FAIL deny: a policy logged group in a boot that ended"),
+    "audit-verify-logged-root-order": (["pins"], lambda t: edit(
+        t, "tools/audit-verify", '            if not m or int(m["i"]) != self.step - 1:\n', "            if not m:\n"),
+        "FAIL deny: two root lines swapped"),
+    "audit-verify-logged-orphan": (["pins"], lambda t: edit(
+        t, "tools/audit-verify", '        fail(f"boot {b.index}: policy logged line at seq={seq} outside a group (out of order)")\n',
+        "        pass\n"),
+        "FAIL deny: a root line with no group before it"),
     "audit-verify-logged-interleave": (["pins"], lambda t: edit(
         t, "tools/audit-verify", '        why = g.take(seq, body) if logged else "interleaved"',
         '        why = g.take(seq, body) if logged else ""'),
@@ -1889,11 +1911,6 @@ CASES = {
         t, "tools/sigsum-monitor", "        if not consistent(size, head[\"size\"], root, head[\"root\"], proof):\n",
         "        if False:\n"),
                             "FAIL a tampered consistency proof is not examinable"),
-    "monitor-downgrade-order": (["transparency"], lambda t: edit(
-        t, "tools/sigsum-monitor", "        elif acc[\"release_seq\"] < M10_RELEASE_SEQ:\n",
-        "        elif acc[\"group\"] is None:\n            held.append(where)\n"
-        "        elif acc[\"release_seq\"] < M10_RELEASE_SEQ:\n"),
-                                "FAIL a downgrade in the M9 shape is a finding"),
     "monitor-rotation-successor": (["transparency"], lambda t: edit(
         t, "tools/audit-verify", "        elif cp is not None and (why := successor(after, cp)):\n",
         "        elif False:\n"),
@@ -1920,9 +1937,187 @@ CASES = {
     "monitor-enrol-resets-logs": (["transparency"], lambda t: edit(
         t, "tools/sigsum-monitor", "    state[\"gateways\"][gw] = g\n", "    state[\"gateways\"][gw] = g\n    state[\"logs\"] = {}\n"),
                                   "FAIL enrol leaves the logs, acks and other gateways unchanged"),
-    "monitor-partial-advance": (["transparency"], lambda t: edit(
-        t, "tools/sigsum-monitor", "    if held or anchor is None:\n", "    if anchor is None:\n"),
-                                "FAIL one log unreachable, the gateway naming the other advances"),
+    # Review round 1 (deviation D-27): the monitor's chain anchor, pending
+    # acceptances, enrolment of a running node, exit 2 for every error.
+    "monitor-chain-per-capture": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", '        g = {**g, "anchor": anchor, "record": None,',
+        '        g = {**g, "anchor": anchor if not any(judge(gw, x, None, policy, urls, views) for x in pending.values()) else g["anchor"], "record": None,'),
+        "FAIL a capture repeating a held capture's tail resumes the chain anchor"),
+    "monitor-not-resumed-unchanged": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", "        if NOT_RESUMED.search(out):\n",
+        "        if False:\n"),
+        "FAIL a capture that does not resume at the chain anchor changes nothing"),
+    "monitor-drop-reason": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", '        raise Unexaminable("drop-capture needs a non-empty --reason")\n',
+        "        pass\n"),
+        "FAIL drop-capture refuses an empty reason"),
+    "monitor-drop-cleared-log": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", '    state["cleared"] += [{"id": name,',
+        '    [] + [{"id": name,'),
+        "FAIL drop-capture with a reason, then the next capture resumes"),
+    "monitor-pending-rejudged": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", '    pending = {p["id"]: p for p in g["pending"]}\n',
+        "    pending = {}\n"),
+        "FAIL a pending acceptance is judged again into a split view"),
+    "monitor-ended-boot": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", '        if acc["boot"] == open_boot:\n',
+        "        if True:\n"),
+        "FAIL an acceptance after the last checkpoint of a boot that ended stays until cleared"),
+    "monitor-pending-kept": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", "        keep.append(acc)\n",
+        ""),
+        "FAIL one log unreachable, the gateway naming the other advances"),
+    "monitor-downgrade-order": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", '    if acc["release_seq"] < M10_RELEASE_SEQ:\n',
+        '    if acc["group"] is None:\n        return "cause", where\n    if acc["release_seq"] < M10_RELEASE_SEQ:\n'),
+        "FAIL a downgrade in the M9 shape is a finding"),
+    "monitor-from-anchor-signature": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", "    if not cp.verifies(Ed25519PublicKey.from_public_bytes(bytes.fromhex(pub))):\n",
+        "    if False:\n"),
+        "FAIL enrol --from-anchor refuses a line under another key"),
+    "monitor-from-anchor-srk": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", '    if cp.srk.hex() != fields["srk_name"]:\n',
+        "    if False:\n"),
+        "FAIL enrol --from-anchor refuses an anchor of another TPM than the record's"),
+    "monitor-enrol-record-signature": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", "            prov.verify_record(record.encode(), a.record_sigs, pinned, [], pathlib.Path(s))\n",
+        "            pass\n"),
+        "FAIL enrol --from-provisioning refuses a record naming another fleet"),
+    "monitor-enrol-record-sigs-needed": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", '    if not a.record_sigs:\n        raise Unexaminable(f"enrol {what} needs --record-sigs")\n',
+        ""),
+        "FAIL enrol --from-provisioning refuses an unsigned record"),
+    "monitor-internal-error": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", "    except Exception as e:  # noqa: BLE001  exit 1 is D9's findings code alone\n",
+        "    except ZeroDivisionError as e:\n"),
+        "FAIL an internal error exits 2, not 1"),
+    "monitor-http-exception": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", "    except (OSError, http.client.HTTPException) as e:\n",
+        "    except OSError as e:\n"),
+        "FAIL an HTTP body cut short is not examinable"),
+    "monitor-tool-timeout": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", '    except (OSError, subprocess.TimeoutExpired) as e:\n        raise Unexaminable(f"{pathlib.Path(binary).name} {args[0]}: {e}")\n',
+        '    except OSError as e:\n        raise Unexaminable(f"{pathlib.Path(binary).name} {args[0]}: {e}")\n'),
+        "FAIL a tool past its timeout is not examinable"),
+    "monitor-retired-release-key": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", '    files = sorted((d / "release-keys").glob("sigsum-submitter*.pub"))\n',
+        '    files = [d / "release-keys" / SUBMITTER_FILE]\n'),
+        "FAIL an entry under a retired release submitter key is a finding"),
+    "monitor-ack-copy": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", '        run_tool(a.release_bin_path, ["verify", "--pub", str(d / "release-keys"), "--release", str(release)])\n',
+        '        run_tool(a.release_bin_path, ["verify", "--pub", str(d / "release-keys"), "--release", str(release)])\n        release = pathlib.Path(a.release)\n'),
+        "FAIL ack acks the bytes release verify checked"),
+    "monitor-window-future-edge": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", "        if name is None or not now - WINDOW_PAST <= t <= now + WINDOW_FUTURE:\n",
+        "        if name is None or not now - WINDOW_PAST <= t < now + WINDOW_FUTURE:\n"),
+        "FAIL cosignatures exactly 5 min in the future count"),
+    "monitor-default-path-shipped": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", '        want = "SEAMS=1" if given else "SEAMS=0"\n',
+        '        want = "SEAMS=1"\n'),
+        "FAIL the shipped builds at the default paths pass the build check"),
+    # Review F4: the monitor reads every version's message from one
+    # `verify --ledger --messages`; the last one dropped is refused.
+    "policy-tool-messages-short": (["pins"], lambda t: edit(
+        t, "tools/policy/src/main.rs", "            for v in state.height.map(|h| 0..=h).into_iter().flatten() {\n",
+        "            for v in state.height.map(|h| 0..h).into_iter().flatten() {\n"),
+        "FAIL verify --ledger --messages prints each version's log message (M10)"),
+    # audit-verify: a group cut by the capture's end in the last boot is a
+    # note (the next capture repeats it); one in a boot that ended fails.
+    "audit-verify-logged-cut": (["pins"], lambda t: edit(t, "tools/audit-verify", "        if b is boots[-1]:\n", "        if False:\n"),
+                                "FAIL allow: a policy logged group cut by the capture's end"),
+    # Review T1: C1's checks and D2's domains, one re-runnable red-proof
+    # each (slice 1's and 3's were one-off scratch runs). An oracle needle
+    # is its mismatch line, printed only when a verdict differs.
+    "c1-unknown-log": (["transparency"], lambda t: edit(t, "crates/sigsum-wire/src/lib.rs", '        .find(|(_, k)| sha256(&[*k]) == p.log)\n',
+        '        .find(|(_, k)| { let _ = k; true })\n'),
+        "unknown-log: sigsum-wire '"),
+    "c1-submitter-mismatch": (["transparency"], lambda t: edit(t, "crates/sigsum-wire/src/lib.rs", '    if p.leaf_keyhash != sha256(&[submitter]) {\n',
+        '    if false {\n'),
+        "another-submitter: sigsum-wire '"),
+    "c1-leaf-signature": (["transparency"], lambda t: edit(t, "crates/sigsum-wire/src/lib.rs", '    if !ed25519(submitter, leaf_msg.bytes(), &p.leaf_sig) {\n',
+        '    if false {\n'),
+        "another-message: sigsum-wire '"),
+    "c1-tree-head-signature": (["transparency"], lambda t: edit(t, "crates/sigsum-wire/src/lib.rs", '    if !ed25519(log_key, cp.bytes(), &p.tree_sig) {\n',
+        '    if false {\n'),
+        "bad-tree-head-signature: sigsum-wire '"),
+    "c1-bad-cosignature-counted": (["transparency"], lambda t: edit(t, "crates/sigsum-wire/src/lib.rs", '        if ed25519(key, msg.bytes(), &c.sig)\n',
+        '        if true\n'),
+        "bad-known-cosignature-quorum-short: sigsum-wire '"),
+    "c1-unknown-witness-counted": (["transparency"], lambda t: edit(t, "crates/sigsum-wire/src/lib.rs", '        let Some(w) = policy.witnesses().iter().position(|k| sha256(&[k]) == c.keyhash) else { continue };\n',
+        '        let Some(w) = policy.witnesses().iter().position(|k| sha256(&[k]) == c.keyhash) else {\n            if let Some(s) = ok.get_mut(0) {\n                *s = true;\n            }\n            continue;\n        };\n'),
+        "unknown-witness-not-counted: sigsum-wire '"),
+    "c1-quorum": (["transparency"], lambda t: edit(t, "crates/sigsum-wire/src/lib.rs", '    if !policy.satisfied(&ok) {\n',
+        '    if false {\n'),
+        "quorum-one-short: sigsum-wire '"),
+    "c1-index-range": (["transparency"], lambda t: edit(t, "crates/sigsum-wire/src/lib.rs", '    if p.leaf_index >= p.size {\n',
+        '    if false {\n'),
+        "index-equals-size: sigsum-wire '"),
+    "c1-root": (["transparency"], lambda t: edit(t, "crates/sigsum-wire/src/lib.rs", '    if root != p.root {\n',
+        '    if false {\n'),
+        "root-mismatch: sigsum-wire '"),
+    "c1-small-order-key": (["transparency"], lambda t: edit(t, "crates/sigsum-wire/src/lib.rs", '    !y_ge_p && !SMALL_ORDER.contains(key)\n',
+        '    !y_ge_p\n'),
+        "p1-small-order-witness: sigsum-wire '"),
+    "c1-duplicate-cosignature": (["transparency"], lambda t: edit(t, "crates/sigsum-wire/src/proof.rs", '            if p.cosignatures().iter().any(|o| o.keyhash == c.keyhash) {\n',
+        '            if false {\n'),
+        "duplicate-cosignature: sigsum-wire '"),
+    "c1-too-many-nodes": (["transparency"], lambda t: edit(t, "crates/sigsum-wire/src/proof.rs", '            *p.nodes.get_mut(p.n_nodes).ok_or(Reject::TooManyNodes)? = h;\n            p.n_nodes = p.n_nodes.checked_add(1).ok_or(Reject::TooManyNodes)?;\n',
+        '            if let Some(n) = p.nodes.get_mut(p.n_nodes) {\n                *n = h;\n                p.n_nodes += 1;\n            }\n'),
+        "node-hashes-64: sigsum-wire '"),
+    "c1-uppercase-hex": (["transparency"], lambda t: edit(t, "crates/sigsum-wire/src/text.rs", "        b'a'..=b'f' => c.checked_sub(b'a')?.checked_add(10),\n",
+        "        b'a'..=b'f' => c.checked_sub(b'a')?.checked_add(10),\n        b'A'..=b'F' => c.checked_sub(b'A')?.checked_add(10),\n"),
+        "uppercase-hex: sigsum-wire '"),
+    "c1-too-long": (["unit"], lambda t: edit(t, "crates/sigsum-wire/src/proof.rs", '        if text.len() > crate::PROOF_MAX {\n',
+        '        if text.len() > crate::PROOF_MAX + 1 {\n'),
+        "---- tests::proof_max_plus_one_bytes_is_refused_before_parsing stdout ----"),
+    "c1-unsound-submitter": (["unit"], lambda t: edit(t, "crates/sigsum-wire/src/lib.rs", '    if !key_is_sound(submitter) {\n',
+        '    if false {\n'),
+        "---- tests::refuses_another_submitter_and_an_unsound_submitter_key stdout ----"),
+    "c1-decimal-2-63": (["unit"], lambda t: edit(t, "crates/sigsum-wire/src/text.rs", '    (v <= DECIMAL_MAX).then_some(v)\n',
+        '    Some(v)\n'),
+        "---- tests::decimals_up_to_2_63_minus_1_are_read_and_2_63_refused stdout ----"),
+    "d2-bundle-domain": (["unit"], lambda t: edit(t, "crates/sigsum-wire/src/lib.rs", '    sha256(&[b"kozane-bundle-v2\\0", signed])\n',
+        '    sha256(&[b"kozane-bundle-v3\\0", signed])\n'),
+        "---- tests::the_d2_messages_match_their_known_answers stdout ----"),
+    "d2-release-domain": (["unit"], lambda t: edit(t, "crates/sigsum-wire/src/lib.rs", '    sha256(&[b"kozane-release-v1\\0", manifest, signature])\n',
+        '    sha256(&[b"kozane-release-v2\\0", manifest, signature])\n'),
+        "---- tests::the_d2_messages_match_their_known_answers stdout ----"),
+    "c1-path-length": (["transparency"], lambda t: (
+        edit(t, "crates/sigsum-wire/src/merkle.rs", "    if path.len() != want {\n        return None;\n    }\n", "    let _ = want;\n"),
+        edit(t, "crates/sigsum-wire/src/merkle.rs", "    nodes.next().is_none().then_some(r)\n", "    Some(r)\n")),
+        "path-one-long: sigsum-wire '"),
+    # Review T3: policy shapes the flat test policy never reached.
+    "c1-subgroup-counted": (["transparency"], lambda t: edit(
+        t, "crates/sigsum-wire/src/policy.rs", "            let count = members.iter().filter(|m| node_ok(**m, ok, &done)).count();\n",
+        "            let count = members.iter().filter(|m| matches!(m, Node::Group(_)) || node_ok(**m, ok, &done)).count();\n"),
+        "nested-all-group-short: sigsum-wire '"),
+    "c1-all-threshold": (["transparency"], lambda t: edit(
+        t, "crates/sigsum-wire/src/policy.rs", '                    b"all" => count,\n', '                    b"all" => 1,\n'),
+        "all-one-short: sigsum-wire '"),
+    # Review T2, S1: the key loaded only when a proof exists; a proof replaced.
+    "policy-tool-key-only-with-proofs": (["pins"], lambda t: edit(
+        t, "tools/policy/src/main.rs",
+        '        let submitters = transparency::load_submitters(&keys_dir).map_err(|e| format!("verify: {e}"))?;\n',
+        '        let submitters = if Path::new(&dir).join("proofs").exists() {\n'
+        '            transparency::load_submitters(&keys_dir).map_err(|e| format!("verify: {e}"))?\n'
+        '        } else {\n            transparency::Submitters { current: [1; 32], retired: Vec::new() }\n        };\n'),
+        "FAIL a proof-less ledger still needs the submitter key (M10)"),
+    "policy-tool-proof-replaced": (["pins"], lambda t: edit(
+        t, "tools/policy/src/main.rs", "    if let Err(e) = rename_noreplace(&staged, &path) {\n",
+        "    if let Err(e) = fs::rename(&staged, &path) {\n"),
+        "FAIL log-attach never replaces an attached proof (M10)"),
+    # Review S6: what sigsum-submit checks before it logs.
+    "submit-release-unchecked": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-submit", '        r = run([a.release_bin, "check-sig", "--pub", a.keys_pub, "--release", tmp], capture_output=True)\n',
+        '        r = subprocess.CompletedProcess([], 0, "", "")\n'),
+        "FAIL deny: a release whose signatures do not verify"),
+    "submit-seams-partial": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-submit", "    if any(seams) and not all(seams):\n", "    if False:\n"),
+        "FAIL deny: one stand-in missing"),
+    # Review round 1 (simplify sweep of S5): check-sig reads a private copy.
+    "submit-release-copy": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-submit", '"--release", tmp], capture_output=True)\n', '"--release", str(d)], capture_output=True)\n'),
+        "FAIL allow: the message is over the bytes check-sig accepted"),
     "transparency-r-check": (["transparency"], lambda t: edit(
         t, "crates/sigsum-wire/src/lib.rs", "    key_is_sound(key) && sound_r && libcrux_ed25519::verify(",
         "    let _ = sound_r;\n    key_is_sound(key) && libcrux_ed25519::verify("),

@@ -12,6 +12,7 @@ Prints "MONITOR-CASES <n>" and exits non-zero on any mismatch.
 """
 
 import hashlib
+import http.server
 import importlib.machinery
 import importlib.util
 import json
@@ -21,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/tools"))
@@ -225,8 +227,10 @@ class Gw:
     def enrol(self, *flags, key=None, now=NOW) -> tuple:
         return self.c.monitor("enrol", self.name, "--pub", self.file((key or self.key).pub, "pub"), *flags, now=now)
 
-    def enrol_new(self, now=NOW) -> tuple:
-        return self.enrol("--from-provisioning", self.file(record(), "rec"), now=now)
+    def enrol_new(self, now=NOW, text: str = None, signers=(0, 1), anchor: str = None) -> tuple:
+        rec, *sigs = self.sign(text or record(), *signers)
+        extra = ["--from-anchor", anchor] if anchor is not None else []
+        return self.enrol("--from-provisioning", rec, *(sigs if signers else []), *extra, now=now)
 
     def receive(self, *boots, raw: bytes = None, now=NOW) -> tuple:
         return self.c.monitor("receive", self.name, self.file(raw if raw is not None else AV.capture(*boots), "cap"),
@@ -429,7 +433,7 @@ def case_gateway_per_log_advance(d):
         g.enrol_new()
         g.receive(boot(g.key, 1, AV.RESET_AT_PROVISION + 1, group(bundles(), log=log)))
     rc, out = c.run()
-    return (rc == 2 and c.gateway("gwa")["anchor"] is not None and c.gateway("gwb")["anchor"] is None
+    return (rc == 2 and not c.gateway("gwa")["pending"] and c.gateway("gwb")["pending"]
             and f"gateway gwb: boot" in out and "gateway gwa" not in out, out)
 
 
@@ -842,7 +846,7 @@ def case_seams_binary_at_the_default_path(d):
     """A copy of the tool whose shipped paths hold the seams builds."""
     tree = d / "tree"
     (tree / "tools").mkdir(parents=True)
-    shutil.copyfile(ROOT / "tools/sigsum-monitor", tree / "tools/sigsum-monitor")
+    shutil.copyfile(MONITOR[-1], tree / "tools/sigsum-monitor")
     for rel, src in (("build/release/target/release/release", test_release.SEAMS_BIN),
                      ("build/policy/target/release/policy", W.policy_bin)):
         (tree / rel).parent.mkdir(parents=True)
@@ -853,6 +857,386 @@ def case_seams_binary_at_the_default_path(d):
     r = subprocess.run([sys.executable, "-B", str(tree / "tools/sigsum-monitor"), "run", "--state", str(c.state)],
                        capture_output=True, text=True)
     return unchanged(c, before, r.returncode, r.stdout + r.stderr, "reports SEAMS=1, want SEAMS=0 (the shipped build)")
+
+
+# --- M10 review: the chain anchor, pending acceptances, enrolment, errors ---
+
+
+def tail_accepted(dev, entries, version=1):
+    """`policy`'s acceptance of another version after the boot's last
+    checkpoint: lines nothing has signed yet."""
+    dev.line(f"policy: accepted version={version} slot=B lost=0")
+    dev.line("policy: release_seq=2 lost=0")
+    for text in group(entries):
+        dev.line(text)
+
+
+def after_anchor(dev, start: int, events: int = 1) -> bytes:
+    """The SIEM's next capture of `dev`'s boot: from the line after the
+    anchor at `start` - 1, repeating the unsigned tail, then signed."""
+    dev.events(events)
+    dev.checkpoint()
+    return AV.capture(dev.lines[start:])
+
+
+def held_then_resumed(d, regrow: bool):
+    """A capture held by the honest race (exit 2); the SIEM's next capture
+    repeats its unsigned tail. Each is verified from the chain anchor the
+    one before it left."""
+    entries = bundles()
+    c = Case(d, entries[:1])
+    g = Gw(c)
+    g.enrol_new()
+    g.receive(boot(g.key, 1, AV.RESET_AT_PROVISION + 1, group(entries[:1])))
+    c.run()
+    dev = boot(g.key, 2, AV.RESET_AT_PROVISION + 2, group(entries))
+    start = len(dev.lines) - 2
+    g.receive(dev)
+    rc1, out1 = c.run()
+    if regrow:
+        c.regrow(entries)
+    g.receive(raw=after_anchor(dev, start))
+    rc2, out2 = c.run()
+    return c, dev, rc1, rc2, out1 + out2
+
+
+def case_gateway_overlapping_capture_after_a_hold(d):
+    c, dev, rc1, rc2, out = held_then_resumed(d, regrow=True)
+    gw = c.gateway("gw1")
+    return (rc1 == 2 and "not yet examinable" in out and rc2 == 0 and not gw["captures"] and not gw["pending"]
+            and gw["anchor"] == dev.lines[-1].decode(), out)
+
+
+def case_gateway_overlapping_capture_still_held(d):
+    """The same, the log not grown: the second capture passes, the chain
+    anchor moves past it, the acceptance stays pending."""
+    c, _, rc1, rc2, out = held_then_resumed(d, regrow=False)
+    gw = c.gateway("gw1")
+    return rc2 == 2 and not gw["captures"] and len(gw["pending"]) == 1 and "not yet examinable" in out, out
+
+
+def not_resuming(d):
+    """An anchored gateway and a capture that skips the line after the
+    anchor: (case, gateway, its stored file name)."""
+    c, g, first = anchored(d)
+    raw = after_anchor(first, len(first.lines) - 1)
+    g.receive(raw=raw)
+    return c, g, hashlib.sha256(raw).hexdigest() + ".cap"
+
+
+def case_gateway_capture_not_resuming_is_refused(d):
+    c, g, name = not_resuming(d)
+    before = c.snapshot()
+    ok, out = unchanged(c, before, *c.run(), f"capture {name} does not resume at the chain anchor")
+    return ok and (c.state / "gateways/gw1" / name).exists(), out
+
+
+def case_drop_capture_then_the_next_resumes(d):
+    """The custodian drops the capture with a reason; the cleared log keeps
+    it and the next capture is verified from the same anchor."""
+    c, g, name = not_resuming(d)
+    c.run()
+    rc1, out1 = c.monitor("drop-capture", "gw1", name, "--reason", "a SIEM export cut at the wrong line")
+    g.receive(boot(g.key, 2, AV.RESET_AT_PROVISION + 2, group(bundles())))
+    rc2, out2 = c.run()
+    return (rc1 == 0 and rc2 == 0 and f"cleared {name} at {NOW}: a SIEM export cut at the wrong line" in out2
+            and not (c.state / "gateways/gw1" / name).exists(), out1 + out2)
+
+
+def case_drop_capture_without_a_reason(d):
+    c, g, name = not_resuming(d)
+    before = c.snapshot()
+    return unchanged(c, before, *c.monitor("drop-capture", "gw1", name, "--reason", " "), "non-empty --reason")
+
+
+def case_drop_capture_unknown(d):
+    c, g, name = not_resuming(d)
+    before = c.snapshot()
+    return unchanged(c, before, *c.monitor("drop-capture", "gw1", "00" * 32 + ".cap", "--reason", "no such"),
+                     "has no capture")
+
+
+def case_gateway_above_the_head_then_a_new_capture(d):
+    """The honest race again, a new boot's capture in between: exit 0."""
+    entries = bundles()
+    c = Case(d, entries[:1])
+    g = Gw(c)
+    g.enrol_new()
+    g.receive(boot(g.key, 1, AV.RESET_AT_PROVISION + 1, group(entries)))
+    rc1, out1 = c.run()
+    c.regrow(entries)
+    g.receive(boot(g.key, 2, AV.RESET_AT_PROVISION + 2, group(entries)))
+    rc2, out2 = c.run()
+    return rc1 == 2 and rc2 == 0 and not c.gateway("gw1")["pending"], out1 + out2
+
+
+def case_gateway_pending_judged_into_a_split_view(d):
+    """A held acceptance is judged again with no new capture: the log grew
+    to its size with another root, a split view."""
+    entries = bundles()
+    c = Case(d, entries[:1])
+    g = Gw(c)
+    g.enrol_new()
+    g.receive(boot(g.key, 1, AV.RESET_AT_PROVISION + 1, group(entries)))
+    rc1, out1 = c.run()
+    c.regrow(entries[:1] + [(TL.sha256(b"fork"), OTHER)])
+    rc2, out2 = c.run()
+    return rc1 == 2 and rc2 == 1 and "split-view: boot boot=" in out2, out1 + out2
+
+
+def tail_case(d):
+    """An anchored gateway whose first capture ends with an acceptance after
+    its last checkpoint: (case, gateway, its device, the anchor's index)."""
+    entries = bundles()
+    c = Case(d, entries)
+    g = Gw(c)
+    g.enrol_new()
+    dev = boot(g.key, 1, AV.RESET_AT_PROVISION + 1, group(entries), tail=1)
+    start = len(dev.lines) - 1
+    tail_accepted(dev, entries)
+    g.receive(dev)
+    rc, out = c.run()
+    assert rc == 0 and len(c.gateway("gw1")["pending"]) == 1, out
+    return c, g, dev, start
+
+
+def case_gateway_tail_acceptance_signed_next(d):
+    c, g, dev, start = tail_case(d)
+    g.receive(raw=after_anchor(dev, start))
+    rc, out = c.run()
+    return rc == 0 and not c.gateway("gw1")["pending"], out
+
+
+def case_gateway_tail_acceptance_of_an_ended_boot(d):
+    """The next capture starts a new boot: the acceptance can never be
+    signed; exit 2 on every run until cleared by its id."""
+    c, g, dev, start = tail_case(d)
+    g.receive(boot(g.key, 2, AV.RESET_AT_PROVISION + 2, group(bundles())))
+    rc1, out1 = c.run()
+    rc2, out2 = c.run()
+    ident = c.gateway("gw1")["pending"][0]["id"] if c.gateway("gw1")["pending"] else "-"
+    rc3, out3 = c.monitor("clear", ident, "--reason", "the node rebooted before its next checkpoint")
+    rc4, out4 = c.run()
+    return (rc1 == 2 and rc2 == 2 and "that boot ended unsigned" in out2 and f"(pending {ident})" in out2
+            and rc3 == 0 and rc4 == 0 and f"cleared {ident}" in out4, out1 + out2 + out3 + out4)
+
+
+def running_node(c: Case, g: Gw) -> tuple:
+    """A node's boot as the SIEM has it: (device, its anchor line, the index
+    after it)."""
+    dev = boot(g.key, 1, AV.RESET_AT_PROVISION + 3, group(bundles()))
+    return dev, dev.lines[-3].decode(), len(dev.lines) - 2
+
+
+def case_enrol_from_anchor(d):
+    """A node already running: enrolled from the SIEM's anchor line, its
+    next capture resumes from it."""
+    c = Case(d, bundles())
+    g = Gw(c)
+    dev, line, start = running_node(c, g)
+    rc1, out1 = g.enrol_new(anchor=line)
+    g.receive(raw=after_anchor(dev, start))
+    rc2, out2 = c.run()
+    gw = c.gateway("gw1")
+    return rc1 == 0 and rc2 == 0 and gw["record"] is None and gw["anchor"] != line, out1 + out2
+
+
+def from_anchor_refused(d, needle, mutate=lambda g, line: line, enrolled=False, text=None):
+    c = Case(d, bundles())
+    g = Gw(c)
+    if enrolled:
+        g.enrol_new()
+    dev, line, _ = running_node(c, g)
+    line = mutate(g, line)
+    before = c.snapshot()
+    return unchanged(c, before, *g.enrol_new(anchor=line, text=text), needle)
+
+
+def case_enrol_from_anchor_already_enrolled(d):
+    return from_anchor_refused(d, "already enrolled", enrolled=True)
+
+
+def case_enrol_from_anchor_malformed(d):
+    return from_anchor_refused(d, "not a signed checkpoint line", lambda g, line: line.rsplit(" seq=", 1)[0])
+
+
+def case_enrol_from_anchor_under_another_key(d):
+    def other(g, line):
+        g.key = AV.Key()
+        return line
+    return from_anchor_refused(d, "does not verify under --pub", other)
+
+
+def case_enrol_from_anchor_another_tpm(d):
+    return from_anchor_refused(d, "is not the record's", text=record(srk=NEW_SRK))
+
+
+def case_enrol_unsigned_record(d):
+    c = Case(d, bundles())
+    before = c.snapshot()
+    return unchanged(c, before, *Gw(c).enrol_new(signers=()), "--from-provisioning needs --record-sigs")
+
+
+def case_enrol_record_of_a_forged_fleet(d):
+    """FLEET's keys sign a record naming OTHER_FLEET: not that fleet's."""
+    c = Case(d, bundles())
+    before = c.snapshot()
+    return unchanged(c, before, *Gw(c).enrol_new(text=record(fleet=OTHER_FLEET)), "not a pinned record key")
+
+
+def case_internal_error_exits_2(d):
+    c, g, _ = anchored(d)
+    state = json.loads(c.snapshot())
+    del state["gateways"]["gw1"]["last_received"]
+    (c.state / "state.json").write_text(json.dumps(state))
+    rc, out = c.run()
+    return rc == 2 and "sigsum-monitor: internal error: KeyError" in out, out
+
+
+def monitor_module():
+    loader = importlib.machinery.SourceFileLoader("sigsum_monitor", MONITOR[-1])
+    spec = importlib.util.spec_from_loader("sigsum_monitor", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def case_tool_timeout_is_unexaminable(d):
+    m = monitor_module()
+    m.TOOL_TIMEOUT = 0.2
+    try:
+        m.run_tool("sleep", ["5"])
+    except m.Unexaminable as e:
+        return "timed out" in str(e), str(e)
+    return False, "no Unexaminable"
+
+
+def case_tool_within_its_timeout(d):
+    m = monitor_module()
+    m.TOOL_TIMEOUT = 5
+    out = m.run_tool("echo", ["within"])
+    return out == "within\n", out
+
+
+def served(c: Case, truncate: bool):
+    """Serves the case's log directory over HTTP, each body cut short when
+    `truncate`: (server, its base URL)."""
+    root = c.log_dir
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            path = root / self.path.lstrip("/")
+            if not path.is_file():
+                self.send_error(404)
+                return
+            body = path.read_bytes()
+            self.send_response(200)
+            if truncate:
+                # One chunk announced whole, half of it sent: http.client's
+                # IncompleteRead, not an OSError.
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self.wfile.write(f"{len(body):x}\r\n".encode() + body[:len(body) // 2])
+            else:
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            self.close_connection = True
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, f"http://127.0.0.1:{server.server_port}"
+
+
+def over_http(d, truncate: bool):
+    c = Case(d, bundles())
+    server, url = served(c, truncate)
+    try:
+        c.urls = {}
+        before = c.snapshot()
+        rc, out = c.monitor("run", "--log-url", f"{TL.LOG.pub.hex()}={url}")
+    finally:
+        server.shutdown()
+    return c, before, rc, out
+
+
+def case_log_over_http(d):
+    c, before, rc, out = over_http(d, truncate=False)
+    return rc == 0 and '"size": 2' in c.snapshot().decode(), out
+
+
+def case_log_body_cut_short_over_http(d):
+    c, before, rc, out = over_http(d, truncate=True)
+    return unchanged(c, before, rc, out, f"NOT-EXAMINED log {TL.LOG.pub.hex()}: http://")
+
+
+def retired_release_key(d) -> pathlib.Path:
+    keys = d / "release-keys"
+    shutil.copytree(W.rel_dir / "keys", keys)
+    (keys / "sigsum-submitter.retired-1.pub").write_text(TL.submitter_key(2).ssh())
+    return keys
+
+
+def case_retired_release_key_watched(d):
+    c = Case(d, bundles() + [(TL.sha256(b"old release"), TL.submitter_key(2))], release_keys=retired_release_key(d))
+    rc, out = c.run()
+    return rc == 1 and "unaccounted: leaf 2" in out, out
+
+
+def case_unwatched_key_beside_a_retired_release_key(d):
+    c = Case(d, bundles() + [(TL.sha256(b"old release"), OTHER)], release_keys=retired_release_key(d))
+    rc, out = c.run()
+    return rc == 0, out
+
+
+def case_ack_acks_the_bytes_it_verified(d):
+    """The release directory changes once `release verify` has run: the
+    ack is of the copy verified, not of what the directory then holds."""
+    c = Case(d, bundles() + [(W.release_msgs["rel"], TL.SUBMITTER)])
+    c.run()
+    rel = d / "rel"
+    shutil.copytree(W.releases["rel"], rel)
+    swap = d / "release-swap"
+    swap.write_text(f"#!/bin/sh\n{test_release.SEAMS_BIN} \"$@\"\nrc=$?\nif [ \"$1\" = verify ]; then\n"
+                    + "".join(f"  cp {W.releases['rel2'] / n} {rel / n}\n" for n in ("manifest", "manifest.sig"))
+                    + "fi\nexit $rc\n")
+    swap.chmod(0o755)
+    r = subprocess.run([str(x) for x in (*MONITOR, "ack", "--state", c.state, rel, ack_sig(d, "rel"), "--release-bin",
+                                         swap, "--policy-bin", W.policy_bin, "--now", NOW)],
+                       cwd=ROOT, capture_output=True, text=True)
+    swapped = (rel / "manifest").read_bytes() == (W.releases["rel2"] / "manifest").read_bytes()
+    acks = json.loads(c.snapshot())["acks"]
+    return r.returncode == 0 and swapped and acks == [checksum(W.release_msgs["rel"])], r.stdout + r.stderr
+
+
+def case_cosignatures_exactly_5_min_ahead(d):
+    c = Case(d, bundles())
+    rc, out = c.run(now=TL.TIME - 5 * 60)
+    return rc == 0, out
+
+
+def case_shipped_binaries_at_the_default_paths(d):
+    """The SEAMS=0 builds at the shipped paths pass the build check; the
+    run then stops at a named step (the test ledger is not under the
+    shipped genesis pin)."""
+    tree = d / "tree"
+    (tree / "tools").mkdir(parents=True)
+    shutil.copyfile(MONITOR[-1], tree / "tools/sigsum-monitor")
+    for rel in ("build/release/target/release/release", "build/policy/target/release/policy",
+                "crates/sigsum-wire/policy/sigsum-generic-2025-1.policy"):
+        (tree / rel).parent.mkdir(parents=True)
+        shutil.copy(ROOT / rel, tree / rel)
+    c = Case(d, bundles())
+    before = c.snapshot()
+    r = subprocess.run([sys.executable, "-B", str(tree / "tools/sigsum-monitor"), "run", "--state", str(c.state)],
+                       capture_output=True, text=True)
+    ok, out = unchanged(c, before, r.returncode, r.stdout + r.stderr, "NOT-EXAMINED accounting: policy verify")
+    return ok and "SEAMS" not in out, out
 
 
 CASES = [
@@ -925,6 +1309,34 @@ CASES = [
     ("clear refuses an empty reason", case_clear_empty_reason),
     ("a SEAMS=0 override is refused", case_seams_flags_need_seams_binaries),
     ("a seams binary at a default path is refused", case_seams_binary_at_the_default_path),
+    ("a capture repeating a held capture's tail resumes the chain anchor", case_gateway_overlapping_capture_after_a_hold),
+    ("the chain anchor moves past a held capture, the acceptance stays pending", case_gateway_overlapping_capture_still_held),
+    ("a capture that does not resume at the chain anchor changes nothing", case_gateway_capture_not_resuming_is_refused),
+    ("drop-capture with a reason, then the next capture resumes", case_drop_capture_then_the_next_resumes),
+    ("drop-capture refuses an empty reason", case_drop_capture_without_a_reason),
+    ("drop-capture refuses an unknown capture", case_drop_capture_unknown),
+    ("a size above the head, then a new capture once it is within: exit 0", case_gateway_above_the_head_then_a_new_capture),
+    ("a pending acceptance is judged again into a split view", case_gateway_pending_judged_into_a_split_view),
+    ("an acceptance after the last checkpoint, signed in the next capture", case_gateway_tail_acceptance_signed_next),
+    ("an acceptance after the last checkpoint of a boot that ended stays until cleared",
+     case_gateway_tail_acceptance_of_an_ended_boot),
+    ("enrol --from-anchor a node already running", case_enrol_from_anchor),
+    ("enrol --from-anchor refuses a gateway already enrolled", case_enrol_from_anchor_already_enrolled),
+    ("enrol --from-anchor refuses a malformed line", case_enrol_from_anchor_malformed),
+    ("enrol --from-anchor refuses a line under another key", case_enrol_from_anchor_under_another_key),
+    ("enrol --from-anchor refuses an anchor of another TPM than the record's", case_enrol_from_anchor_another_tpm),
+    ("enrol --from-provisioning refuses an unsigned record", case_enrol_unsigned_record),
+    ("enrol --from-provisioning refuses a record naming another fleet", case_enrol_record_of_a_forged_fleet),
+    ("an internal error exits 2, not 1", case_internal_error_exits_2),
+    ("a tool past its timeout is not examinable", case_tool_timeout_is_unexaminable),
+    ("a tool within its timeout returns its output", case_tool_within_its_timeout),
+    ("a log served over HTTP is examined", case_log_over_http),
+    ("an HTTP body cut short is not examinable", case_log_body_cut_short_over_http),
+    ("an entry under a retired release submitter key is a finding", case_retired_release_key_watched),
+    ("an unwatched entry beside a retired release key is not", case_unwatched_key_beside_a_retired_release_key),
+    ("ack acks the bytes release verify checked", case_ack_acks_the_bytes_it_verified),
+    ("cosignatures exactly 5 min in the future count", case_cosignatures_exactly_5_min_ahead),
+    ("the shipped builds at the default paths pass the build check", case_shipped_binaries_at_the_default_paths),
 ]
 
 

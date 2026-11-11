@@ -831,3 +831,118 @@ did not were not broken controls but cases that no longer reached them:
   other 374 at 2b2cca2, where these files differ only in the five cases'
   anchors and the half-bad case. The full split self-test is run again
   at the end of Phase 3.
+
+## Phase 3 round 1: the review's fixes
+
+### D-27 — the monitor's chain anchor, pending acceptances, enrolment of a running node, and the rest of round 1
+
+The code review (kozane-m10-transparency-code-review.md, round 1) found
+no Critical; its Majors were F1–F3 and T1–T3. Each fix is below.
+
+- **Each capture is verified alone (F1).** Slice 9 joined every capture
+  since the anchor and advanced only once every acceptance was decided.
+  A SIEM capture repeats the previous one's unsigned tail, so any hold
+  made the joined captures overlap and wedged the gateway forever. Now
+  each capture is verified in receipt order, from a per-gateway chain
+  anchor that moves to the capture's `anchor:` line whenever
+  `audit-verify` passes; the capture is then deleted. D-19's receipt time
+  becomes the receipt of the capture an acceptance was read from.
+- **Undecided acceptances are kept (`pending`, each with an id)** and
+  judged again every run: the honest race against the log's newer view,
+  a log not examined, an incomplete group or a missing `release_seq`,
+  and one after its boot's last signed checkpoint. The last waits
+  silently while the chain anchor is in its boot. Once a capture shows
+  another boot it can never be signed. The ones that cannot resolve are
+  exit 2 every run until `clear <id> --reason`, logged like a finding.
+- **A capture that does not resume at the chain anchor** (audit-verify's
+  continuity FAILs about where it starts) changes nothing and stays
+  until `drop-capture GW FILE --reason`, which is kept in the cleared
+  log. A FAILED capture keeps D-19's treatment (its signed part judged,
+  exit 2) and holds the captures behind it. `--reprovision` records those
+  as findings; `--rotate` still needs no capture waiting.
+- **audit-verify: a `policy logged` group cut by the capture's end** in
+  the last boot is a note, not a FAIL: it lies in the unsigned tail (no
+  checkpoint follows its first line), and the next capture repeats it.
+  Otherwise an honest capture cut mid-group would be FAILED and hold
+  every later capture. A group left open in a boot that ended still
+  fails.
+- **A node already running is enrolled with `--from-anchor` (F2),** a
+  modifier of a signed `--from-provisioning`, not the plain
+  `enrol --from-anchor` the review proposed. The gateway entry needs the
+  record's `fleet_id` and node, which `--reprovision` later checks and S3
+  says must not be forgeable. The line is checked by audit-verify's own
+  parser and signature check under `--pub`, and must name the record's
+  TPM. That it is the node's latest anchor is custodian-attested, as
+  RM8-12 is. `--from-provisioning` itself now requires the record's two
+  signatures by its fleet's record keys (S3).
+- **Exit 1 is findings only (F3):** timeouts, OSError and `http.client`
+  errors become exit 2 at each call site; any other exception is a named
+  internal error, exit 2.
+- **The ledger is read once per run (F4):** `policy verify --ledger
+  --messages` prints every version's D2 message after the same
+  verification, and the monitor requires versions 0..N, each exactly
+  once.
+- **`policy log-attach` never replaces a proof (S1, F5):** it uses
+  rename-no-replace and refuses an attached version by name, as D-22 and
+  the runbook already said. `ledger restore` creates its staging
+  directory exclusively (S4).
+- **sigsum-submit (S6):** the stand-ins (`KOZANE_SIGSUM_SUBMIT`,
+  `--policy-bin`, `--release-bin`) come all together or not at all, and
+  each binary's `--build-info` must match (SEAMS=1 with stand-ins,
+  SEAMS=0 for the defaults). `--release` runs `release check-sig` before
+  anything is logged, so only a pair whose manifest and both signatures
+  verify is logged. The pair is first copied into a private directory,
+  so the bytes `check-sig` accepts are the bytes hashed (S5's sweep). A
+  missing binary or a hang is refused like a failure.
+- **`make transparency` builds the shipped policy tool first:**
+  sigsum-submit's and the monitor's default-path cases run it, and a
+  fresh tree (the self-test's) does not have it yet.
+- **Bounded reads (F8):** `release check-image`, `trust-blob`, the key
+  files and `sign --manifest` read through `read_bounded`, as D-24's
+  `verify` does.
+- **Smaller fixes:**
+  - the monitor watches retired release submitter keys too (S2);
+  - `ack` verifies and checksums one private copy of the release's files
+    (S5);
+  - the Makefile comment names the submitter key `config/gateway.toml`
+    names (S7, F9);
+  - the migration re-pins each host at its node's turn, not all hosts
+    first, and host.md says so (F6);
+  - the rotation procedure says the first new-key capture starts at the
+    new boot's seq 0 (F7);
+  - the cosignature window's +5 min edge and the shipped builds at the
+    default paths each have an allow case (T4, T5).
+- **Re-runnable red-proofs (T1–T3).** These replace slice 1's and 3's
+  one-off scratch runs.
+  - Sixteen `c1-*` oracle cases, one per C1 check, each needled on the
+    oracle's mismatch line.
+  - Five unit cases: TooLong, an unsound submitter, 2^63, and the two D2
+    domains.
+  - Four audit-verify group cases.
+  - Two absent-key cases on a ledger with no proofs (T2).
+  - Nested groups, a witness as the quorum, and `any`/`all`, now in
+    sigsum-testlog and the oracle: DIFF-ACCEPT 14, DIFF-REFUSE 35. Two
+    cases, `c1-subgroup-counted` and `c1-all-threshold`, prove the oracle
+    sees them (T3).
+  - Nineteen monitor cases. `monitor-partial-advance` is replaced by
+    `monitor-pending-kept`; `monitor-downgrade-order` is re-anchored.
+- **State migration:** a `state.json` from before gains `pending: []`
+  per gateway on load, and a capture marked `held` is read again from
+  the anchor.
+- **Not done (residual):**
+  - S4 has no test: the pid-named staging path cannot be planted
+    deterministically.
+  - S8: `rp-residue` still measures only the on-datagram entry points.
+    `on_timer` and `Client::new` are unmeasured.
+  - C3's PD-level red-proofs remain slice 3's one-off runs: Unlogged by
+    code and by name, size-high, root word order, logged-unknown. The
+    host-side audit clauses are now persisted.
+  - The policy tool's other reads of operator files stay unbounded. They
+    are local operator inputs, not network data.
+- **Evidence:**
+  - fixture counts: MONITOR-CASES 96, POLICY-FIXTURES 88,
+    AUDIT-VERIFY-FIXTURES 57, RELEASE-FIXTURES 45, SUBMIT-CASES 14,
+    CHECK-PINS-FIXTURES 446;
+  - `check-selftest --dry`: every anchor unique;
+  - each new case red as named on a scratch copy, then in the closing
+    full split self-test.

@@ -151,7 +151,9 @@ cannot boot an older image under a current firmware.
 digest and `release_seq`. The launcher refuses it (`an M9 pin … does not
 bind the boot media; re-pin`). Run `kozane-vm
 pin-firmware` on the M10 release, which reads the M9 pin's `release_seq` as
-the floor, then copy the release's files as above. The full migration order
+the floor, then copy the release's files as above. Re-pin a host only at
+its node's turn in the rollout, right before that node's reboot on the M10
+image: an M10 pin beside M9 media does not start. The full migration order
 is in [the peer-policy runbook](peer-policy-runbook.md).
 
 ## The swtpm key and provisioning

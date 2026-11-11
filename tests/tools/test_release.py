@@ -429,6 +429,15 @@ def case_verify_proof_oversize(d):
     return rc == 1 and "manifest.sigsum-proof: larger than" in out, out
 
 
+def case_trust_blob_key_oversize(d):
+    """A submitter key file past its bound is refused by its size (D-24's
+    bounds, swept to check-image and trust-blob)."""
+    key = d / "big.pub"
+    key.write_bytes(SUBMITTER.rstrip(b"\n") + b" " + b"x" * (8 << 10) + b"\n")
+    rc, out = run(BIN, "trust-blob", "--submitter", str(key))
+    return rc != 0 and "larger than 8192 bytes" in out, out
+
+
 def case_attach_other_manifest(d):
     make(d, attach=False)
     make(d, out="rel2", attach=False)
@@ -572,6 +581,7 @@ CASES = [
     ("verify takes --kind tls and --kind audit", case_kind_tls_audit),
     ("verify refuses a release without a Sigsum proof", case_no_proof),
     ("verify refuses an oversized proof by its size", case_verify_proof_oversize),
+    ("trust-blob refuses an oversized submitter key file by its size", case_trust_blob_key_oversize),
     ("attach-proof refuses a proof for another manifest", case_attach_other_manifest),
     ("attach-proof refuses a bundle proof offered for a release", case_attach_bundle_proof),
     ("attach-proof refuses a proof below the quorum", case_attach_below_quorum),
