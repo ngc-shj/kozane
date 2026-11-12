@@ -949,3 +949,37 @@ no Critical; its Majors were F1–F3 and T1–T3. Each fix is below.
   - the closing run at 6d537e4: `make check` green; the full split
     self-test (rest ×4, solver, pds, then qemu, kvm, kzc alone) merged
     427/427 cases on one commit and one image (SELFTEST-LAYERS 427).
+
+## Before OWN: the runbook rehearsed
+
+### D-28 — seven runbook steps that did not work as written
+
+The owner's first submission (OWN) runs the runbook's Transparency steps
+on real hosts with real keys, where a wrong step costs a log entry. They
+were rehearsed first at 0c1334b in the dev image, with throwaway keys
+and the local test log; no network. Everything from the genesis ceremony
+to a monitor run that exits 0 went through. Seven steps did not work as
+written, and the runbook now says:
+
+- **Genesis 3:** commit the roster pin; `make release` refuses a dirty
+  checkout.
+- **Genesis 4:** make a public-key directory (`ed25519.pub`,
+  `ml-dsa-65.pub`, `sigsum-submitter.pub`). Keygen's own directory holds
+  the private halves.
+- **Genesis 5:** mksecrets always writes `gateway.toml`; copy it to
+  `<node>.toml`, because the fleet file takes node names from file stems.
+- **Provisioning 5:** add `[transparency]` beside `[policy]`. mksecrets
+  writes neither, and an image without it carries no submitter key, so
+  `release check-image` refuses it.
+- **Logging a bundle 2:** keep `v<n>.message` (`policy log-message`);
+  OWN commits it.
+- **Logging a release 3:** the ack pipeline runs in the release
+  directory.
+- **Every monitor command:** `tools/sigsum-monitor`. In the dev image
+  `/opt/sigsum/bin` comes first on PATH, and a bare `sigsum-monitor` runs
+  sigsum-go's own monitor.
+
+Not rehearsable locally: anything under the production policy, the DNS
+token, `tools/provision` against a TPM, and a real `make image` /
+`make package`. The rehearsal script is build/own-rehearsal/rehearse.sh;
+it is not committed.

@@ -58,18 +58,24 @@ on distinct devices: every collusion of a pair is residual RM8-7.
    into `tools/policy/genesis-roster.sha256` in the fleet's build, and
    `make policy-tool` rebuilds the tool. The pin is compiled in (D-4): the
    shipped all-zero file makes every command fail closed, and no flag
-   replaces it.
+   replaces it. Commit the pin in the fleet's build: `make release`
+   refuses a checkout with uncommitted changes.
 4. The signing operator: `policy keygen --dir <new dir> --forbid
    <repository>` (dev keys; on an HSM, the HSM's ceremony instead). Then
-   copy the submitter's public key into the public-key directory as
-   `sigsum-submitter.pub` (keygen never writes it); every command that
-   checks a proof refuses a directory without it, or with the all-zero
+   make the public-key directory: a new directory holding `ed25519.pub` and
+   `ml-dsa-65.pub` from the key directory, and the submitter's public key
+   as `sigsum-submitter.pub` (keygen never writes it). It is every
+   `--keys-pub` below, and the copy handed to the approvers, the submitter
+   custodian and the monitor. Every command that checks a proof refuses a
+   directory without `sigsum-submitter.pub`, or with the all-zero
    placeholder.
 5. The fleet file, from every node's `gateway.toml` (the file stem is the
    node's name):
-   `policy fleet --out fleet.toml --fleet-id <32 hex> <gateway.toml>...`.
-   Each node's `gateway.toml` comes from `mksecrets --template
-   config/gateway.toml --out <dir>`.
+   `policy fleet --out fleet.toml --fleet-id <32 hex> <node>.toml...`.
+   Each node's file comes from `mksecrets --template
+   config/gateway.toml --out <dir>`, which always writes
+   `<dir>/gateway.toml`: copy it to `<dir>/<node>.toml`, in the same
+   directory so its relative key paths hold.
 6. `policy ledger init --dir <ledger> --genesis-roster roster.toml`.
 7. Version 0 follows "Issuing a policy change" below: it is genesis
    (`prev_sha256` zero) and still needs two approvals.
@@ -117,8 +123,15 @@ be re-made after every provisioning.
    indices already exist it needs both delete operators' keys,
    `--delete-keys delete1.pem delete2.pem` (in `--delete-pub`'s order), and
    refuses without them.
-5. `[policy]` in the node's `gateway.toml`: `fleet_id`, `ed25519_pub`,
-   `mldsa65_pub`, and the two Names it printed. Then `make image` with
+5. `[policy]` and `[transparency]` in the node's `gateway.toml`
+   (mksecrets writes neither). `[policy]`: `fleet_id`, `ed25519_pub`,
+   `mldsa65_pub`, and the two Names it printed. `[transparency]`: as in
+   `config/gateway.toml`, `policy` naming the vendored
+   `crates/sigsum-wire/policy/sigsum-generic-2025-1.policy` (relative to
+   the file, or absolute) and `submitter = "sigsum-submitter.pub"`, with a
+   copy of the submitter's public key beside the file. Without it the
+   image carries no submitter key and `make release` refuses it
+   (`release check-image`). Then `make image` with
    `KOZANE_CONFIG` naming that file, and `make package` with
    `SRK_PUBLIC=srk.pub` and the node's four secrets blobs. Zeroize the
    audit blob once the package has exported `audit.pub`. The package also
@@ -245,7 +258,8 @@ After `policy sign` (step 5 of "Issuing a policy change"):
    `tools/sigsum-submit --bundle <ledger> <n> --keys-pub <keys> --out v<n>.proof`.
    It verifies the ledger, computes D2's message for version `n` and waits
    for a proof the trust policy accepts. A non-zero exit means nothing is
-   assumed logged; run it again.
+   assumed logged; run it again. Keep the message beside the proof:
+   `policy log-message --ledger <ledger> --keys-pub <keys> --version <n> > v<n>.message`.
 3. The signing operator attaches it:
    `policy log-attach --ledger <ledger> --keys-pub <keys> --version <n> --proof v<n>.proof`.
    It refuses a proof that sigsum-go's `sigsum-verify` and the gateway's
@@ -267,7 +281,7 @@ After `make release` (Code patches, step 1):
 2. `make release-attach PUB=<release keys> REL=<release dir> PROOF=release.proof`,
    which writes `manifest.sigsum-proof` once both verifiers accept it.
 3. The owner signs the release's checksum with the ack key and sends
-   `ack.sig` to the monitor custodian:
+   `ack.sig` to the monitor custodian. In the release directory:
 
    ```
    { printf 'kozane-release-v1\0'; cat manifest manifest.sig; } \
@@ -276,7 +290,7 @@ After `make release` (Code patches, step 1):
    ```
 
 4. The monitor custodian:
-   `sigsum-monitor ack --state <dir> <release dir> ack.sig`. Until then
+   `tools/sigsum-monitor ack --state <dir> <release dir> ack.sig`. Until then
    the release's log entry is an unaccounted finding.
 
 ### The monitor
@@ -286,23 +300,23 @@ submitter custodians can write, run on demand or from cron, at least
 daily. It is a report, not a gate: nothing waits for it.
 
 - **Set up, once:**
-  `sigsum-monitor init --state <dir> --release-keys <release keys> --ack-signers <allowed signers> --record-keys tools/provision-record-keys --fleet <name> <keys> <ledger copy> [--fleet ...]`.
+  `tools/sigsum-monitor init --state <dir> --release-keys <release keys> --ack-signers <allowed signers> --record-keys tools/provision-record-keys --fleet <name> <keys> <ledger copy> [--fleet ...]`.
   `--release-keys` and each fleet's `<keys>` hold `sigsum-submitter.pub`
   (and `sigsum-submitter.retired-<n>.pub` while one is watched);
   the allowed-signers file is one line naming the owner's ack key. Each
   log's first run fetches every leaf from 0 to recompute its root, which
   takes long on a public log; a tree head recorded earlier
   (`--checkpoint <log>=<size>:<root>`) must then be reached exactly.
-- **Each node, once:** `sigsum-monitor enrol --state <dir> <node> --pub audit.pub --from-provisioning <node>.record --record-sigs <sig1> <sig2>`,
+- **Each node, once:** `tools/sigsum-monitor enrol --state <dir> <node> --pub audit.pub --from-provisioning <node>.record --record-sigs <sig1> <sig2>`,
   before its first boot after provisioning. The record must carry the
   two record operators' signatures by its own fleet's record keys, as
   for `--reprovision`, so its `fleet_id` and node cannot be forged. A
   node already running (the M10 move) adds
   `--from-anchor '<anchor line>'` ("Moving a fleet to M10").
-- **Captures:** `sigsum-monitor receive --state <dir> <node> <capture>`,
+- **Captures:** `tools/sigsum-monitor receive --state <dir> <node> <capture>`,
   for every capture the SIEM takes, in the order taken ("SIEM
   operations").
-- **Each run:** `sigsum-monitor run --state <dir>`. For every log it
+- **Each run:** `tools/sigsum-monitor run --state <dir>`. For every log it
   requires a tree head cosigned by a quorum within the last 24 h, checks
   consistency with its stored checkpoint and accounts for every leaf
   under a watched submitter key. For every node it verifies each capture
@@ -328,7 +342,7 @@ Exit codes and what to do:
     `RELEASE_SEQ` 2 (RM10-7). Take it out of service and check its host.
   - A finding that turns out to be explained is cleared, with the reason
     kept in the cleared log every run prints:
-    `sigsum-monitor clear --state <dir> <finding> --reason "<text>"`.
+    `tools/sigsum-monitor clear --state <dir> <finding> --reason "<text>"`.
 - **2, not examinable:** a log head without a fresh quorum, a failed or
   missing consistency proof, a missing capture (more than 24 h), or a
   pending acceptance. Fix the input (fetch, ship the capture) and run
@@ -344,7 +358,7 @@ Exit codes and what to do:
     group, a missing `release_seq` line, or a log not examined this run
     is printed with `(pending <id>)` on every run until it is decided or
     cleared: check the SIEM's copy of the lines, then
-    `sigsum-monitor clear --state <dir> <id> --reason "<text>"`.
+    `tools/sigsum-monitor clear --state <dir> <id> --reason "<text>"`.
   - A FAILED capture (an edited, deleted or forged line) stays, and the
     captures received after it wait behind it. It is an incident, as in
     "SIEM operations". Either obtain an unaltered copy, drop the bad one
@@ -353,7 +367,7 @@ Exit codes and what to do:
     that skips or repeats lines, one from another boot or TPM, one
     received out of order) changes nothing and stays. Find the missing
     capture or the cause, then remove it with
-    `sigsum-monitor drop-capture --state <dir> <node> <capture file> --reason "<text>"`
+    `tools/sigsum-monitor drop-capture --state <dir> <node> <capture file> --reason "<text>"`
     (the file name the run prints; the reason is kept in the cleared
     log) and receive the captures again in order.
 
@@ -362,7 +376,7 @@ M10" and "Provisioning a node"):
 
 - a new `audit.pub` on the same TPM, after the old key's last capture
   passed and no capture is waiting, and before the first capture under
-  the new key: `sigsum-monitor enrol --state <dir> <node> --pub <new audit.pub> --rotate`.
+  the new key: `tools/sigsum-monitor enrol --state <dir> <node> --pub <new audit.pub> --rotate`.
   Pending acceptances do not block it: they keep being judged. The first
   boot under the new key must be a successor of the anchor (the next TPM
   Reset with Restart 0, or the same Reset with the next Restart), so the
@@ -371,7 +385,7 @@ M10" and "Provisioning a node"):
 - after a re-provisioning (`TPM2_Clear`), every capture before it
   examined (a capture that does not resume is dropped first; captures
   waiting behind a FAILED one are recorded as findings):
-  `sigsum-monitor enrol --state <dir> <node> --pub <audit.pub> --reprovision <node>.record --record-sigs <sig1> <sig2>`.
+  `tools/sigsum-monitor enrol --state <dir> <node> --pub <audit.pub> --reprovision <node>.record --record-sigs <sig1> <sig2>`.
   It records a discontinuity finding to review and clear. Receive the
   first capture under the new record only after this.
 
@@ -383,7 +397,7 @@ this order:
 
 1. Set up the monitor and enrol every node under its current
    `audit.pub`, from the SIEM's current anchor:
-   `sigsum-monitor enrol --state <dir> <node> --pub audit.pub --from-provisioning <node>.record --record-sigs <sig1> <sig2> --from-anchor '<anchor line>'`,
+   `tools/sigsum-monitor enrol --state <dir> <node> --pub audit.pub --from-provisioning <node>.record --record-sigs <sig1> <sig2> --from-anchor '<anchor line>'`,
    the record being the node's latest (signed, as in "Provisioning a
    node") and the anchor line the `anchor:` line of the last capture the
    SIEM verified. The monitor checks the line's signature under
@@ -674,7 +688,7 @@ anchored:
   `--from-provisioning` and the new record.
 - Every capture also goes to the monitor, at least once a day and in the
   order taken, exactly as verified here:
-  `sigsum-monitor receive --state <dir> <node> <capture>` on the monitor
+  `tools/sigsum-monitor receive --state <dir> <node> <capture>` on the monitor
   host. The monitor keeps its own chain anchor, which moves with each
   capture that passes, as the SIEM's does. More than 24 h without one is
   the monitor's exit 2.
