@@ -946,3 +946,6 @@ no Critical; its Majors were F1–F3 and T1–T3. Each fix is below.
   - `check-selftest --dry`: every anchor unique;
   - each new case red as named on a scratch copy, then in the closing
     full split self-test.
+  - the closing run at 6d537e4: `make check` green; the full split
+    self-test (rest ×4, solver, pds, then qemu, kvm, kzc alone) merged
+    427/427 cases on one commit and one image (SELFTEST-LAYERS 427).
