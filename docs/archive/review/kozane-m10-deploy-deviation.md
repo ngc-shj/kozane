@@ -40,3 +40,23 @@ Each entry below is settled in the slice named. None is dropped.
 - swtpm stays from apt.
 - The integration tests (M9) ran this same QEMU build in the container,
   so production runs the QEMU that was tested.
+
+## D-P5 — gx10 keeps its wired address (D1's fallback)
+
+**Probe P5, gx10, 2026-11-13:** the wired address 192.168.20.10 carries
+established ssh in both directions with z1mn (.11), .12 and ul9c's host
+(.13). The `/etc/hosts` files of gx10, z1mn and mrx33 name it
+`gx10-island`.
+
+**Change:** D1 takes its stated fallback.
+
+- `install-system` moves `enP7s7`'s address onto `br-kozane-out` and
+  records it.
+- `host-check install` allows exactly the recorded address on the outside
+  bridge, and none on the inside bridge.
+- The owner's original two-address form is the result.
+
+**Residual RM10-P7:** the host's management address shares the L2 of the
+gateway's outside. host.md's "nothing of the host's management network"
+is not met on this host. It is accepted for the same reason as RM10-P5: a
+home LAN whose outside reaches no internet.
