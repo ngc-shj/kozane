@@ -1,7 +1,8 @@
 """`tools/sigsum-submit` with stand-ins (M10 plan C4): a stub `sigsum-submit`
 records its argv and stdin, a stub `policy` prints a known message. Each
 deny sits beside the allow it differs from in one respect, and asserts the
-stub never ran.
+stub never ran. The config's genesis_pin (M10 Phase 4 D6) is checked
+against the stub's `--genesis-pin` and against the real shipped build's.
 
 Usage: python3 tests/tools/test_sigsum_submit.py   (in the dev container)
 Prints "SUBMIT-CASES <n>" and exits non-zero on any mismatch.
@@ -18,6 +19,7 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 TOOL = ROOT / "tools/sigsum-submit"
 MESSAGE = "ab" * 32
+PIN = "5a" * 32
 
 
 def stub(path: pathlib.Path, body: str):
@@ -44,8 +46,14 @@ class Run:
         (self.release / "manifest.sig").write_bytes(b"sig\n")
         self.n = 0
 
-    def stub_policy(self, body: str, seams: str = "SEAMS=1"):
-        stub(self.d / "policy", f"print({seams!r}) or sys.exit(0) if sys.argv[1] == '--build-info' else None\n" + body)
+    def stub_policy(self, body: str, seams: str = "SEAMS=1", pin: str = PIN):
+        stub(self.d / "policy", f"print({seams!r}) or sys.exit(0) if sys.argv[1] == '--build-info' else None\n"
+             f"print({pin!r}) or sys.exit(0) if sys.argv[1] == '--genesis-pin' else None\n" + body)
+
+    def config_with(self, name: str, extra: str) -> pathlib.Path:
+        path = self.d / name
+        path.write_text(f'key = "{self.key}"\n' + extra)
+        return path
 
     def stub_release(self, body: str, seams: str = "SEAMS=1"):
         stub(self.d / "release-tool", f"print({seams!r}) or sys.exit(0) if sys.argv[1] == '--build-info' else None\n" + body)
@@ -141,6 +149,41 @@ def cases(run: Run) -> list:
     rc, text, called, _ = run.submit("--bundle", run.d / "ledger", "3", "--keys-pub", run.d / "keys")
     out.append(("deny: a ledger tools/policy refuses", rc != 0 and called is None and "chain does not verify" in text,
                 text, called))
+
+    # D6: the config's genesis_pin against the policy build's.
+    run.stub_policy(f"print({MESSAGE!r}) if sys.argv[1] == 'log-message' else sys.exit(2)\n")
+    bundle =("--bundle", run.d / "ledger", "3", "--keys-pub", run.d / "keys")
+    pinned = run.config_with("pinned.toml", f'genesis_pin = "{PIN}"\n')
+    rc, text, called, _ = run.submit(*bundle, config=pinned)
+    out.append(("allow: genesis_pin equal to the policy build's", rc == 0 and called and called["stdin"] == MESSAGE + "\n",
+                text, called))
+    other_pin = run.config_with("other-pin.toml", f'genesis_pin = "{"11" * 32}"\n')
+    rc, text, called, _ = run.submit(*bundle, config=other_pin)
+    out.append(("deny: genesis_pin other than the policy build's", rc != 0 and called is None
+                and f"carries genesis pin {PIN}, the config's genesis_pin is {'11' * 32}" in text, text, called))
+    run.stub_policy(f"print({MESSAGE!r}) if sys.argv[1] == 'log-message' else sys.exit(2)\n", pin="not a pin")
+    rc, text, called, _ = run.submit(*bundle, config=pinned)
+    out.append(("deny: a policy build that prints no genesis pin", rc != 0 and called is None
+                and "prints no genesis pin (not a pin)" in text, text, called))
+    run.stub_policy(f"print({MESSAGE!r}) if sys.argv[1] == 'log-message' else sys.exit(2)\n")
+    upper = run.config_with("upper.toml", f'genesis_pin = "{PIN.upper()}"\n')
+    rc, text, called, _ = run.submit(*bundle, config=upper)
+    out.append(("deny: a malformed genesis_pin", rc != 0 and called is None
+                and "genesis_pin is not 64 lowercase hex digits" in text, text, called))
+    typo = run.config_with("typo.toml", f'genesis-pin = "{PIN}"\n')
+    rc, text, called, _ = run.submit(*bundle, config=typo)
+    out.append(("deny: an unknown config key", rc != 0 and called is None and "unknown: ['genesis-pin']" in text,
+                text, called))
+    # The real shipped build (the tracked zero pin): the pin check passes,
+    # and the real check-sig then refuses the stand-in release; another pin
+    # is refused before check-sig runs.
+    zero = run.config_with("zero.toml", f'genesis_pin = "{"0" * 64}"\n')
+    rc, text, called, _ = run.submit("--release", run.release, "--keys-pub", run.d / "keys", config=zero, seams=())
+    out.append(("allow: the shipped build's genesis pin equals genesis_pin", rc != 0 and called is None
+                and "release check-sig" in text and "genesis" not in text, text, called))
+    rc, text, called, _ = run.submit("--release", run.release, "--keys-pub", run.d / "keys", config=other_pin, seams=())
+    out.append(("deny: the shipped build's genesis pin is not genesis_pin", rc != 0 and called is None
+                and f"carries genesis pin {'0' * 64}" in text and "release check-sig" not in text, text, called))
 
     stub(run.d / "sigsum-submit", "sys.exit(3)\n")
     rc, text, called, _ = run.submit("--release", run.release, "--keys-pub", run.d / "keys")

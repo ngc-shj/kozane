@@ -6,7 +6,8 @@ write. Its custodian alone runs `init`, `enrol`, `ack`, `clear` and
 
 Usage:
   sigsum-monitor init --state DIR --release-keys DIR --ack-signers FILE
-                      --record-keys FILE --fleet NAME KEYS_PUB LEDGER
+                      --record-keys FILE --roster-sha256 FILE
+                      --fleet NAME KEYS_PUB LEDGER
                       [--fleet ...] [--checkpoint LOG=SIZE:ROOT]...
   sigsum-monitor enrol --state DIR GATEWAY --pub AUDIT_PUB
                        (--from-provisioning RECORD --record-sigs SIG SIG
@@ -70,6 +71,12 @@ anchor, with a discontinuity finding, one per FAILED capture and one per
 capture behind it. `receive GATEWAY CAPTURE` stores a
 capture with its receipt time.
 
+`init --roster-sha256 FILE` (M10 Phase 4 D6) keeps the key host's
+roster.sha256 (64 hex digits and LF) in state, once the policy build's
+`--genesis-pin` prints it; every `run` compares that build's pin with it
+again before it reads a ledger. A mismatch, or a build that prints no pin,
+is refused (exit 2), the state unchanged.
+
 `ack RELEASE_DIR ACK_SIG`: the release verifies under the release keys in
 monitor state (`release verify`: signatures, proof, media, trust blob),
 and ACK_SIG is the owner ack key's `ssh-keygen -Y sign -n
@@ -130,7 +137,9 @@ RELEASE_FILES = ("manifest", "manifest.sig", "manifest.sigsum-proof", "published
 # reporting an older release_seq came from an image that does not.
 M10_RELEASE_SEQ = 2
 GATEWAY = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")
-STATE_KEYS = {"logs", "fleets", "gateways", "acks", "findings", "cleared"}
+STATE_KEYS = {"logs", "fleets", "gateways", "acks", "findings", "cleared", "genesis_pin"}
+# roster.sha256's format, and `policy --genesis-pin`'s output.
+PIN_LINE = re.compile(r"[0-9a-f]{64}\n")
 
 
 class Unexaminable(Exception):
@@ -438,6 +447,18 @@ def tools(a) -> str:
     return seams
 
 
+def check_pin(a, want: str):
+    """D6: the policy build's compiled-in genesis pin is `want`."""
+    try:
+        r = subprocess.run([a.policy_bin_path, "--genesis-pin"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Unexaminable(f"{a.policy_bin_path} --genesis-pin: {e}")
+    if r.returncode != 0 or not PIN_LINE.fullmatch(r.stdout):
+        raise Unexaminable(f"{a.policy_bin_path} prints no genesis pin ({(r.stdout or r.stderr).strip()!r})")
+    if r.stdout.strip() != want:
+        raise Unexaminable(f"{a.policy_bin_path} carries genesis pin {r.stdout.strip()}, the monitor's roster.sha256 is {want}")
+
+
 def run_tool(binary: str, args: list) -> str:
     try:
         r = subprocess.run([binary, *args], capture_output=True, text=True, timeout=TOOL_TIMEOUT)
@@ -519,6 +540,7 @@ def examine_log(a, log_hex: str, url: str, entry: dict, policy: dict, now: int, 
 
 def cmd_run(a, d: pathlib.Path) -> int:
     state = load_state(d)
+    check_pin(a, state["genesis_pin"])
     causes, now = [], int(time.time()) if a.now is None else a.now
     policy = parse_policy(a.policy_text)
     urls = dict(policy["logs"])
@@ -800,6 +822,13 @@ def cmd_init(a, d: pathlib.Path) -> int:
     names = [f[0] for f in a.fleet]
     if not names or len(set(names)) != len(names) or not all(n.isidentifier() for n in names):
         raise Unexaminable("init needs --fleet NAME KEYS_PUB LEDGER, names distinct identifiers")
+    try:
+        pin = pathlib.Path(a.roster_sha256).read_text()
+    except (OSError, UnicodeDecodeError) as e:
+        raise Unexaminable(f"--roster-sha256 {a.roster_sha256}: {e}")
+    if not PIN_LINE.fullmatch(pin):
+        raise Unexaminable(f"--roster-sha256 {a.roster_sha256} is not 64 lowercase hex digits and LF")
+    check_pin(a, pin.strip())
     logs = {}
     for item in a.checkpoint:
         log_hex, _, rest = item.partition("=")
@@ -817,7 +846,7 @@ def cmd_init(a, d: pathlib.Path) -> int:
         shutil.rmtree(tmp, ignore_errors=True)
         raise Unexaminable(f"init: {e}")
     state = {"logs": logs, "fleets": {n: {"ledger": str(pathlib.Path(l).resolve())} for n, _, l in a.fleet},
-             "gateways": {}, "acks": [], "findings": [], "cleared": []}
+             "gateways": {}, "acks": [], "findings": [], "cleared": [], "genesis_pin": pin.strip()}
     try:
         watched_keys(tmp, state)
         ack_principal(tmp)
@@ -1115,6 +1144,7 @@ def main(argv=None) -> int:
     ap.add_argument("--fleet", nargs=3, action="append", default=[])
     ap.add_argument("--checkpoint", action="append", default=[])
     ap.add_argument("--record-keys")
+    ap.add_argument("--roster-sha256")
     ap.add_argument("--pub")
     ap.add_argument("--from-provisioning")
     ap.add_argument("--from-anchor")
@@ -1138,8 +1168,8 @@ def main(argv=None) -> int:
         a.policy_bin_path = a.policy_bin or str(POLICY_BIN)
         a.policy_text = pathlib.Path(a.policy or POLICIES[seams]).read_text()
         if a.command == "init":
-            if not (a.release_keys and a.ack_signers and a.record_keys):
-                raise Unexaminable("init needs --release-keys, --ack-signers and --record-keys")
+            if not (a.release_keys and a.ack_signers and a.record_keys and a.roster_sha256):
+                raise Unexaminable("init needs --release-keys, --ack-signers, --record-keys and --roster-sha256")
             return cmd_init(a, d)
         if a.command == "enrol":
             return cmd_enrol(a, d)

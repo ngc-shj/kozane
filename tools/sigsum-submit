@@ -22,6 +22,10 @@ private key file and, optionally, the DNS token domain:
 
   key = "/path/to/sigsum-submitter"     OpenSSH private key (sigsum-key)
   domain = "jpng.jp"                    _sigsum_v1.<domain> holds the token
+  genesis_pin = "<64 hex digits>"       the fleet's roster.sha256 (M10 Phase 4 D6)
+
+With genesis_pin, the policy build's `--genesis-pin` must print it before
+the build is used; a mismatch, or a build that prints no pin, is refused.
 
 The key must lie outside this repository. The proof goes to PROOF; attach
 it with `policy log-attach` (a bundle) or `release.py attach-proof` (a
@@ -32,6 +36,7 @@ import argparse
 import hashlib
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -65,9 +70,10 @@ def load_config(path: pathlib.Path) -> tuple:
         cfg = tomllib.loads(path.read_text())
     except (OSError, tomllib.TOMLDecodeError) as e:
         raise Refused(f"sigsum-submit: the config {path}: {e}")
-    unknown = set(cfg) - {"key", "domain"}
+    unknown = set(cfg) - {"key", "domain", "genesis_pin"}
     if unknown or not isinstance(cfg.get("key"), str):
-        raise Refused(f"sigsum-submit: the config {path} needs key = \"<file>\" and at most domain (unknown: {sorted(unknown)})")
+        raise Refused(f"sigsum-submit: the config {path} needs key = \"<file>\" and at most domain and genesis_pin "
+                      f"(unknown: {sorted(unknown)})")
     key = pathlib.Path(cfg["key"]).resolve()
     if key == ROOT or ROOT in key.parents:
         raise Refused(f"sigsum-submit: the submitter key {key} is inside the repository; it lives on its own host (D4)")
@@ -76,14 +82,18 @@ def load_config(path: pathlib.Path) -> tuple:
     domain = cfg.get("domain", DEFAULT_DOMAIN)
     if not isinstance(domain, str) or not domain or any(c.isspace() for c in domain):
         raise Refused(f"sigsum-submit: the config {path}: domain {domain!r} is not a domain name")
-    return key, domain
+    pin = cfg.get("genesis_pin")
+    if pin is not None and not (isinstance(pin, str) and re.fullmatch(r"[0-9a-f]{64}", pin)):
+        raise Refused(f"sigsum-submit: the config {path}: genesis_pin is not 64 lowercase hex digits")
+    return key, domain, pin
 
 
-def tools(a) -> str:
+def tools(a, pin) -> str:
     """The sigsum-submit binary, after the policy and release builds are
     checked: the shipped ones (SEAMS=0), or all three stand-ins at once
     with test-seams builds (SEAMS=1), as tools/release.py and the monitor
-    require of theirs."""
+    require of theirs; with the config's `pin`, the policy build's
+    genesis pin too (D6)."""
     env = os.environ.get("KOZANE_SIGSUM_SUBMIT")
     seams = [env is not None, a.policy_bin is not None, a.release_bin is not None]
     if any(seams) and not all(seams):
@@ -95,6 +105,13 @@ def tools(a) -> str:
         r = run([binary, "--build-info"], timeout=60, capture_output=True)
         if r.stdout.strip() != want:
             raise Refused(f"sigsum-submit: {binary} reports {r.stdout.strip() or '?'!s}, want {want}")
+    if pin is not None:
+        r = run([a.policy_bin, "--genesis-pin"], timeout=60, capture_output=True)
+        if r.returncode != 0 or not re.fullmatch(r"[0-9a-f]{64}\n", r.stdout):
+            raise Refused(f"sigsum-submit: {a.policy_bin} prints no genesis pin ({r.stdout.strip() or '?'!s})")
+        if r.stdout.strip() != pin:
+            raise Refused(f"sigsum-submit: {a.policy_bin} carries genesis pin {r.stdout.strip()}, the config's "
+                          f"genesis_pin is {pin}")
     return env or SIGSUM_SUBMIT
 
 
@@ -145,8 +162,8 @@ def main(argv=None) -> int:
             raise Refused("sigsum-submit: --keys-pub is required (the ledger or the release is verified first)")
         if os.path.lexists(a.out):
             raise Refused(f"sigsum-submit: {a.out} already exists")
-        key, domain = load_config(pathlib.Path(a.config))
-        submit = tools(a)
+        key, domain, pin = load_config(pathlib.Path(a.config))
+        submit = tools(a, pin)
         message = bundle_message(a) if a.bundle else release_message(a)
         cmd = [submit, "--raw-hash", "-k", str(key), "-a", str(key), "-d", domain, "-p", str(POLICY_FILE),
                "-o", a.out]

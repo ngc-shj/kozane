@@ -542,3 +542,30 @@ fn roster_digest_lengths_are_not_truncated() {
     let expected: [u8; 32] = h.finalize().into();
     assert_eq!(roster.digest(), expected);
 }
+
+/// The compile-time pin check's boundary table (M10 Phase 4 C6): one
+/// trailing LF is allowed, then exactly 64 lowercase hex digits.
+#[test]
+fn the_genesis_pin_format_boundary_table() {
+    let digits = "0123456789abcdef".repeat(4);
+    let cases: &[(String, bool)] = &[
+        (digits.clone(), true),
+        (format!("{digits}\n"), true),
+        ("0".repeat(64), true),
+        (digits[..63].to_string(), false),
+        (format!("{}\n", &digits[..63]), false),
+        (format!("{digits}0"), false),
+        (format!("{digits}0\n"), false),
+        (digits.to_uppercase(), false),
+        (format!("{}A", &digits[..63]), false),
+        (format!("{}g", &digits[..63]), false),
+        (format!("{digits}\r\n"), false),
+        (format!("{digits}\n\n"), false),
+        (format!(" {}", &digits[..63]), false),
+        (String::new(), false),
+        ("\n".to_string(), false),
+    ];
+    for (pin, want) in cases {
+        assert_eq!(crate::pin_is_well_formed(pin), *want, "{pin:?}");
+    }
+}

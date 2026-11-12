@@ -4,7 +4,9 @@ test_policy's fixture under its genesis-pinned test-seams `policy`,
 releases from test_release's fixture under the seams verifier, an owner
 ack key made with ssh-keygen, and gateway captures from
 test_audit_verify's device model, with provisioning records signed by
-`tools/provision record-sign` under record keys made for the run.
+`tools/provision record-sign` under record keys made for the run. The
+genesis pin (M10 Phase 4 D6) is the fixture roster's digest, which the real
+pinned `policy` carries.
 
 Usage: python3 -B tests/tools/test_sigsum_monitor.py
   (after `make release-tool release-seams policy-tool policy-seams`)
@@ -57,7 +59,10 @@ class World:
         roster = session / "roster.toml"
         roster.write_text(test_policy.roster_toml({a: test_policy.pubkey(session, a) for a in ("alice", "bob", "carol")}))
         test_policy.APPROVERS = session
-        self.policy_bin = test_policy.build_binary(test_policy._digest(base, roster))
+        self.pin = test_policy._digest(base, roster)
+        self.roster_sha256 = d / "roster.sha256"
+        self.roster_sha256.write_text(self.pin + "\n")
+        self.policy_bin = test_policy.build_binary(self.pin)
         test_policy.BIN = self.policy_bin
         (d / "fixture").mkdir()
         ctx = test_policy.Ctx(d / "fixture")
@@ -142,7 +147,8 @@ class Case:
         self.state = d / "state"
         extra = ["--checkpoint", checkpoint] if checkpoint else []
         rc, out = self.monitor("init", "--release-keys", release_keys or W.rel_dir / "keys", "--ack-signers", W.signers,
-                               "--record-keys", W.record_keys, "--fleet", "f1", keys_pub or W.keys_pub, self.ledger, *extra)
+                               "--record-keys", W.record_keys, "--roster-sha256", W.roster_sha256,
+                               "--fleet", "f1", keys_pub or W.keys_pub, self.ledger, *extra)
         assert rc == 0, out
 
     def monitor(self, *args, env=None, now=NOW, seams=True) -> tuple:
@@ -1232,11 +1238,97 @@ def case_shipped_binaries_at_the_default_paths(d):
         (tree / rel).parent.mkdir(parents=True)
         shutil.copy(ROOT / rel, tree / rel)
     c = Case(d, bundles())
+    # A state initialised for the shipped build: its pin, the tracked zero.
+    with_pin(c, "0" * 64)
     before = c.snapshot()
     r = subprocess.run([sys.executable, "-B", str(tree / "tools/sigsum-monitor"), "run", "--state", str(c.state)],
                        capture_output=True, text=True)
     ok, out = unchanged(c, before, r.returncode, r.stdout + r.stderr, "NOT-EXAMINED accounting: policy verify")
-    return ok and "SEAMS" not in out, out
+    return ok and "SEAMS" not in out and "genesis pin" not in out, out
+
+
+# --- M10 Phase 4 D6: the genesis pin ---------------------------------------
+
+
+def with_pin(c: Case, pin: str):
+    state = json.loads(c.snapshot())
+    state["genesis_pin"] = pin
+    # In save_state's own format, so a run that changes nothing leaves the
+    # same bytes.
+    (c.state / "state.json").write_text(json.dumps(state, indent=1, sort_keys=True) + "\n")
+
+
+def init_again(d, *roster) -> tuple:
+    """A Case's init repeated in a fresh state directory, with `roster` as
+    the --roster-sha256 arguments (none: the option left out)."""
+    c = Case(d, bundles())
+    shutil.rmtree(c.state)
+    rc, out = c.monitor("init", "--release-keys", W.rel_dir / "keys", "--ack-signers", W.signers,
+                        "--record-keys", W.record_keys, *roster, "--fleet", "f1", W.keys_pub, c.ledger)
+    return c, rc, out
+
+
+def init_refused(d, needle, *roster) -> tuple:
+    c, rc, out = init_again(d, *roster)
+    return rc == 2 and needle in out and not os.path.lexists(c.state) and not os.path.lexists(c.d / "state.init"), out
+
+
+def case_init_keeps_the_pin(d):
+    c = Case(d, bundles())
+    return json.loads(c.snapshot())["genesis_pin"] == W.pin, c.snapshot().decode()
+
+
+def case_init_refuses_another_pin(d):
+    other = d / "other.sha256"
+    other.write_text("11" * 32 + "\n")
+    return init_refused(d, f"carries genesis pin {W.pin}, the monitor's roster.sha256 is {'11' * 32}",
+                        "--roster-sha256", other)
+
+
+def case_init_needs_the_pin(d):
+    return init_refused(d, "init needs --release-keys, --ack-signers, --record-keys and --roster-sha256")
+
+
+def case_init_refuses_a_malformed_pin(d):
+    bad = d / "bad.sha256"
+    bad.write_text(W.pin)
+    return init_refused(d, "is not 64 lowercase hex digits and LF", "--roster-sha256", bad)
+
+
+def case_run_refuses_a_pin_mismatch(d):
+    c = Case(d, bundles())
+    with_pin(c, "22" * 32)
+    before = c.snapshot()
+    rc, out = c.run()
+    return unchanged(c, before, rc, out, f"carries genesis pin {W.pin}, the monitor's roster.sha256 is {'22' * 32}")
+
+
+def case_run_refuses_a_build_without_a_pin(d):
+    c = Case(d, bundles())
+    stub = d / "policy-no-pin"
+    stub.write_text(f"#!/bin/sh\ncase \"$1\" in --genesis-pin) echo nope;; *) exec {W.policy_bin} \"$@\";; esac\n")
+    stub.chmod(0o755)
+    before = c.snapshot()
+    rc, out = c.monitor("run", "--release-bin", test_release.SEAMS_BIN, "--policy-bin", stub, "--now", NOW, seams=False)
+    return unchanged(c, before, rc, out, "prints no genesis pin ('nope')")
+
+
+def case_shipped_build_with_another_pin(d):
+    """The real shipped build at the default path, under a state pinned to
+    the fixture roster: refused before any ledger is read."""
+    tree = d / "tree"
+    (tree / "tools").mkdir(parents=True)
+    shutil.copyfile(MONITOR[-1], tree / "tools/sigsum-monitor")
+    for rel in ("build/release/target/release/release", "build/policy/target/release/policy",
+                "crates/sigsum-wire/policy/sigsum-generic-2025-1.policy"):
+        (tree / rel).parent.mkdir(parents=True)
+        shutil.copy(ROOT / rel, tree / rel)
+    c = Case(d, bundles())
+    before = c.snapshot()
+    r = subprocess.run([sys.executable, "-B", str(tree / "tools/sigsum-monitor"), "run", "--state", str(c.state)],
+                       capture_output=True, text=True)
+    ok, out = unchanged(c, before, r.returncode, r.stdout + r.stderr, f"carries genesis pin {'0' * 64}")
+    return ok and "accounting" not in out, out
 
 
 CASES = [
@@ -1337,6 +1429,13 @@ CASES = [
     ("ack acks the bytes release verify checked", case_ack_acks_the_bytes_it_verified),
     ("cosignatures exactly 5 min in the future count", case_cosignatures_exactly_5_min_ahead),
     ("the shipped builds at the default paths pass the build check", case_shipped_binaries_at_the_default_paths),
+    ("init keeps the roster's pin in state (D6)", case_init_keeps_the_pin),
+    ("init refuses a policy build with another pin (D6)", case_init_refuses_another_pin),
+    ("init refuses without --roster-sha256 (D6)", case_init_needs_the_pin),
+    ("init refuses a malformed --roster-sha256 (D6)", case_init_refuses_a_malformed_pin),
+    ("run refuses a policy build whose pin is not the state's (D6)", case_run_refuses_a_pin_mismatch),
+    ("run refuses a policy build that prints no pin (D6)", case_run_refuses_a_build_without_a_pin),
+    ("the shipped build with another pin is refused before accounting (D6)", case_shipped_build_with_another_pin),
 ]
 
 

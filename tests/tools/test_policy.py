@@ -9,6 +9,7 @@ Prints "POLICY-FIXTURES <n>" and exits non-zero on any mismatch.
 """
 
 import base64
+import hashlib
 import os
 import pathlib
 import shutil
@@ -1370,6 +1371,63 @@ def case_build_info_names_the_seams(d):
     return rc1 == 0 and out1 == "SEAMS=1\n" and rc2 == 0 and out2 == "SEAMS=0\n", out1 + out2
 
 
+# --- M10 Phase 4 C6: the pin, built and printed ---------------------------
+
+# `make policy-tool`'s own target for these cases (T22): persistent, so
+# only the policy crate recompiles, and never the shared build/policy/target.
+MAKE_TARGET = "build/policy/target-make"
+PIN_NEEDLE = "KOZANE_POLICY_GENESIS_PIN (the genesis-roster pin) is not 64 lowercase hex digits"
+
+
+def make_policy_tool(*args) -> tuple:
+    r = subprocess.run(["make", "-C", str(ROOT), "policy-tool", f"policy_target={MAKE_TARGET}", *map(str, args)],
+                       capture_output=True, text=True, env=dict(os.environ, LC_ALL="C"))
+    return r.returncode, r.stdout + r.stderr
+
+
+def genesis_pin(binary) -> tuple:
+    return run(binary, "--genesis-pin")
+
+
+def case_genesis_pin_prints_the_compiled_pin(d):
+    """The pinned fixture build prints its roster's digest; the shipped
+    build the tracked zero pin; each as 64 hex digits and LF."""
+    rc1, out1 = genesis_pin(BIN)
+    rc2, out2 = genesis_pin(ROOT / "build/policy/target/release/policy")
+    want = (ROOT / "tools/policy/genesis-roster.sha256").read_text()
+    return rc1 == 0 and re.fullmatch(r"[0-9a-f]{64}\n", out1) and out1 != want and rc2 == 0 and out2 == want, out1 + out2
+
+
+def case_make_policy_tool_compiles_the_pin_file(d):
+    """`make policy-tool GENESIS_PIN_FILE=F` builds F's pin in; a plain
+    `make policy-tool` afterwards is back to the zero pin (T3)."""
+    pin = d / "roster.sha256"
+    pin.write_text("5a" * 32 + "\n")
+    rc1, out1 = make_policy_tool(f"GENESIS_PIN_FILE={pin}")
+    rc2, got1 = genesis_pin(ROOT / MAKE_TARGET / "release/policy")
+    rc3, out3 = make_policy_tool()
+    rc4, got2 = genesis_pin(ROOT / MAKE_TARGET / "release/policy")
+    return (rc1 == rc2 == rc3 == rc4 == 0 and got1 == pin.read_text() and got2 == "0" * 64 + "\n",
+            out1 + got1 + out3 + got2)
+
+
+def case_make_policy_tool_refuses_a_malformed_pin_file(d):
+    """A pin file with CRLF fails the compile with the const check's
+    message, and the previous build stays as it was."""
+    binary = ROOT / MAKE_TARGET / "release/policy"
+    rc0, out0 = make_policy_tool()
+    before = binary.read_bytes() if binary.exists() else b""
+    pin = d / "roster.sha256"
+    pin.write_text("5a" * 32 + "\r\n")
+    rc, out = make_policy_tool(f"GENESIS_PIN_FILE={pin}")
+    return rc0 == 0 and rc != 0 and PIN_NEEDLE in out and binary.read_bytes() == before, out0 + out
+
+
+def case_make_policy_tool_refuses_a_missing_pin_file(d):
+    rc, out = make_policy_tool(f"GENESIS_PIN_FILE={d / 'absent'}")
+    return rc != 0 and "is not a file" in out, out
+
+
 # --- M10 plan C4: rotation, the sigsum-go cross-check, restore ------------
 
 def rotated(ctx, d) -> pathlib.Path:
@@ -1613,6 +1671,11 @@ CASES = [
     ("verify --ledger --messages prints each version's log message (M10)", case_verify_ledger_messages),
     ("the submitter key is required and not the placeholder (M10)", case_the_submitter_key_is_required),
     ("--build-info names the seams (M10)", case_build_info_names_the_seams),
+    ("--genesis-pin prints the compiled pin (M10 Phase 4)", case_genesis_pin_prints_the_compiled_pin),
+    ("make policy-tool GENESIS_PIN_FILE compiles the pin in, plain make the zero pin (M10 Phase 4)",
+     case_make_policy_tool_compiles_the_pin_file),
+    ("make policy-tool refuses a malformed pin file (M10 Phase 4)", case_make_policy_tool_refuses_a_malformed_pin_file),
+    ("make policy-tool refuses a missing pin file (M10 Phase 4)", case_make_policy_tool_refuses_a_missing_pin_file),
     ("a payload swapped after approval is refused", case_payload_swapped_after_approval),
     ("the same approver twice is refused", case_same_approver_twice),
     ("one approval only is refused", case_one_approval_only),
@@ -1687,6 +1750,8 @@ CASES = [
 def main() -> int:
     global BIN, APPROVERS, SHIPPED_PINNED
     base = build_binary()
+    # T22: no case leaves a pinned (or any other) build at the shared path.
+    shared = hashlib.sha256(base.read_bytes()).hexdigest()
     session = pathlib.Path(tempfile.mkdtemp(prefix="policy-approvers-"))
     try:
         for a in ("alice", "bob", "carol", "dave"):
@@ -1704,7 +1769,11 @@ def main() -> int:
         BIN = build_binary(_digest(base, roster))
         # M10 plan C4: the same pin without the seams, in its own target.
         SHIPPED_PINNED = build_binary(_digest(base, roster), shipped=True)
-        return run_cases()
+        status = run_cases()
+        if hashlib.sha256(base.read_bytes()).hexdigest() != shared:
+            print(f"FAIL the shared {base.relative_to(ROOT)} changed during the suite")
+            status = 1
+        return status
     finally:
         shutil.rmtree(session, ignore_errors=True)
 

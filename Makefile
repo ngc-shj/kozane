@@ -335,6 +335,13 @@ rp-residue: | $(counts)
 # policy-tool: sigsum-submit's and the monitor's default-path cases run the
 # shipped policy build, which a fresh tree does not have yet.
 transparency: release-tool release-seams policy-tool | $(counts)
+	@# M10 Phase 4 C6, T23: a pin one digit short fails the compile (the
+	@# const check in tools/policy), in its own persistent target directory.
+	! KOZANE_POLICY_GENESIS_PIN=000000000000000000000000000000000000000000000000000000000000000 cargo check --locked --manifest-path tools/policy/Cargo.toml \
+		--target-dir $(BUILD)/policy-badpin/target > $(counts)/policy-badpin.log 2>&1 \
+		|| { echo "transparency: a malformed genesis pin compiled"; exit 1; }
+	grep -q 'KOZANE_POLICY_GENESIS_PIN (the genesis-roster pin) is not 64 lowercase hex digits' $(counts)/policy-badpin.log \
+		|| { cat $(counts)/policy-badpin.log; exit 1; }
 	cargo build --locked -p sigsum-wire --bin sigsum-wire-check > $(counts)/transparency-build.log 2>&1 \
 		|| { cat $(counts)/transparency-build.log; exit 1; }
 	python3 -B tools/sigsum-oracle --wire-check target/debug/sigsum-wire-check > $(counts)/transparency.log 2>&1 \
@@ -408,7 +415,7 @@ laws: | $(counts)
 	cargo run --locked -q -p laws -- check --system $(system) --policy $(policy) --search-path $(BUILD) --no-elf-check
 	echo "LAWS-SYSTEMS 1" > $(counts)/laws
 
-pins: release-tool release-seams policy-tool policy-seams | $(counts)
+pins: release-tool release-seams policy-tool policy-seams mksecrets-tool | $(counts)
 	tools/check-pins > $(counts)/pins.log || { cat $(counts)/pins.log; exit 1; }
 	# M7 plan C8: what the supervisor's source may name (RM7-5).
 	cargo run --locked -q -p supervisor-allowlist -- crates/pds/supervisor/src >> $(counts)/pins.log \
@@ -467,7 +474,7 @@ pins: release-tool release-seams policy-tool policy-seams | $(counts)
 # it_boots (check-selftest only) runs a subset of the boots; such a run
 # prints INTEGRATION-CASES-PARTIAL, which this grep does not take.
 it_boots :=
-test: ct firmware host-launcher | $(counts)
+test: ct firmware host-launcher mksecrets-tool | $(counts)
 	KOZANE_IT_BOOTS="$(it_boots)" python3 tests/integration/run.py > $(counts)/test.log 2>&1 \
 		|| { tail -40 $(counts)/test.log; exit 1; }
 	grep '^INTEGRATION-CASES ' $(counts)/test.log > $(counts)/test
@@ -484,7 +491,7 @@ counts_kzc := $(BUILD)/counts-kzc
 # The KVM device test-kvm requires: without it the gate fails, never skips.
 kvm_dev := /dev/kvm
 .PHONY: test-kvm test-kzc kzc-seams vm-seams
-test-kvm: ct firmware host-launcher vm-seams kzc-seams
+test-kvm: ct firmware host-launcher mksecrets-tool vm-seams kzc-seams
 	rm -rf $(counts_kvm) && mkdir -p $(counts_kvm)
 	KOZANE_SUITE=kvm KOZANE_ACCEL=kvm KOZANE_KVM_DEV=$(kvm_dev) KOZANE_IT_BOOTS="$(it_boots)" \
 		KOZANE_BASELINES=$(abspath $(counts_kvm))/baselines.txt python3 tests/integration/run.py \
@@ -492,7 +499,7 @@ test-kvm: ct firmware host-launcher vm-seams kzc-seams
 	grep '^KVM-CASES ' $(counts_kvm)/test.log > $(counts_kvm)/test
 	tools/check-manifest --identity > $(counts_kvm)/identity
 	tools/check-manifest tests/manifest-kvm.txt $(counts_kvm)
-test-kzc: ct firmware host-launcher kzc-seams
+test-kzc: ct firmware host-launcher mksecrets-tool kzc-seams
 	rm -rf $(counts_kzc) && mkdir -p $(counts_kzc)
 	KOZANE_SUITE=kzc KOZANE_IT_BOOTS="$(it_boots)" \
 		KOZANE_BASELINES=$(abspath $(counts_kzc))/baselines.txt python3 tests/integration/run.py \
@@ -634,9 +641,21 @@ client: | $(counts)
 	  awk '/^test result: ok\./ { n += $$4 } END { print "UNIT-CLIENT-FFI", n + 0 }' $(abspath $(counts))/client-unit-kozane-client-ffi.log; \
 	} > $(counts)/client
 
+# M10 Phase 4 C6, D5: `make policy-tool GENESIS_PIN_FILE=F` compiles F's pin
+# in (the key host's roster.sha256), passed byte for byte so the compiler's
+# check judges the file as it is; without it, the tracked zero pin, whatever
+# the environment holds.
 policy-tool:
-	cargo build --locked --release --manifest-path tools/policy/Cargo.toml --target-dir $(policy_target)
+	$(if $(GENESIS_PIN_FILE),test -f '$(GENESIS_PIN_FILE)' || { echo "policy-tool: GENESIS_PIN_FILE $(GENESIS_PIN_FILE) is not a file"; exit 1; })
+	$(if $(GENESIS_PIN_FILE),pin="$$(cat '$(GENESIS_PIN_FILE)'; echo x)" && KOZANE_POLICY_GENESIS_PIN="$${pin%x}",env -u KOZANE_POLICY_GENESIS_PIN) \
+		cargo build --locked --release --manifest-path tools/policy/Cargo.toml --target-dir $(policy_target)
 	$(policy_bin) --build-info | grep -qx 'SEAMS=0' || { echo "policy-tool: the shipped build is not SEAMS=0"; exit 1; }
+
+# M10 Phase 4 C3, D11: the mksecrets tools/provision runs, a release build
+# at a fixed path, so the provisioning host runs no `cargo run`.
+.PHONY: mksecrets-tool
+mksecrets-tool:
+	cargo build --locked --release -p mksecrets --target-dir $(BUILD)/mksecrets/target
 
 # M10 plan C4: the policy tool with the test log's trust policy, in its own
 # target directory, never shipped (the positive control: SEAMS=1).

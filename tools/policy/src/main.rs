@@ -18,6 +18,7 @@
 //!   policy log-attach --ledger <dir> --keys-pub <dir> --version <v> --proof <file>
 //!   policy slot --ledger <dir> --keys-pub <dir> --version <v> --out <file>
 //!   policy --build-info                                   (SEAMS=0 shipped, SEAMS=1 under test-seams)
+//!   policy --genesis-pin                                  (the compiled-in genesis-roster pin, 64 hex digits)
 //!   policy ledger init --dir <dir> --genesis-roster <roster.toml>
 //!   policy ledger approve-restore --from <copy> --keys-pub <dir> --approver-key <file> --approver-id <id> --head <file> [--supersede <earlier approval>] --out R.approval
 //!   policy ledger restore --from <copy> --dir <dir> --approvals R1 R2 --keys-pub <dir> --head <file>...
@@ -336,8 +337,38 @@ const GENESIS_PIN_HEX: &str = match option_env!("KOZANE_POLICY_GENESIS_PIN") {
     None => include_str!("../genesis-roster.sha256"),
 };
 
+/// The pin's format, checked by the compiler (M10 Phase 4 C6): at most one
+/// trailing LF, then exactly 64 lowercase hex digits. A malformed
+/// `KOZANE_POLICY_GENESIS_PIN` fails the build instead of producing a
+/// binary that refuses every roster at run time.
+const fn pin_is_well_formed(pin: &str) -> bool {
+    let b = pin.as_bytes();
+    let len = if !b.is_empty() && b[b.len() - 1] == b'\n' { b.len() - 1 } else { b.len() };
+    if len != 64 {
+        return false;
+    }
+    let mut i = 0;
+    while i < len {
+        if !matches!(b[i], b'0'..=b'9' | b'a'..=b'f') {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const _: () = assert!(
+    pin_is_well_formed(GENESIS_PIN_HEX),
+    "KOZANE_POLICY_GENESIS_PIN (the genesis-roster pin) is not 64 lowercase hex digits with at most one trailing LF"
+);
+
+/// The pin as `--genesis-pin` prints it: the 64 digits, without the LF.
+fn pin_digits() -> &'static str {
+    GENESIS_PIN_HEX.strip_suffix('\n').unwrap_or(GENESIS_PIN_HEX)
+}
+
 fn read_pin() -> Result<[u8; 32], String> {
-    util::hex_n::<32>(GENESIS_PIN_HEX.trim_end_matches('\n'), "the compiled-in genesis-roster pin")
+    util::hex_n::<32>(pin_digits(), "the compiled-in genesis-roster pin")
 }
 
 // --- render ---------------------------------------------------------------
@@ -1241,6 +1272,13 @@ fn run(args: &[String]) -> Result<(), String> {
             println!("SEAMS={}", u8::from(seams::SEAMS));
             Ok(())
         }
+        // M10 Phase 4 D6: the compiled-in pin, for the deploying tools to
+        // compare with the key host's roster.sha256 before any use.
+        // `--build-info` stays exactly `SEAMS=n` (its exact-match readers).
+        Some("--genesis-pin") => {
+            println!("{}", pin_digits());
+            Ok(())
+        }
         // Not a signing or verification step, just a convenience so a
         // caller (an operator, or the fixture harness) can learn a
         // roster's digest to pin without re-implementing the hash.
@@ -1250,7 +1288,7 @@ fn run(args: &[String]) -> Result<(), String> {
             println!("{}", hex(&Roster::parse(&text)?.digest()));
             Ok(())
         }
-        _ => Err("usage: policy keygen|approver-keygen|fleet|node-digest|render|diff|rp-digest|approve|sign|verify|ledger|log-message|log-attach|slot|roster-digest|--build-info ...".into()),
+        _ => Err("usage: policy keygen|approver-keygen|fleet|node-digest|render|diff|rp-digest|approve|sign|verify|ledger|log-message|log-attach|slot|roster-digest|--build-info|--genesis-pin ...".into()),
     }
 }
 

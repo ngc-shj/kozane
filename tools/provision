@@ -6,11 +6,12 @@ node's anti-rollback NV state and its first bundle.
 
 Usage: provision --tcti TCTI --ek-root CERT --ek-intermediates CERTS --out FILE
        provision record --tcti TCTI --ledger DIR --keys-pub DIR --node NAME --out FILE
-                        [--policy-bin BIN]
+                        (--expect-pin FILE | --policy-bin BIN [--expect-pin FILE])
        provision record-sign --record FILE --key PEM --out FILE
        provision nv --tcti TCTI --ledger DIR --keys-pub DIR --node NAME --record FILE
                     --record-sigs SIG SIG --delete-pub PEM PEM [--delete-keys PEM PEM]
-                    --slot-a FILE [--policy-bin BIN]
+                    --slot-a FILE (--expect-pin FILE | --policy-bin BIN [--expect-pin FILE])
+                    [--record-keys FILE --record-keys-sha256 HEX] [--node-dir DIR]
 
 The SRK flow, failing at the first step that fails:
   0. TPM2_Clear under the platform hierarchy, always (M8 plan D5, S18): no
@@ -61,6 +62,19 @@ the record). It prints `nv_ctr_name`, `nv_base_name` and
 only through TPM2_NV_UndefineSpaceSpecial with both operators' PolicySigned
 (--delete-keys, in --delete-pub's order); without them, `nv` refuses.
 
+M10 Phase 4 (C3, D4, D6): the tools are release builds at fixed paths
+(tools/policy's shipped build, `make policy-tool`; mksecrets, `make
+mksecrets-tool`); `--policy-bin` is the fixtures' test-seams build. The
+shipped policy build's compiled-in genesis pin must equal --expect-pin (the
+key host's roster.sha256, 64 hex digits and LF); a missing, malformed or
+different pin is refused. `nv` takes the fleet's record keys from
+--record-keys, whose sha256 must be --record-keys-sha256 and which may lie
+neither in this checkout nor under --node-dir; without both, the tracked
+file. The record, its signatures, the delete public keys, the ledger and
+--keys-pub are copied into the scratch directory before use, each path
+component opened with O_NOFOLLOW, regular files and directories only: the
+caller's directory is never read in place.
+
 Everything else lives in a fresh 0700 scratch directory removed on every
 path. Control class: fail-closed gate at provisioning; adjudicated by the
 X.509 chain check (openssl), the TPM's ActivateCredential, Clear and NV
@@ -70,10 +84,12 @@ naming it.
 """
 
 import argparse
+import hashlib
 import os
 import pathlib
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -87,6 +103,9 @@ EK_CERT_NV_RSA = "0x01c00002"
 SRK_TEMPLATE = ["-G", "ecc256:aes128cfb", "-g", "sha256", "-a",
                 "fixedtpm|fixedparent|sensitivedataorigin|userwithauth|noda|restricted|decrypt"]
 POLICY_BIN = ROOT / "build/policy/target/release/policy"
+MKSECRETS_BIN = ROOT / "build/mksecrets/target/release/mksecrets"
+# roster.sha256's format, and `policy --genesis-pin`'s output (D6).
+PIN_LINE = re.compile(r"[0-9a-f]{64}\n")
 # The fleets' record keys (M8 plan C3): a tracked file, not a flag.
 RECORD_KEYS = ROOT / "tools/provision-record-keys"
 RECORD_DOMAIN = b"kozane-reprovision-v1\0"
@@ -193,8 +212,7 @@ def provision(a, scratch: pathlib.Path) -> bytes:
     run("SRK", ["tpm2_readpublic", "-Q", "-c", str(srk_ctx), "-o", str(srk_pub)], env)
     run("SRK", ["tpm2_flushcontext", "-t"], env)
     srk = srk_pub.read_bytes()
-    out = run("SRK template", ["cargo", "run", "--locked", "-q", "-p", "mksecrets", "--", "check-srk",
-                               "--srk-public", str(srk_pub)]).decode()
+    out = run("SRK template", [str(MKSECRETS_BIN), "check-srk", "--srk-public", str(srk_pub)]).decode()
     name = out.strip().removeprefix("name=")
     if out.strip() == name or len(name) != 68:
         raise Refused(f"provision: mksecrets check-srk printed no Name: {out!r}")
@@ -240,12 +258,97 @@ def write_new(path: pathlib.Path, data: bytes, mode: int = 0o644):
     os.rename(staged, path)
 
 
-def policy_binary(a) -> str:
+def copy_in(src: str, dst: pathlib.Path, what: str) -> pathlib.Path:
+    """`src`, a file or a directory tree, copied to the new path `dst` in
+    the scratch directory (M10 Phase 4 D4): every component opened with
+    O_NOFOLLOW (a link is refused, not followed), regular files and
+    directories only, so root never reads the caller's directory in
+    place."""
+    try:
+        fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as e:
+        raise Refused(f"provision: {what} {src}: {e.strerror}")
+    try:
+        _copy_fd(fd, dst, what, str(src))
+    finally:
+        os.close(fd)
+    return dst
+
+
+def _copy_fd(fd: int, dst: pathlib.Path, what: str, shown: str):
+    mode = os.fstat(fd).st_mode
+    if stat.S_ISREG(mode):
+        with os.fdopen(os.dup(fd), "rb") as f:
+            data = f.read()
+        with open(dst, "xb") as f:
+            f.write(data)
+    elif stat.S_ISDIR(mode):
+        dst.mkdir(mode=0o700)
+        for name in sorted(os.listdir(fd)):
+            try:
+                child = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+            except OSError as e:
+                raise Refused(f"provision: {what} {shown}/{name}: {e.strerror}")
+            try:
+                _copy_fd(child, dst / name, what, f"{shown}/{name}")
+            finally:
+                os.close(child)
+    else:
+        raise Refused(f"provision: {what} {shown} is not a regular file or a directory")
+
+
+def inside(path: str, root: str) -> bool:
+    path, root = os.path.realpath(path), os.path.realpath(root)
+    return path == root or path.startswith(root.rstrip("/") + "/")
+
+
+def record_keys_file(a, scratch: pathlib.Path) -> pathlib.Path:
+    """The fleets' record keys (C3, S5): --record-keys, checked against
+    --record-keys-sha256 on the bytes then used, or the tracked file."""
+    if a.record_keys is None and a.record_keys_sha256 is None:
+        return RECORD_KEYS
+    if not (a.record_keys and a.record_keys_sha256):
+        raise Refused("provision: --record-keys and --record-keys-sha256 come together")
+    if not re.fullmatch(r"[0-9a-f]{64}", a.record_keys_sha256):
+        raise Refused("provision: --record-keys-sha256 is not 64 lowercase hex digits")
+    for root, what in ((str(ROOT), "this checkout"), (a.node_dir, "the node directory (--node-dir)")):
+        if root and inside(a.record_keys, root):
+            raise Refused(f"provision: --record-keys {a.record_keys} lies inside {what}")
+    copy = copy_in(a.record_keys, scratch / "record-keys", "--record-keys")
+    got = hashlib.sha256(copy.read_bytes()).hexdigest()
+    if got != a.record_keys_sha256:
+        raise Refused(f"provision: --record-keys {a.record_keys} has sha256 {got}, not --record-keys-sha256 "
+                      f"{a.record_keys_sha256}")
+    return copy
+
+
+def check_pin(a, path: str, scratch: pathlib.Path):
+    """D6: the policy build's compiled-in genesis pin equals --expect-pin,
+    which the shipped build requires."""
+    if a.expect_pin is None:
+        if a.policy_bin:
+            return
+        raise Refused("provision: the shipped tools/policy needs --expect-pin (the key host's roster.sha256)")
+    want = copy_in(a.expect_pin, scratch / "expect-pin", "--expect-pin").read_bytes().decode("ascii", "replace")
+    if not PIN_LINE.fullmatch(want):
+        raise Refused(f"provision: --expect-pin {a.expect_pin} is not 64 lowercase hex digits and LF")
+    try:
+        r = subprocess.run([path, "--genesis-pin"], capture_output=True, text=True, cwd=ROOT)
+    except OSError as e:
+        raise Refused(f"provision: cannot run tools/policy {path}: {e}")
+    if r.returncode != 0 or not PIN_LINE.fullmatch(r.stdout):
+        raise Refused(f"provision: tools/policy {path} prints no genesis pin ({(r.stdout or r.stderr).strip()!r})")
+    if r.stdout != want:
+        raise Refused(f"provision: tools/policy {path} carries genesis pin {r.stdout.strip()}, --expect-pin "
+                      f"{a.expect_pin} is {want.strip()}")
+
+
+def policy_binary(a, scratch: pathlib.Path) -> str:
     """tools/policy, checked by its build info before any other use (M10
     plan C4): the default path must be the shipped build (SEAMS=0, the
     production trust policy); `--policy-bin` is the fixtures' test-seams
     build (SEAMS=1). Anything else, build info missing included, is
-    refused."""
+    refused. Then its genesis pin (check_pin)."""
     path, want = (str(a.policy_bin), "SEAMS=1") if a.policy_bin else (str(POLICY_BIN), "SEAMS=0")
     try:
         r = subprocess.run([path, "--build-info"], capture_output=True, text=True, cwd=ROOT)
@@ -255,6 +358,7 @@ def policy_binary(a) -> str:
         got = r.stdout.strip() or "no build info"
         raise Refused(f"provision: tools/policy {path} reports {got!r}, want {want}"
                       + (" (--policy-bin is the test-seams build)" if a.policy_bin else " (the shipped build)"))
+    check_pin(a, path, scratch)
     return path
 
 
@@ -274,21 +378,18 @@ def ledger_head(a, scratch: pathlib.Path) -> Head:
     composition of the entry and its stored Sigsum proof (M10 plan C4), and
     `verify --slot` re-checks those composed bytes: signatures, version and
     the proof. A head without a proof is refused."""
-    policy = policy_binary(a)
-    copy = scratch / "ledger"
-    try:
-        shutil.copytree(a.ledger, copy, symlinks=False)
-    except OSError as e:
-        raise Refused(f"provision: cannot copy the ledger {a.ledger}: {e}")
-    out = run("ledger", [policy, "verify", "--ledger", str(copy), "--keys-pub", a.keys_pub]).decode()
+    policy = policy_binary(a, scratch)
+    copy = copy_in(a.ledger, scratch / "ledger", "the ledger")
+    keys_pub = str(copy_in(a.keys_pub, scratch / "keys-pub", "--keys-pub"))
+    out = run("ledger", [policy, "verify", "--ledger", str(copy), "--keys-pub", keys_pub]).decode()
     m = re.fullmatch(r"policy: ledger verifies up to version (\d+)\n", out)
     if not m:
         raise Refused(f"provision: the ledger holds no signed version: {out.strip()}")
     version = int(m.group(1))
     entry = scratch / "head.bin"
-    run("ledger head slot", [policy, "slot", "--ledger", str(copy), "--keys-pub", a.keys_pub, "--version", str(version),
+    run("ledger head slot", [policy, "slot", "--ledger", str(copy), "--keys-pub", keys_pub, "--version", str(version),
                              "--out", str(entry)])
-    out = run("ledger head", [policy, "verify", "--keys-pub", a.keys_pub, "--slot", str(entry)]).decode()
+    out = run("ledger head", [policy, "verify", "--keys-pub", keys_pub, "--slot", str(entry)]).decode()
     if f" version={version} " not in out:
         raise Refused(f"provision: the ledger head is not version {version}: {out.strip()}")
     approvals = sorted((copy / "approvals" / f"{version:010}").glob("*"))
@@ -495,12 +596,16 @@ def cmd_nv(a, scratch: pathlib.Path) -> str:
     slot_a = pathlib.Path(a.slot_a)
     if slot_a.exists() or slot_a.is_symlink():
         raise Refused(f"provision: {slot_a} already exists")
+    keys_file = record_keys_file(a, scratch)
     head = ledger_head(a, scratch)
+    a.delete_pub = [str(copy_in(p, scratch / f"in-delete-{n}.pem", "--delete-pub")) for n, p in enumerate(a.delete_pub)]
+    record = copy_in(a.record, scratch / "in-record", "--record").read_bytes()
+    sigs = [copy_in(p, scratch / f"in-record-sig-{n}", "--record-sigs") for n, p in enumerate(a.record_sigs)]
     delete_pub = [spki_of(p, False) for p in a.delete_pub]
     if delete_pub[0] == delete_pub[1]:
         raise Refused("provision: the two delete keys are one key")
-    pinned = pinned_record_keys(head.fleet_id)
-    fields = verify_record(pathlib.Path(a.record).read_bytes(), a.record_sigs, pinned, delete_pub, scratch)
+    pinned = pinned_record_keys(head.fleet_id, keys_file)
+    fields = verify_record(record, sigs, pinned, delete_pub, scratch)
     if fields["reset_at_provision"] != "0":
         raise Refused(f"provision: the record's reset_at_provision {fields['reset_at_provision']} is not 0: "
                       "it was not read right after a Clear")
@@ -580,6 +685,7 @@ def subcommand(name: str, argv: list) -> int:
         for opt in ("tcti", "ledger", "keys-pub", "node"):
             ap.add_argument(f"--{opt}", required=True)
         ap.add_argument("--policy-bin")
+        ap.add_argument("--expect-pin")
     if name == "record":
         ap.add_argument("--out", required=True)
     if name == "record-sign":
@@ -591,6 +697,9 @@ def subcommand(name: str, argv: list) -> int:
         ap.add_argument("--delete-pub", nargs=2, required=True)
         ap.add_argument("--delete-keys", nargs=2)
         ap.add_argument("--slot-a", required=True)
+        ap.add_argument("--record-keys")
+        ap.add_argument("--record-keys-sha256")
+        ap.add_argument("--node-dir")
     a = ap.parse_args(argv)
     scratch = pathlib.Path(tempfile.mkdtemp(prefix="kozane-provision-"))
     try:

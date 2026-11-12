@@ -227,6 +227,8 @@ CASES_FOR_GATE = {
              "policy-tool-ledger-proofs-skipped", "pins-trust-reader", "policy-tool-retired-ignored",
              "policy-tool-ambiguity-unchecked", "policy-tool-cross-check-skipped", "policy-tool-restore-no-proofs",
              "provision-seams-unchecked",
+             # M10 Phase 4 C3, D6: provision's pin and record-keys checks.
+             "provision-pin-unchecked", "provision-record-keys-sha-unchecked",
              # M10 plan C2, C5: the release verifier and release.py.
              "release-blob-unchecked", "release-seams-field", "release-attach-cross-check", "release-bin-unchecked",
              "package-debug", "package-waiver", "package-waiver-removed", "mkcert-constraints",
@@ -293,7 +295,10 @@ CASES_FOR_GATE = {
                      "monitor-from-anchor-srk", "monitor-enrol-record-signature", "monitor-enrol-record-sigs-needed",
                      "monitor-internal-error", "monitor-http-exception", "monitor-tool-timeout",
                      "monitor-retired-release-key", "monitor-ack-copy", "monitor-window-future-edge",
-                     "monitor-default-path-shipped"},
+                     "monitor-default-path-shipped",
+                     # M10 Phase 4 C6, D6: the pin's compile-time check and
+                     # the consumers' comparisons.
+                     "policy-pin-const-check", "submit-pin-unchecked", "monitor-pin-unchecked"},
     "rp-residue": {"rp-residue-state-wipe", "rp-residue-scrub", "rp-residue-control", "rp-residue-unscrubbed",
                    "rp-residue-unit", "rp-residue-lint",
                    # M10 plan C9: the whole client's entry points.
@@ -1836,6 +1841,24 @@ CASES = {
     "transparency-submit-inside-repo": (["transparency"], lambda t: edit(
         t, "tools/sigsum-submit", "    if key == ROOT or ROOT in key.parents:", "    if False:"),
                                         "FAIL deny: a submitter key inside the repository"),
+    # M10 Phase 4 C6, T23: without the const check a malformed pin compiles.
+    "policy-pin-const-check": (["transparency"], lambda t: edit(
+        t, "tools/policy/src/main.rs", "    pin_is_well_formed(GENESIS_PIN_HEX),", "    pin_is_well_formed(GENESIS_PIN_HEX) || true,"),
+                               "transparency: a malformed genesis pin compiled"),
+    # M10 Phase 4 D6, C3: each consumer's pin comparison and the record
+    # keys' sha256, each red alone.
+    "provision-pin-unchecked": (["pins"], lambda t: edit(
+        t, "tools/provision", "    if r.stdout != want:\n", "    if False:\n"),
+                                "FAIL deny: a pinned shipped build with another --expect-pin"),
+    "provision-record-keys-sha-unchecked": (["pins"], lambda t: edit(
+        t, "tools/provision", "    if got != a.record_keys_sha256:\n", "    if False:\n"),
+                                            "FAIL deny: --record-keys with one extra line under the original sha256"),
+    "submit-pin-unchecked": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-submit", "        if r.stdout.strip() != pin:\n", "        if False:\n"),
+                             "FAIL deny: genesis_pin other than the policy build's"),
+    "monitor-pin-unchecked": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", "    if r.stdout.strip() != want:\n", "    if False:\n"),
+                              "FAIL run refuses a policy build whose pin is not the state's (D6)"),
     # check-pins P43 over the real PD: a decode of another blob.
     "pins-trust-reader": (["pins"], lambda t: edit(
         t, "crates/pds/policy/src/main.rs", "let trust = sigsum_wire::blob::decode(&TRUST).ok();",
