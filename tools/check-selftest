@@ -277,6 +277,8 @@ CASES_FOR_GATE = {
                      # Review T1: one per C1 check the oracle reaches.
                      "c1-subgroup-counted", "c1-all-threshold", "submit-release-unchecked", "submit-seams-partial", "submit-release-copy", "c1-unknown-log", "c1-submitter-mismatch", "c1-leaf-signature", "c1-tree-head-signature", "c1-bad-cosignature-counted", "c1-unknown-witness-counted", "c1-quorum", "c1-index-range", "c1-root", "c1-small-order-key", "c1-duplicate-cosignature", "c1-too-many-nodes", "c1-uppercase-hex", "c1-path-length",
                      "transparency-submit-inside-repo",
+                     # The key host (D-29): tools/keyhost.
+                     "keyhost-leak", "keyhost-inside-repo", "keyhost-out-in-keydir", "keyhost-attach",
                      # M10 plan C6: the monitor's log side, ack and clear.
                      "monitor-ack-lookup", "monitor-ack-removal", "monitor-cleared-log", "monitor-reason",
                      "monitor-ack-identity", "monitor-global-freeze", "monitor-finding-not-persisted",
@@ -2118,6 +2120,20 @@ CASES = {
     "submit-release-copy": (["transparency"], lambda t: edit(
         t, "tools/sigsum-submit", '"--release", tmp], capture_output=True)\n', '"--release", str(d)], capture_output=True)\n'),
         "FAIL allow: the message is over the bytes check-sig accepted"),
+    # D-29: tools/keyhost's refusals and its attach.
+    "keyhost-leak": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", '    shutil.copytree(keys, out / "keys-pub")\n    check_public(out, kd, config)\n',
+        '    shutil.copytree(keys, out / "keys-pub")\n'),
+        "FAIL deny: an --out holding a private key's bytes"),
+    "keyhost-inside-repo": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", "    if path == ROOT or ROOT in path.parents:\n", "    if False:\n"),
+        "FAIL case_init_inside_repo"),
+    "keyhost-out-in-keydir": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", "    if out == kd or kd in out.parents:\n", "    if False:\n"),
+        "FAIL deny: --out inside the key directory"),
+    "keyhost-attach": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", '    run([policy, "log-attach", *ledger, "--proof", out / f"v{n}.proof"])\n', ""),
+        "FAIL allow: a bundle logged, attached, its slot verifying"),
     "transparency-r-check": (["transparency"], lambda t: edit(
         t, "crates/sigsum-wire/src/lib.rs", "    key_is_sound(key) && sound_r && libcrux_ed25519::verify(",
         "    let _ = sound_r;\n    key_is_sound(key) && libcrux_ed25519::verify("),

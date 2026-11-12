@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""The key custodian's steps of the peer-policy runbook, on the key host
+(docs/operations/peer-policy-runbook.md, "The key host"): make the keys
+once, then log a bundle or a release with them. What it hands on goes to
+an output directory that is checked to hold public files only; the key
+directory itself is never handed on.
+
+Usage:
+  keyhost init KEYDIR --domain D [--approver ID]... [--submitter-key FILE]
+  keyhost log-bundle KEYDIR --ledger DIR --version N --out DIR
+  keyhost log-release KEYDIR --release DIR --out DIR
+
+`init` makes KEYDIR (outside this repository, 0700, new or empty):
+  sigsum-submitter(.pub)   the submitter key, unless --submitter-key names one
+  sigsum-submit.toml       tools/sigsum-submit's config
+  approvers/ID/            approver keys, for a trial fleet whose approvers
+                           are this custodian (real approvers make their own)
+  policy-keys/             the bundle signing keys (`policy keygen`)
+  release-keys/            the release signing keys (`release keygen`)
+  ack, ack.pub             the owner's release ack key (monitor `ack`)
+  public/                  keys-pub/, release-pub/, ack.allowed-signers,
+                           dns-txt, and with approvers roster.toml and
+                           roster.sha256
+It prints the TXT value for _sigsum_v1.<domain> and the roster digest to
+pin (Genesis 3).
+
+`log-bundle` runs after `policy sign`: it logs version N
+(tools/sigsum-submit), attaches the proof (`policy log-attach`) and writes
+v<N>.message, v<N>.proof, v<N>.slot and keys-pub/ to --out.
+`log-release` runs after `make release`: it logs the release, attaches the
+proof (`release.py attach-proof`), signs the ack, and writes release/,
+release-pub/, release.proof, ack.sig and ack.allowed-signers to --out.
+
+The tools are the shipped builds. --policy-bin, --release-bin and
+KOZANE_SIGSUM_SUBMIT are the fixtures' stand-ins, passed on to
+tools/sigsum-submit, which accepts them only together and only as
+test-seams builds.
+"""
+
+import argparse
+import hashlib
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tomllib
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+POLICY_BIN = ROOT / "build/policy/target/release/policy"
+RELEASE_BIN = ROOT / "build/release/target/release/release"
+SIGSUM_KEY = "/opt/sigsum/bin/sigsum-key"
+SUBMIT = ROOT / "tools/sigsum-submit"
+RELEASE_PY = ROOT / "tools/release.py"
+SUBMITTER = "sigsum-submitter.pub"
+ACK_NAMESPACE = "kozane-release-ack"
+
+
+class Refused(Exception):
+    pass
+
+
+def run(cmd: list, *, data: bytes = None, capture=True) -> bytes:
+    """`cmd`'s stdout; a non-zero exit, a missing binary or a hang is refused."""
+    try:
+        r = subprocess.run([str(c) for c in cmd], input=data, capture_output=capture, timeout=600 if capture else None)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Refused(f"keyhost: {pathlib.Path(str(cmd[0])).name}: {e}")
+    if r.returncode != 0:
+        what = " ".join([pathlib.Path(str(cmd[0])).name, *map(str, cmd[1:3])])
+        detail = (r.stderr or r.stdout or b"").decode(errors="replace").strip()
+        raise Refused(f"keyhost: {what} exited {r.returncode}" + (f": {detail}" if detail else ""))
+    return r.stdout or b""
+
+
+def outside_repo(path: pathlib.Path, what: str) -> pathlib.Path:
+    path = path.resolve()
+    if path == ROOT or ROOT in path.parents:
+        raise Refused(f"keyhost: {what} {path} is inside the repository; keys live outside it (D4)")
+    return path
+
+
+def fresh_dir(path: pathlib.Path, what: str, mode: int) -> None:
+    if path.is_symlink() or (path.exists() and not path.is_dir()):
+        raise Refused(f"keyhost: {what} {path} is not a directory")
+    if path.exists() and any(path.iterdir()):
+        raise Refused(f"keyhost: {what} {path} is not empty; nothing is overwritten")
+    path.mkdir(mode=mode, parents=True, exist_ok=True)
+    path.chmod(mode)
+
+
+def init(a) -> None:
+    kd = outside_repo(pathlib.Path(a.keydir), "the key directory")
+    ids = a.approver or []
+    for i in ids:
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", i):
+            raise Refused(f"keyhost: approver ID {i!r}: use 1-32 of a-z 0-9 _ -, starting with a letter or digit")
+    if len(set(ids)) != len(ids):
+        raise Refused("keyhost: an approver ID is given twice")
+    if a.submitter_key:
+        key = outside_repo(pathlib.Path(a.submitter_key), "the submitter key")
+        if not key.is_file() or not pathlib.Path(f"{key}.pub").is_file():
+            raise Refused(f"keyhost: the submitter key needs {key} and {key}.pub")
+        a.submitter_key = key
+    fresh_dir(kd, "the key directory", 0o700)
+    os.umask(0o077)
+    try:
+        make_keys(a, kd, ids)
+    except Refused as e:
+        raise Refused(f"{e}\nkeyhost: {kd} is incomplete; remove it and run init again")
+
+
+def make_keys(a, kd: pathlib.Path, ids: list) -> None:
+    policy, release = a.policy_bin or POLICY_BIN, a.release_bin or RELEASE_BIN
+    key = a.submitter_key or kd / "sigsum-submitter"
+    if not a.submitter_key:
+        run([SIGSUM_KEY, "generate", "-o", key])
+    pub = pathlib.Path(f"{key}.pub")
+    txt = run([SIGSUM_KEY, "to-hex", "-k", pub]).decode().strip()
+    for i in ids:
+        (kd / "approvers").mkdir(mode=0o700, exist_ok=True)
+        run([policy, "approver-keygen", "--dir", kd / "approvers" / i, "--forbid", ROOT])
+    run([policy, "keygen", "--dir", kd / "policy-keys", "--forbid", ROOT])
+    run([release, "keygen", "--dir", kd / "release-keys", "--forbid", ROOT])
+    run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "kozane-ack", "-f", kd / "ack"])
+
+    public = kd / "public"
+    for name, keys in (("keys-pub", kd / "policy-keys"), ("release-pub", kd / "release-keys")):
+        shutil.copyfile(pub, keys / SUBMITTER)
+        (public / name).mkdir(parents=True)
+        for f in ("ed25519.pub", "ml-dsa-65.pub", SUBMITTER):
+            shutil.copyfile(keys / f, public / name / f)
+    (public / "ack.allowed-signers").write_text(f"owner {(kd / 'ack.pub').read_text().strip()}\n")
+    (public / "dns-txt").write_text(txt + "\n")
+    digest = None
+    if ids:
+        (public / "roster.toml").write_text("".join(
+            f'[[approver]]\nid = "{i}"\ned25519_pub = "{(kd / "approvers" / i / "ed25519.pub").read_text().strip()}"\n\n'
+            for i in ids))
+        digest = run([policy, "roster-digest", public / "roster.toml"]).decode().strip()
+        (public / "roster.sha256").write_text(digest + "\n")
+    (kd / "sigsum-submit.toml").write_text(f'key = "{key}"\ndomain = "{a.domain}"\n')
+    for p in [public, *public.rglob("*")]:
+        p.chmod(0o755 if p.is_dir() else 0o644)
+
+    print(f"keyhost: keys in {kd}; hand on only {public}")
+    print(f"TXT _sigsum_v1.{a.domain} = {txt}")
+    if digest:
+        print(f"roster digest (tools/policy/genesis-roster.sha256, then make policy-tool) = {digest}")
+
+
+def keydir(a) -> tuple:
+    kd = outside_repo(pathlib.Path(a.keydir), "the key directory")
+    config = kd / "sigsum-submit.toml"
+    if not config.is_file() or not (kd / "public").is_dir():
+        raise Refused(f"keyhost: {kd} is not a key directory `keyhost init` made")
+    out = pathlib.Path(a.out).resolve()
+    if out == kd or kd in out.parents:
+        raise Refused(f"keyhost: --out {out} is inside the key directory; it is handed on")
+    fresh_dir(out, "--out", 0o755)
+    return kd, config, out
+
+
+def submit(a, config: pathlib.Path, proof: pathlib.Path, *what) -> None:
+    seams = [x for flag, v in (("--policy-bin", a.policy_bin), ("--release-bin", a.release_bin)) if v for x in (flag, v)]
+    # Not captured: sigsum-submit waits for the log and says so.
+    run([sys.executable, "-B", SUBMIT, *what, "--out", proof, "--config", config, *seams], capture=False)
+
+
+def log_bundle(a) -> None:
+    kd, config, out = keydir(a)
+    if not re.fullmatch(r"\d{1,9}", a.version):
+        raise Refused(f"keyhost: --version {a.version!r} is not a version number")
+    n, policy, keys = a.version, a.policy_bin or POLICY_BIN, kd / "public/keys-pub"
+    ledger = ["--ledger", a.ledger, "--keys-pub", keys, "--version", n]
+    submit(a, config, out / f"v{n}.proof", "--bundle", a.ledger, n, "--keys-pub", keys)
+    run([policy, "log-attach", *ledger, "--proof", out / f"v{n}.proof"])
+    (out / f"v{n}.message").write_bytes(run([policy, "log-message", *ledger]))
+    run([policy, "slot", *ledger, "--out", out / f"v{n}.slot"])
+    shutil.copytree(keys, out / "keys-pub")
+    check_public(out, kd, config)
+    print(f"keyhost: version {n} logged and attached; hand on {out}")
+
+
+def log_release(a) -> None:
+    kd, config, out = keydir(a)
+    rel, pub = pathlib.Path(a.release), kd / "public/release-pub"
+    submit(a, config, out / "release.proof", "--release", rel, "--keys-pub", pub)
+    run([sys.executable, "-B", RELEASE_PY, "attach-proof", "--pub", pub, "--release", rel, "--proof", out / "release.proof",
+         *(["--release-bin", a.release_bin] if a.release_bin else [])])
+    shutil.copytree(rel, out / "release")
+    # The runbook's ack pipeline, over the copy handed on.
+    signed = b"kozane-release-v1\0" + (out / "release/manifest").read_bytes() + (out / "release/manifest.sig").read_bytes()
+    data = hashlib.sha256(hashlib.sha256(signed).digest()).digest()
+    (out / "ack.sig").write_bytes(run(["ssh-keygen", "-Y", "sign", "-f", kd / "ack", "-n", ACK_NAMESPACE], data=data))
+    shutil.copytree(pub, out / "release-pub")
+    shutil.copyfile(kd / "public/ack.allowed-signers", out / "ack.allowed-signers")
+    check_public(out, kd, config)
+    print(f"keyhost: release logged, attached and acked; hand on {out}")
+
+
+def check_public(out: pathlib.Path, kd: pathlib.Path, config: pathlib.Path) -> None:
+    """Refuses an --out holding a link, a private key's bytes or an OpenSSH
+    private key: every file under KEYDIR outside public/ that is not a .pub
+    counts as private, and so does the submitter key the config names."""
+    key = pathlib.Path(tomllib.loads(config.read_text())["key"])
+    private = {key, *(p for p in kd.rglob("*") if p.is_file() and not p.is_symlink() and p.suffix != ".pub"
+                      and kd / "public" not in p.parents)}
+    digests = {hashlib.sha256(p.read_bytes()).digest() for p in private if p.is_file()}
+    for p in sorted(out.rglob("*")):
+        if p.is_symlink():
+            raise Refused(f"keyhost: {p} is a link; --out holds plain files only")
+        if p.is_file():
+            data = p.read_bytes()
+            if hashlib.sha256(data).digest() in digests or b"PRIVATE KEY" in data:
+                raise Refused(f"keyhost: {p} holds private key bytes; do not hand {out} on")
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="keyhost", description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    i = sub.add_parser("init")
+    i.add_argument("--approver", action="append")
+    i.add_argument("--submitter-key")
+    i.add_argument("--domain", required=True)
+    b = sub.add_parser("log-bundle")
+    b.add_argument("--ledger", required=True)
+    b.add_argument("--version", required=True)
+    r = sub.add_parser("log-release")
+    r.add_argument("--release", required=True)
+    for p in (b, r):
+        p.add_argument("--out", required=True)
+    for p in (i, b, r):
+        p.add_argument("keydir")
+        p.add_argument("--policy-bin")
+        p.add_argument("--release-bin")
+    a = ap.parse_args(argv)
+    if a.cmd == "init" and not re.fullmatch(r"[a-z0-9.-]+\.[a-z0-9-]+", a.domain):
+        print(f"keyhost: --domain {a.domain!r} is not a domain name", file=sys.stderr)
+        return 1
+    try:
+        {"init": init, "log-bundle": log_bundle, "log-release": log_release}[a.cmd](a)
+    except Refused as e:
+        print(e, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

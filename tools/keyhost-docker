@@ -1,0 +1,33 @@
+#!/bin/sh
+# tools/keyhost on a key host, in the dev image (docker/Makefile's
+# kozane-dev): the repository is mounted at /work as `make -C docker run`
+# does, and the key directory and the current directory at their own
+# paths, so the paths on the command line work unchanged inside. The
+# shipped policy and release tools are built first (a no-op when current).
+#
+#   tools/keyhost-docker init|log-bundle|log-release KEYDIR [ARGS...]
+#
+# Run it from a directory outside the repository that holds the ledger or
+# the release and receives --out. KOZANE_IMAGE overrides the image.
+set -eu
+[ $# -ge 2 ] || { echo "usage: tools/keyhost-docker init|log-bundle|log-release KEYDIR [ARGS...]" >&2; exit 2; }
+repo=$(cd "$(dirname "$0")/.." && pwd)
+cmd=$1
+keydir=$2
+shift 2
+# A bind mount needs its source; init wants it new or empty.
+[ -d "$keydir" ] || mkdir -m 700 "$keydir"
+keydir=$(cd "$keydir" && pwd)
+here=$(pwd)
+case "$here/" in
+"$repo"/*) echo "keyhost-docker: run it from outside the repository" >&2; exit 2 ;;
+esac
+here_mount=
+[ "$here" = "$keydir" ] || here_mount="type=bind,src=$here,dst=$here"
+exec docker run --rm -i -w "$here" \
+	--mount "type=bind,src=$repo,dst=/work" \
+	--mount "type=bind,src=$keydir,dst=$keydir" \
+	${here_mount:+--mount "$here_mount"} \
+	--mount type=volume,src=kozane-cargo-registry,dst=/home/dev/.cargo/registry \
+	"${KOZANE_IMAGE:-kozane-dev:latest}" \
+	sh -c 'make -s -C /work policy-tool release-tool >&2 && exec python3 -B /work/tools/keyhost "$@"' keyhost "$cmd" "$keydir" "$@"

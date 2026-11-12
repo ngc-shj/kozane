@@ -983,3 +983,41 @@ Not rehearsable locally: anything under the production policy, the DNS
 token, `tools/provision` against a TPM, and a real `make image` /
 `make package`. The rehearsal script is build/own-rehearsal/rehearse.sh;
 it is not committed.
+
+### D-29 — the key host as one tool
+
+OWN is the owner's to run, on a host that holds the keys (z1mn). The
+rehearsal of D-28 was a script of some forty commands that only a reader
+of the whole runbook could adapt. Anyone else trying Kozane faces the same
+script. `tools/keyhost` is those commands for one custodian, and
+`tools/keyhost-docker` runs it in the dev image on any Docker host.
+
+- **Scope:** `init` (every key the runbook names, and `public/`),
+  `log-bundle` (Logging a bundle 2–4) and `log-release` (Logging a release
+  1–3). Genesis, provisioning, approvals and the monitor stay the
+  runbook's commands: they are other people's steps.
+- **The boundary:** an automated session reaches any host its owner
+  reaches, so the key host is not out of reach. What the tool adds is
+  that nothing it hands on can carry a key:
+  - only `--out` is handed on;
+  - `--out` may not lie inside the key directory;
+  - a finished `--out` is refused if it holds a link, an OpenSSH private
+    key, or the bytes of any file of the key directory outside `public/`
+    that is not a `.pub`.
+  On gx10, the owner's key directory is out of bounds for the session by
+  rule, enforced by a local hook (not in the repository).
+- **Gates:** `tests/tools/test_keyhost.py`, KEYHOST-CASES 10, in
+  `make transparency`.
+  - `init` runs with the real key tools.
+  - The log steps run against the test log through a stand-in
+    `sigsum-submit`, a policy build pinned to the key directory's roster,
+    and test_release's synthetic package.
+  - The slot verifies under `policy verify --slot`, the release under
+    `release.py verify`, and the ack under `ssh-keygen -Y verify`.
+- **Self-test:** `keyhost-leak`, `keyhost-inside-repo`,
+  `keyhost-out-in-keydir` and `keyhost-attach`, each red on a scratch
+  copy.
+- **Not gated:** `tools/keyhost-docker`, which needs Docker on the host
+  and has no Docker inside the container. It was run once on gx10: `init`
+  succeeded from outside the checkout, and the wrapper refused to run from
+  inside it.

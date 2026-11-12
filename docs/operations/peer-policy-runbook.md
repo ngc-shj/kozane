@@ -225,6 +225,35 @@ The tools run from the repository at the release's tag:
 the monitor's, each with sigsum-go v1.0.0 in `/opt/sigsum/bin` (the dev
 image builds it).
 
+### The key host
+
+`tools/keyhost` runs the custodian's side of the steps below on one key
+host, for an operator who holds the keys alone (a trial fleet, or a single
+owner). `tools/keyhost-docker` runs it in the dev image, so the host needs
+only Docker and a checkout; run it from a directory outside the checkout
+that holds the ledger or the release and receives `--out`:
+
+```
+tools/keyhost-docker init <keys> --domain <domain> [--approver <id>]... [--submitter-key <file>]
+tools/keyhost-docker log-bundle <keys> --ledger <ledger> --version <n> --out <dir>
+tools/keyhost-docker log-release <keys> --release <release dir> --out <dir>
+```
+
+- `init` makes the key directory once (new or empty, outside the
+  checkout, 0700): the submitter key (or `--submitter-key`, an existing
+  one), the approver keys `--approver` names, the policy and release
+  signing keys, the ack key, `sigsum-submit.toml`, and `public/` with
+  every public half under the names the steps below use (`keys-pub/`,
+  `release-pub/`, `ack.allowed-signers`, `roster.toml`). It prints the TXT
+  value for "The submitter key and the DNS token" and the roster digest
+  for Genesis 3. Approvers generated here are one person's; a fleet with
+  real approvers has them run `approver-keygen` on their own devices.
+- `log-bundle` is "Logging a bundle" 2–4 after `policy sign`;
+  `log-release` is "Logging a release" 1–3 after `make release`.
+- Only `--out` is handed on. Each run refuses an `--out` inside the key
+  directory, and refuses one that ends up holding a link or the bytes of
+  any private key. The key directory itself is never copied anywhere.
+
 ### The submitter key and the DNS token
 
 - The submitter custodian generates the key once, with `sigsum-key
