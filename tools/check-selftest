@@ -244,7 +244,7 @@ CASES_FOR_GATE = {
     "lint": {"lint"},
     "audit": {"audit"},
     "lint-pds": {"lint-pds", "tls-audit-names"},
-    "unit": {"unit", "c1-too-long", "c1-unsound-submitter", "c1-decimal-2-63", "d2-bundle-domain", "d2-release-domain",
+    "unit": {"unit", "c1-too-long", "c1-unsound-submitter", "c1-decimal-2-63", "d2-bundle-domain", "d2-release-domain", "mksecrets-spans",
              # M10 plan C2, C3: the trailer, the log page, `[transparency]`.
              "policy-trailer-bound", "policy-trailer-tail", "policy-log-slots", "transparency-quorum-none",
              "c5-forward-burst", "c5-backlog", "c5-interval", "c5-key-calls",
@@ -281,6 +281,18 @@ CASES_FOR_GATE = {
                      "transparency-submit-inside-repo",
                      # The key host (D-29): tools/keyhost.
                      "keyhost-leak", "keyhost-inside-repo", "keyhost-out-in-keydir", "keyhost-attach",
+                     # M10 deploy plan C4, C5: each handoff call site, each new guard, handoff's forms.
+                     "keyhost-handoff-log-release", "keyhost-handoff-record-keys", "keyhost-handoff-peers",
+                     "keyhost-handoff-record-sign", "keyhost-handoff-release", "keyhost-ledger-copy",
+                     "keyhost-operators-overwrite", "keyhost-operators-roster", "keyhost-operators-pin-line",
+                     "keyhost-record-keys-fleet", "keyhost-peers-fleet", "keyhost-peers-rp-digest",
+                     "keyhost-genesis-restart", "keyhost-genesis-done", "keyhost-diff-binding", "keyhost-sign-pending",
+                     "keyhost-sign-genesis-first", "keyhost-record-sign-head", "keyhost-release-commit",
+                     "keyhost-release-commit-missing", "keyhost-release-dirty", "keyhost-docker-pin-missing",
+                     "keyhost-docker-pin-passed",
+                     "handoff-b64-alignment", "handoff-hex-case", "handoff-whitespace", "handoff-link",
+                     "handoff-unlisted", "handoff-marker-base64", "handoff-public-mask", "handoff-hex-key-decoded",
+                     "handoff-blob-spans", "handoff-unreadable-secret",
                      # M10 plan C6: the monitor's log side, ack and clear.
                      "monitor-ack-lookup", "monitor-ack-removal", "monitor-cleared-log", "monitor-reason",
                      "monitor-ack-identity", "monitor-global-freeze", "monitor-finding-not-persisted",
@@ -2143,11 +2155,134 @@ CASES = {
     "submit-release-copy": (["transparency"], lambda t: edit(
         t, "tools/sigsum-submit", '"--release", tmp], capture_output=True)\n', '"--release", str(d)], capture_output=True)\n'),
         "FAIL allow: the message is over the bytes check-sig accepted"),
-    # D-29: tools/keyhost's refusals and its attach.
+    # D-29: tools/keyhost's refusals and its attach. M10 deploy plan C4, T7:
+    # one case per call site of tools/handoff.py (keyhost-leak is log-bundle's).
     "keyhost-leak": (["transparency"], lambda t: edit(
-        t, "tools/keyhost", '    shutil.copytree(keys, out / "keys-pub")\n    check_public(out, kd, config)\n',
-        '    shutil.copytree(keys, out / "keys-pub")\n'),
-        "FAIL deny: an --out holding a private key's bytes"),
+        t, "tools/keyhost",
+        '    handed_on(out, kd, config, [f"v{n}.message", f"v{n}.proof", f"v{n}.slot", "keys-pub/", "ledger/"])\n', ""),
+        "FAIL deny: log-bundle's --out holding a planted file"),
+    "keyhost-handoff-log-release": (["transparency"], lambda t: edit(
+        t, "tools/keyhost",
+        '    handed_on(out, kd, config, ["release/", "release-pub/", "release.proof", "ack.sig", "ack.allowed-signers"])\n',
+        ""),
+        "FAIL deny: log-release's --out holding a planted file"),
+    "keyhost-handoff-record-keys": (["transparency"], lambda t: edit(
+        t, "tools/keyhost",
+        '    handed_on(out, kd, config, ["record-keys", "record-keys.sha256", "delete-1.pub.pem", "delete-2.pub.pem"])\n',
+        ""),
+        "FAIL deny: record-keys' --out holding a planted file"),
+    "keyhost-handoff-peers": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", '    handed_on(out, kd, config, ["peers.toml", "rp.pub"])\n', ""),
+        "FAIL deny: peers' --out holding a key directory secret in base64"),
+    "keyhost-handoff-record-sign": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", '    handed_on(out, kd, config, [f"{record.name}.sig1", f"{record.name}.sig2"])\n', ""),
+        "FAIL deny: record-sign's --out holding a planted file"),
+    "keyhost-handoff-release": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", '    handed_on(out, kd, config, ["release/"])\n', ""),
+        "FAIL deny: release's --out holding a key directory secret"),
+    "keyhost-ledger-copy": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", '    shutil.copytree(a.ledger, out / "ledger", symlinks=True)\n', ""),
+        "FAIL allow: a bundle logged, attached, its slot verifying"),
+    # M10 deploy plan C5: each new keyhost guard.
+    "keyhost-operators-overwrite": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", "    if there:\n", "    if False:\n"),
+        "FAIL deny: add-operators twice changes nothing"),
+    "keyhost-operators-roster": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", '    if not roster.is_file() or not re.fullmatch(r"[0-9a-f]{64}\\n", roster.read_text()):\n',
+        "    if False:\n"),
+        "FAIL deny: add-operators without a roster"),
+    "keyhost-operators-pin-line": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", """config.read_text() + f'genesis_pin = "{pin}"\\n')""", "config.read_text())"),
+        "FAIL allow: add-operators adds the four keys, the fleet ID and the pin line, nothing else"),
+    "keyhost-record-keys-fleet": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", "    if not path.is_file():\n        raise Refused(f\"keyhost: {path} is missing; run keyhost "
+        "add-operators first\")\n", ""),
+        "FAIL deny: record-keys without a fleet ID"),
+    "keyhost-peers-fleet": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", "    if theirs != fid:\n", "    if False:\n"),
+        "FAIL deny: peers for another fleet"),
+    "keyhost-peers-rp-digest": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", "    if got != digest[1]:\n", "    if False:\n"),
+        "FAIL deny: peers whose rp.pub is not the entry's"),
+    "keyhost-genesis-restart": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", "        if not a.restart:\n", "        if False:\n"),
+        "FAIL deny: genesis over an existing --work without --restart"),
+    "keyhost-genesis-done": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", "        if ledger.is_dir() and ledger_height(policy, ledger, kd) is not None:\n",
+        "        if False:\n"),
+        "FAIL deny: genesis --restart once v0 is signed"),
+    "keyhost-diff-binding": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", '    if not m or m[1] != a.diff_sha256 or pending.read_text() != a.diff_sha256 + "\\n":\n',
+        "    if not m:\n"),
+        "FAIL deny: genesis with another diff approves nothing"),
+    "keyhost-sign-pending": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", '    if (work / "draft.bin").exists() and not a.restart:\n', "    if False:\n"),
+        "FAIL deny: sign over a pending draft without --restart"),
+    "keyhost-sign-genesis-first": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", "    if height is None:\n        raise Refused(f\"keyhost: {ledger} holds no signed version; "
+        "the first one is keyhost genesis\")\n", ""),
+        "FAIL deny: sign before any genesis"),
+    "keyhost-record-sign-head": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", "    if any(fields.get(k) != v for k, v in want.items()):\n", "    if False:\n"),
+        "FAIL deny: record-sign of a record whose body_sha256 is not the ledger head's"),
+    "keyhost-release-commit": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", '    if commit.read_text() != head + "\\n":\n', "    if False:\n"),
+        "FAIL deny: release of a package whose commit is other"),
+    "keyhost-release-commit-missing": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", "    if not commit.is_file():\n", "    if False:\n"),
+        "FAIL deny: release of a package whose commit is no-commit"),
+    "keyhost-release-dirty": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", "    if dirty:\n", "    if False:\n"),
+        "FAIL deny: release from a checkout with changes"),
+    "keyhost-docker-pin-missing": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '\t[ -f "$pin" ] || { echo "keyhost-docker: $pin is missing; the policy build has no pin '
+        'to take (D6)" >&2; exit 2; }\n', ""),
+        "FAIL deny: keyhost-docker without KEYDIR's roster.sha256"),
+    "keyhost-docker-pin-passed": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '\tmake -s -C /work policy-tool release-tool GENESIS_PIN_FILE="$pin" >&2 || exit 1\n',
+        "\tmake -s -C /work policy-tool release-tool >&2 || exit 1\n"),
+        "FAIL allow: keyhost-docker mounts the repo, KEYDIR, the cwd and the submitter's directory read-only, "
+        "and pins the build to roster.sha256"),
+    # M10 deploy plan C4: the spans handoff scans a secrets blob for.
+    "mksecrets-spans": (["unit"], lambda t: edit(
+        t, "tools/mksecrets/src/main.rs",
+        "        Kind::Key => &[(secret_blob::GATEWAY_PRIVATE_AT, 32), (secret_blob::BOOT_SEED_AT, 32)],\n",
+        "        Kind::Key => &[(secret_blob::GATEWAY_PRIVATE_AT, 32)],\n"),
+        "---- tests::blob_spans_cover_exactly_the_secret_fields stdout ----"),
+    # M10 deploy plan C4, T18: tools/handoff.py's forms and refusals.
+    "handoff-b64-alignment": (["transparency"], lambda t: edit(
+        t, "tools/handoff.py", "    for a in range(3):\n", "    for a in range(1):\n"),
+        ("FAIL base64, alignment 1: refused", "FAIL base64, alignment 2: refused")),
+    "handoff-hex-case": (["transparency"], lambda t: edit(
+        t, "tools/handoff.py", '("hex", self.hex, bare.lower())', '("hex", self.hex, bare)'),
+        "FAIL hex, upper case: refused"),
+    "handoff-whitespace": (["transparency"], lambda t: edit(
+        t, "tools/handoff.py", "        bare = data.translate(None, WHITESPACE)\n        for form,",
+        "        bare = data\n        for form,"),
+        "FAIL hex, wrapped: refused"),
+    "handoff-link": (["transparency"], lambda t: edit(
+        t, "tools/handoff.py", "            if stat.S_ISLNK(mode):\n", "            if False:\n"),
+        "FAIL a link inside an admitted tree refused"),
+    "handoff-unlisted": (["transparency"], lambda t: edit(
+        t, "tools/handoff.py", "            if not admitted(rel, files, trees):\n", "            if False:\n"),
+        "FAIL an unlisted file refused"),
+    "handoff-marker-base64": (["transparency"], lambda t: edit(
+        t, "tools/handoff.py", "        if core in b64:\n", "        if False:\n"),
+        "FAIL OpenSSH's magic in base64, alignment 1 refused"),
+    "handoff-public-mask": (["transparency"], lambda t: edit(
+        t, "tools/handoff.py", '            covered[i:i + WINDOW] = b"\\1" * WINDOW\n', "            pass\n"),
+        "FAIL public bytes excluded"),
+    "handoff-hex-key-decoded": (["transparency"], lambda t: edit(
+        t, "tools/handoff.py", "        out.append(bytes.fromhex(bare.decode()))\n", "        pass\n"),
+        "FAIL a hex key file's binary bytes refused"),
+    "handoff-blob-spans": (["transparency"], lambda t: edit(
+        t, "tools/handoff.py", "    spans += [s for b in blobs for s in blob_spans(pathlib.Path(b), mksecrets or MKSECRETS)]\n",
+        '    spans += [read(pathlib.Path(b), "the blob") for b in blobs]\n'),
+        "FAIL a blob's seed refused as hex; its header and checksum pass"),
+    "handoff-unreadable-secret": (["transparency"], lambda t: edit(
+        t, "tools/handoff.py", "    spans = [s for p in secrets for s in own_decodings(read(pathlib.Path(p), \"the secret\"))]\n",
+        "    spans = [s for p in secrets if pathlib.Path(p).is_file() for s in own_decodings(pathlib.Path(p).read_bytes())]\n"),
+        "FAIL an unreadable secret refused"),
     "keyhost-inside-repo": (["transparency"], lambda t: edit(
         t, "tools/keyhost", "    if path == ROOT or ROOT in path.parents:\n", "    if False:\n"),
         "FAIL case_init_inside_repo"),

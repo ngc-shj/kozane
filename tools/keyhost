@@ -2,11 +2,19 @@
 """The key custodian's steps of the peer-policy runbook, on the key host
 (docs/operations/peer-policy-runbook.md, "The key host"): make the keys
 once, then log a bundle or a release with them. What it hands on goes to
-an output directory that is checked to hold public files only; the key
-directory itself is never handed on.
+an output directory that passes tools/handoff.py (its named files only, no
+secret of the key directory in any form handoff checks); the key directory
+itself is never handed on.
 
 Usage:
   keyhost init KEYDIR --domain D [--approver ID]... [--submitter-key FILE]
+  keyhost add-operators KEYDIR
+  keyhost record-keys KEYDIR --out DIR
+  keyhost peers KEYDIR --entry FILE --rp-pub FILE --allowed-ip IP/LEN --rule PROTO:DST/LEN:PORTS... --fleet F --out DIR
+  keyhost genesis KEYDIR --work DIR (--fleet F --peers P [--restart] | --diff-sha256 H)
+  keyhost sign KEYDIR --work DIR (--draft D [--restart] | --diff-sha256 H)
+  keyhost record-sign KEYDIR --work DIR --record R --out DIR
+  keyhost release KEYDIR --pkg DIR --out DIR
   keyhost log-bundle KEYDIR --ledger DIR --version N --out DIR
   keyhost log-release KEYDIR --release DIR --out DIR
 
@@ -21,24 +29,66 @@ Usage:
   public/                  keys-pub/, release-pub/, ack.allowed-signers,
                            dns-txt, and with approvers roster.toml and
                            roster.sha256
-It prints the TXT value for _sigsum_v1.<domain> and the roster digest to
-pin (Genesis 3).
+It prints the TXT value for _sigsum_v1.<domain> and the roster digest the
+builds pin (GENESIS_PIN_FILE, M10 deploy plan D5, D6).
+
+`add-operators` (M10 deploy plan C5, F4) extends a KEYDIR with a roster and
+writes no file it already holds, but for one line added to
+sigsum-submit.toml:
+  operators/record-{1,2}.pem   the two record keys (Ed25519, openssl)
+  operators/delete-{1,2}.pem   the two NV delete keys (ECC P-256, openssl)
+  public/record-{1,2}.pub.pem and public/delete-{1,2}.pub.pem
+  public/fleet-id              16 bytes from the OS, 32 hex digits
+  sigsum-submit.toml           genesis_pin = "<public/roster.sha256>"
+`record-keys` writes record-keys (`<fleet_id> <Ed25519 public, hex>` per
+record key, tools/provision-record-keys' format), record-keys.sha256 and
+delete-{1,2}.pub.pem, the fleet ID read from public/fleet-id.
+`peers` composes peers.toml: one peer from a `kzc keygen` entry, whose
+rp_digest must be --rp-pub's; its allowed IP; one group of the --rule
+`tcp|udp|icmp:DST/LEN:PORT[-PORT]` rules. It copies rp.pub beside it. Its
+fleet_id is --fleet's, which must be public/fleet-id.
+`genesis` without --diff-sha256 makes --work (refused when it exists and is
+not empty, unless --restart before v0 is signed): the ledger
+(--work/ledger, from public/roster.toml) and the draft rendered from
+--peers and --fleet; it prints the diff and its digest, and stops. With
+--diff-sha256 it approves that persisted draft as every approver in
+approvers/ (their head files in --work/heads) and signs v0 into the
+ledger; a digest that is not the draft's approves nothing. `sign` does the
+same for the next version of --work's ledger, the draft copied from
+--draft.
+`record-sign` signs a provisioning record with both record keys
+(`tools/provision record-sign`), once its v0, body_sha256 and fleet_id are
+--work's ledger head; it writes <record>.sig1 and <record>.sig2.
+`release` runs `make release` over a handed-on package (M10 deploy plan
+D11): the package's `commit` file must hold this checkout's HEAD (40 hex
+digits and LF; a `-dirty` commit is refused) and this checkout must be
+clean (`git status --porcelain` prints nothing). It writes --out/release.
 
 `log-bundle` runs after `policy sign`: it logs version N
 (tools/sigsum-submit), attaches the proof (`policy log-attach`) and writes
-v<N>.message, v<N>.proof, v<N>.slot and keys-pub/ to --out.
+v<N>.message, v<N>.proof, v<N>.slot, keys-pub/ and a copy of the ledger
+(ledger/) to --out.
 `log-release` runs after `make release`: it logs the release, attaches the
 proof (`release.py attach-proof`), signs the ack, and writes release/,
 release-pub/, release.proof, ack.sig and ack.allowed-signers to --out.
 
-The tools are the shipped builds. --policy-bin, --release-bin and
-KOZANE_SIGSUM_SUBMIT are the fixtures' stand-ins, passed on to
-tools/sigsum-submit, which accepts them only together and only as
-test-seams builds.
+Every --out passes tools/handoff.py with its own list of names. The
+secrets are every file under KEYDIR outside public/ that is not a .pub,
+and the submitter key the config names; the public files (excluded from
+the secret set) are public/ and every .pub.
+
+The tools are the shipped builds; before the shipped policy build is used,
+its `--genesis-pin` must equal public/roster.sha256 (M10 deploy plan D6).
+--policy-bin, --release-bin and KOZANE_SIGSUM_SUBMIT are the fixtures'
+stand-ins, passed on to tools/sigsum-submit, which accepts them only
+together and only as test-seams builds.
 """
 
 import argparse
+import base64
+import binascii
 import hashlib
+import ipaddress
 import os
 import pathlib
 import re
@@ -48,23 +98,33 @@ import sys
 import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+import handoff  # noqa: E402
+
 POLICY_BIN = ROOT / "build/policy/target/release/policy"
 RELEASE_BIN = ROOT / "build/release/target/release/release"
 SIGSUM_KEY = "/opt/sigsum/bin/sigsum-key"
 SUBMIT = ROOT / "tools/sigsum-submit"
 RELEASE_PY = ROOT / "tools/release.py"
+PROVISION = ROOT / "tools/provision"
 SUBMITTER = "sigsum-submitter.pub"
 ACK_NAMESPACE = "kozane-release-ack"
+RECORD_KEYS = ("record-1", "record-2")
+DELETE_KEYS = ("delete-1", "delete-2")
+# DER SubjectPublicKeyInfo of an Ed25519 key, before its 32 raw bytes.
+ED25519_SPKI = bytes.fromhex("302a300506032b6570032100")
+HEX64 = re.compile(r"[0-9a-f]{64}")
 
 
 class Refused(Exception):
     pass
 
 
-def run(cmd: list, *, data: bytes = None, capture=True) -> bytes:
+def run(cmd: list, *, data: bytes = None, capture=True, env=None) -> bytes:
     """`cmd`'s stdout; a non-zero exit, a missing binary or a hang is refused."""
     try:
-        r = subprocess.run([str(c) for c in cmd], input=data, capture_output=capture, timeout=600 if capture else None)
+        r = subprocess.run([str(c) for c in cmd], input=data, capture_output=capture, env=env,
+                           timeout=600 if capture else None)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise Refused(f"keyhost: {pathlib.Path(str(cmd[0])).name}: {e}")
     if r.returncode != 0:
@@ -147,19 +207,350 @@ def make_keys(a, kd: pathlib.Path, ids: list) -> None:
     print(f"keyhost: keys in {kd}; hand on only {public}")
     print(f"TXT _sigsum_v1.{a.domain} = {txt}")
     if digest:
-        print(f"roster digest (tools/policy/genesis-roster.sha256, then make policy-tool) = {digest}")
+        print(f"roster digest (public/roster.sha256, the builds' GENESIS_PIN_FILE) = {digest}")
 
 
-def keydir(a) -> tuple:
+def known_keydir(a) -> tuple:
     kd = outside_repo(pathlib.Path(a.keydir), "the key directory")
     config = kd / "sigsum-submit.toml"
     if not config.is_file() or not (kd / "public").is_dir():
         raise Refused(f"keyhost: {kd} is not a key directory `keyhost init` made")
+    return kd, config
+
+
+def keydir(a) -> tuple:
+    kd, config = known_keydir(a)
     out = pathlib.Path(a.out).resolve()
     if out == kd or kd in out.parents:
         raise Refused(f"keyhost: --out {out} is inside the key directory; it is handed on")
     fresh_dir(out, "--out", 0o755)
     return kd, config, out
+
+
+def handed_on(out: pathlib.Path, kd: pathlib.Path, config: pathlib.Path, admit: list) -> None:
+    """tools/handoff.py over --out, with KEYDIR's secrets: every file outside
+    public/ that is not a .pub, and the submitter key; public/ and every
+    .pub are what it already publishes."""
+    key = pathlib.Path(tomllib.loads(config.read_text())["key"])
+    files = [p for p in kd.rglob("*") if p.is_file() and not p.is_symlink()]
+    public = {pathlib.Path(f"{key}.pub"),
+              *(p for p in files if p.suffix == ".pub" or kd / "public" in p.parents)}
+    secrets = {key, *(p for p in files if p not in public)}
+    try:
+        handoff.check(out, admit, sorted(secrets), public=sorted(public))
+    except handoff.Refused as e:
+        raise Refused(f"{e}\nkeyhost: do not hand {out} on")
+
+
+def policy_of(a, kd: pathlib.Path):
+    """The policy tool to use for this fleet: the fixtures' --policy-bin, or
+    the shipped build once its compiled-in pin is public/roster.sha256 (D6)."""
+    if a.policy_bin:
+        return a.policy_bin
+    want = kd / "public/roster.sha256"
+    if not want.is_file():
+        raise Refused(f"keyhost: {want} is missing; the shipped policy build's pin cannot be checked (D6)")
+    got = run([POLICY_BIN, "--genesis-pin"]).decode()
+    if not re.fullmatch(r"[0-9a-f]{64}\n", got) or got != want.read_text():
+        raise Refused(f"keyhost: the shipped policy build pins {got.strip()!r}, not {want}'s "
+                      f"{want.read_text().strip()}; rebuild it with make policy-tool GENESIS_PIN_FILE={want} (D6)")
+    return POLICY_BIN
+
+
+def fleet_id(kd: pathlib.Path) -> str:
+    path = kd / "public/fleet-id"
+    if not path.is_file():
+        raise Refused(f"keyhost: {path} is missing; run keyhost add-operators first")
+    fid = path.read_text()
+    if not re.fullmatch(r"[0-9a-f]{32}\n", fid):
+        raise Refused(f"keyhost: {path} is not 32 lowercase hex digits and LF")
+    return fid.strip()
+
+
+def add_operators(a) -> None:
+    kd, config = known_keydir(a)
+    roster = kd / "public/roster.sha256"
+    if not roster.is_file() or not re.fullmatch(r"[0-9a-f]{64}\n", roster.read_text()):
+        raise Refused(f"keyhost: {roster} is missing or malformed; init the key directory with --approver")
+    pin = roster.read_text().strip()
+    ops, public = kd / "operators", kd / "public"
+    targets = [ops, public / "fleet-id", *(public / f"{n}.pub.pem" for n in RECORD_KEYS + DELETE_KEYS)]
+    there = [str(t) for t in targets if t.exists() or t.is_symlink()]
+    if "genesis_pin" in tomllib.loads(config.read_text()):
+        there.append(f"{config}'s genesis_pin")
+    if there:
+        raise Refused(f"keyhost: {kd} already has operators ({', '.join(there)}); nothing is overwritten")
+    os.umask(0o077)
+    ops.mkdir(mode=0o700)
+    try:
+        for n in RECORD_KEYS:
+            run(["openssl", "genpkey", "-algorithm", "ed25519", "-out", ops / f"{n}.pem"])
+        for n in DELETE_KEYS:
+            run(["openssl", "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", ops / f"{n}.pem"])
+        for n in RECORD_KEYS + DELETE_KEYS:
+            run(["openssl", "pkey", "-in", ops / f"{n}.pem", "-pubout", "-out", public / f"{n}.pub.pem"])
+            (public / f"{n}.pub.pem").chmod(0o644)
+        fid = os.urandom(16).hex()
+        (public / "fleet-id").write_text(fid + "\n")
+        (public / "fleet-id").chmod(0o644)
+        staged = kd / ".sigsum-submit.toml.keyhost"
+        staged.write_text(config.read_text() + f'genesis_pin = "{pin}"\n')
+        os.rename(staged, config)
+    except (Refused, OSError) as e:
+        raise Refused(f"{e}\nkeyhost: {kd} is half-extended; remove operators/, public/fleet-id and "
+                      "public/*.pub.pem, then run add-operators again")
+    print(f"keyhost: record and delete keys in {ops}")
+    print(f"fleet ID (public/fleet-id) = {fid}")
+    print(f"genesis pin (sigsum-submit.toml) = {pin}")
+
+
+def record_keys(a) -> None:
+    kd, config, out = keydir(a)
+    fid = fleet_id(kd)
+    lines = []
+    for n in RECORD_KEYS:
+        der = run(["openssl", "pkey", "-pubin", "-in", kd / "public" / f"{n}.pub.pem", "-outform", "DER"])
+        if len(der) != len(ED25519_SPKI) + 32 or not der.startswith(ED25519_SPKI):
+            raise Refused(f"keyhost: public/{n}.pub.pem is not an Ed25519 key")
+        lines.append(f"{fid} {der[len(ED25519_SPKI):].hex()}\n")
+    text = "".join(lines).encode()
+    (out / "record-keys").write_bytes(text)
+    digest = hashlib.sha256(text).hexdigest()
+    (out / "record-keys.sha256").write_text(digest + "\n")
+    for n in DELETE_KEYS:
+        shutil.copyfile(kd / "public" / f"{n}.pub.pem", out / f"{n}.pub.pem")
+    handed_on(out, kd, config, ["record-keys", "record-keys.sha256", "delete-1.pub.pem", "delete-2.pub.pem"])
+    print(f"keyhost: record keys of fleet {fid}; hand on {out}")
+    print(f"record-keys sha256 = {digest}")
+
+
+def parse_rule(rule: str) -> str:
+    m = re.fullmatch(r"(tcp|udp|icmp):([0-9./]+):(\d{1,5})(?:-(\d{1,5}))?", rule)
+    try:
+        dst = ipaddress.IPv4Network(m[2]) if m else None
+    except ValueError:
+        dst = None
+    lo = int(m[3]) if m else 0
+    hi = int(m[4]) if m and m[4] else lo
+    if not dst or "/" not in m[2] or not lo <= hi <= 65535 or (m[1] == "icmp" and hi != 0):
+        raise Refused(f"keyhost: --rule {rule!r} is not tcp|udp|icmp:DST/LEN:PORT[-PORT] (icmp: port 0)")
+    return f'\n[[groups.rules]]\ndst = "{dst}"\nproto = "{m[1]}"\nport_lo = {lo}\nport_hi = {hi}\n'
+
+
+def peers(a) -> None:
+    kd, config, out = keydir(a)
+    policy = policy_of(a, kd)
+    fid = fleet_id(kd)
+    try:
+        theirs = tomllib.loads(pathlib.Path(a.fleet).read_text()).get("fleet_id")
+    except (OSError, tomllib.TOMLDecodeError) as e:
+        raise Refused(f"keyhost: --fleet {a.fleet}: {e}")
+    if theirs != fid:
+        raise Refused(f"keyhost: --fleet names fleet {theirs!r}, public/fleet-id is {fid}")
+    try:
+        entry = pathlib.Path(a.entry).read_text()
+    except (OSError, UnicodeDecodeError) as e:
+        raise Refused(f"keyhost: --entry {a.entry}: {e}")
+    wg = re.search(r'^wg_pub = "([A-Za-z0-9+/]{43}=)"$', entry, re.M)
+    digest = re.search(r"^# rp_digest = ([0-9a-f]{64})$", entry, re.M)
+    try:
+        if not wg or len(base64.b64decode(wg[1], validate=True)) != 32 or not digest:
+            raise ValueError
+    except (ValueError, binascii.Error):
+        raise Refused(f"keyhost: --entry {a.entry} is not a `kzc keygen` entry (wg_pub and rp_digest)")
+    got = run([policy, "rp-digest", a.rp_pub]).decode().strip()
+    if got != digest[1]:
+        raise Refused(f"keyhost: --rp-pub's digest is {got}, the entry's rp_digest is {digest[1]}")
+    try:
+        allowed = ipaddress.IPv4Network(a.allowed_ip)
+    except ValueError:
+        allowed = None
+    if not allowed or "/" not in a.allowed_ip:
+        raise Refused(f"keyhost: --allowed-ip {a.allowed_ip!r} is not IP/LEN")
+    rules = "".join(parse_rule(r) for r in a.rule)
+    (out / "peers.toml").write_text(
+        f'fleet_id = "{fid}"\nmin_release = 0\n\n[[peers]]\nwg_pub = "{wg[1]}"\nrp_pub_path = "rp.pub"\n'
+        f'allowed_ips = ["{allowed}"]\ngroups = ["peers"]\n\n[[groups]]\nname = "peers"\n{rules}')
+    shutil.copyfile(a.rp_pub, out / "rp.pub")
+    handed_on(out, kd, config, ["peers.toml", "rp.pub"])
+    print(f"keyhost: peers.toml for fleet {fid}; hand on {out}")
+
+
+def ledger_height(policy, ledger: pathlib.Path, kd: pathlib.Path):
+    """The ledger's head version, None while it is empty."""
+    out = run([policy, "verify", "--ledger", ledger, "--keys-pub", kd / "public/keys-pub"]).decode()
+    if out == "policy: ledger verifies (genesis, empty)\n":
+        return None
+    m = re.fullmatch(r"policy: ledger verifies up to version (\d+)\n", out)
+    if not m:
+        raise Refused(f"keyhost: policy verify --ledger printed {out.strip()!r}")
+    return int(m[1])
+
+
+def work_dir(a, kd: pathlib.Path) -> pathlib.Path:
+    work = pathlib.Path(a.work).resolve()
+    if work == kd or kd in work.parents:
+        raise Refused(f"keyhost: --work {work} is inside the key directory")
+    return work
+
+
+def stage_draft(policy, work: pathlib.Path, make_draft) -> None:
+    """Writes --work's pending draft (make_draft(path)), then prints its
+    diff and digest, which the second call must name."""
+    draft, pending = work / "draft.bin", work / "diff.sha256"
+    make_draft(draft)
+    text = run([policy, "diff", "--ledger", work / "ledger", "--draft", draft]).decode()
+    m = re.search(r"^diff_sha256=([0-9a-f]{64})$", text, re.M)
+    if not m:
+        raise Refused(f"keyhost: policy diff printed no diff_sha256: {text.strip()}")
+    pending.write_text(m[1] + "\n")
+    print(text, end="")
+    print(f"keyhost: read the diff above; approve it with --diff-sha256 {m[1]}")
+
+
+def approve_and_sign(a, kd: pathlib.Path, policy, work: pathlib.Path, version: int) -> None:
+    """Approves --work's pending draft as every approver in approvers/, but
+    only when its diff is --diff-sha256, then signs it as `version`."""
+    ledger, draft, pending = work / "ledger", work / "draft.bin", work / "diff.sha256"
+    if not draft.is_file() or not pending.is_file():
+        raise Refused(f"keyhost: --work {work} holds no pending draft; run without --diff-sha256 first")
+    if not HEX64.fullmatch(a.diff_sha256):
+        raise Refused(f"keyhost: --diff-sha256 {a.diff_sha256!r} is not 64 lowercase hex digits")
+    text = run([policy, "diff", "--ledger", ledger, "--draft", draft]).decode()
+    m = re.search(r"^diff_sha256=([0-9a-f]{64})$", text, re.M)
+    if not m or m[1] != a.diff_sha256 or pending.read_text() != a.diff_sha256 + "\n":
+        raise Refused(f"keyhost: the pending draft's diff is {m[1] if m else '?'}, not --diff-sha256 "
+                      f"{a.diff_sha256}; nothing is approved")
+    ids = sorted(p.name for p in (kd / "approvers").iterdir() if p.is_dir()) if (kd / "approvers").is_dir() else []
+    if not ids:
+        raise Refused(f"keyhost: {kd}/approvers holds no approver")
+    heads, approvals = work / "heads", work / f"approvals-v{version}"
+    heads.mkdir(mode=0o700, exist_ok=True)
+    shutil.rmtree(approvals, ignore_errors=True)
+    approvals.mkdir(mode=0o700)
+    try:
+        for i in ids:
+            run([policy, "approve", "--ledger", ledger, "--draft", draft, "--diff-sha256", a.diff_sha256,
+                 "--approver-key", kd / "approvers" / i / "ed25519.key", "--approver-id", i,
+                 "--head", heads / f"{i}.head", "--out", approvals / f"{i}.approval"])
+        run([policy, "sign", "--ledger", ledger, "--draft", draft,
+             "--approvals", *(approvals / f"{i}.approval" for i in ids),
+             "--keys", kd / "policy-keys", "--out", work / f"v{version}.bin"])
+    finally:
+        shutil.rmtree(approvals, ignore_errors=True)
+    draft.unlink()
+    pending.unlink()
+    print(f"keyhost: version {version} approved by {', '.join(ids)} and signed into {ledger}")
+
+
+def genesis(a) -> None:
+    kd, _ = known_keydir(a)
+    policy = policy_of(a, kd)
+    work = work_dir(a, kd)
+    ledger = work / "ledger"
+    if a.diff_sha256 is not None:
+        if a.fleet or a.peers or a.restart:
+            raise Refused("keyhost: --diff-sha256 approves the persisted draft; --fleet, --peers and --restart "
+                          "belong to the first call")
+        if not ledger.is_dir() or ledger_height(policy, ledger, kd) is not None:
+            raise Refused(f"keyhost: {ledger} is not a ledger awaiting its genesis")
+        approve_and_sign(a, kd, policy, work, 0)
+        return
+    if not a.fleet or not a.peers:
+        raise Refused("keyhost: the first genesis call needs --fleet and --peers")
+    if work.is_symlink() or (work.exists() and not work.is_dir()):
+        raise Refused(f"keyhost: --work {work} is not a directory")
+    if work.exists() and any(work.iterdir()):
+        if not a.restart:
+            raise Refused(f"keyhost: --work {work} holds a genesis under way; --restart starts it over")
+        if ledger.is_dir() and ledger_height(policy, ledger, kd) is not None:
+            raise Refused(f"keyhost: {ledger} holds a signed version; the genesis is done")
+        for f in ("draft.bin", "diff.sha256"):
+            (work / f).unlink(missing_ok=True)
+    work.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not ledger.exists():
+        run([policy, "ledger", "init", "--dir", ledger, "--genesis-roster", kd / "public/roster.toml"])
+    stage_draft(policy, work, lambda draft: run([policy, "render", "--input", a.peers, "--fleet", a.fleet,
+                                                 "--ledger", ledger, "--out", draft]))
+
+
+def sign(a) -> None:
+    kd, _ = known_keydir(a)
+    policy = policy_of(a, kd)
+    work = work_dir(a, kd)
+    ledger = work / "ledger"
+    height = ledger_height(policy, ledger, kd) if ledger.is_dir() else None
+    if height is None:
+        raise Refused(f"keyhost: {ledger} holds no signed version; the first one is keyhost genesis")
+    if a.diff_sha256 is not None:
+        if a.draft or a.restart:
+            raise Refused("keyhost: --diff-sha256 approves the persisted draft; --draft and --restart belong to "
+                          "the first call")
+        approve_and_sign(a, kd, policy, work, height + 1)
+        return
+    if not a.draft:
+        raise Refused("keyhost: the first sign call needs --draft")
+    if (work / "draft.bin").exists() and not a.restart:
+        raise Refused(f"keyhost: --work {work} holds a pending draft; --restart replaces it")
+    (work / "diff.sha256").unlink(missing_ok=True)
+    stage_draft(policy, work, lambda draft: shutil.copyfile(a.draft, draft))
+
+
+def head_fields(ledger: pathlib.Path, version: int) -> tuple:
+    """(body_sha256, fleet_id) the head's approvals agree on."""
+    fields = set()
+    for path in sorted((ledger / "approvals" / f"{version:010}").glob("*")):
+        lines = dict(line.split("=", 1) for line in path.read_text().splitlines() if "=" in line)
+        fields.add((lines.get("version"), lines.get("body_sha256"), lines.get("fleet_id")))
+    if len(fields) != 1 or next(iter(fields))[0] != str(version) or None in next(iter(fields)):
+        raise Refused(f"keyhost: the ledger head's approvals disagree on its body: {sorted(fields)}")
+    return next(iter(fields))[1:]
+
+
+def record_sign(a) -> None:
+    kd, config, out = keydir(a)
+    policy = policy_of(a, kd)
+    ledger = work_dir(a, kd) / "ledger"
+    height = ledger_height(policy, ledger, kd) if ledger.is_dir() else None
+    if height is None:
+        raise Refused(f"keyhost: {ledger} holds no signed version")
+    body, fid = head_fields(ledger, height)
+    record = pathlib.Path(a.record)
+    try:
+        fields = dict(line.split("=", 1) for line in record.read_text().splitlines())
+    except (OSError, UnicodeDecodeError, ValueError) as e:
+        raise Refused(f"keyhost: --record {record} is not key=value lines: {e}")
+    want = {"v0": str(height), "body_sha256": body, "fleet_id": fid}
+    if any(fields.get(k) != v for k, v in want.items()):
+        raise Refused(f"keyhost: the record names v0={fields.get('v0')} body_sha256={fields.get('body_sha256')} "
+                      f"fleet_id={fields.get('fleet_id')}; the ledger head is v0={height} body_sha256={body} "
+                      f"fleet_id={fid}; nothing is signed")
+    for n, key in enumerate(RECORD_KEYS, 1):
+        run([sys.executable, "-B", PROVISION, "record-sign", "--record", record,
+             "--key", kd / "operators" / f"{key}.pem", "--out", out / f"{record.name}.sig{n}"])
+    handed_on(out, kd, config, [f"{record.name}.sig1", f"{record.name}.sig2"])
+    print(f"keyhost: {record.name} signed by both record keys; hand on {out}")
+
+
+def release(a) -> None:
+    kd, config, out = keydir(a)
+    pkg = pathlib.Path(a.pkg).resolve()
+    commit = pkg / "commit"
+    if not commit.is_file():
+        raise Refused(f"keyhost: {commit} is missing; the package records the commit it was built from (D11)")
+    # This checkout's own repository, whatever GIT_* the caller has set.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    head = run(["git", "-C", ROOT, "rev-parse", "HEAD"], env=env).decode().strip()
+    if commit.read_text() != head + "\n":
+        raise Refused(f"keyhost: the package was built from {commit.read_text().strip()!r}, this checkout is "
+                      f"{head}; release from the commit the package names, both trees clean (D11)")
+    dirty = run(["git", "-C", ROOT, "status", "--porcelain"], env=env).decode()
+    if dirty:
+        raise Refused(f"keyhost: this checkout has changes; release from a clean tree (D11):\n{dirty.rstrip()}")
+    run(["make", "-s", "-C", ROOT, "release", f"KEYS={kd / 'release-keys'}", f"PKG={pkg}", f"OUT={out / 'release'}"],
+        capture=False)
+    handed_on(out, kd, config, ["release/"])
+    print(f"keyhost: release of {head} made; log it with keyhost log-release --release {out / 'release'}")
 
 
 def submit(a, config: pathlib.Path, proof: pathlib.Path, *what) -> None:
@@ -172,14 +563,15 @@ def log_bundle(a) -> None:
     kd, config, out = keydir(a)
     if not re.fullmatch(r"\d{1,9}", a.version):
         raise Refused(f"keyhost: --version {a.version!r} is not a version number")
-    n, policy, keys = a.version, a.policy_bin or POLICY_BIN, kd / "public/keys-pub"
+    n, policy, keys = a.version, policy_of(a, kd), kd / "public/keys-pub"
     ledger = ["--ledger", a.ledger, "--keys-pub", keys, "--version", n]
     submit(a, config, out / f"v{n}.proof", "--bundle", a.ledger, n, "--keys-pub", keys)
     run([policy, "log-attach", *ledger, "--proof", out / f"v{n}.proof"])
     (out / f"v{n}.message").write_bytes(run([policy, "log-message", *ledger]))
     run([policy, "slot", *ledger, "--out", out / f"v{n}.slot"])
     shutil.copytree(keys, out / "keys-pub")
-    check_public(out, kd, config)
+    shutil.copytree(a.ledger, out / "ledger", symlinks=True)
+    handed_on(out, kd, config, [f"v{n}.message", f"v{n}.proof", f"v{n}.slot", "keys-pub/", "ledger/"])
     print(f"keyhost: version {n} logged and attached; hand on {out}")
 
 
@@ -196,51 +588,52 @@ def log_release(a) -> None:
     (out / "ack.sig").write_bytes(run(["ssh-keygen", "-Y", "sign", "-f", kd / "ack", "-n", ACK_NAMESPACE], data=data))
     shutil.copytree(pub, out / "release-pub")
     shutil.copyfile(kd / "public/ack.allowed-signers", out / "ack.allowed-signers")
-    check_public(out, kd, config)
+    handed_on(out, kd, config, ["release/", "release-pub/", "release.proof", "ack.sig", "ack.allowed-signers"])
     print(f"keyhost: release logged, attached and acked; hand on {out}")
 
 
-def check_public(out: pathlib.Path, kd: pathlib.Path, config: pathlib.Path) -> None:
-    """Refuses an --out holding a link, a private key's bytes or an OpenSSH
-    private key: every file under KEYDIR outside public/ that is not a .pub
-    counts as private, and so does the submitter key the config names."""
-    key = pathlib.Path(tomllib.loads(config.read_text())["key"])
-    private = {key, *(p for p in kd.rglob("*") if p.is_file() and not p.is_symlink() and p.suffix != ".pub"
-                      and kd / "public" not in p.parents)}
-    digests = {hashlib.sha256(p.read_bytes()).digest() for p in private if p.is_file()}
-    for p in sorted(out.rglob("*")):
-        if p.is_symlink():
-            raise Refused(f"keyhost: {p} is a link; --out holds plain files only")
-        if p.is_file():
-            data = p.read_bytes()
-            if hashlib.sha256(data).digest() in digests or b"PRIVATE KEY" in data:
-                raise Refused(f"keyhost: {p} holds private key bytes; do not hand {out} on")
+COMMANDS = {"init": init, "add-operators": add_operators, "record-keys": record_keys, "peers": peers,
+            "genesis": genesis, "sign": sign, "record-sign": record_sign, "release": release,
+            "log-bundle": log_bundle, "log-release": log_release}
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="keyhost", description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
-    i = sub.add_parser("init")
-    i.add_argument("--approver", action="append")
-    i.add_argument("--submitter-key")
-    i.add_argument("--domain", required=True)
-    b = sub.add_parser("log-bundle")
-    b.add_argument("--ledger", required=True)
-    b.add_argument("--version", required=True)
-    r = sub.add_parser("log-release")
-    r.add_argument("--release", required=True)
-    for p in (b, r):
-        p.add_argument("--out", required=True)
-    for p in (i, b, r):
-        p.add_argument("keydir")
-        p.add_argument("--policy-bin")
-        p.add_argument("--release-bin")
+    p = {name: sub.add_parser(name) for name in COMMANDS}
+    p["init"].add_argument("--approver", action="append")
+    p["init"].add_argument("--submitter-key")
+    p["init"].add_argument("--domain", required=True)
+    p["peers"].add_argument("--entry", required=True)
+    p["peers"].add_argument("--rp-pub", required=True)
+    p["peers"].add_argument("--allowed-ip", required=True)
+    p["peers"].add_argument("--rule", action="append", required=True)
+    p["peers"].add_argument("--fleet", required=True)
+    for name in ("genesis", "sign"):
+        p[name].add_argument("--work", required=True)
+        p[name].add_argument("--diff-sha256")
+        p[name].add_argument("--restart", action="store_true")
+    p["genesis"].add_argument("--fleet")
+    p["genesis"].add_argument("--peers")
+    p["sign"].add_argument("--draft")
+    p["record-sign"].add_argument("--work", required=True)
+    p["record-sign"].add_argument("--record", required=True)
+    p["release"].add_argument("--pkg", required=True)
+    p["log-bundle"].add_argument("--ledger", required=True)
+    p["log-bundle"].add_argument("--version", required=True)
+    p["log-release"].add_argument("--release", required=True)
+    for name in ("record-keys", "peers", "record-sign", "release", "log-bundle", "log-release"):
+        p[name].add_argument("--out", required=True)
+    for q in p.values():
+        q.add_argument("keydir")
+        q.add_argument("--policy-bin")
+        q.add_argument("--release-bin")
     a = ap.parse_args(argv)
     if a.cmd == "init" and not re.fullmatch(r"[a-z0-9.-]+\.[a-z0-9-]+", a.domain):
         print(f"keyhost: --domain {a.domain!r} is not a domain name", file=sys.stderr)
         return 1
     try:
-        {"init": init, "log-bundle": log_bundle, "log-release": log_release}[a.cmd](a)
+        COMMANDS[a.cmd](a)
     except Refused as e:
         print(e, file=sys.stderr)
         return 1

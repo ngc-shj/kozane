@@ -4,13 +4,18 @@
 # does, and the key directory and the current directory at their own
 # paths, so the paths on the command line work unchanged inside. The
 # shipped policy and release tools are built first (a no-op when current).
+# For every subcommand but init, the policy tool is built pinned to
+# KEYDIR/public/roster.sha256 (GENESIS_PIN_FILE, M10 deploy plan D5) and
+# its `--genesis-pin` must print that digest (D6); without the file it
+# refuses.
 #
-#   tools/keyhost-docker init|log-bundle|log-release KEYDIR [ARGS...]
+#   tools/keyhost-docker SUBCOMMAND KEYDIR [ARGS...]   (see tools/keyhost)
 #
-# Run it from a directory outside the repository that holds the ledger or
-# the release and receives --out. KOZANE_IMAGE overrides the image.
+# Run it from a directory outside the repository that holds the inputs
+# (ledger, work directory, package, release) and receives --out.
+# KOZANE_IMAGE overrides the image.
 set -eu
-[ $# -ge 2 ] || { echo "usage: tools/keyhost-docker init|log-bundle|log-release KEYDIR [ARGS...]" >&2; exit 2; }
+[ $# -ge 2 ] || { echo "usage: tools/keyhost-docker SUBCOMMAND KEYDIR [ARGS...]" >&2; exit 2; }
 repo=$(cd "$(dirname "$0")/.." && pwd)
 cmd=$1
 keydir=$2
@@ -22,6 +27,11 @@ here=$(pwd)
 case "$here/" in
 "$repo"/*) echo "keyhost-docker: run it from outside the repository" >&2; exit 2 ;;
 esac
+pin=
+if [ "$cmd" != init ]; then
+	pin=$keydir/public/roster.sha256
+	[ -f "$pin" ] || { echo "keyhost-docker: $pin is missing; the policy build has no pin to take (D6)" >&2; exit 2; }
+fi
 here_mount=
 [ "$here" = "$keydir" ] || here_mount="type=bind,src=$here,dst=$here"
 # A submitter key kept outside KEYDIR (init's --submitter-key, which the
@@ -48,4 +58,12 @@ exec docker run --rm -i -w "$here" \
 	${key_mount:+--mount "$key_mount"} \
 	--mount type=volume,src=kozane-cargo-registry,dst=/home/dev/.cargo/registry \
 	"${KOZANE_IMAGE:-kozane-dev:latest}" \
-	sh -c 'make -s -C /work policy-tool release-tool >&2 && exec python3 -B /work/tools/keyhost "$@"' keyhost "$cmd" "$keydir" "$@"
+	sh -c 'pin=$1; shift
+if [ -z "$pin" ]; then
+	make -s -C /work policy-tool release-tool >&2 || exit 1
+else
+	make -s -C /work policy-tool release-tool GENESIS_PIN_FILE="$pin" >&2 || exit 1
+	got=$(/work/build/policy/target/release/policy --genesis-pin) || exit 1
+	[ "$got" = "$(cat "$pin")" ] || { echo "keyhost-docker: the policy build pins $got, not $pin (D6)" >&2; exit 1; }
+fi
+exec python3 -B /work/tools/keyhost "$@"' keyhost "$pin" "$cmd" "$keydir" "$@"

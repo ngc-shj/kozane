@@ -352,9 +352,11 @@ transparency: release-tool release-seams policy-tool | $(counts)
 		|| { cat $(counts)/transparency.log; exit 1; }
 	python3 -B tests/tools/test_sigsum_monitor.py >> $(counts)/transparency.log 2>&1 \
 		|| { cat $(counts)/transparency.log; exit 1; }
+	python3 -B tests/tools/test_handoff.py >> $(counts)/transparency.log 2>&1 \
+		|| { cat $(counts)/transparency.log; exit 1; }
 	python3 -B tests/tools/test_keyhost.py >> $(counts)/transparency.log 2>&1 \
 		|| { cat $(counts)/transparency.log; exit 1; }
-	grep -E '^(DIFF-ACCEPT|DIFF-REFUSE|DIFF-ASYMMETRIC|SIGSUM-TESTLOG-FIXTURES|SUBMIT-CASES|MONITOR-CASES|KEYHOST-CASES) ' $(counts)/transparency.log > $(counts)/transparency
+	grep -E '^(DIFF-ACCEPT|DIFF-REFUSE|DIFF-ASYMMETRIC|SIGSUM-TESTLOG-FIXTURES|SUBMIT-CASES|MONITOR-CASES|HANDOFF-CASES|KEYHOST-CASES) ' $(counts)/transparency.log > $(counts)/transparency
 
 bolero_targets := wire/tests::fuzz_parse_never_panics_and_round_trips \
 	policy-wire/tests::fuzz_render_round_trips_and_parse_never_panics \

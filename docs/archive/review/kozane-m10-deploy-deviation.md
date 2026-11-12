@@ -60,3 +60,16 @@ established ssh in both directions with z1mn (.11), .12 and ul9c's host
 gateway's outside. host.md's "nothing of the host's management network"
 is not met on this host. It is accepted for the same reason as RM10-P5: a
 home LAN whose outside reaches no internet.
+## Slice B (C4 handoff, C5 keyhost)
+
+| ID | Deviation | Why |
+|---|---|---|
+| B-1 | handoff takes `--public FILES`: a 16-byte window of a secret span that also occurs in a public file (raw, or hex/base64-decoded) is dropped before the scan | An ML-DSA private key begins with the public key's rho, and an OpenSSH private key embeds its public key: without it keyhost's own keys-pub/ and ack.allowed-signers are refused. keyhost passes public/ and every `.pub` |
+| B-2 | A secret span shorter than 16 bytes (or a remainder between public windows) is not scanned | It holds no 16-byte window; every real key and seed is ≥ 32 bytes. Pinned by HANDOFF-CASES (15 passes, 16 refused) |
+| B-3 | A whole-file secret is also scanned decoded when it is hex text, base64 text or PEM armour | A key file leaked as binary or re-armoured is still found |
+| B-4 | `record-keys` has no `--fleet-id`; it reads public/fleet-id (C5 text) | One source for the fleet ID |
+| B-5 | `genesis`/`sign` second call (`--diff-sha256`) refuses `--fleet`/`--peers`/`--draft`/`--restart` | The second call approves the persisted draft only |
+| B-6 | Approver head files live in `--work/heads/`, not KEYDIR | They are not secret, and their `body_sha256=` lines equal the ledger approvals that log-bundle hands on |
+| B-7 | Operator keys: KEYDIR/operators/{record,delete}-{1,2}.pem; their public halves in public/ | public/ is excluded from the secret set; a `.pub.pem` elsewhere would count as secret |
+| B-8 | The package's `commit` file is `<40 hex>` + LF; a `-dirty` value is refused | Slice D's nodehost package must write exactly this |
+| B-9 | keyhost's own pin check applies to the shipped build only; `--genesis-pin` and sigsum-submit's `genesis_pin` key come from slice A | Until A merges, a KEYDIR after add-operators is refused by sigsum-submit (unknown key), and the shipped-build pin case (RT5) and the in-container pin comparison of keyhost-docker are not exercised locally |

@@ -51,6 +51,10 @@
 //! an audit blob as `audit.pub` does: what `tools/package` exports next to
 //! the envelopes, derived from the very blob it seals.
 //!
+//! `mksecrets spans BLOB` prints `<offset> <length>` for each key and seed
+//! inside one of those blobs (its kind read from its magic, the blob
+//! checked first): the spans `tools/handoff.py` scans handed-on files for.
+//!
 //! `mksecrets client-conf` writes a `kzc` client's `/etc/kozane/client.conf`
 //! (M9 plan C10, C11) for one generated gateway. It is the only client file
 //! mksecrets writes: the client's keys come from `kzc keygen` itself.
@@ -769,6 +773,45 @@ fn read_blob(path: &Path, kind: Kind, region: &mut [u8]) -> Result<(), String> {
     checked.map_err(|e| format!("{}: {}", path.display(), e.message()))
 }
 
+/// The secret regions of a blob of `kind`, as (offset, length): each key and
+/// each seed. The rest is public or derived (header, the McEliece public
+/// key's hash the gateway config also carries, the KAT, the checksum), so
+/// `tools/handoff.py` scans for these spans and never for the whole region
+/// (M10 deploy plan C4).
+const fn blob_spans(kind: Kind) -> &'static [(usize, usize)] {
+    match kind {
+        Kind::Key => &[(secret_blob::GATEWAY_PRIVATE_AT, 32), (secret_blob::BOOT_SEED_AT, 32)],
+        Kind::Pq => &[(pq::SK_OFFSET, pq::SK_LEN), (pq::BLOB_SEED_OFFSET, 32)],
+        Kind::Tls => &[(secret_blob::tls::TLS_PRIVATE_AT, 32), (secret_blob::tls::BOOT_SEED_AT, 32)],
+        Kind::Audit => &[(secret_blob::audit::SEED_AT, 32)],
+    }
+}
+
+/// `mksecrets spans BLOB`: the blob's kind from its magic, the blob checked
+/// as `seal` checks it, then one `<offset> <length>` line per secret span.
+fn run_spans(args: &[String]) -> Result<(), String> {
+    let [blob] = args else { return Err("usage: mksecrets spans BLOB".into()) };
+    let path = Path::new(blob);
+    let mut magic = [0u8; 8];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let kind = match &magic {
+        m if *m == secret_blob::MAGIC => Kind::Key,
+        m if *m == pq::MAGIC => Kind::Pq,
+        m if *m == secret_blob::tls::MAGIC => Kind::Tls,
+        m if *m == secret_blob::audit::MAGIC => Kind::Audit,
+        _ => return Err(format!("{}: not a secrets blob mksecrets writes", path.display())),
+    };
+    let mut region = Secret::<{ pq::REGION_SIZE }>::zero();
+    let region = region.as_mut_bytes().get_mut(..kind.region_size()).ok_or("region size")?;
+    read_blob(path, kind, region)?;
+    for (offset, len) in blob_spans(kind) {
+        println!("{offset} {len}");
+    }
+    Ok(())
+}
+
 /// Seals the blob at `blob` into its envelope.
 fn seal_file(kind: Kind, blob: &Path, srk_public: &[u8], pcrs: &tpm2::crypto::PolicyPcrs) -> Result<Vec<u8>, String> {
     let mut region = Secret::<{ pq::REGION_SIZE }>::zero();
@@ -1009,6 +1052,7 @@ fn main() -> ExitCode {
         Some((mode, rest)) if mode == "check-srk" => run_check_srk(rest),
         Some((mode, rest)) if mode == "audit-public" => run_audit_public(rest),
         Some((mode, rest)) if mode == "client-conf" => run_client_conf(rest),
+        Some((mode, rest)) if mode == "spans" => run_spans(rest),
         _ => run(&args),
     };
     match result {

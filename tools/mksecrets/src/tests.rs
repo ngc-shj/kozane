@@ -833,3 +833,57 @@ fn client_conf_writes_a_new_public_file_only() {
     assert!(run_client_conf(&twice).unwrap_err().contains("given twice"));
     assert!(run_client_conf(&args[..4]).is_err(), "a missing option");
 }
+
+/// `spans` names exactly the bytes each blob's secrets were written to: a
+/// key or seed byte outside every span, or a public byte inside one, fails.
+#[test]
+fn blob_spans_cover_exactly_the_secret_fields() {
+    let mut key = [0u8; secret_blob::REGION_SIZE];
+    secret_blob::write(&mut key, &[0xa1; 32], &[0xa2; 32]).unwrap();
+    let mut tls = [0u8; secret_blob::tls::REGION_SIZE];
+    secret_blob::tls::write(&mut tls, &[0xa3; 32], &[0xa4; 32]).unwrap();
+    let mut audit = [0u8; secret_blob::audit::REGION_SIZE];
+    secret_blob::audit::write(&mut audit, &[0xa5; 32]).unwrap();
+    let mut pqb = vec![0u8; pq::REGION_SIZE];
+    let fields = pq::Fields {
+        secret_key: &[0xa6; pq::SK_LEN],
+        spkm_hash: &[0x11; 32],
+        kat_ct: &[0x12; pq::CT_LEN],
+        kat_shk_hash: &[0x13; 32],
+        blob_seed: &[0xa7; 32],
+    };
+    pq::write(pqb.as_mut_slice().try_into().unwrap(), &fields).unwrap();
+    // Up to each checksum: its bytes are random and may hold any value.
+    let blobs = [
+        (Kind::Key, &key[..secret_blob::CHECKSUM_AT]),
+        (Kind::Tls, &tls[..secret_blob::tls::CHECKSUM_AT]),
+        (Kind::Audit, &audit[..secret_blob::audit::CHECKSUM_AT]),
+        (Kind::Pq, &pqb[..pq::CHECKSUM_OFFSET]),
+    ];
+    for (kind, blob) in blobs {
+        let mut inside = vec![false; blob.len()];
+        for &(at, len) in blob_spans(kind) {
+            inside[at..at + len].iter_mut().for_each(|b| *b = true);
+        }
+        for (i, b) in blob.iter().enumerate() {
+            assert_eq!(inside[i], (0xa1..=0xa7).contains(b), "{kind:?} byte {i} ({b:#x})");
+        }
+    }
+}
+
+/// The CLI reads the kind from the magic and checks the blob first.
+#[test]
+fn spans_refuses_a_file_that_is_not_a_checked_blob() {
+    let s = Scratch::new("spans");
+    let mut audit = [0u8; secret_blob::audit::REGION_SIZE];
+    secret_blob::audit::write(&mut audit, &[0xa5; 32]).unwrap();
+    let path = s.0.join("audit-secrets.bin");
+    std::fs::write(&path, audit).unwrap();
+    let arg = vec![path.to_str().unwrap().to_string()];
+    run_spans(&arg).unwrap_or_else(|e| panic!("{e}"));
+    audit[secret_blob::audit::SEED_AT] ^= 1;
+    std::fs::write(&path, audit).unwrap();
+    assert!(run_spans(&arg).is_err(), "a blob whose checksum fails");
+    std::fs::write(&path, b"not a blob").unwrap();
+    assert!(run_spans(&arg).unwrap_err().contains("not a secrets blob"));
+}
