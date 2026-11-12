@@ -811,3 +811,45 @@ Items:
 | C9  | the production run                                   | locked  |
 | C10 | OWN fixtures and gates                               | locked  |
 | C11 | documents                                            | locked  |
+
+## Implementation Checklist
+
+Derived from the code at b91ad95.
+
+### Build-info consumers
+
+The exact-match consumers of `--build-info` are unchanged by C6 (R42,
+from `grep -rn build-info tools Makefile`):
+
+- `tools/provision:251`
+- `tools/sigsum-submit:95`
+- `tools/sigsum-monitor:415`
+- `tools/release.py:95,163`
+- Makefile:460, 548, 555, 595–599, 622, 639, 648
+
+### Slices
+
+Each slice ships with its suite, its manifest key and its self-test cases.
+
+| Slice | Contracts | Files |
+|---|---|---|
+| A | C6, D6 consumers, C3 | `tools/policy/src/main.rs` (`--genesis-pin`, the const check), Makefile `policy-tool GENESIS_PIN_FILE`, `tools/provision` (`--record-keys`/`--record-keys-sha256`, `--expect-pin`, the default mksecrets binary path, root work-dir copies), `tools/sigsum-submit` (`genesis_pin`), `tools/sigsum-monitor` (`init --roster-sha256`), tests in `test_policy.py`, `test_provision.py`, `test_sigsum_submit.py`, `test_sigsum_monitor.py` |
+| B | C4 handoff, C5 | `tools/handoff.py` (new), `tools/mksecrets` (`spans`), `tools/keyhost` (`check_public` → handoff; add-operators, record-keys, peers, genesis, sign, record-sign, release, log-bundle ledger), `tools/keyhost-docker` (`GENESIS_PIN_FILE`), `test_keyhost.py`, `test_handoff.py` (new) |
+| C | C1, C2 | `tools/host-check`, `tools/host-setup` (new), `test_host_check.py`, `test_host_setup.py` (new), host.md requirement IDs |
+| D | C4 nodehost, C7 | `tools/nodehost(-docker)`, `tools/client-setup` (new), `test_nodehost.py`, `test_client_setup.py` (new) |
+| E | C8 | `tools/rehearse-deploy` (new) |
+| F | C11 | `docs/operations/deploy.md` (new), host.md, the runbook, client.md, threat model |
+
+### Reuse
+
+- `tools/keyhost` `run`/`Refused`/`outside_repo`/`fresh_dir`: the idiom for
+  the new Python tools.
+- `tools/sigsum-submit`'s stand-in seam pattern: all stand-ins or none, and
+  SEAMS checks.
+- `tests/tools/test_keyhost.py`'s World: the real tools plus the test log.
+- `tools/check-selftest`'s `edit()` cases.
+
+### Gates
+
+There is no CI (no `.github/workflows`), so CI parity has nothing to
+compare. Every gate is local `make check`.
