@@ -23,3 +23,20 @@ Each entry below is settled in the slice named. None is dropped.
 | N14f (functionality) | C | swtpm transient unit with InvocationID |
 | N12 (security) | C10 | privacy list derived by a gate; MAC rationale re-asked |
 | T14 | C | shared fixture tree or recorded reason |
+
+## D-P4 — the distribution's QEMU is too old
+
+**Probe P4, gx10, 2026-11-13:** the apt candidates are
+`qemu-system-arm 1:8.2.2+ds-0ubuntu1.18` and
+`swtpm 0.7.3-0ubuntu5.24.04.1`. host.md requires QEMU 9.0 or later with
+`virt-9.0`.
+
+**Change:** C2 `install-system` no longer takes QEMU from the distribution.
+
+- It builds QEMU 9.0.0 on the host from the pinned source the dev image
+  already uses: the same URL, sha256 and configure flags, read from
+  `docker/Dockerfile`. The install goes to root-owned `/opt/kozane-qemu`,
+  and vm.conf points at it.
+- swtpm stays from apt.
+- The integration tests (M9) ran this same QEMU build in the container,
+  so production runs the QEMU that was tested.
