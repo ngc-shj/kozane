@@ -24,10 +24,28 @@ case "$here/" in
 esac
 here_mount=
 [ "$here" = "$keydir" ] || here_mount="type=bind,src=$here,dst=$here"
+# A submitter key kept outside KEYDIR (init's --submitter-key, which the
+# config then names) is mounted read-only from its own directory.
+key=
+if [ "$cmd" = init ]; then
+	prev=
+	for arg; do [ "$prev" = --submitter-key ] && key=$arg; prev=$arg; done
+elif [ -f "$keydir/sigsum-submit.toml" ]; then
+	key=$(sed -n 's/^key = "\(.*\)"$/\1/p' "$keydir/sigsum-submit.toml")
+fi
+key_mount=
+if [ -n "$key" ] && [ -f "$key" ]; then
+	keyhome=$(cd "$(dirname "$key")" && pwd)
+	case "$keyhome/" in
+	"$keydir"/* | "$here"/) ;;
+	*) key_mount="type=bind,src=$keyhome,dst=$keyhome,readonly" ;;
+	esac
+fi
 exec docker run --rm -i -w "$here" \
 	--mount "type=bind,src=$repo,dst=/work" \
 	--mount "type=bind,src=$keydir,dst=$keydir" \
 	${here_mount:+--mount "$here_mount"} \
+	${key_mount:+--mount "$key_mount"} \
 	--mount type=volume,src=kozane-cargo-registry,dst=/home/dev/.cargo/registry \
 	"${KOZANE_IMAGE:-kozane-dev:latest}" \
 	sh -c 'make -s -C /work policy-tool release-tool >&2 && exec python3 -B /work/tools/keyhost "$@"' keyhost "$cmd" "$keydir" "$@"

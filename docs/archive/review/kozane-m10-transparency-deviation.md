@@ -1018,6 +1018,10 @@ script. `tools/keyhost` is those commands for one custodian, and
   `keyhost-out-in-keydir` and `keyhost-attach`, each red on a scratch
   copy.
 - **Not gated:** `tools/keyhost-docker`, which needs Docker on the host
-  and has no Docker inside the container. It was run once on gx10: `init`
-  succeeded from outside the checkout, and the wrapper refused to run from
-  inside it.
+  and has no Docker inside the container. It was run on gx10:
+  - `init` succeeded from outside the checkout;
+  - the wrapper refused to run from inside the checkout;
+  - `init` succeeded with a `--submitter-key` kept outside KEYDIR. The
+    wrapper mounts that key's directory read-only, and the later commands
+    find it through the config. The first version of the wrapper lacked
+    this, which the owner's existing key would have hit.
