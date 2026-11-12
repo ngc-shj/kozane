@@ -124,16 +124,22 @@ be re-made after every provisioning.
    `--delete-keys delete1.pem delete2.pem` (in `--delete-pub`'s order), and
    refuses without them.
 5. `[policy]` and `[transparency]` in the node's `gateway.toml`
-   (mksecrets writes neither). `[policy]`: `fleet_id`, `ed25519_pub`,
-   `mldsa65_pub`, and the two Names it printed. `[transparency]`: as in
+   (mksecrets writes neither). `[policy]`: `fleet_id`, `ed25519_pub`
+   (the hex in `keys-pub/ed25519.pub`), `mldsa65_pub`, and the two Names it
+   printed. `mldsa65_pub` names a file holding the raw 1952-byte key, not
+   the hex in `keys-pub/ml-dsa-65.pub`; convert it with
+   `xxd -r -p keys-pub/ml-dsa-65.pub > policy-mldsa65.pub`. `[transparency]`: as in
    `config/gateway.toml`, `policy` naming the vendored
    `crates/sigsum-wire/policy/sigsum-generic-2025-1.policy` (relative to
    the file, or absolute) and `submitter = "sigsum-submitter.pub"`, with a
    copy of the submitter's public key beside the file. Without it the
    image carries no submitter key and `make release` refuses it
    (`release check-image`). Then `make image` with
-   `KOZANE_CONFIG` naming that file, and `make package` with
-   `SRK_PUBLIC=srk.pub` and the node's four secrets blobs. Zeroize the
+   `KOZANE_CONFIG` naming that file and `MICROKIT_CONFIG=release`, and
+   `make package` with the same two, `SRK_PUBLIC=srk.pub` and the node's
+   four secrets blobs. Only a release kernel is packaged, and the package
+   needs `make ct`'s pass record for this tree, so `make ct` must have
+   passed first (once per tree; it is long). Zeroize the
    audit blob once the package has exported `audit.pub`. The package also
    holds `node.sha256`, the digest of the node's `NodeConfig` as the image
    compiles it (C2). Check it against the fleet file:

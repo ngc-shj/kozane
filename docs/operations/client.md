@@ -86,9 +86,13 @@ Never `setcap` the binaries. The capability comes from the unit, and only
    Add this to the approval checklist in the
    [peer-policy runbook](peer-policy-runbook.md).
 3. Two approvers approve the diff, as for any bundle change.
-4. The gateway prints its own Rosenpass digest and WireGuard key at boot,
-   and the operator publishes them. Put the gateway's keys in
-   `/etc/kozane`, and `gw_wg_pub` in `client.conf`.
+4. The gateway's keys come from the files `mksecrets` wrote for it: its
+   WireGuard key is `public_key` in its `gateway.toml`, and its Rosenpass
+   key is `gateway.rp.pk` (`policy rp-digest gateway.rp.pk` gives its
+   digest). The gateway does not print them. The operator publishes the
+   key and the digest. `mksecrets client-conf --gateway <gateway.toml> ...`
+   writes `client.conf` with `gw_wg_pub` filled in. Put `gateway.rp.pk`
+   in `/etc/kozane` as `gw_rp_pub_path` names it.
 5. Start the units:
 
    ```sh

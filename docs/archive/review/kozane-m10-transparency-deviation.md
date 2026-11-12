@@ -1025,3 +1025,40 @@ script. `tools/keyhost` is those commands for one custodian, and
     wrapper mounts that key's directory read-only, and the later commands
     find it through the config. The first version of the wrapper lacked
     this, which the owner's existing key would have hit.
+
+## Before OWN: the deployment path read end to end
+
+### D-30 — the real deployment path has not run, and three doc errors
+
+OWN was meant as the owner's steps on a real host. Laying the whole path
+out step by step showed that the production chain has never run end to
+end. The chain is the shipped builds (SEAMS=0), seasalp, `pin-firmware`
+and the host's own swtpm. The integration tests use the test-seams builds
+and the test log, and write the pin directly. The owner chose to keep M10
+open and close it with a planned first production deployment (Phase 4),
+rather than move OWN to a later milestone.
+
+Fixed here (documentation only; each checked against the code):
+
+- **client.md, enrolment step 4:** the gateway does not print its keys at
+  boot. Nothing in the PDs prints them. The keys are `public_key` in its
+  `gateway.toml` and `gateway.rp.pk`, and `mksecrets client-conf` writes
+  `client.conf`.
+- **Runbook, provisioning step 5:** `mldsa65_pub` names a raw 1952-byte
+  file, not the hex (`crates/config/src/validate.rs` `load_mldsa65_pub`).
+- **Runbook, provisioning step 5:** `make image` and `make package` need
+  `MICROKIT_CONFIG=release`, and the package needs `make ct`'s pass record
+  (`tools/package`).
+
+Left to Phase 4's plan, because each is a design decision rather than a
+doc error:
+
+- **The EK certificate chain on a real host.** host.md's `swtpm_setup`
+  creates no EK certificate, and `tools/provision` refuses a TPM without
+  one. Nothing says what `--ek-root` is on a host.
+- **Where the swtpm state key lives while provisioning runs.**
+- **The host's address on the outside bridge.** The owner's network has a
+  single wired NIC.
+- **Outside routing through `outside_router_mac`** for a client on the
+  same LAN.
+- **One person in every two-person role.**
