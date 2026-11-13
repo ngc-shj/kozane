@@ -83,6 +83,10 @@ def write(path: pathlib.Path, text: str):
     path.write_text(text)
 
 
+def plant(path, text: str):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
 def append(path: pathlib.Path, text: str):
     if not path.exists():
         raise SystemExit(f"fixture target missing: {path}")
@@ -910,6 +914,10 @@ CASES = [
     ("allow a leaf PD enabling boot-stop", set(),
      lambda t: edit(t / "crates/pds/inner/Cargo.toml", 'boot-stage = { path = "../../boot-stage" }',
                     'boot-stage = { path = "../../boot-stage", features = ["boot-stop"] }')),
+    ("allow a whole other checkout under .claude/worktrees", set(),
+     lambda t: plant(t / ".claude/worktrees/w/crates/pds/key/Cargo.toml",
+                     '[package]\nname = "k"\n[dependencies]\nboot-stage = { path = "x", features = ["boot-stop"] }\n'
+                     'classic-mceliece-rust = "1"\npolicy-wire = { path = "y", features = ["verifier"] }\n')),
     ("P26 a PD whose init skips run_init", {"P26"},
      lambda t: edit(t / "crates/pds/key/src/main.rs", "    boot_stage::run_init(|_| start())\n", "    start()\n")),
     ("P26 a PD with a second protection_domain entry", {"P26"},
@@ -1225,8 +1233,8 @@ CASES = [
     ("P41 spaces around the equals sign", {"P41"},
      lambda t: edit(t / HOST_UNIT, "Restart=always\n", "Restart = always\n")),
     ("allow a repeated key in a block that is no unit", set(),
-     lambda t: edit(t / HOST_UNIT, "qemu=/usr/bin/qemu-system-aarch64\n",
-                    "qemu=/usr/bin/qemu-system-aarch64\nqemu=/usr/bin/qemu-system-aarch64\n")),
+     lambda t: edit(t / HOST_UNIT, "qemu=/opt/kozane-qemu/bin/qemu-system-aarch64\n",
+                    "qemu=/opt/kozane-qemu/bin/qemu-system-aarch64\nqemu=/opt/kozane-qemu/bin/qemu-system-aarch64\n")),
     ("allow a comment and a blank line in the host unit", set(),
      lambda t: edit(t / HOST_UNIT, "Restart=always\n", "# restarted by systemd\n\nRestart=always\n")),
 ]

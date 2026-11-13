@@ -1,0 +1,1238 @@
+#!/usr/bin/env python3
+"""The owner's root steps on the gateway host (M10 deploy plan C2), each one
+command, run as root from a root-owned copy of the tree at commit X.
+
+Usage (every subcommand also takes --expect-commit X and --dry-run):
+  host-setup install-system --uplink IF --cpuset CPUS --gateway-toml F
+  host-setup install-node [--prefix P]
+  host-setup build --pin-file F
+  host-setup manufacture-tpm [--prefix P]
+  host-setup provision clear  NODEDIR --expect-pin F [--prefix P]
+  host-setup provision record NODEDIR --expect-pin F --node N [--prefix P]
+  host-setup provision nv     NODEDIR --expect-pin F --node N [--prefix P]
+             [--record-keys F --record-keys-sha256 H] [--delete-keys-stdin]
+  host-setup install-release HANDOFF_DIR --package PKG
+  host-setup teardown-rehearsal MANIFEST --confirm PREFIX
+
+Before anything else every subcommand refuses unless the tree it runs from
+is writable by root alone (the path down to it, tools/, docker/, .git and
+the build outputs it runs), HEAD is --expect-commit and the tree is clean
+(deploy plan D11); it prints the commit. With --dry-run it then writes
+nothing and runs no changing command: it runs only the read-only ones
+(stat, /proc, `ip -j ... show`, `systemctl show`, `dpkg-query`, `findmnt`,
+`git rev-parse`/`status`, `--version`/`--build-info`, `release.py verify`)
+and prints each change as `dry-run: would ...`.
+
+install-system (shared system state, D10; a re-run changes nothing):
+packages, QEMU built from the dev image's pinned source (docker/Dockerfile:
+its URL, sha256 and configure flags, --prefix /opt/kozane-qemu; the
+distribution's QEMU is below host.md's), the service users, the bridges
+through netplan (`netplan try`, which reverts unless confirmed: the
+uplink's addresses and routes move onto br-kozane-out and are recorded in
+/etc/kozane/host.conf, RM10-P7), swap, KSM and the sleep targets off, the
+AllowedCPUs drop-ins (the complement of --cpuset), the console log's own
+filesystem, and the backend: a network namespace on br-kozane-in alone,
+its address, MAC and route from --gateway-toml, serving a fixed response
+under DynamicUser, ProtectSystem=strict and NoNewPrivileges.
+
+install-node: the node's directories, vm.conf, swtpm.key and the unit
+(CPUAffinity from host.conf, not enabled). It refuses a re-run.
+manufacture-tpm (D3): in a private mount namespace, an EK CA on a noswap
+tmpfs, the TPM state with its EK certificate, the CA's certificates as
+ek-root.pem and ek-intermediates.pem; the CA's keys go with the tmpfs. It
+refuses with swap on or a state present.
+provision (D4): tools/provision as root, on a swtpm run as kozane-swtpm in
+a transient unit (RuntimeMaxSec) with its sockets in a 0700 kozane-swtpm
+directory. `clear` starts it and records its InvocationID; `record` and
+`nv` refuse another; `nv`, or any failure, stops it. Inputs are copied out
+of NODEDIR without following links into a root-only work directory;
+outputs are new 0644 files in /var/lib/kozane/provisioned. With
+--delete-keys-stdin (D8) the two delete keys are read from stdin onto a
+noswap tmpfs of their own, wiped and unmounted on every path.
+install-release: the handed-on release verified, kozane-vm's sha256 checked
+against the verified manifest before it ever runs, release-keys written
+only when absent (else byte-equal), the pin only by `kozane-vm
+pin-firmware`, then the media, the package's envelopes (each verified for
+its kind), slot-a.bin and a zeroed slot-b.bin; it ends with `host-check
+start`. teardown-rehearsal removes what rehearse-deploy's manifest lists.
+
+Never: an overwrite of swtpm.key, the TPM state or the pin; swtpm_setup's
+overwrite flag; the CA on disk.
+
+--root PATH and --trusted-uid N are the test seam (deploy plan T15), as in
+tools/host-check; with them every command still runs from PATH. The
+shipped invocation never passes them.
+"""
+
+import argparse
+import hashlib
+import ipaddress
+import json
+import os
+import pathlib
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+import hostspec as H  # noqa: E402
+import measure  # noqa: E402  (BUNDLE_MAX, a policy slot's size)
+
+DOCKERFILE = ROOT / "docker/Dockerfile"
+POLICY_BIN = ROOT / "build/policy/target/release/policy"
+RELEASE_BIN = ROOT / "build/release/target/release/release"
+MKSECRETS_BIN = ROOT / "target/release/mksecrets"
+BUILD_COMMIT = ROOT / "build/host-setup/commit"
+PROVISION = ROOT / "tools/provision"
+RELEASE_PY = ROOT / "tools/release.py"
+HOST_CHECK = ROOT / "tools/host-check"
+IMAGE = "kozane-dev:latest"
+
+PROVISION_UNIT = "kozane-provision-swtpm.service"
+PROVISION_MAX_S = 1800
+SOCKETS = "/run/kozane-swtpm"
+PROVISION_RUN = "/run/kozane-provision"
+EK_CA = "/run/kozane-ek-ca"
+DELETE_KEYS = "/run/kozane-delete-keys"
+NETNS = "kozane-backend"
+LOG_IMAGE = "/var/lib/kozane-log.img"
+LOG_IMAGE_SIZE = "4G"
+LOG_MOUNT_UNIT = "var-log-kozane.mount"
+BACKEND_PY = "/usr/local/lib/kozane/backend.py"
+CPUSET_DROPIN = "50-kozane-cpuset.conf"
+
+# The unit host.md shows ("Running it"), with the cores filled in;
+# test_host_setup.py holds the two equal.
+VM_UNIT = """[Unit]
+Description=Kozane gateway VM
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/sbin/kozane-vm
+Restart=always
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=30
+LimitMEMLOCK=infinity
+LimitCORE=0
+CPUAffinity={cpuset}
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+BACKEND_SERVER = '''"""The deployment's backend (M10 deploy plan C2): one fixed response."""
+import http.server
+import sys
+
+
+class Fixed(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b"kozane backend\\n"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+http.server.ThreadingHTTPServer((sys.argv[1], int(sys.argv[2])), Fixed).serve_forever()
+'''
+
+
+class Refused(Exception):
+    pass
+
+
+class Host:
+    """Every read and change goes through here: fixed paths under the seam's
+    root, changes skipped (and printed) under --dry-run."""
+
+    def __init__(self, a):
+        self.seam = H.Seam(a.root, a.trusted_uid)
+        self.dry = a.dry_run
+        self.root_gid = os.getgid() if self.seam.seamed else 0
+
+    def p(self, fixed: str) -> pathlib.Path:
+        return self.seam.p(fixed)
+
+    def run(self, cmd: list, *, change: bool, ok_codes=(0,), data: bytes = None, interactive=False,
+            pass_fds=(), cwd=None) -> str:
+        """`cmd`'s stdout. A changing command under --dry-run is printed
+        instead. A missing binary or an exit outside `ok_codes` is
+        refused."""
+        cmd = [str(c) for c in cmd]
+        if change and self.dry:
+            print(f"dry-run: would run: {' '.join(cmd)}")
+            return ""
+        try:
+            r = subprocess.run(cmd, input=data, capture_output=not interactive, pass_fds=pass_fds, cwd=cwd,
+                               timeout=None if interactive else 6 * 3600 if change else 600)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise Refused(f"host-setup: {pathlib.Path(cmd[0]).name}: {e}")
+        if r.returncode not in ok_codes:
+            what = " ".join([pathlib.Path(cmd[0]).name, *cmd[1:4]])
+            detail = (r.stderr or r.stdout or b"").decode(errors="replace").strip() if not interactive else ""
+            raise Refused(f"host-setup: {what} exited {r.returncode}" + (f": {detail}" if detail else ""))
+        return (r.stdout or b"").decode(errors="replace")
+
+    def ro(self, cmd: list, ok_codes=(0,)) -> str:
+        return self.run(cmd, change=False, ok_codes=ok_codes)
+
+    def rc(self, cmd: list) -> tuple:
+        """(exit, stdout) of a read-only command, any exit."""
+        try:
+            r = subprocess.run([str(c) for c in cmd], capture_output=True, timeout=120)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise Refused(f"host-setup: {pathlib.Path(str(cmd[0])).name}: {e}")
+        return r.returncode, r.stdout.decode(errors="replace")
+
+    def change(self, cmd: list, **kw) -> str:
+        return self.run(cmd, change=True, **kw)
+
+    def owner(self, user: str = None) -> tuple:
+        if user is None:
+            return self.seam.trusted_uid, self.root_gid
+        users = self.users()
+        if user not in users:
+            raise Refused(f"host-setup: no user {user}; run install-system first")
+        return users[user]
+
+    def users(self) -> dict:
+        try:
+            text = self.p("/etc/passwd").read_text()
+        except OSError as e:
+            raise Refused(f"host-setup: /etc/passwd: {e.strerror}")
+        return {f[0]: (int(f[2]), int(f[3])) for f in (line.split(":") for line in text.splitlines())
+                if len(f) == 7 and f[2].isdigit() and f[3].isdigit()}
+
+    def mkdir(self, fixed: str, mode: int, user: str = None):
+        """A directory with exactly this owner and mode; made if absent."""
+        path = self.p(fixed)
+        if path.is_symlink() or (path.exists() and not path.is_dir()):
+            raise Refused(f"host-setup: {fixed} is not a directory")
+        uid, gid = self.owner(user)
+        if path.is_dir():
+            st = path.lstat()
+            if stat.S_IMODE(st.st_mode) == mode and st.st_uid == uid:
+                return
+        if self.dry:
+            print(f"dry-run: would make {fixed} ({mode:04o}{', ' + user if user else ''})")
+            return
+        path.mkdir(mode=mode, parents=True, exist_ok=True)
+        os.chown(path, uid, gid)
+        path.chmod(mode)
+
+    def write(self, fixed: str, data: bytes, mode: int, *, new: bool = False) -> bool:
+        """`data` at `fixed`, root's, staged and renamed into place. With
+        `new`, an existing file refuses; otherwise equal content is left
+        alone. Returns whether it wrote."""
+        path = self.p(fixed)
+        if os.path.lexists(path):
+            if new:
+                raise Refused(f"host-setup: {fixed} exists; it is never written over")
+            if not path.is_symlink() and path.is_file() and path.read_bytes() == data \
+                    and stat.S_IMODE(path.lstat().st_mode) == mode:
+                return False
+        if self.dry:
+            print(f"dry-run: would write {fixed} ({mode:04o}, {len(data)} bytes)")
+            return True
+        path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        staged = path.with_name(f".{path.name}.host-setup")
+        if os.path.lexists(staged):
+            staged.unlink()
+        fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                os.fchown(f.fileno(), self.seam.trusted_uid, self.root_gid)
+                os.fchmod(f.fileno(), mode)
+                f.write(data)
+            if new:
+                os.link(staged, path)
+            else:
+                os.rename(staged, path)
+        finally:
+            if os.path.lexists(staged):
+                staged.unlink()
+        return True
+
+    def remove(self, fixed: str):
+        path = self.p(fixed)
+        if not os.path.lexists(path):
+            return
+        if self.dry:
+            print(f"dry-run: would remove {fixed}")
+            return
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+
+    def swap_on(self) -> list:
+        try:
+            lines = self.p("/proc/swaps").read_text().splitlines()
+        except OSError as e:
+            raise Refused(f"host-setup: /proc/swaps: {e.strerror}")
+        return [line.split()[0] for line in lines[1:] if line.strip()]
+
+    def refuse_swap(self, what: str):
+        on = self.swap_on()
+        if on:
+            raise Refused(f"host-setup: {what} refuses while swap is on ({', '.join(on)}); "
+                          "secrets on its tmpfs could reach the disk")
+
+    def unit_value(self, unit: str, prop: str) -> str:
+        return self.ro(["systemctl", "show", "-p", prop, "--value", unit]).strip()
+
+
+def prefixed(prefix: str, fixed: str) -> str:
+    return f"{prefix.rstrip('/')}{fixed}" if prefix else fixed
+
+
+def check_prefix(prefix: str):
+    if not prefix:
+        return
+    p = pathlib.PurePosixPath(prefix)
+    if not p.is_absolute() or ".." in p.parts or str(p) != prefix:
+        raise Refused(f"host-setup: --prefix {prefix!r} is not a plain absolute path")
+    hit = H.touches_production(prefix)
+    if hit:
+        raise Refused(f"host-setup: --prefix {prefix} touches the production path {hit}")
+
+
+# ---------------------------------------------------------------- preflight
+
+
+def writable_by_others(path: pathlib.Path, seam: H.Seam, sticky_ok: bool) -> str | None:
+    st = path.lstat()
+    if st.st_uid not in (0, seam.trusted_uid):
+        return f"{path} is owned by uid {st.st_uid}"
+    mode = stat.S_IMODE(st.st_mode)
+    if mode & 0o022 and not (sticky_ok and stat.S_ISDIR(st.st_mode) and mode & stat.S_ISVTX and st.st_uid == 0):
+        return f"{path} has mode {mode:04o}"
+    return None
+
+
+def check_tree(seam: H.Seam):
+    """Refuses a tree a non-root user could change under root's feet: the
+    directories down to it, and everything this tool reads or runs from it
+    (tools/, docker/, .git, build/host-setup and the built binaries). The
+    test seam alone admits a root-owned sticky directory (its /tmp), where
+    only an entry's owner or root can replace it."""
+    problems = []
+    for d in [*reversed(ROOT.parents), ROOT]:
+        why = writable_by_others(d, seam, sticky_ok=seam.seamed)
+        if why:
+            problems.append(why)
+    tops = [ROOT / "tools", ROOT / "docker", ROOT / ".git", ROOT / "build/host-setup"]
+    for top in tops:
+        if not os.path.lexists(top):
+            continue
+        for p in [top, *top.rglob("*")]:
+            why = writable_by_others(p, seam, sticky_ok=False)
+            if why:
+                problems.append(why)
+    for b in (POLICY_BIN, RELEASE_BIN, MKSECRETS_BIN):
+        for p in [b, *b.parents]:
+            if p == ROOT or ROOT not in p.parents:
+                break
+            if os.path.lexists(p) and (why := writable_by_others(p, seam, sticky_ok=False)):
+                problems.append(why)
+    if problems:
+        raise Refused("host-setup: refusing to run from a tree a non-root user can write:\n  "
+                      + "\n  ".join(sorted(set(problems))[:20]))
+
+
+def git(*args) -> str:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    try:
+        r = subprocess.run(["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+                            "-C", str(ROOT), *args], capture_output=True, text=True, env=env, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Refused(f"host-setup: git: {e}")
+    if r.returncode != 0:
+        raise Refused(f"host-setup: git {args[0]} exited {r.returncode}: {r.stderr.strip()}")
+    return r.stdout
+
+
+def check_commit(expect: str) -> str:
+    head = git("rev-parse", "HEAD").strip()
+    if head != expect:
+        raise Refused(f"host-setup: this tree is at {head}, not --expect-commit {expect}")
+    dirty = git("status", "--porcelain").strip()
+    if dirty:
+        raise Refused(f"host-setup: the tree at {head} is not clean:\n{dirty}")
+    print(f"host-setup: commit {head}")
+    return head
+
+
+def check_build(commit: str):
+    """The built binaries are this commit's (`host-setup build`)."""
+    try:
+        recorded = BUILD_COMMIT.read_text().strip()
+    except OSError:
+        raise Refused(f"host-setup: {BUILD_COMMIT} is missing; run `host-setup build` at {commit}")
+    if recorded != commit:
+        raise Refused(f"host-setup: the binaries were built at {recorded}, not {commit}; run `host-setup build`")
+
+
+def read_pin_file(path: str) -> str:
+    try:
+        text = pathlib.Path(path).read_text()
+    except OSError as e:
+        raise Refused(f"host-setup: {path}: {e.strerror}")
+    if not re.fullmatch(r"[0-9a-f]{64}\n?", text):
+        raise Refused(f"host-setup: {path} is not 64 lowercase hex digits")
+    return text.strip()
+
+
+def check_policy(host: Host, pin_file: str):
+    """The shipped policy build, pinned to the expected roster (D6)."""
+    want = read_pin_file(pin_file)
+    info = host.ro([POLICY_BIN, "--build-info"])
+    if info != "SEAMS=0\n":
+        raise Refused(f"host-setup: {POLICY_BIN} reports {info.strip()!r}, not SEAMS=0")
+    got = host.ro([POLICY_BIN, "--genesis-pin"]).strip()
+    if got != want:
+        raise Refused(f"host-setup: {POLICY_BIN} pins {got}, {pin_file} says {want}")
+
+
+# ---------------------------------------------------------------- install-system
+
+
+def dockerfile_qemu() -> dict:
+    """The dev image's QEMU (R2): its version, URL, sha256, build packages
+    and configure flags, read from docker/Dockerfile's qemu stage."""
+    text = DOCKERFILE.read_text()
+    m = re.search(r"^FROM base AS qemu\n(.*?)(?=^FROM )", text, re.M | re.S)
+    if not m:
+        raise Refused(f"host-setup: {DOCKERFILE} has no qemu stage")
+    stage = m.group(1).replace("\\\n", " ")
+    url = re.findall(r"https://download\.qemu\.org/qemu-(\d+\.\d+\.\d+)\.tar\.xz", stage)
+    sha = re.findall(r"^ARG QEMU_SHA256=([0-9a-f]{64})$", stage, re.M)
+    pkgs = re.findall(r"apt-get install -y --no-install-recommends ([a-z0-9.+\- ]+?)\s*&&", stage)
+    conf = re.findall(r"\./configure ([^;]+);", stage)
+    if len(set(url)) != 1 or len(sha) != 1 or len(pkgs) != 1 or len(conf) != 1:
+        raise Refused(f"host-setup: {DOCKERFILE}'s qemu stage: no single version, sha256, package list "
+                      "and configure line")
+    flags = conf[0].split()
+    if sum(f.startswith("--prefix=") for f in flags) != 1:
+        raise Refused(f"host-setup: {DOCKERFILE}: configure has no single --prefix")
+    return {"version": url[0], "url": f"https://download.qemu.org/qemu-{url[0]}.tar.xz", "sha256": sha[0],
+            "packages": pkgs[0].split(), "flags": [f for f in flags if not f.startswith("--prefix=")]}
+
+
+def install_packages(host: Host, qemu: dict):
+    want = ["swtpm", "swtpm-tools", "tpm2-tools", "openssl", "iproute2", "util-linux", "e2fsprogs",
+            *qemu["packages"]]
+    rc, out = host.rc(["dpkg-query", "-W", "-f=${Package} ${db:Status-Abbrev}\\n", *want])
+    have = {line.split()[0] for line in out.splitlines() if line.split()[1:2] == ["ii"]}
+    missing = [p for p in want if p not in have]
+    if missing:
+        host.change(["apt-get", "install", "-y", "--no-install-recommends", *missing])
+
+
+def qemu_version(host: Host) -> str | None:
+    path = host.p(H.QEMU)
+    if not os.path.lexists(path):
+        return None
+    out = host.ro([path, "--version"])
+    m = re.match(r"QEMU emulator version (\d+\.\d+\.\d+)", out)
+    return m.group(1) if m else out.strip()[:80]
+
+
+def build_qemu(host: Host, qemu: dict):
+    have = qemu_version(host)
+    if have == qemu["version"]:
+        print(f"host-setup: QEMU {have} is at {H.QEMU}")
+        return
+    if have is not None or os.path.lexists(host.p(H.QEMU_PREFIX)):
+        raise Refused(f"host-setup: {H.QEMU_PREFIX} holds QEMU {have or '(none)'}, not {qemu['version']}; "
+                      "nothing is built over it; remove it first")
+    if host.dry:
+        print(f"dry-run: would build QEMU {qemu['version']} ({qemu['url']}, sha256 {qemu['sha256']}) "
+              f"with {' '.join(qemu['flags'])} into {H.QEMU_PREFIX}")
+        return
+    work = pathlib.Path(tempfile.mkdtemp(prefix="kozane-qemu-"))
+    try:
+        tarball = work / "qemu.tar.xz"
+        host.change(["curl", "-sSfL", "--proto", "=https", "-o", tarball, qemu["url"]])
+        digest = hashlib.sha256(tarball.read_bytes()).hexdigest()
+        if digest != qemu["sha256"]:
+            raise Refused(f"host-setup: {qemu['url']} has sha256 {digest}, docker/Dockerfile pins {qemu['sha256']}")
+        host.change(["tar", "-xJf", tarball, "-C", work])
+        src = work / f"qemu-{qemu['version']}"
+        host.change(["./configure", f"--prefix={host.p(H.QEMU_PREFIX)}", *qemu["flags"]], cwd=src)
+        host.change(["make", f"-j{os.cpu_count() or 1}"], cwd=src)
+        host.change(["make", "install"], cwd=src)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    for p in [host.p(H.QEMU_PREFIX), *host.p(H.QEMU_PREFIX).rglob("*")]:
+        if not p.is_symlink():
+            os.chown(p, host.seam.trusted_uid, host.root_gid)
+            p.chmod(stat.S_IMODE(p.lstat().st_mode) & ~0o022)
+    if qemu_version(host) != qemu["version"]:
+        raise Refused(f"host-setup: the built {H.QEMU} does not report {qemu['version']}")
+
+
+def install_users(host: Host):
+    users = host.users()
+    for name in (H.SWTPM_USER, H.QEMU_USER):
+        if name not in users:
+            host.change(["useradd", "--system", "--user-group", "--no-create-home", "--home-dir", "/nonexistent",
+                         "--shell", "/usr/sbin/nologin", name])
+
+
+def uplink_state(host: Host, uplink: str) -> tuple:
+    """The uplink's static addresses and its routes through a gateway."""
+    data = json.loads(host.ro(["ip", "-j", "addr", "show", "dev", uplink]) or "[]")
+    addrs = []
+    for link in data:
+        for a in link.get("addr_info", []):
+            if a.get("scope") == "link":
+                continue
+            if a.get("dynamic"):
+                raise Refused(f"host-setup: {uplink}'s address {a['local']} is dynamic; give it a static one")
+            addrs.append(str(ipaddress.ip_interface(f"{a['local']}/{a['prefixlen']}")))
+    routes = []
+    for family in ("-4", "-6"):
+        for r in json.loads(host.ro(["ip", family, "-j", "route", "show", "dev", uplink]) or "[]"):
+            if r.get("gateway"):
+                routes.append((r.get("dst", "default"), r["gateway"]))
+    return addrs, routes
+
+
+def render_netplan(uplink: str, addrs: list, routes: list) -> str:
+    quiet = "      dhcp4: false\n      dhcp6: false\n      link-local: []\n      accept-ra: false\n"
+    bridge = "      parameters:\n        stp: false\n        forward-delay: 0\n"
+    out = ("# tools/host-setup install-system (M10 deploy plan D1, RM10-P7).\n"
+           "network:\n  version: 2\n  ethernets:\n"
+           f"    {uplink}:\n{quiet}"
+           "  bridges:\n"
+           f"    {H.BRIDGE_OUT}:\n      interfaces: [{uplink}]\n{quiet}{bridge}")
+    if addrs:
+        out += "      addresses: [" + ", ".join(f'"{a}"' for a in addrs) + "]\n"
+    if routes:
+        out += "      routes:\n" + "".join(f'        - to: "{d}"\n          via: "{g}"\n' for d, g in routes)
+    out += f"    {H.BRIDGE_IN}:\n      interfaces: []\n{quiet}{bridge}"
+    return out
+
+
+def install_network(host: Host, uplink: str, cpuset: str):
+    """The bridges and host.conf, once (D1, RM10-P7)."""
+    netplan, conf_path = host.p(H.NETPLAN), host.p(H.HOST_CONF)
+    if conf_path.exists():
+        try:
+            conf = H.parse_host_conf(conf_path.read_text())
+        except ValueError as e:
+            raise Refused(f"host-setup: {H.HOST_CONF}: {e}")
+        if (conf["uplink"], H.parse_cpus(conf["cpuset"])) != (uplink, H.parse_cpus(cpuset)):
+            raise Refused(f"host-setup: {H.HOST_CONF} records uplink={conf['uplink']} cpuset={conf['cpuset']}; "
+                          "install-system does not change them")
+        if not netplan.exists():
+            raise Refused(f"host-setup: {H.HOST_CONF} exists without {H.NETPLAN}")
+        return
+    if netplan.exists():
+        raise Refused(f"host-setup: {H.NETPLAN} exists without {H.HOST_CONF}")
+    others = [p for p in sorted(host.p("/etc/netplan").glob("*.yaml")) if p != netplan
+              and re.search(rf"(?<![\w.-]){re.escape(uplink)}(?![\w.-])", p.read_text())]
+    if others:
+        raise Refused(f"host-setup: {', '.join(map(str, others))} configure {uplink}; netplan merges them, "
+                      f"so remove {uplink} from them first")
+    addrs, routes = uplink_state(host, uplink)
+    record = H.render_kv({"cpuset": H.render_cpus(H.parse_cpus(cpuset)),
+                          "outside_host_address": ",".join(addrs) or "none", "uplink": uplink})
+    host.mkdir("/etc/netplan", 0o755)
+    host.write(H.NETPLAN, render_netplan(uplink, addrs, routes).encode(), 0o600, new=True)
+    try:
+        # Interactive: netplan reverts unless the owner confirms in time.
+        host.change(["netplan", "try", "--timeout", "120"], interactive=True)
+    except Refused:
+        host.remove(H.NETPLAN)
+        raise
+    host.mkdir(H.ETC, 0o755)
+    host.write(H.HOST_CONF, record.encode(), 0o644, new=True)
+
+
+def mask(host: Host, units: tuple):
+    for unit in units:
+        if host.unit_value(unit, "LoadState") != "masked":
+            host.change(["systemctl", "mask", unit])
+
+
+def install_memory(host: Host):
+    """Swap, KSM and the sleep targets off, persistently (H2, A19)."""
+    if host.swap_on():
+        host.change(["swapoff", "-a"])
+    mask(host, ("swap.target", *H.SLEEP_TARGETS, "ksmtuned.service"))
+    host.write("/etc/tmpfiles.d/kozane-ksm.conf", b"w /sys/kernel/mm/ksm/run - - - - 0\n", 0o644)
+    ksm = host.p("/sys/kernel/mm/ksm/run")
+    if ksm.read_text().strip() != "0":
+        if host.dry:
+            print("dry-run: would write 0 to /sys/kernel/mm/ksm/run")
+        else:
+            ksm.write_text("0\n")
+
+
+def install_cpuset(host: Host, cpuset: str) -> bool:
+    online = H.parse_cpus(host.p("/sys/devices/system/cpu/online").read_text())
+    vm = H.parse_cpus(cpuset)
+    rest = online - vm
+    if not vm or vm - online or not rest:
+        raise Refused(f"host-setup: --cpuset {cpuset} must be a non-empty proper subset of the online cpus "
+                      f"{H.render_cpus(online)}")
+    changed = False
+    for unit in H.CPUSET_UNITS:
+        section = "Scope" if unit.endswith(".scope") else "Slice"
+        host.mkdir(f"{H.UNIT_DIR}/{unit}.d", 0o755)
+        if host.write(f"{H.UNIT_DIR}/{unit}.d/{CPUSET_DROPIN}",
+                      f"[{section}]\nAllowedCPUs={H.render_cpus(rest)}\n".encode(), 0o644):
+            changed = True
+            host.change(["systemctl", "set-property", "--runtime", unit, f"AllowedCPUs={H.render_cpus(rest)}"])
+    return changed
+
+
+def install_log_fs(host: Host) -> bool:
+    rc, _ = host.rc(["findmnt", "-n", "--mountpoint", host.p(H.LOG_DIR)])
+    if rc == 0:
+        return False
+    if not os.path.lexists(host.p(LOG_IMAGE)):
+        host.change(["fallocate", "-l", LOG_IMAGE_SIZE, host.p(LOG_IMAGE)])
+        host.change(["chmod", "0600", host.p(LOG_IMAGE)])
+        host.change(["mkfs.ext4", "-q", "-F", host.p(LOG_IMAGE)])
+    host.write(f"{H.UNIT_DIR}/{LOG_MOUNT_UNIT}", (
+        "[Unit]\nDescription=Kozane console log filesystem\n\n"
+        f"[Mount]\nWhat={LOG_IMAGE}\nWhere={H.LOG_DIR}\nType=ext4\nOptions=loop,nodev,nosuid,noexec\n\n"
+        "[Install]\nWantedBy=local-fs.target\n").encode(), 0o644)
+    host.mkdir(H.LOG_DIR, 0o700)
+    return True
+
+
+def backend_config(path: str) -> dict:
+    """The backend as the gateway sees it (N10f): its address and port,
+    its MAC from the neighbour entry, its prefix and the gateway's inside
+    address as its route."""
+    try:
+        cfg = tomllib.loads(pathlib.Path(path).read_text())
+        gw, backend = cfg["gateway"], cfg["gateway"]["backend"]
+        ip, port = str(ipaddress.ip_address(backend["ip"])), int(backend["port"])
+        prefix = ipaddress.ip_network(gw["inside_prefix"])
+        via = str(ipaddress.ip_address(gw["inside_ip"]))
+    except (OSError, tomllib.TOMLDecodeError, KeyError, TypeError, ValueError) as e:
+        raise Refused(f"host-setup: --gateway-toml {path}: {e}")
+    macs = [n.get("mac") for n in cfg.get("neighbors", []) if n.get("ip") == ip]
+    if len(macs) != 1 or not re.fullmatch(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}", macs[0] or ""):
+        raise Refused(f"host-setup: --gateway-toml {path}: no single neighbour MAC for the backend {ip}")
+    if ipaddress.ip_address(ip) not in prefix or not 0 < port < 65536:
+        raise Refused(f"host-setup: --gateway-toml {path}: backend {ip}:{port} is outside {prefix}")
+    return {"ip": ip, "port": port, "mac": macs[0], "len": prefix.prefixlen, "via": via}
+
+
+def install_backend(host: Host, gateway_toml: str) -> bool:
+    b = backend_config(gateway_toml)
+    ip = "/usr/sbin/ip"
+    netns_unit = (
+        "[Unit]\nDescription=Kozane backend network namespace (on the inside bridge only)\n"
+        "After=network-online.target\nWants=network-online.target\n\n"
+        "[Service]\nType=oneshot\nRemainAfterExit=yes\n"
+        f"ExecStart={ip} netns add {NETNS}\n"
+        f"ExecStart={ip} link add kb-host type veth peer name kb-ns netns {NETNS}\n"
+        f"ExecStart={ip} link set kb-host master {H.BRIDGE_IN} up\n"
+        f"ExecStart={ip} -n {NETNS} link set kb-ns address {b['mac']}\n"
+        f"ExecStart={ip} -n {NETNS} addr add {b['ip']}/{b['len']} dev kb-ns\n"
+        f"ExecStart={ip} -n {NETNS} link set lo up\n"
+        f"ExecStart={ip} -n {NETNS} link set kb-ns up\n"
+        f"ExecStart={ip} -n {NETNS} route add default via {b['via']}\n"
+        f"ExecStop=-{ip} link del kb-host\n"
+        f"ExecStop={ip} netns del {NETNS}\n\n"
+        "[Install]\nWantedBy=multi-user.target\n")
+    caps = "AmbientCapabilities=CAP_NET_BIND_SERVICE\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE\n" \
+        if b["port"] < 1024 else "CapabilityBoundingSet=\n"
+    server_unit = (
+        "[Unit]\nDescription=Kozane backend (a fixed response)\n"
+        "Requires=kozane-backend-netns.service\nAfter=kozane-backend-netns.service\n\n"
+        f"[Service]\nExecStart=/usr/bin/python3 -I {BACKEND_PY} {b['ip']} {b['port']}\n"
+        f"NetworkNamespacePath=/run/netns/{NETNS}\n"
+        "DynamicUser=yes\nProtectSystem=strict\nProtectHome=yes\nNoNewPrivileges=yes\nPrivateTmp=yes\n"
+        f"InaccessiblePaths={H.ETC} {H.VAR} {H.LOG_DIR}\n"
+        f"RestrictAddressFamilies=AF_INET AF_INET6\n{caps}"
+        "Restart=always\n\n[Install]\nWantedBy=multi-user.target\n")
+    host.mkdir(str(pathlib.PurePosixPath(BACKEND_PY).parent), 0o755)
+    changed = host.write(BACKEND_PY, BACKEND_SERVER.encode(), 0o644)
+    changed |= host.write(f"{H.UNIT_DIR}/kozane-backend-netns.service", netns_unit.encode(), 0o644)
+    changed |= host.write(f"{H.UNIT_DIR}/kozane-backend.service", server_unit.encode(), 0o644)
+    return changed
+
+
+def cmd_install_system(host: Host, a):
+    qemu = dockerfile_qemu()
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", a.uplink):
+        raise Refused(f"host-setup: --uplink {a.uplink!r} is not an interface name")
+    try:
+        H.parse_cpus(a.cpuset)
+    except ValueError as e:
+        raise Refused(f"host-setup: --cpuset: {e}")
+    backend_config(a.gateway_toml)
+    install_packages(host, qemu)
+    build_qemu(host, qemu)
+    install_users(host)
+    install_network(host, a.uplink, a.cpuset)
+    install_memory(host)
+    reload = install_cpuset(host, a.cpuset)
+    log_fs = install_log_fs(host)
+    backend = install_backend(host, a.gateway_toml)
+    if reload or log_fs or backend:
+        host.change(["systemctl", "daemon-reload"])
+    if log_fs:
+        host.change(["systemctl", "enable", "--now", LOG_MOUNT_UNIT])
+        host.mkdir(H.LOG_DIR, 0o700)
+    if backend:
+        host.change(["systemctl", "enable", "kozane-backend-netns.service", "kozane-backend.service"])
+        host.change(["systemctl", "restart", "kozane-backend-netns.service", "kozane-backend.service"])
+    print("host-setup: install-system done")
+
+
+# ---------------------------------------------------------------- install-node
+
+
+def host_conf(host: Host) -> dict:
+    try:
+        return H.parse_host_conf(host.p(H.HOST_CONF).read_text())
+    except OSError:
+        raise Refused(f"host-setup: {H.HOST_CONF} is missing; run install-system first")
+    except ValueError as e:
+        raise Refused(f"host-setup: {H.HOST_CONF}: {e}")
+
+
+def cmd_install_node(host: Host, a):
+    check_prefix(a.prefix)
+    pp = lambda fixed: prefixed(a.prefix, fixed)  # noqa: E731
+    for fixed in (H.VM_CONF, H.SWTPM_KEY):
+        if os.path.lexists(host.p(pp(fixed))):
+            raise Refused(f"host-setup: {pp(fixed)} exists: install-node ran here before; it never runs twice")
+    cpuset = host_conf(host)["cpuset"]
+    host.owner(H.SWTPM_USER)
+    host.mkdir(pp(H.ETC), 0o755)
+    host.write(pp(H.VM_CONF), H.VM_CONF_TEXT.encode(), 0o644, new=True)
+    host.write(pp(H.SWTPM_KEY), (os.urandom(32).hex() + "\n").encode(), 0o600, new=True)
+    host.mkdir(pp(H.VAR), 0o755)
+    for fixed in (H.NODE, H.PROVISIONED):
+        host.mkdir(pp(fixed), 0o755)
+    host.mkdir(pp(H.SWTPM_STATE), 0o700, H.SWTPM_USER)
+    host.mkdir(pp(H.LOG_DIR), 0o700)
+    host.mkdir(pp(H.UNIT_DIR), 0o755)
+    host.write(pp(f"{H.UNIT_DIR}/{H.UNIT}"), VM_UNIT.format(cpuset=cpuset).encode(), 0o644)
+    if a.prefix:
+        kvm = host.p(pp("/dev/kvm"))
+        if not os.path.lexists(kvm):
+            host.mkdir(pp("/dev"), 0o755)
+            if host.dry:
+                print(f"dry-run: would link {pp('/dev/kvm')} to /dev/kvm")
+            else:
+                kvm.symlink_to("/dev/kvm")
+    else:
+        host.change(["systemctl", "daemon-reload"])
+    print(f"host-setup: install-node done{' under ' + a.prefix if a.prefix else ''} (the unit is not enabled)")
+
+
+# ---------------------------------------------------------------- build
+
+
+def cmd_build(host: Host, a, commit: str):
+    pin = pathlib.Path(a.pin_file).resolve()
+    read_pin_file(str(pin))
+    host.change(["docker", "run", "--rm", "--user", "0:0", "--network", "host",
+                 "--mount", f"type=bind,src={ROOT},dst=/work",
+                 "--mount", f"type=bind,src={pin.parent},dst=/pin,readonly", IMAGE,
+                 "sh", "-c", f"make -s -C /work policy-tool GENESIS_PIN_FILE=/pin/{pin.name} release-tool"
+                 " && cd /work && cargo build --locked --release -q -p mksecrets"])
+    if host.dry:
+        print(f"dry-run: would record {commit} in {BUILD_COMMIT}")
+        return
+    check_policy(host, str(pin))
+    info = host.ro([RELEASE_BIN, "--build-info"])
+    if info != "SEAMS=0\n":
+        raise Refused(f"host-setup: {RELEASE_BIN} reports {info.strip()!r}, not SEAMS=0")
+    BUILD_COMMIT.parent.mkdir(mode=0o755, exist_ok=True)
+    BUILD_COMMIT.write_text(commit + "\n")
+    print(f"host-setup: built at {commit}")
+
+
+# ---------------------------------------------------------------- manufacture-tpm
+
+
+def cmd_manufacture(host: Host, a):
+    check_prefix(a.prefix)
+    host.refuse_swap("manufacture-tpm")
+    state = prefixed(a.prefix, H.SWTPM_STATE)
+    if not host.p(state).is_dir():
+        raise Refused(f"host-setup: {state} is missing; run install-node first")
+    if os.listdir(host.p(state)):
+        raise Refused(f"host-setup: {state} holds a TPM state; manufacture-tpm never makes one over it")
+    if not host.p(prefixed(a.prefix, H.SWTPM_KEY)).is_file():
+        raise Refused(f"host-setup: {prefixed(a.prefix, H.SWTPM_KEY)} is missing; run install-node first")
+    host.owner(H.SWTPM_USER)
+    if host.dry:
+        print(f"dry-run: would mount a noswap tmpfs at {EK_CA} in a private mount namespace, make an EK CA "
+              f"there, run swtpm_setup --create-ek-cert on {state} and install "
+              f"{prefixed(a.prefix, H.EK_ROOT)} and {prefixed(a.prefix, H.EK_INTERMEDIATES)}")
+        return
+    seam = ["--root", str(host.seam.root), "--trusted-uid", str(host.seam.trusted_uid)] if host.seam.seamed else []
+    host.change(["unshare", "-m", "--propagation", "private", "--", sys.executable, "-B", ROOT / "tools/host-setup",
+                 "_manufacture", *(["--prefix", a.prefix] if a.prefix else []), *seam], interactive=True)
+    print(f"host-setup: TPM manufactured in {state}; the CA's keys are gone with its tmpfs")
+
+
+def manufacture_inner(host: Host, a):
+    """Inside `unshare -m`: the CA lives and dies on a noswap tmpfs (D3)."""
+    host.refuse_swap("manufacture-tpm")
+    uid, gid = host.owner(H.SWTPM_USER)
+    ca = host.p(EK_CA)
+    host.mkdir(EK_CA, 0o700)
+    host.change(["mount", "-t", "tmpfs", "-o", f"noswap,mode=0700,size=16m,uid={uid},gid={gid}", "tmpfs", ca])
+    try:
+        (ca / "localca.conf").write_text(f"statedir = {ca}\nsigningkey = {ca}/signkey.pem\n"
+                                         f"issuercert = {ca}/issuercert.pem\ncertserial = {ca}/certserial\n")
+        (ca / "localca.options").write_text("--platform-manufacturer Kozane\n--platform-version 2.1\n"
+                                            "--platform-model QEMU\n")
+        (ca / "setup.conf").write_text(f"create_certs_tool = /usr/bin/swtpm_localca\n"
+                                       f"create_certs_tool_config = {ca}/localca.conf\n"
+                                       f"create_certs_tool_options = {ca}/localca.options\n"
+                                       "active_pcr_banks = sha256\n")
+        state = host.p(prefixed(a.prefix, H.SWTPM_STATE))
+        fd = os.open(host.p(prefixed(a.prefix, H.SWTPM_KEY)), os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            host.change(["setpriv", f"--reuid={H.SWTPM_USER}", f"--regid={H.SWTPM_USER}", "--init-groups", "--",
+                         "swtpm_setup", "--tpm2", "--tpmstate", state, "--create-ek-cert", "--config",
+                         ca / "setup.conf", "--keyfile-fd", str(fd), "--cipher", "aes-256-cbc"], pass_fds=(fd,))
+        finally:
+            os.close(fd)
+        if os.path.lexists(state / ".lock"):
+            (state / ".lock").unlink()
+        if sorted(os.listdir(state)) != [H.PERMALL]:
+            raise Refused(f"host-setup: swtpm_setup left {sorted(os.listdir(state))} in the state, not {H.PERMALL}")
+        for src, fixed in (("swtpm-localca-rootca-cert.pem", H.EK_ROOT), ("issuercert.pem", H.EK_INTERMEDIATES)):
+            data = (ca / src).read_bytes()
+            if b"-----BEGIN CERTIFICATE-----" not in data or b"PRIVATE KEY" in data:
+                raise Refused(f"host-setup: the CA's {src} is not a certificate")
+            host.write(prefixed(a.prefix, fixed), data, 0o644)
+    finally:
+        host.change(["umount", ca])
+        if not host.dry:
+            left = os.listdir(ca)
+            if left:
+                raise Refused(f"host-setup: {EK_CA} still holds {left} after the unmount")
+            ca.rmdir()
+
+
+# ---------------------------------------------------------------- provision
+
+
+def copy_in(src: pathlib.Path, dst: pathlib.Path):
+    """A regular file, or a tree of them, copied without following any link
+    (deploy plan D4): a link, a device or a FIFO is refused."""
+    try:
+        st = os.lstat(src)
+    except OSError as e:
+        raise Refused(f"host-setup: {src}: {e.strerror}")
+    if stat.S_ISDIR(st.st_mode):
+        dst.mkdir(mode=0o700)
+        for name in sorted(os.listdir(src)):
+            copy_in(src / name, dst / name)
+        return
+    if not stat.S_ISREG(st.st_mode):
+        raise Refused(f"host-setup: {src} is not a regular file or directory")
+    try:
+        fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as e:
+        raise Refused(f"host-setup: {src}: {e.strerror}")
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise Refused(f"host-setup: {src} is not a regular file")
+        data = f.read(64 << 20)
+    out = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(out, "wb") as f:
+        f.write(data)
+
+
+def inside(path: pathlib.Path, top: pathlib.Path) -> bool:
+    return path == top or top in path.parents
+
+
+def swtpm_active(host: Host) -> bool:
+    return host.unit_value(PROVISION_UNIT, "ActiveState") in ("active", "activating", "reloading", "deactivating")
+
+
+def stop_swtpm(host: Host, prefix: str):
+    """swtpm stopped, its sockets and the invocation record gone, and the
+    state back to tpm2-00.permall alone."""
+    host.change(["systemctl", "stop", PROVISION_UNIT], ok_codes=(0, 5))
+    host.remove(SOCKETS)
+    host.remove(f"{PROVISION_RUN}/invocation")
+    state = prefixed(prefix, H.SWTPM_STATE)
+    host.remove(f"{state}/.lock")
+    if not host.dry:
+        left = sorted(os.listdir(host.p(state)))
+        if left != [H.PERMALL]:
+            raise Refused(f"host-setup: {state} holds {left} after provisioning, not {H.PERMALL} alone")
+
+
+def refuse_stale(host: Host):
+    if swtpm_active(host):
+        raise Refused(f"host-setup: {PROVISION_UNIT} still runs from an earlier provisioning; "
+                      f"stop it (systemctl stop {PROVISION_UNIT}) and start again at clear")
+
+
+def start_swtpm(host: Host, prefix: str):
+    host.remove(SOCKETS)
+    host.mkdir(SOCKETS, 0o700, H.SWTPM_USER)
+    host.mkdir(PROVISION_RUN, 0o700)
+    # A root shell opens the key and hands swtpm the descriptor (host.md);
+    # the sockets sit in kozane-swtpm's 0700 directory (D4, S1).
+    script = ('exec setpriv --reuid=kozane-swtpm --regid=kozane-swtpm --init-groups -- "$0" socket --tpm2 '
+              '--tpmstate dir="$1" --server type=unixio,path="$2"/tpm.sock --ctrl type=unixio,path="$2"/tpm.sock.ctrl '
+              '--key fd=3,mode=aes-256-cbc --flags not-need-init,startup-clear 3<"$3"')
+    host.change(["systemd-run", f"--unit={PROVISION_UNIT}", f"--property=RuntimeMaxSec={PROVISION_MAX_S}",
+                 "--collect", "--quiet", "--", "/bin/sh", "-c", script, host.p(H.SWTPM),
+                 host.p(prefixed(prefix, H.SWTPM_STATE)), host.p(SOCKETS), host.p(prefixed(prefix, H.SWTPM_KEY))])
+    if host.dry:
+        return
+    if not swtpm_active(host):
+        raise Refused(f"host-setup: swtpm did not come up ({PROVISION_UNIT} is not active)")
+    invocation = host.unit_value(PROVISION_UNIT, "InvocationID")
+    if not re.fullmatch(r"[0-9a-f]{32}", invocation):
+        raise Refused(f"host-setup: {PROVISION_UNIT} has no InvocationID ({invocation!r})")
+    host.write(f"{PROVISION_RUN}/invocation", (invocation + "\n").encode(), 0o600, new=True)
+    deadline = time.monotonic() + 10
+    while not host.p(f"{SOCKETS}/tpm.sock").exists():
+        if time.monotonic() > deadline or not swtpm_active(host):
+            raise Refused("host-setup: swtpm did not come up (no data socket)")
+        time.sleep(0.1)
+
+
+def same_swtpm(host: Host, step: str):
+    """`record` and `nv` run on the swtpm `clear` started (F18, N14f): one
+    that restarted has reset its counts."""
+    try:
+        recorded = host.p(f"{PROVISION_RUN}/invocation").read_text().strip()
+    except OSError:
+        raise Refused(f"host-setup: provision {step}: no swtpm from `provision clear`; start again at clear")
+    now = host.unit_value(PROVISION_UNIT, "InvocationID") if swtpm_active(host) else ""
+    if now != recorded:
+        raise Refused(f"host-setup: provision {step}: the swtpm `clear` started ({recorded}) is not the one "
+                      f"running ({now or 'none'}); start again at clear")
+
+
+def read_delete_keys(work: pathlib.Path) -> list:
+    data = sys.stdin.buffer.read(64 << 10)
+    blocks = list(re.finditer(rb"-----BEGIN ([A-Z ]*PRIVATE KEY)-----\n.*?\n-----END \1-----\n?", data, re.S))
+    if len(blocks) != 2:
+        raise Refused(f"host-setup: stdin holds {len(blocks)} private keys, not the two delete keys")
+    keys = []
+    for n, m in enumerate(blocks):
+        path = work / f"delete-{n + 1}.pem"
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(m.group(0))
+        keys.append(path)
+    return keys
+
+
+def wipe(directory: pathlib.Path):
+    for p in sorted(directory.iterdir()):
+        if p.is_file() and not p.is_symlink():
+            size = p.stat().st_size
+            with open(p, "r+b") as f:
+                f.write(bytes(size))
+                f.flush()
+                os.fsync(f.fileno())
+        p.unlink()
+
+
+def provision_tool(host: Host, args: list) -> str:
+    return host.change([sys.executable, "-B", PROVISION, *args])
+
+
+def publish(host: Host, prefix: str, src: pathlib.Path, name: str):
+    host.write(f"{prefixed(prefix, H.PROVISIONED)}/{name}", src.read_bytes(), 0o644, new=True)
+
+
+def cmd_provision(host: Host, a, commit: str):
+    check_prefix(a.prefix)
+    check_build(commit)
+    check_policy(host, a.expect_pin)
+    nodedir = pathlib.Path(a.nodedir)
+    if not nodedir.is_absolute() or nodedir.is_symlink() or not nodedir.is_dir():
+        raise Refused(f"host-setup: NODEDIR {a.nodedir} is not an absolute directory path")
+    if a.step != "clear" and not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", a.node or ""):
+        raise Refused(f"host-setup: provision {a.step} needs --node NAME ([a-z0-9_-])")
+    if a.record_keys:
+        rk = pathlib.Path(a.record_keys).resolve()
+        if inside(rk, nodedir.resolve()) or inside(rk, ROOT):
+            raise Refused(f"host-setup: --record-keys {rk} is inside the node directory or the checkout")
+        if not re.fullmatch(r"[0-9a-f]{64}", a.record_keys_sha256 or ""):
+            raise Refused("host-setup: --record-keys needs --record-keys-sha256 H (64 hex digits)")
+    if a.delete_keys_stdin:
+        if a.step != "nv":
+            raise Refused("host-setup: --delete-keys-stdin belongs to provision nv")
+        host.refuse_swap("provision nv --delete-keys-stdin")
+    out = prefixed(a.prefix, H.PROVISIONED)
+    if not host.p(out).is_dir():
+        raise Refused(f"host-setup: {out} is missing; run install-node first")
+    if host.dry:
+        print(f"dry-run: would run provision {a.step} on {PROVISION_UNIT}, copying its inputs out of {nodedir} "
+              f"and writing its outputs to {out}")
+        return
+    if a.step == "clear":
+        # Left running, not stopped: it may be another run's.
+        refuse_stale(host)
+        for name in os.listdir(host.p(out)):
+            host.remove(f"{out}/{name}")
+    tcti = f"swtpm:path={host.p(SOCKETS)}/tpm.sock"
+    stopped, work = False, None
+    try:
+        if a.step == "clear":
+            start_swtpm(host, a.prefix)
+        else:
+            same_swtpm(host, a.step)
+        work = pathlib.Path(tempfile.mkdtemp(prefix="work-", dir=host.p(PROVISION_RUN)))
+        if a.step == "clear":
+            provision_tool(host, ["--tcti", tcti, "--ek-root", host.p(prefixed(a.prefix, H.EK_ROOT)),
+                                  "--ek-intermediates", host.p(prefixed(a.prefix, H.EK_INTERMEDIATES)),
+                                  "--out", work / "srk.pub"])
+            publish(host, a.prefix, work / "srk.pub", "srk.pub")
+        else:
+            copy_in(nodedir / "ledger", work / "ledger")
+            copy_in(nodedir / "keys-pub", work / "keys-pub")
+            copy_in(pathlib.Path(a.expect_pin), work / "expect-pin")
+            common = ["--tcti", tcti, "--ledger", work / "ledger", "--keys-pub", work / "keys-pub", "--node", a.node,
+                      "--expect-pin", work / "expect-pin"]
+            if a.step == "record":
+                provision_tool(host, ["record", *common, "--out", work / f"{a.node}.record"])
+                publish(host, a.prefix, work / f"{a.node}.record", f"{a.node}.record")
+            else:
+                provision_nv(host, a, nodedir, work, common, out)
+                stopped = True
+    except BaseException:
+        stopped = True
+        raise
+    finally:
+        if work:
+            shutil.rmtree(work, ignore_errors=True)
+        if stopped:
+            stop_swtpm(host, a.prefix)
+    print(f"host-setup: provision {a.step} done; outputs in {out}")
+
+
+def provision_nv(host: Host, a, nodedir: pathlib.Path, work: pathlib.Path, common: list, out: str):
+    for name in (f"{a.node}.record.sig1", f"{a.node}.record.sig2", "delete-1.pub.pem", "delete-2.pub.pem"):
+        copy_in(nodedir / name, work / name)
+    copy_in(host.p(f"{out}/{a.node}.record"), work / f"{a.node}.record")
+    extra = []
+    if a.record_keys:
+        copy_in(pathlib.Path(a.record_keys), work / "record-keys")
+        extra = ["--record-keys", work / "record-keys", "--record-keys-sha256", a.record_keys_sha256]
+    args = ["nv", *common, "--record", work / f"{a.node}.record", "--record-sigs", work / f"{a.node}.record.sig1",
+            work / f"{a.node}.record.sig2", "--delete-pub", work / "delete-1.pub.pem", work / "delete-2.pub.pem",
+            "--slot-a", work / "slot-a.bin", *extra]
+    if a.delete_keys_stdin:
+        keys = host.p(DELETE_KEYS)
+        host.mkdir(DELETE_KEYS, 0o700)
+        host.change(["mount", "-t", "tmpfs", "-o", "noswap,mode=0700,size=1m", "tmpfs", keys])
+        try:
+            printed = provision_tool(host, [*args, "--delete-keys", *read_delete_keys(keys)])
+        finally:
+            wipe(keys)
+            host.change(["umount", keys])
+            keys.rmdir()
+    else:
+        printed = provision_tool(host, args)
+    names = [line for line in printed.splitlines()
+             if re.fullmatch(r"(nv_ctr_name|nv_base_name|reset_at_provision)=[0-9a-f]+", line)]
+    if len(names) != 3:
+        raise Refused(f"host-setup: provision nv printed no NV Names: {printed.strip()[:400]}")
+    (work / "nv-names").write_text("\n".join(names) + "\n")
+    publish(host, a.prefix, work / "nv-names", "nv-names")
+    publish(host, a.prefix, work / "slot-a.bin", "slot-a.bin")
+
+
+# ---------------------------------------------------------------- install-release
+
+
+def release_py(host: Host, *args) -> str:
+    return host.ro([sys.executable, "-B", RELEASE_PY, *args])
+
+
+def cmd_install_release(host: Host, a, commit: str):
+    check_build(commit)
+    handoff, pkg = pathlib.Path(a.handoff), pathlib.Path(a.package)
+    work = pathlib.Path(tempfile.mkdtemp(prefix="kozane-install-release-"))
+    try:
+        copy_in(handoff / "release", work / "release")
+        copy_in(handoff / "release-pub", work / "release-pub")
+        for name in H.ENVELOPES:
+            copy_in(pkg / name, work / name)
+        rel, pub = work / "release", work / "release-pub"
+        release_py(host, "verify", "--pub", pub, "--release", rel)
+        fields = dict(line.split("=", 1) for line in (rel / "manifest").read_text().splitlines() if "=" in line)
+        want = fields.get("kozane_vm_sha256", "")
+        digest = hashlib.sha256((rel / "kozane-vm").read_bytes()).hexdigest()
+        # Hashed before it ever runs.
+        if digest != want:
+            raise Refused(f"host-setup: the release's kozane-vm has sha256 {digest}, its manifest says {want!r}")
+        (rel / "kozane-vm").chmod(0o700)
+        info = host.ro([rel / "kozane-vm", "--build-info"])
+        if info.splitlines()[:1] != ["SEAMS=0"]:
+            raise Refused(f"host-setup: the release's kozane-vm reports {info.splitlines()[:1]}, not SEAMS=0")
+        for name, kind in H.ENVELOPES.items():
+            release_py(host, "verify", "--pub", pub, "--release", rel, "--envelope", work / name, "--kind", kind)
+        names = sorted(os.listdir(pub))
+        if names != sorted(H.RELEASE_KEY_FILES):
+            raise Refused(f"host-setup: release-pub holds {names}, want {sorted(H.RELEASE_KEY_FILES)}")
+        keys = host.p(H.RELEASE_KEYS)
+        if os.path.lexists(keys):
+            have = sorted(os.listdir(keys)) if keys.is_dir() and not keys.is_symlink() else None
+            if have != names or any((keys / n).read_bytes() != (pub / n).read_bytes() for n in names):
+                raise Refused(f"host-setup: {H.RELEASE_KEYS} differs from the release's release-pub; a key "
+                              "rotation is its own step, never an install")
+        slot_a = host.p(f"{H.PROVISIONED}/slot-a.bin")
+        if not slot_a.is_file():
+            raise Refused(f"host-setup: {H.PROVISIONED}/slot-a.bin is missing; run provision nv first")
+        if not host.p(H.NODE).is_dir():
+            raise Refused(f"host-setup: {H.NODE} is missing; run install-node first")
+
+        # Everything checked: install.
+        host.mkdir(str(pathlib.PurePosixPath(H.LAUNCHER).parent), 0o755)
+        host.write(H.LAUNCHER, (rel / "kozane-vm").read_bytes(), 0o755)
+        if not os.path.lexists(keys):
+            host.mkdir(H.RELEASE_KEYS, 0o755)
+            for n in names:
+                host.write(f"{H.RELEASE_KEYS}/{n}", (pub / n).read_bytes(), 0o644, new=True)
+        if host.dry:
+            print(f"dry-run: would run {H.LAUNCHER} pin-firmware on the release")
+        else:
+            info = host.ro([host.p(H.LAUNCHER), "--build-info"])
+            if info.splitlines()[:1] != ["SEAMS=0"]:
+                raise Refused(f"host-setup: the installed {H.LAUNCHER} reports {info.splitlines()[:1]}")
+            # The only writer of the pin; it keeps the release_seq floor.
+            print(host.change([host.p(H.LAUNCHER), "pin-firmware", rel]).strip())
+        for name in H.MEDIA:
+            host.write(f"{H.NODE}/{name}", (rel / name).read_bytes(), 0o644)
+        for name in H.ENVELOPES:
+            host.write(f"{H.NODE}/{name}", (work / name).read_bytes(), 0o644)
+        for name, data in (("slot-a.bin", slot_a.read_bytes()), ("slot-b.bin", bytes(measure.BUNDLE_MAX))):
+            if os.path.lexists(host.p(f"{H.NODE}/{name}")):
+                print(f"host-setup: kept the existing {H.NODE}/{name}")
+            else:
+                host.write(f"{H.NODE}/{name}", data, 0o644, new=True)
+        if host.dry:
+            print("dry-run: would run host-check start")
+            return
+        seam = ["--root", str(host.seam.root), "--trusted-uid", str(host.seam.trusted_uid)] if host.seam.seamed else []
+        r = subprocess.run([sys.executable, "-B", HOST_CHECK, "start", "--release", rel,
+                            "--expect-release-keys", pub, *seam])
+        if r.returncode != 0:
+            raise Refused("host-setup: host-check start failed")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+# ---------------------------------------------------------------- teardown-rehearsal
+
+
+def cmd_teardown(host: Host, a):
+    try:
+        m = H.parse_manifest(pathlib.Path(a.manifest).read_text())
+    except (OSError, ValueError) as e:
+        raise Refused(f"host-setup: {a.manifest}: {e}")
+    if m["prefix"] != a.confirm:
+        raise Refused(f"host-setup: the manifest's prefix is {m['prefix']}, --confirm says {a.confirm}")
+    for path in (m["prefix"], *m["paths"]):
+        hit = H.touches_production(path)
+        if hit:
+            raise Refused(f"host-setup: the manifest names {path}, which touches the production path {hit}")
+    for unit in m["units"]:
+        host.change(["systemctl", "stop", unit], ok_codes=(0, 5))
+    for path in m["paths"]:
+        host.remove(path)
+    host.remove(m["prefix"])
+    if m["units"]:
+        host.change(["systemctl", "daemon-reload"])
+    print(f"host-setup: removed the rehearsal under {m['prefix']}")
+
+
+# ---------------------------------------------------------------- main
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="host-setup", description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("install-system")
+    s.add_argument("--uplink", required=True)
+    s.add_argument("--cpuset", required=True)
+    s.add_argument("--gateway-toml", required=True)
+    n = sub.add_parser("install-node")
+    b = sub.add_parser("build")
+    b.add_argument("--pin-file", required=True)
+    m = sub.add_parser("manufacture-tpm")
+    mi = sub.add_parser("_manufacture")
+    p = sub.add_parser("provision")
+    p.add_argument("step", choices=("clear", "record", "nv"))
+    p.add_argument("nodedir")
+    p.add_argument("--expect-pin", required=True)
+    p.add_argument("--node")
+    p.add_argument("--record-keys")
+    p.add_argument("--record-keys-sha256")
+    p.add_argument("--delete-keys-stdin", action="store_true")
+    r = sub.add_parser("install-release")
+    r.add_argument("handoff")
+    r.add_argument("--package", required=True)
+    t = sub.add_parser("teardown-rehearsal")
+    t.add_argument("manifest")
+    t.add_argument("--confirm", required=True)
+    for q in (n, m, mi, p):
+        q.add_argument("--prefix", default="")
+    for q in (s, n, b, m, mi, p, r, t):
+        if q is not mi:
+            q.add_argument("--expect-commit", required=True)
+            q.add_argument("--dry-run", action="store_true")
+        q.add_argument("--root", default="/", help=argparse.SUPPRESS)
+        q.add_argument("--trusted-uid", type=int, default=0, help=argparse.SUPPRESS)
+    a = ap.parse_args(argv)
+    try:
+        if a.cmd == "_manufacture":
+            a.dry_run = False
+            manufacture_inner(Host(a), a)
+            return 0
+        host = Host(a)
+        if not host.seam.seamed and os.geteuid() != 0:
+            raise Refused("host-setup: run it as root")
+        check_tree(host.seam)
+        commit = check_commit(a.expect_commit)
+        if a.dry_run:
+            print("host-setup: dry run; nothing is written and no changing command runs")
+        {"install-system": lambda: cmd_install_system(host, a),
+         "install-node": lambda: cmd_install_node(host, a),
+         "build": lambda: cmd_build(host, a, commit),
+         "manufacture-tpm": lambda: cmd_manufacture(host, a),
+         "provision": lambda: cmd_provision(host, a, commit),
+         "install-release": lambda: cmd_install_release(host, a, commit),
+         "teardown-rehearsal": lambda: cmd_teardown(host, a)}[a.cmd]()
+    except Refused as e:
+        print(e, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

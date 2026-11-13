@@ -1,0 +1,194 @@
+"""What tools/host-check checks and tools/host-setup installs, in one place
+(M10 deploy plan C1, C2): the production paths and values of
+docs/operations/host.md, the host record install-system writes, the
+rehearsal manifest, and the two tools' test seam.
+
+The seam is `--root PATH --trusted-uid N` (deploy plan T15): every fixed
+absolute path is read under PATH, and "owned by root" means owned by uid N.
+The shipped invocation passes neither, so PATH is `/` and N is 0.
+"""
+
+import ipaddress
+import pathlib
+import re
+
+ETC = "/etc/kozane"
+VM_CONF = f"{ETC}/vm.conf"
+PIN = f"{ETC}/firmware.pin"
+SWTPM_KEY = f"{ETC}/swtpm.key"
+RELEASE_KEYS = f"{ETC}/release-keys"
+EK_ROOT = f"{ETC}/ek-root.pem"
+EK_INTERMEDIATES = f"{ETC}/ek-intermediates.pem"
+# install-system's record of the host's own network (deploy plan D1, RM10-P7).
+HOST_CONF = f"{ETC}/host.conf"
+VAR = "/var/lib/kozane"
+NODE = f"{VAR}/node"
+SWTPM_STATE = f"{VAR}/swtpm"
+# host-setup provision's outputs, read by nodehost (deploy plan D4).
+PROVISIONED = f"{VAR}/provisioned"
+LOG_DIR = "/var/log/kozane"
+LAUNCHER = "/usr/local/sbin/kozane-vm"
+QEMU_PREFIX = "/opt/kozane-qemu"
+QEMU = f"{QEMU_PREFIX}/bin/qemu-system-aarch64"
+SWTPM = "/usr/bin/swtpm"
+UNIT_DIR = "/etc/systemd/system"
+UNIT = "kozane-vm.service"
+NETPLAN = "/etc/netplan/60-kozane.yaml"
+
+BRIDGE_OUT = "br-kozane-out"
+BRIDGE_IN = "br-kozane-in"
+SWTPM_USER = "kozane-swtpm"
+QEMU_USER = "kozane-qemu"
+PERMALL = "tpm2-00.permall"
+RELEASE_KEY_FILES = ("ed25519.pub", "ml-dsa-65.pub", "sigsum-submitter.pub")
+MEDIA = ("u-boot.bin", "published.img", "boot.desc")
+# Each envelope and the `release.py verify --kind` it is checked as.
+ENVELOPES = {"secrets.env": "key", "pq_secrets.env": "pq", "tls_secrets.env": "tls", "audit_secrets.env": "audit"}
+SLOTS = ("slot-a.bin", "slot-b.bin")
+CPUSET_UNITS = ("system.slice", "user.slice", "init.scope")
+SLEEP_TARGETS = ("hibernate.target", "hybrid-sleep.target")
+
+KERNEL_MIN = "6.17"
+QEMU_MIN = "9.0"
+QEMU_MACHINE = "virt-9.0"
+SWTPM_MIN = "0.7"
+SWTPM_KEY_FD = "cmdarg-key-fd"
+LOG_FS_MIN_GIB = 2
+
+VM_CONF_KEYS = ("inside_bridge", "outside_bridge", "qemu", "swtpm")
+VM_CONF_TEXT = f"inside_bridge={BRIDGE_IN}\noutside_bridge={BRIDGE_OUT}\nqemu={QEMU}\nswtpm={SWTPM}\n"
+PIN_KEYS = ("boot_desc_sha256", "firmware_sha256", "loader_img_sha256", "release_seq")
+HOST_CONF_KEYS = ("cpuset", "outside_host_address", "uplink")
+
+# What a rehearsal may never be or hold (deploy plan D10): teardown refuses
+# them, and the prefix may be none of them, under one, or above one.
+PRODUCTION = (ETC, VAR, LOG_DIR, LAUNCHER, QEMU_PREFIX, f"{UNIT_DIR}/{UNIT}", NETPLAN)
+
+
+class Seam:
+    """Where a fixed path is, and whose ownership counts as root's."""
+
+    def __init__(self, root: str = "/", trusted_uid: int = 0):
+        self.root = pathlib.Path(root).resolve()
+        self.trusted_uid = trusted_uid
+        self.seamed = self.root != pathlib.Path("/") or trusted_uid != 0
+
+    def p(self, fixed: str) -> pathlib.Path:
+        return self.root / fixed.lstrip("/")
+
+
+def version(text: str) -> tuple:
+    return tuple(int(x) for x in text.split("."))
+
+
+def parse_kv(text: str, keys: tuple) -> dict:
+    """Canonical `key=value` text (kozane-vm's kv.rs): exactly `keys`, in
+    order, one per LF-ended line, printable values without spaces. Raises
+    ValueError naming what is wrong."""
+    if not text.endswith("\n"):
+        raise ValueError("does not end with LF")
+    lines = text[:-1].split("\n")
+    if len(lines) != len(keys):
+        raise ValueError(f"{len(lines)} lines, expected exactly {', '.join(keys)}")
+    out = {}
+    for line, key in zip(lines, keys):
+        k, sep, v = line.partition("=")
+        if not sep or k != key:
+            raise ValueError(f"line {line!r}, expected key {key}")
+        if not v or not all(0x21 <= ord(c) < 0x7F for c in v):
+            raise ValueError(f"{key}: value is empty or not printable ASCII")
+        out[k] = v
+    return out
+
+
+def render_kv(pairs: dict) -> str:
+    return "".join(f"{k}={v}\n" for k, v in pairs.items())
+
+
+def parse_cpus(text: str) -> set:
+    """A cpu list (`8-11`, `0,2-3`, or systemd's space-separated form)."""
+    cpus = set()
+    for part in re.split(r"[,\s]+", text.strip()):
+        if not part:
+            continue
+        m = re.fullmatch(r"(\d+)(?:-(\d+))?", part)
+        if not m or (m.group(2) and int(m.group(2)) < int(m.group(1))):
+            raise ValueError(f"{text.strip()!r} is not a cpu list")
+        cpus.update(range(int(m.group(1)), int(m.group(2) or m.group(1)) + 1))
+    return cpus
+
+
+def render_cpus(cpus: set) -> str:
+    out, run = [], []
+    for c in sorted(cpus):
+        if run and c == run[-1] + 1:
+            run.append(c)
+            continue
+        if run:
+            out.append(f"{run[0]}-{run[-1]}" if len(run) > 1 else str(run[0]))
+        run = [c]
+    if run:
+        out.append(f"{run[0]}-{run[-1]}" if len(run) > 1 else str(run[0]))
+    return ",".join(out)
+
+
+def parse_host_conf(text: str) -> dict:
+    """host.conf, every value checked: a non-empty cpu list, `none` or a
+    comma list of addresses with prefix length, and an interface name."""
+    conf = parse_kv(text, HOST_CONF_KEYS)
+    if not parse_cpus(conf["cpuset"]):
+        raise ValueError("cpuset is empty")
+    host_addresses(conf)
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", conf["uplink"]):
+        raise ValueError(f"uplink {conf['uplink']!r} is not an interface name")
+    return conf
+
+
+def host_addresses(conf: dict) -> set:
+    v = conf["outside_host_address"]
+    if v == "none":
+        return set()
+    out = set()
+    for a in v.split(","):
+        if "/" not in a:
+            raise ValueError(f"outside_host_address {a!r} has no prefix length")
+        out.add(str(ipaddress.ip_interface(a)))
+    return out
+
+
+def parse_manifest(text: str) -> dict:
+    """rehearse-deploy's manifest of what it made (deploy plan D10): one
+    `prefix <abs path>`, then any `path <abs path>` and `unit <name>`
+    lines. Raises ValueError on anything else."""
+    prefix, paths, units = None, [], []
+    for n, line in enumerate(text.splitlines(), 1):
+        kind, _, value = line.partition(" ")
+        if kind in ("prefix", "path"):
+            p = pathlib.PurePosixPath(value)
+            if not p.is_absolute() or ".." in p.parts or str(p) != value:
+                raise ValueError(f"line {n}: {value!r} is not a plain absolute path")
+            if kind == "prefix":
+                if prefix is not None:
+                    raise ValueError(f"line {n}: a second prefix")
+                prefix = value
+            else:
+                paths.append(value)
+        elif kind == "unit" and re.fullmatch(r"[A-Za-z0-9@_.:-]+\.(service|socket|mount|timer|slice|scope)", value):
+            units.append(value)
+        else:
+            raise ValueError(f"line {n}: {line!r} is not `prefix|path <abs path>` or `unit <name>`")
+    if prefix is None:
+        raise ValueError("no prefix line")
+    return {"prefix": prefix, "paths": paths, "units": units}
+
+
+def touches_production(path: str) -> str | None:
+    """The production path `path` is, lies under, or lies above; None if
+    none."""
+    p = pathlib.PurePosixPath(path)
+    if p == pathlib.PurePosixPath("/"):
+        return "/"
+    for prod in map(pathlib.PurePosixPath, PRODUCTION):
+        if p == prod or prod in p.parents or p in prod.parents:
+            return str(prod)
+    return None

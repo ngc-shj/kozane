@@ -229,6 +229,13 @@ CASES_FOR_GATE = {
              "provision-seams-unchecked",
              # M10 Phase 4 C3, D6: provision's pin and record-keys checks.
              "provision-pin-unchecked", "provision-record-keys-sha-unchecked",
+             # M10 deploy plan C1, C2: one per host-check family, one per host-setup guard.
+             "host-check-version", "host-check-mode", "host-check-bridge", "host-check-swap", "host-check-cpuset",
+             "host-check-launcher-sha", "host-check-clean", "host-check-unevaluable", "host-check-drift",
+             "host-check-ca", "host-setup-writable", "host-setup-commit", "host-setup-dirty",
+             "host-setup-node-rerun", "host-setup-state", "host-setup-swap", "host-setup-invocation",
+             "host-setup-stop-on-failure", "host-setup-verify-first", "host-setup-sha-first", "host-setup-d8-wipe",
+             "host-setup-dry-run", "host-setup-teardown-confirm", "host-setup-qemu-sha", "host-setup-release-keys", "host-setup-expect-pin", "pins-walk-not-tree",
              # M10 plan C2, C5: the release verifier and release.py.
              "release-blob-unchecked", "release-seams-field", "release-attach-cross-check", "release-bin-unchecked",
              "package-debug", "package-waiver", "package-waiver-removed", "mkcert-constraints",
@@ -1847,6 +1854,79 @@ CASES = {
         t, "tools/policy/src/main.rs", 'for name in ["entries", "roster", "approvals", "proofs"] {',
         'for name in ["entries", "roster", "approvals"] {'),
                                       "FAIL restore copies proofs and re-checks them (M10)"),
+    # M10 deploy plan C1: one case per host-check family.
+    "host-check-version": (["pins"], lambda t: edit(
+        t, "tools/host-check", "    if got < H.version(H.QEMU_MIN):", "    if False:"),
+                           "FAIL deny: HC-qemu the distribution's 8.2.2"),
+    "host-check-mode": (["pins"], lambda t: edit(
+        t, "tools/host-check", "        if exact is not None and mode != exact:", "        if False:"),
+                        "FAIL deny: HC-swtpm-key 0640"),
+    "host-check-bridge": (["pins"], lambda t: edit(
+        t, "tools/host-check", "    got = ctx.addresses(H.BRIDGE_OUT)\n    if got != want:",
+        "    got = ctx.addresses(H.BRIDGE_OUT)\n    if False:"),
+                          "FAIL deny: HC-bridge-out an unrecorded address"),
+    "host-check-swap": (["pins"], lambda t: edit(t, "tools/host-check", "    if lines[1:]:", "    if False:"),
+                        "FAIL deny: HC-swap a swap file"),
+    "host-check-cpuset": (["pins"], lambda t: edit(
+        t, "tools/host-check", "        if got != want:\n            raise Fail(f\"{unit} AllowedCPUs",
+        "        if False:\n            raise Fail(f\"{unit} AllowedCPUs"),
+                          "FAIL deny: HC-cpuset user.slice on every core"),
+    "host-check-launcher-sha": (["pins"], lambda t: edit(
+        t, "tools/host-check", "    if digest != want:\n        raise Fail(f\"{H.LAUNCHER} has sha256",
+        "    if False:\n        raise Fail(f\"{H.LAUNCHER} has sha256"),
+                                "FAIL deny: HC-launcher another binary"),
+    "host-check-clean": (["pins"], lambda t: edit(t, "tools/host-check", "    if left:", "    if False:"),
+                         "FAIL deny: CL-paths a unit file left"),
+    "host-check-unevaluable": (["pins"], lambda t: edit(
+        t, "tools/host-check", 'return Fail(f"cannot evaluate: {why}")', "return Fail(why)"),
+                               "FAIL unevaluable: HC-kvm"),
+    "host-check-drift": (["pins"], lambda t: edit(t, "docs/operations/host.md", "| [HC-ksm] KSM off", "| KSM off"),
+                         "FAIL drift: host.md and host-check agree"),
+    "host-check-ca": (["pins"], lambda t: edit(
+        t, "tools/host-check", '            if b"PRIVATE KEY" in data:', "            if False:"),
+                      "FAIL deny: HC-ca-absent a CA key in swtpm-localca"),
+    # M10 deploy plan C2, T4, T25: one case per host-setup guard.
+    "host-setup-writable": (["pins"], lambda t: edit(
+        t, "tools/host-setup", "    if problems:\n        raise Refused(\"host-setup: refusing",
+        "    if False:\n        raise Refused(\"host-setup: refusing"),
+                            "FAIL guard deny: tools/ world-writable"),
+    "host-setup-commit": (["pins"], lambda t: edit(t, "tools/host-setup", "    if head != expect:", "    if False:"),
+                          "FAIL guard deny: another commit"),
+    "host-setup-dirty": (["pins"], lambda t: edit(t, "tools/host-setup", "    if dirty:", "    if False:"),
+                         "FAIL guard deny: a dirty tree"),
+    "host-setup-node-rerun": (["pins"], lambda t: edit(
+        t, "tools/host-setup", "        if os.path.lexists(host.p(pp(fixed))):", "        if False:"),
+                              "FAIL re-run: install-node refuses by name"),
+    "host-setup-state": (["pins"], lambda t: edit(t, "tools/host-setup", "    if os.listdir(host.p(state)):", "    if False:"),
+                         "FAIL re-run: manufacture-tpm refuses a present state"),
+    "host-setup-swap": (["pins"], lambda t: edit(t, "tools/host-setup", "        on = self.swap_on()\n        if on:",
+                                                 "        on = self.swap_on()\n        if False:"),
+                        "FAIL D8: refused with swap on"),
+    "host-setup-invocation": (["pins"], lambda t: edit(t, "tools/host-setup", "    if now != recorded:", "    if False:"),
+                              "FAIL provision: record refuses another swtpm invocation"),
+    "host-setup-stop-on-failure": (["pins"], lambda t: edit(
+        t, "tools/host-setup", "    except BaseException:\n        stopped = True\n        raise",
+        "    except BaseException:\n        raise"),
+                                   "FAIL provision: a failing record stops swtpm"),
+    "host-setup-verify-first": (["pins"], lambda t: edit(
+        t, "tools/host-setup", '        release_py(host, "verify", "--pub", pub, "--release", rel)\n', ""),
+                                "FAIL install-release: verify fails"),
+    "host-setup-sha-first": (["pins"], lambda t: edit(
+        t, "tools/host-setup", "        if digest != want:\n            raise Refused(f\"host-setup: the release's kozane-vm",
+        "        if False:\n            raise Refused(f\"host-setup: the release's kozane-vm"),
+                             "FAIL install-release: kozane-vm is not the signed one"),
+    "host-setup-d8-wipe": (["pins"], lambda t: edit(t, "tools/host-setup", "            wipe(keys)\n", ""),
+                           "FAIL D8: the delete keys are wiped before their tmpfs is unmounted"),
+    "host-setup-dry-run": (["pins"], lambda t: edit(t, "tools/host-setup", "        if change and self.dry:", "        if False:"),
+                           "FAIL dry-run: no changing command ran"),
+    "host-setup-teardown-confirm": (["pins"], lambda t: edit(
+        t, "tools/host-setup", '    if m["prefix"] != a.confirm:', "    if False:"),
+                                    "FAIL teardown deny: confirm mismatch"),
+    "host-setup-qemu-sha": (["pins"], lambda t: edit(t, "tools/host-setup", '        if digest != qemu["sha256"]:', "        if False:"),
+                            "FAIL qemu: a tarball off the pinned sha256"),
+    "host-setup-release-keys": (["pins"], lambda t: edit(
+        t, "tools/host-setup", "            if have != names or any(", "            if False and any("),
+                                "FAIL install-release: release-keys that differ refuse"),
     "provision-seams-unchecked": (["pins"], lambda t: edit(
         t, "tools/provision", '    if r.returncode != 0 or r.stdout != want + "\\n":', "    if False:"),
                                   "FAIL deny: --policy-bin with the shipped build (SEAMS=0)"),
@@ -2292,6 +2372,17 @@ CASES = {
     "keyhost-attach": (["transparency"], lambda t: edit(
         t, "tools/keyhost", '    run([policy, "log-attach", *ledger, "--proof", out / f"v{n}.proof"])\n', ""),
         "FAIL allow: a bundle logged, attached, its slot verifying"),
+    # Merge of slices A and C: provision record/nv get the expected pin.
+    "host-setup-expect-pin": (["pins"], lambda t: edit(
+        t, "tools/host-setup", ' "--node", a.node,\n                      "--expect-pin", work / "expect-pin"]',
+        ' "--node", a.node]'),
+        "FAIL run: record and nv hand tools/provision the expected pin"),
+    # An agent worktree under .claude holds a whole other checkout; the root
+    # walks skip it like build output.
+    "pins-walk-not-tree": (["pins"], lambda t: edit(
+        t, "tools/check-pins", '        if any(part in NOT_TREE + ("third_party",) for part in p.relative_to(root).parts) or rel in allowed:',
+        '        if any(part in ("target", "build", "third_party") for part in p.relative_to(root).parts) or rel in allowed:'),
+        "FAIL allow a whole other checkout under .claude/worktrees"),
     "transparency-r-check": (["transparency"], lambda t: edit(
         t, "crates/sigsum-wire/src/lib.rs", "    key_is_sound(key) && sound_r && libcrux_ed25519::verify(",
         "    let _ = sound_r;\n    key_is_sound(key) && libcrux_ed25519::verify("),

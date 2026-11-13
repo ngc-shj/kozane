@@ -865,7 +865,7 @@ def check_verus_trusted(root: pathlib.Path, out: list):
 def check_cmr_gone(root: pathlib.Path, out: list):
     for p in sorted(root.glob("**/Cargo.toml")) + sorted(root.glob("**/Cargo.lock")):
         rel = p.relative_to(root)
-        if any(part in ("target", "build") for part in rel.parts):
+        if any(part in NOT_TREE for part in rel.parts):
             continue
         # An unreadable lock is P6's to report; read what is there.
         for n, line in enumerate(p.read_text(errors="replace").splitlines(), 1):
@@ -1092,6 +1092,9 @@ def check_mce_deps(root: pathlib.Path, out: list):
 OLD_NAME = re.compile(r"(?i)(?<![a-z0-9])secure[-_]?os(?![a-z0-9])")
 ARCHIVE_CITE = re.compile(r"secureos-(?:pq-vpn-architecture|m\d[a-z0-9-]*|post-m6)")
 OLD_NAME_ALLOWLIST = "policy/old-name-allowlist"
+# Not the tree: build output, and the git and agent worktree directories,
+# which hold whole other checkouts. Every walk from the root skips them.
+NOT_TREE = ("target", "build", ".git", ".claude")
 OLD_NAME_SKIP = ("docs/archive", "third_party", "build", "target", ".git", ".claude")
 
 
@@ -1229,7 +1232,7 @@ def check_boot_stage(root: pathlib.Path, out: list):
     allowed = set(BOOT_STOP_DEFINERS) | {f"crates/pds/{pd}/Cargo.toml" for pd in LEAF_PDS}
     for p in sorted(root.glob("**/Cargo.toml")):
         rel = str(p.relative_to(root))
-        if any(part in ("target", "build", "third_party") for part in p.relative_to(root).parts) or rel in allowed:
+        if any(part in NOT_TREE + ("third_party",) for part in p.relative_to(root).parts) or rel in allowed:
             continue
         for n, line in enumerate(p.read_text().splitlines(), 1):
             if "boot-stop" in line.split("#", 1)[0]:
@@ -1300,7 +1303,7 @@ def check_policy(root: pathlib.Path, out: list):
             out.append(f"P27 Makefile:{n}: a PD build's features name verifier (M8 plan C1)")
     for p in sorted(root.glob("**/Cargo.toml")):
         rel = str(p.relative_to(root))
-        if any(part in ("target", "build", "third_party") for part in p.relative_to(root).parts) or rel in VERIFIER_USERS:
+        if any(part in NOT_TREE + ("third_party",) for part in p.relative_to(root).parts) or rel in VERIFIER_USERS:
             continue
         # Parsed, not read by line: a `[dependencies.policy-wire]` table, a
         # renamed dependency (`package = "policy-wire"`) or a target table

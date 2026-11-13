@@ -1,0 +1,604 @@
+#!/usr/bin/env python3
+"""docs/operations/host.md, checked (M10 deploy plan C1).
+
+Usage:
+  host-check install
+  host-check start --release DIR --expect-release-keys DIR
+  host-check clean --manifest FILE
+
+It prints `root=<path>`, then `ok <check>` or `FAIL <check>: <found>` for
+each check of the phase, then `checks=<n>`, and exits 0 only when every
+check is ok. A check it cannot evaluate (a command missing or failing, an
+output it cannot parse, a file absent, an argument missing) is a FAIL that
+says why, after `cannot evaluate:`.
+
+Each HC-<name> check is the host.md requirement carrying the tag
+`[HC-<name>]`; tests/tools/test_host_check.py fails when the two drift
+apart, either way or on a value. `install` runs after `host-setup
+install-system`, `install-node` and `manufacture-tpm`; `start` adds the
+release, the pin and the node's files before the first start; `clean`
+checks that the rehearsal left nothing (deploy plan D10), from
+rehearse-deploy's manifest.
+
+Control class: fail-closed verification gate, adjudicated by stat,
+/proc and /sys, `ip -j`, `systemctl show`, `findmnt`, `pgrep`, `openssl`,
+each binary's own `--version`/`--build-info`, and sha256.
+
+--root PATH and --trusted-uid N are the test seam (deploy plan T15): fixed
+paths are read under PATH, uid N stands for root. The shipped invocation
+never passes them.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import pathlib
+import re
+import stat
+import subprocess
+import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import hostspec as H  # noqa: E402
+
+# swtpm_localca's default state directory, where a CA key must never be
+# (deploy plan D3).
+LOCALCA_DEFAULT = "/var/lib/swtpm-localca"
+INSTALL, START, CLEAN = "install", "start", "clean"
+
+
+class Fail(Exception):
+    pass
+
+
+def unevaluable(why: str) -> Fail:
+    return Fail(f"cannot evaluate: {why}")
+
+
+CHECKS = []
+
+
+def check(cid: str, phase: str, *values: str):
+    """Registers a check. `values` are the strings host.md's `[cid]` row
+    must hold (the drift guard's value check)."""
+    def register(fn):
+        CHECKS.append((cid, phase, values, fn))
+        return fn
+    return register
+
+
+def checks_for(phase: str) -> list:
+    phases = {INSTALL: (INSTALL,), START: (INSTALL, START), CLEAN: (CLEAN,)}[phase]
+    return [c for c in CHECKS if c[1] in phases]
+
+
+class Ctx:
+    def __init__(self, seam: H.Seam, args):
+        self.seam, self.args = seam, args
+
+    def p(self, fixed: str) -> pathlib.Path:
+        return self.seam.p(fixed)
+
+    def cmd(self, args: list, ok_codes=(0,)) -> tuple:
+        """(exit, stdout) of a read-only command; missing, hung or exiting
+        outside `ok_codes` is unevaluable."""
+        name = pathlib.Path(str(args[0])).name
+        try:
+            r = subprocess.run([str(a) for a in args], capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise unevaluable(f"{name}: {e}")
+        if r.returncode not in ok_codes:
+            detail = (r.stderr or r.stdout).strip()
+            raise unevaluable(f"{' '.join(map(str, [name, *args[1:]]))} exited {r.returncode}"
+                              + (f": {detail}" if detail else ""))
+        return r.returncode, r.stdout
+
+    def read(self, fixed: str) -> str:
+        try:
+            return self.p(fixed).read_text()
+        except OSError as e:
+            raise unevaluable(f"{fixed}: {e.strerror}")
+
+    def lstat(self, fixed: str) -> os.stat_result:
+        try:
+            return os.lstat(self.p(fixed))
+        except OSError as e:
+            raise unevaluable(f"{fixed}: {e.strerror}")
+
+    def owned(self, fixed: str, *, dir: bool, max_mode: int = None, exact: int = None, uid: int = None) -> None:
+        """`fixed` is a directory or regular file (never a link), owned by
+        `uid` (root by default), with exactly `exact` or no bit outside
+        `max_mode`."""
+        st = self.lstat(fixed)
+        kind = stat.S_ISDIR(st.st_mode) if dir else stat.S_ISREG(st.st_mode)
+        if not kind:
+            raise Fail(f"{fixed} is not a {'directory' if dir else 'regular file'}")
+        want = self.seam.trusted_uid if uid is None else uid
+        if st.st_uid != want:
+            raise Fail(f"{fixed} is owned by uid {st.st_uid}, not {want}")
+        mode = stat.S_IMODE(st.st_mode)
+        if exact is not None and mode != exact:
+            raise Fail(f"{fixed} has mode {mode:04o}, not {exact:04o}")
+        if max_mode is not None and mode & ~max_mode:
+            raise Fail(f"{fixed} has mode {mode:04o}, wider than {max_mode:04o}")
+
+    def users(self) -> dict:
+        """name -> (uid, gid, shell), from /etc/passwd."""
+        out = {}
+        for line in self.read("/etc/passwd").splitlines():
+            f = line.split(":")
+            if len(f) == 7 and f[2].isdigit() and f[3].isdigit():
+                out[f[0]] = (int(f[2]), int(f[3]), f[6])
+        return out
+
+    def user(self, name: str) -> tuple:
+        users = self.users()
+        if name not in users:
+            raise unevaluable(f"no user {name} in /etc/passwd")
+        return users[name]
+
+    def vm_conf(self) -> dict:
+        try:
+            return H.parse_kv(self.read(H.VM_CONF), H.VM_CONF_KEYS)
+        except ValueError as e:
+            raise unevaluable(f"{H.VM_CONF}: {e}")
+
+    def host_conf(self) -> dict:
+        try:
+            return H.parse_host_conf(self.read(H.HOST_CONF))
+        except ValueError as e:
+            raise unevaluable(f"{H.HOST_CONF}: {e}")
+
+    def json(self, args: list):
+        _, out = self.cmd(args)
+        try:
+            return json.loads(out)
+        except ValueError:
+            raise unevaluable(f"{pathlib.Path(str(args[0])).name} printed no JSON: {out.strip()[:200]!r}")
+
+    def addresses(self, dev: str) -> set:
+        data = self.json(["ip", "-j", "addr", "show", "dev", dev])
+        try:
+            return {f"{a['local']}/{a['prefixlen']}" for link in data for a in link.get("addr_info", [])}
+        except (KeyError, TypeError):
+            raise unevaluable(f"ip -j addr show dev {dev}: no addr_info shape")
+
+    def show(self, unit: str, prop: str) -> str:
+        _, out = self.cmd(["systemctl", "show", "-p", prop, "--value", unit])
+        return out.strip()
+
+    def manifest(self) -> dict:
+        if not self.args.manifest:
+            raise unevaluable("--manifest is missing")
+        try:
+            return H.parse_manifest(pathlib.Path(self.args.manifest).read_text())
+        except (OSError, ValueError) as e:
+            raise unevaluable(f"--manifest {self.args.manifest}: {e}")
+
+    def release_manifest(self) -> dict:
+        if not self.args.release:
+            raise unevaluable("--release is missing")
+        path = pathlib.Path(self.args.release) / "manifest"
+        try:
+            return dict(line.split("=", 1) for line in path.read_text().splitlines() if "=" in line)
+        except OSError as e:
+            raise unevaluable(f"{path}: {e.strerror}")
+
+
+def secure_program(ctx: Ctx, fixed: str) -> None:
+    """`fixed` and every directory down to it below / are root's and
+    writable by no one else."""
+    parts = pathlib.PurePosixPath(fixed).parts
+    for n in range(2, len(parts) + 1):
+        sub = str(pathlib.PurePosixPath(*parts[:n]))
+        st = ctx.lstat(sub)
+        if stat.S_ISLNK(st.st_mode):
+            raise Fail(f"{sub} is a link")
+        if st.st_uid != ctx.seam.trusted_uid or stat.S_IMODE(st.st_mode) & 0o022:
+            raise Fail(f"{sub} is uid {st.st_uid} mode {stat.S_IMODE(st.st_mode):04o}; root's and not shared")
+
+
+def version_in(ctx: Ctx, args: list, pattern: str) -> tuple:
+    _, out = ctx.cmd(args)
+    m = re.search(pattern, out)
+    if not m:
+        raise unevaluable(f"{' '.join(map(str, args))} printed no version: {out.strip()[:200]!r}")
+    return int(m.group(1)), int(m.group(2))
+
+
+# ---------------------------------------------------------------- install
+
+
+@check("HC-kvm", INSTALL, "/dev/kvm")
+def kvm(ctx):
+    try:
+        st = os.stat(ctx.p("/dev/kvm"))
+    except OSError as e:
+        raise unevaluable(f"/dev/kvm: {e.strerror}")
+    if not stat.S_ISCHR(st.st_mode):
+        raise Fail("/dev/kvm is not a character device")
+
+
+@check("HC-kernel", INSTALL, H.KERNEL_MIN)
+def kernel(ctx):
+    release = ctx.read("/proc/sys/kernel/osrelease").strip()
+    m = re.match(r"(\d+)\.(\d+)", release)
+    if not m:
+        raise unevaluable(f"kernel release {release!r}")
+    if (int(m.group(1)), int(m.group(2))) < H.version(H.KERNEL_MIN):
+        raise Fail(f"kernel {release}, below {H.KERNEL_MIN}")
+
+
+@check("HC-smt", INSTALL, "/sys/devices/system/cpu/smt/control")
+def smt(ctx):
+    value = ctx.read("/sys/devices/system/cpu/smt/control").strip()
+    if value not in ("off", "forceoff", "notsupported", "notimplemented"):
+        raise Fail(f"/sys/devices/system/cpu/smt/control reads {value!r}")
+
+
+@check("HC-qemu", INSTALL, H.QEMU_MIN, H.QEMU_MACHINE, H.QEMU)
+def qemu(ctx):
+    path = ctx.vm_conf()["qemu"]
+    if path != H.QEMU:
+        raise Fail(f"vm.conf names qemu={path}, not {H.QEMU}")
+    secure_program(ctx, path)
+    got = version_in(ctx, [ctx.p(path), "--version"], r"QEMU emulator version (\d+)\.(\d+)")
+    if got < H.version(H.QEMU_MIN):
+        raise Fail(f"QEMU {got[0]}.{got[1]}, below {H.QEMU_MIN}")
+    _, out = ctx.cmd([ctx.p(path), "-machine", "help"])
+    if not any(line.split()[:1] == [H.QEMU_MACHINE] for line in out.splitlines()):
+        raise Fail(f"QEMU has no {H.QEMU_MACHINE} machine type")
+
+
+@check("HC-swtpm", INSTALL, H.SWTPM_MIN, "--key fd=")
+def swtpm(ctx):
+    path = ctx.vm_conf()["swtpm"]
+    if path != H.SWTPM:
+        raise Fail(f"vm.conf names swtpm={path}, not {H.SWTPM}")
+    secure_program(ctx, path)
+    got = version_in(ctx, [ctx.p(path), "--version"], r"version (\d+)\.(\d+)")
+    if got < H.version(H.SWTPM_MIN):
+        raise Fail(f"swtpm {got[0]}.{got[1]}, below {H.SWTPM_MIN}")
+    caps = ctx.json([ctx.p(path), "socket", "--print-capabilities"])
+    if not isinstance(caps, dict) or H.SWTPM_KEY_FD not in caps.get("features", []):
+        raise Fail(f"swtpm lacks {H.SWTPM_KEY_FD} (--key fd=)")
+
+
+@check("HC-systemd", INSTALL, "systemd")
+def systemd(ctx):
+    _, out = ctx.cmd(["systemctl", "--version"])
+    if not re.match(r"systemd \d+", out):
+        raise Fail(f"systemctl --version printed {out.strip()[:80]!r}, not systemd")
+
+
+@check("HC-users", INSTALL, H.SWTPM_USER, H.QEMU_USER)
+def users(ctx):
+    for name in (H.SWTPM_USER, H.QEMU_USER):
+        uid, gid, shell = ctx.user(name)
+        if uid == 0 or gid == 0:
+            raise Fail(f"{name} is uid {uid} gid {gid}; a service user is never root")
+        if pathlib.PurePosixPath(shell).name not in ("nologin", "false"):
+            raise Fail(f"{name} has the login shell {shell}")
+    try:
+        kvm_gid = os.stat(ctx.p("/dev/kvm")).st_gid
+    except OSError as e:
+        raise unevaluable(f"/dev/kvm: {e.strerror}")
+    for line in ctx.read("/etc/group").splitlines():
+        f = line.split(":")
+        if len(f) == 4 and f[2] == str(kvm_gid) and H.QEMU_USER in f[3].split(","):
+            raise Fail(f"{H.QEMU_USER} is a member of /dev/kvm's group {f[0]}")
+
+
+@check("HC-etc", INSTALL, f"{H.ETC}/", "0755")
+def etc(ctx):
+    ctx.owned(H.ETC, dir=True, max_mode=0o755)
+
+
+@check("HC-vmconf", INSTALL, H.VM_CONF, "0644")
+def vm_conf(ctx):
+    ctx.owned(H.VM_CONF, dir=False, max_mode=0o644)
+    text = ctx.read(H.VM_CONF)
+    if text != H.VM_CONF_TEXT:
+        raise Fail(f"{H.VM_CONF} is not the canonical text: {text[:200]!r}")
+
+
+@check("HC-swtpm-key", INSTALL, H.SWTPM_KEY, "0600")
+def swtpm_key(ctx):
+    ctx.owned(H.SWTPM_KEY, dir=False, exact=0o600)
+    if not re.fullmatch(r"[0-9a-f]{64}\n", ctx.read(H.SWTPM_KEY)):
+        raise Fail(f"{H.SWTPM_KEY} is not 64 lowercase hex digits and LF")
+
+
+@check("HC-ek-certs", INSTALL, H.EK_ROOT, H.EK_INTERMEDIATES, "0644")
+def ek_certs(ctx):
+    for path in (H.EK_ROOT, H.EK_INTERMEDIATES):
+        ctx.owned(path, dir=False, exact=0o644)
+        rc, _ = ctx.cmd(["openssl", "x509", "-noout", "-in", ctx.p(path)], ok_codes=(0, 1))
+        if rc:
+            raise Fail(f"{path} holds no PEM certificate")
+
+
+@check("HC-ca-absent", INSTALL, LOCALCA_DEFAULT)
+def ca_absent(ctx):
+    for top in (LOCALCA_DEFAULT, H.ETC, H.VAR):
+        base = ctx.p(top)
+        if not base.exists():
+            continue
+        for p in sorted(base.rglob("*")):
+            if p.is_symlink() or not p.is_file():
+                continue
+            try:
+                data = p.read_bytes()
+            except OSError as e:
+                raise unevaluable(f"{p}: {e.strerror}")
+            if b"PRIVATE KEY" in data:
+                raise Fail(f"{'/' / p.relative_to(ctx.seam.root)} holds a private key")
+
+
+@check("HC-node-dir", INSTALL, f"{H.NODE}/", "0755")
+def node_dir(ctx):
+    ctx.owned(H.VAR, dir=True, max_mode=0o755)
+    ctx.owned(H.NODE, dir=True, max_mode=0o755)
+
+
+@check("HC-swtpm-state", INSTALL, f"{H.SWTPM_STATE}/", "0700", H.PERMALL)
+def swtpm_state(ctx):
+    uid, _, _ = ctx.user(H.SWTPM_USER)
+    ctx.owned(H.SWTPM_STATE, dir=True, exact=0o700, uid=uid)
+    entries = set(os.listdir(ctx.p(H.SWTPM_STATE)))
+    if H.PERMALL not in entries or entries - {H.PERMALL, ".lock"}:
+        raise Fail(f"{H.SWTPM_STATE} holds {sorted(entries)}, want {H.PERMALL} alone")
+
+
+@check("HC-log", INSTALL, f"{H.LOG_DIR}/", "0700", "0600")
+def log(ctx):
+    ctx.owned(H.LOG_DIR, dir=True, exact=0o700)
+    if os.path.lexists(ctx.p(f"{H.LOG_DIR}/console.log")):
+        ctx.owned(f"{H.LOG_DIR}/console.log", dir=False, exact=0o600)
+
+
+@check("HC-log-quota", INSTALL, f"{H.LOG_FS_MIN_GIB} GiB")
+def log_quota(ctx):
+    rc, out = ctx.cmd(["findmnt", "-J", "-b", "-o", "TARGET,SIZE", "--mountpoint", ctx.p(H.LOG_DIR)], ok_codes=(0, 1))
+    if rc == 1:
+        raise Fail(f"{H.LOG_DIR} is not its own filesystem")
+    try:
+        size = int(json.loads(out)["filesystems"][0]["size"])
+    except (ValueError, KeyError, IndexError, TypeError):
+        raise unevaluable(f"findmnt printed {out.strip()[:200]!r}")
+    if size < H.LOG_FS_MIN_GIB << 30:
+        raise Fail(f"{H.LOG_DIR} is {size} bytes, below {H.LOG_FS_MIN_GIB} GiB")
+
+
+@check("HC-host-conf", INSTALL, H.HOST_CONF, "0644")
+def host_conf(ctx):
+    ctx.owned(H.HOST_CONF, dir=False, max_mode=0o644)
+    try:
+        H.parse_host_conf(ctx.read(H.HOST_CONF))
+    except ValueError as e:
+        raise Fail(f"{H.HOST_CONF}: {e}")
+
+
+@check("HC-bridge-out", INSTALL, H.BRIDGE_OUT)
+def bridge_out(ctx):
+    conf = ctx.host_conf()
+    want = H.host_addresses(conf)
+    got = ctx.addresses(H.BRIDGE_OUT)
+    if got != want:
+        raise Fail(f"{H.BRIDGE_OUT} holds {sorted(got) or 'no address'}, {H.HOST_CONF} records {sorted(want) or 'none'}")
+    ports = {link.get("ifname") for link in ctx.json(["ip", "-j", "link", "show", "master", H.BRIDGE_OUT])}
+    if conf["uplink"] not in ports:
+        raise Fail(f"{H.BRIDGE_OUT} does not hold the uplink {conf['uplink']} (holds {sorted(map(str, ports))})")
+
+
+@check("HC-bridge-in", INSTALL, H.BRIDGE_IN)
+def bridge_in(ctx):
+    got = ctx.addresses(H.BRIDGE_IN)
+    if got:
+        raise Fail(f"{H.BRIDGE_IN} holds {sorted(got)}")
+
+
+@check("HC-uplink", INSTALL, "uplink")
+def uplink(ctx):
+    dev = ctx.host_conf()["uplink"]
+    got = ctx.addresses(dev)
+    if got:
+        raise Fail(f"the uplink {dev} holds {sorted(got)}")
+
+
+@check("HC-swap", INSTALL, "/proc/swaps")
+def swap(ctx):
+    lines = ctx.read("/proc/swaps").splitlines()
+    if not lines or not lines[0].startswith("Filename"):
+        raise unevaluable(f"/proc/swaps has no header: {lines[:1]}")
+    if lines[1:]:
+        raise Fail(f"swap is on: {', '.join(line.split()[0] for line in lines[1:])}")
+
+
+@check("HC-ksm", INSTALL, "/sys/kernel/mm/ksm/run")
+def ksm(ctx):
+    value = ctx.read("/sys/kernel/mm/ksm/run").strip()
+    if value != "0":
+        raise Fail(f"/sys/kernel/mm/ksm/run reads {value!r}")
+
+
+@check("HC-sleep", INSTALL, *H.SLEEP_TARGETS)
+def sleep(ctx):
+    for unit in H.SLEEP_TARGETS:
+        state = ctx.show(unit, "LoadState")
+        if state != "masked":
+            raise Fail(f"{unit} is {state or 'unknown'}, not masked")
+
+
+def cpuset(ctx) -> set:
+    try:
+        return H.parse_cpus(ctx.host_conf()["cpuset"])
+    except ValueError as e:
+        raise unevaluable(f"{H.HOST_CONF}: {e}")
+
+
+@check("HC-cpuset", INSTALL, "AllowedCPUs=", *H.CPUSET_UNITS)
+def allowed_cpus(ctx):
+    try:
+        online = H.parse_cpus(ctx.read("/sys/devices/system/cpu/online"))
+    except ValueError as e:
+        raise unevaluable(f"/sys/devices/system/cpu/online: {e}")
+    want = online - cpuset(ctx)
+    for unit in H.CPUSET_UNITS:
+        value = ctx.show(unit, "AllowedCPUs")
+        try:
+            got = H.parse_cpus(value)
+        except ValueError:
+            raise unevaluable(f"{unit} AllowedCPUs={value!r}")
+        if got != want:
+            raise Fail(f"{unit} AllowedCPUs={value or '(all)'}, want {H.render_cpus(want)}")
+
+
+@check("HC-affinity", INSTALL, "CPUAffinity=")
+def affinity(ctx):
+    value = ctx.show(H.UNIT, "CPUAffinity")
+    try:
+        got = H.parse_cpus(value)
+    except ValueError:
+        raise unevaluable(f"{H.UNIT} CPUAffinity={value!r}")
+    want = cpuset(ctx)
+    if got != want:
+        raise Fail(f"{H.UNIT} CPUAffinity={value or '(all)'}, want {H.render_cpus(want)}")
+
+
+@check("HC-unit-limits", INSTALL, "LimitCORE=0", "LimitMEMLOCK=infinity")
+def unit_limits(ctx):
+    for prop, want in (("LimitCORE", "0"), ("LimitMEMLOCK", "infinity")):
+        got = ctx.show(H.UNIT, prop)
+        if got != want:
+            raise Fail(f"{H.UNIT} {prop}={got}, want {want}")
+
+
+# ---------------------------------------------------------------- start
+
+
+def read_pin(ctx) -> dict:
+    try:
+        pin = H.parse_kv(ctx.read(H.PIN), H.PIN_KEYS)
+    except ValueError as e:
+        raise Fail(f"{H.PIN}: {e}")
+    if not all(re.fullmatch(r"[0-9a-f]{64}", pin[k]) for k in H.PIN_KEYS[:3]) \
+            or not re.fullmatch(r"0|[1-9][0-9]{0,9}", pin["release_seq"]):
+        raise Fail(f"{H.PIN}: a digest or release_seq is malformed")
+    return pin
+
+
+@check("HC-pin", START, H.PIN, "0600")
+def pin(ctx):
+    ctx.owned(H.PIN, dir=False, exact=0o600)
+    read_pin(ctx)
+
+
+@check("HC-release-keys", START, f"{H.RELEASE_KEYS}/", *H.RELEASE_KEY_FILES)
+def release_keys(ctx):
+    if not ctx.args.expect_release_keys:
+        raise unevaluable("--expect-release-keys is missing")
+    ctx.owned(H.RELEASE_KEYS, dir=True, max_mode=0o755)
+    names = sorted(os.listdir(ctx.p(H.RELEASE_KEYS)))
+    if names != sorted(H.RELEASE_KEY_FILES):
+        raise Fail(f"{H.RELEASE_KEYS} holds {names}, want {sorted(H.RELEASE_KEY_FILES)}")
+    for name in H.RELEASE_KEY_FILES:
+        ctx.owned(f"{H.RELEASE_KEYS}/{name}", dir=False, max_mode=0o644)
+        try:
+            want = (pathlib.Path(ctx.args.expect_release_keys) / name).read_bytes()
+        except OSError as e:
+            raise unevaluable(f"--expect-release-keys {name}: {e.strerror}")
+        if ctx.p(f"{H.RELEASE_KEYS}/{name}").read_bytes() != want:
+            raise Fail(f"{H.RELEASE_KEYS}/{name} differs from --expect-release-keys")
+
+
+@check("HC-node-files", START, *H.MEDIA, *H.ENVELOPES, *H.SLOTS)
+def node_files(ctx):
+    for name in (*H.MEDIA, *H.ENVELOPES, *H.SLOTS):
+        ctx.owned(f"{H.NODE}/{name}", dir=False, max_mode=0o644)
+    try:
+        pin = read_pin(ctx)
+    except Fail as e:
+        raise unevaluable(str(e))
+    for name, key in (("u-boot.bin", "firmware_sha256"), ("published.img", "loader_img_sha256"),
+                      ("boot.desc", "boot_desc_sha256")):
+        digest = hashlib.sha256(ctx.p(f"{H.NODE}/{name}").read_bytes()).hexdigest()
+        if digest != pin[key]:
+            raise Fail(f"{H.NODE}/{name} has sha256 {digest}, the pin's {key} is {pin[key]}")
+
+
+@check("HC-launcher", START, H.LAUNCHER, "0755", "SEAMS=0", "kozane_vm_sha256")
+def launcher(ctx):
+    want = ctx.release_manifest().get("kozane_vm_sha256")
+    if not want or not re.fullmatch(r"[0-9a-f]{64}", want):
+        raise unevaluable(f"--release manifest has no kozane_vm_sha256 ({want!r})")
+    secure_program(ctx, H.LAUNCHER)
+    ctx.owned(H.LAUNCHER, dir=False, exact=0o755)
+    # Hashed before it is run: only the signed launcher reports its build.
+    digest = hashlib.sha256(ctx.p(H.LAUNCHER).read_bytes()).hexdigest()
+    if digest != want:
+        raise Fail(f"{H.LAUNCHER} has sha256 {digest}, the release manifest says {want}")
+    _, out = ctx.cmd([ctx.p(H.LAUNCHER), "--build-info"])
+    if out.splitlines()[:1] != ["SEAMS=0"]:
+        raise Fail(f"{H.LAUNCHER} --build-info prints {out.splitlines()[:1]}, not SEAMS=0")
+
+
+# ---------------------------------------------------------------- clean
+
+
+@check("CL-paths", CLEAN)
+def clean_paths(ctx):
+    left = [p for p in ctx.manifest()["paths"] if os.path.lexists(ctx.p(p))]
+    if left:
+        raise Fail(f"the rehearsal left {', '.join(left)}")
+
+
+@check("CL-prefix", CLEAN)
+def clean_prefix(ctx):
+    prefix = ctx.manifest()["prefix"]
+    if os.path.lexists(ctx.p(prefix)):
+        raise Fail(f"the rehearsal prefix {prefix} exists")
+
+
+@check("CL-units", CLEAN)
+def clean_units(ctx):
+    for unit in ctx.manifest()["units"]:
+        state = ctx.show(unit, "LoadState")
+        if state != "not-found":
+            raise Fail(f"the rehearsal unit {unit} is {state}")
+
+
+@check("CL-processes", CLEAN)
+def clean_processes(ctx):
+    rc, out = ctx.cmd(["pgrep", "-u", f"{H.SWTPM_USER},{H.QEMU_USER}"], ok_codes=(0, 1))
+    if rc == 0:
+        raise Fail(f"processes of {H.SWTPM_USER} or {H.QEMU_USER} run: {' '.join(out.split())}")
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="host-check", description=__doc__.split("\n\n")[0])
+    ap.add_argument("phase", choices=(INSTALL, START, CLEAN))
+    ap.add_argument("--release")
+    ap.add_argument("--expect-release-keys")
+    ap.add_argument("--manifest")
+    ap.add_argument("--root", default="/", help=argparse.SUPPRESS)
+    ap.add_argument("--trusted-uid", type=int, default=0, help=argparse.SUPPRESS)
+    a = ap.parse_args(argv)
+    ctx = Ctx(H.Seam(a.root, a.trusted_uid), a)
+    print(f"root={ctx.seam.root}")
+    chosen = checks_for(a.phase)
+    bad = 0
+    for cid, _, _, fn in chosen:
+        try:
+            fn(ctx)
+            print(f"ok {cid}")
+        except Fail as e:
+            bad += 1
+            print(f"FAIL {cid}: {e}")
+    print(f"checks={len(chosen)}")
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

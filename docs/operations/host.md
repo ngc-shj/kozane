@@ -9,6 +9,10 @@ C5 and RM10-n are [the M10 plan](../archive/review/kozane-m10-transparency-plan.
 Provisioning and policy updates follow
 [the peer-policy runbook](peer-policy-runbook.md).
 
+Each requirement carries a tag `[HC-<name>]`: `tools/host-check` checks
+it under that name (`ok HC-<name>` or `FAIL HC-<name>: …`), and its
+suite fails when a tag and a check drift apart (M10 deploy plan C1).
+
 **The host is trusted (H1).** The hypervisor, QEMU, swtpm and its state,
 `kozane-vm` and its pin, and the host's administrators can read guest memory
 and unseal. Nothing below defends against them. What it does is keep the
@@ -20,28 +24,33 @@ sealed (H2).
 
 | What | Required | Why |
 |---|---|---|
-| CPU and hypervisor | arm64 with KVM and a GICv3 (`/dev/kvm`) | the machine is `virt-9.0,gic-version=3` with `-accel kvm -cpu host` (D2); the EL1 kernel is GICv3-only (D9) |
-| Host kernel | Linux 6.17 or later | the version P4 (i) passed on (gx10): the supervisor's PSCI `SYSTEM_RESET` from EL1 is an in-guest reset under KVM (C3 row 1) |
-| QEMU | 9.0 or later, stock, with the `virt-9.0` machine type | versioned machine types keep the guest ABI fixed across later QEMU releases; no patched device (D2, C14) |
-| swtpm | 0.7 or later, with `--key fd=` | the TPM and its encrypted state (C4) |
-| systemd | any current version | the unit below |
+| [HC-kvm] CPU and hypervisor | arm64 with KVM and a GICv3 (`/dev/kvm`) | the machine is `virt-9.0,gic-version=3` with `-accel kvm -cpu host` (D2); the EL1 kernel is GICv3-only (D9) |
+| [HC-kernel] Host kernel | Linux 6.17 or later | the version P4 (i) passed on (gx10): the supervisor's PSCI `SYSTEM_RESET` from EL1 is an in-guest reset under KVM (C3 row 1) |
+| [HC-qemu] QEMU | 9.0 or later, stock, with the `virt-9.0` machine type, at `/opt/kozane-qemu/bin/qemu-system-aarch64`, root's and writable by no one else | versioned machine types keep the guest ABI fixed across later QEMU releases; no patched device (D2, C14). The distribution's QEMU is older, so `host-setup install-system` builds the dev image's pinned source there |
+| [HC-swtpm] swtpm | 0.7 or later, with `--key fd=` | the TPM and its encrypted state (C4) |
+| [HC-systemd] systemd | any current version | the unit below |
 
 ## The host
 
 - **A dedicated host** (A19). Another guest on the same cores can observe
   Kozane through shared caches and branch predictors. If the host cannot be
-  dedicated: SMT off (`nosmt` on the kernel command line), the VM's cores
-  pinned and shared with nothing else (`CPUAffinity=` in the unit, and
-  `isolcpus=` or a cpuset for the rest), and KSM off
-  (`echo 0 > /sys/kernel/mm/ksm/run`). The machine itself sets
-  `mem-merge=off` (RM9-6).
-- **Guest RAM never reaches host storage** (H2):
-  - no VM snapshots, saves or migrations;
-  - swap off, or on an encrypted device with a key that does not survive a
-    reboot;
-  - hibernation off (`systemctl mask hibernate.target hybrid-sleep.target`);
-  - no core dumps of QEMU: the machine sets `dump-guest-core=off`, and the
-    unit sets `LimitCORE=0`.
+  dedicated, the rows marked A19 below are what sharing requires. The
+  machine itself sets `mem-merge=off` (RM9-6).
+- **Guest RAM never reaches host storage** (H2): no VM snapshots, saves or
+  migrations, and the rows marked H2 below. The machine sets
+  `dump-guest-core=off`.
+
+| Requirement | Setting | Why |
+|---|---|---|
+| [HC-smt] SMT off | `nosmt` on the kernel command line, or `/sys/devices/system/cpu/smt/control` reads `notsupported` | A19 |
+| [HC-affinity] the VM's cores pinned | `CPUAffinity=` in the unit: the cores `/etc/kozane/host.conf` records as `cpuset` | A19 |
+| [HC-cpuset] the VM's cores shared with nothing else | `AllowedCPUs=` drop-ins give `system.slice`, `user.slice` and `init.scope` every online core outside `cpuset` | A19 |
+| [HC-ksm] KSM off | `/sys/kernel/mm/ksm/run` reads 0, and `ksmtuned` masked | A19 |
+| [HC-swap] swap off | `/proc/swaps` lists no entry | H2; `host-setup` keeps the swtpm CA and the delete keys on a `noswap` tmpfs and refuses to run with swap on |
+| [HC-sleep] hibernation off | `hibernate.target` and `hybrid-sleep.target` masked | H2 |
+| [HC-unit-limits] the unit's limits | `LimitCORE=0` (no core dumps of QEMU) and `LimitMEMLOCK=infinity` (below) | H2, P14 |
+| [HC-users] the service users | `kozane-swtpm` and `kozane-qemu`, as "Users and files" says | C4 |
+| [HC-log-quota] the console log's own filesystem | `/var/log/kozane` is a filesystem of its own, at least 2 GiB (the capped log and one rotated copy) | a full log exhausts nothing else (below) |
 - **Guest RAM is locked.** `kozane-vm` runs QEMU with
   `-overcommit mem-lock=on` and raises QEMU's `RLIMIT_MEMLOCK` itself before
   dropping privilege; the unit's `LimitMEMLOCK=infinity` keeps the launcher's
@@ -68,14 +77,19 @@ mode 0600. `kozane-vm` refuses to start otherwise.
 
 | Path | Owner, mode | What |
 |---|---|---|
-| `/etc/kozane/` | root, 0755 or tighter | |
-| `/etc/kozane/vm.conf` | root, 0644 or tighter | the launcher's settings (below) |
-| `/etc/kozane/firmware.pin` | root, 0600 | written only by `kozane-vm pin-firmware` |
-| `/etc/kozane/swtpm.key` | root, 0600 | the swtpm state key: 64 hex digits (D-6) |
-| `/etc/kozane/release-keys/` | root, 0755 or tighter | the release keys' public halves, `ed25519.pub` and `ml-dsa-65.pub`, as `make release-keys` writes them, and the Sigsum submitter's public key `sigsum-submitter.pub` (the owner's `config/sigsum-submitter.pub`, which `make release-keys` does not write) |
-| `/var/lib/kozane/node/` | root, 0755 or tighter | `u-boot.bin`, `published.img`, `boot.desc` (from the release); `secrets.env`, `pq_secrets.env`, `tls_secrets.env`, `audit_secrets.env` (from the node's package); `slot-a.bin`, `slot-b.bin` (the policy slots, runbook) |
-| `/var/lib/kozane/swtpm/` | `kozane-swtpm`, 0700 | the encrypted TPM state |
-| `/var/log/kozane/` | root, 0700 | `console.log`, mode 0600 |
+| [HC-etc] `/etc/kozane/` | root, 0755 or tighter | |
+| [HC-vmconf] `/etc/kozane/vm.conf` | root, 0644 or tighter | the launcher's settings (below) |
+| [HC-pin] `/etc/kozane/firmware.pin` | root, 0600 | written only by `kozane-vm pin-firmware` |
+| [HC-swtpm-key] `/etc/kozane/swtpm.key` | root, 0600 | the swtpm state key: 64 hex digits (D-6) |
+| [HC-ek-certs] `/etc/kozane/ek-root.pem`, `/etc/kozane/ek-intermediates.pem` | root, 0644 | the EK CA's root and intermediate certificates, which provisioning chains the TPM's EK to (`host-setup manufacture-tpm`) |
+| [HC-host-conf] `/etc/kozane/host.conf` | root, 0644 or tighter | `host-setup install-system`'s record: `cpuset`, `outside_host_address`, `uplink` (below) |
+| [HC-release-keys] `/etc/kozane/release-keys/` | root, 0755 or tighter | the release keys' public halves, `ed25519.pub` and `ml-dsa-65.pub`, as `make release-keys` writes them, and the Sigsum submitter's public key `sigsum-submitter.pub` (the owner's `config/sigsum-submitter.pub`, which `make release-keys` does not write) |
+| [HC-node-dir] `/var/lib/kozane/node/` | root, 0755 or tighter | the node's files (next row) |
+| [HC-node-files] the files in it | root, 0644 or tighter | `u-boot.bin`, `published.img`, `boot.desc` (from the release, each the pinned digest); `secrets.env`, `pq_secrets.env`, `tls_secrets.env`, `audit_secrets.env` (from the node's package); `slot-a.bin`, `slot-b.bin` (the policy slots, runbook) |
+| [HC-swtpm-state] `/var/lib/kozane/swtpm/` | `kozane-swtpm`, 0700 | the encrypted TPM state, `tpm2-00.permall` alone |
+| [HC-log] `/var/log/kozane/` | root, 0700 | `console.log`, mode 0600 |
+| [HC-launcher] `/usr/local/sbin/kozane-vm` | root, 0755 | the launcher: `--build-info` prints `SEAMS=0`, and its sha256 is the release manifest's `kozane_vm_sha256` (below) |
+| [HC-ca-absent] `/var/lib/swtpm-localca`, `/etc/kozane`, `/var/lib/kozane` | no private key | the EK CA's keys lived on `manufacture-tpm`'s tmpfs only; a CA key found on disk means a new CA and a new `ek-root.pem` |
 
 `vm.conf` is canonical `key=value` text: exactly these four keys, in this
 order, one per line, LF line ends, no spaces:
@@ -83,7 +97,7 @@ order, one per line, LF line ends, no spaces:
 ```
 inside_bridge=br-kozane-in
 outside_bridge=br-kozane-out
-qemu=/usr/bin/qemu-system-aarch64
+qemu=/opt/kozane-qemu/bin/qemu-system-aarch64
 swtpm=/usr/bin/swtpm
 ```
 
@@ -92,15 +106,15 @@ swtpm=/usr/bin/swtpm
 `kozane-vm` creates two taps, `kozane-out` (the guest's outside NIC) and
 `kozane-in` (its inside NIC), joins them to the bridges `vm.conf` names and
 brings them up. The taps exist only while the VM runs. The operator creates
-the bridges, persistently (systemd-networkd or the distribution's network
-configuration):
+the bridges, persistently (`host-setup install-system`, through netplan):
 
-- the outside bridge holds the uplink toward the clients and the internet,
-  and nothing on the host's own management network;
-- the inside bridge holds the protected LAN.
+| Bridge or link | Holds |
+|---|---|
+| [HC-bridge-out] the outside bridge `br-kozane-out` | the uplink toward the clients and the internet, and nothing on the host's own management network; as host addresses exactly those `host.conf` records as `outside_host_address` (`none`, unless the uplink's own address was in use: RM10-P7) |
+| [HC-bridge-in] the inside bridge `br-kozane-in` | the protected LAN, and no host address |
+| [HC-uplink] the uplink itself | no address: install-system moves its addresses and routes onto the outside bridge |
 
-The host itself needs no address on either bridge. A tap name already in
-use, or a missing bridge, refuses the start.
+A tap name already in use, or a missing bridge, refuses the start.
 
 ## Installing `kozane-vm` (once)
 
@@ -199,6 +213,7 @@ KillMode=mixed
 TimeoutStopSec=30
 LimitMEMLOCK=infinity
 LimitCORE=0
+CPUAffinity=<cpuset from /etc/kozane/host.conf>
 
 [Install]
 WantedBy=multi-user.target
@@ -242,8 +257,8 @@ prints:
   took. `tools/audit-verify` reports the gap; it does not pass over it.
 - Rotate with `copytruncate` (logrotate), since the reader keeps its file
   open. A rename-based rotation leaves it writing to the old file.
-- Keep `/var/log/kozane` on a filesystem, or under a quota, that a full
-  log cannot exhaust for the rest of the host. A failed write stops the
+- `/var/log/kozane` is a filesystem of its own (HC-log-quota), so a full
+  log cannot exhaust the rest of the host. A failed write stops the
   reader, and with it the VM.
 
 Refusals print `kozane-vm: …` on stderr (the journal) and exit non-zero;
