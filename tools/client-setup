@@ -1,0 +1,445 @@
+#!/usr/bin/env python3
+"""The owner's root steps for the Linux client on the WSL2 client host (M10
+deploy plan C7; docs/operations/client.md), each one command run with sudo.
+
+Usage (every subcommand also takes --dry-run):
+  client-setup install
+  client-setup export DIR
+  client-setup configure HANDOFF_DIR
+  client-setup clean MANIFEST
+  client-setup teardown-rehearsal MANIFEST --confirm PREFIX
+
+install: the group kozane-net, the users kozane-net (in it) and kozane-psk,
+the shipped kzc and kzc-psk (`make client`'s build/client/target-ship,
+each reporting SEAMS=0) to /usr/bin, the units from client/dist to
+/etc/systemd/system, `wireguard` in /etc/modules-load.d and `modprobe
+wireguard`. It runs before `kzc keygen`, and never setcaps a binary.
+export: after `kzc keygen`, DIR/entry.txt (the client's peers.toml entry
+as keygen prints it: rp_digest over rp.pub, and wg_pub) and DIR/rp.pub,
+for `keyhost peers --entry --rp-pub`. DIR passes tools/handoff.py with the
+client's secrets, wg.sk and rp.sk.
+configure: HANDOFF_DIR is `nodehost client-conf`'s --out, exactly
+client.conf and gateway.rp.pk. They go to /etc/kozane/client.conf and
+/etc/kozane/gw-rp.pub (the path client.conf names), root's, 0644; then
+`systemctl enable --now` both units.
+clean: read-only; every check prints `ok <check>` or `FAIL <check>: ...`,
+then `checks=<n>`: nothing the manifest lists is left, no client key
+directory, no client.conf or gw-rp.pub, no client unit enabled or active
+(deploy plan D10, N8f). Exit 0 only when all are ok.
+teardown-rehearsal: disables and stops the manifest's units and removes its
+paths and its prefix. The prefix must equal --confirm and be no system
+directory; a path must lie under the prefix or be one of the client's
+state paths.
+
+Never: an existing file written over (an equal one is left alone, another
+refuses by name), a key written, a capability set on a binary.
+With --dry-run nothing is written and no changing command runs: only the
+read-only ones (--build-info, `systemctl is-enabled`/`is-active`), each
+change printed as `dry-run: would ...`.
+
+--root PATH and --trusted-uid N are the test seam, as in tools/host-setup
+(deploy plan T15); the shipped invocation never passes them.
+"""
+
+import argparse
+import base64
+import hashlib
+import os
+import pathlib
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+import handoff  # noqa: E402
+import hostspec as H  # noqa: E402
+import safecopy  # noqa: E402
+
+SHIP = ROOT / "build/client/target-ship/release"
+DIST = ROOT / "client/dist"
+BINARIES = ("kzc", "kzc-psk")
+UNITS = ("kozane-psk.service", "kozane-net.service")
+UNIT_DIR = "/etc/systemd/system"
+MODULES_LOAD = "/etc/modules-load.d/kozane-wireguard.conf"
+PSK_USER, NET_USER, GROUP = "kozane-psk", "kozane-net", "kozane-net"
+ETC = "/etc/kozane"
+CLIENT_CONF = f"{ETC}/client.conf"
+# The path nodehost client-conf writes into client.conf.
+GW_RP_PUB = f"{ETC}/gw-rp.pub"
+PSK_DIR = "/var/lib/kozane-psk"
+NET_DIR = "/var/lib/kozane-net"
+RUN = "/run"
+# What a rehearsal leaves on the client that teardown may remove.
+CLIENT_STATE = (CLIENT_CONF, GW_RP_PUB, PSK_DIR, NET_DIR)
+# A rehearsal prefix is none of these, under one, or above one.
+SYSTEM = ("/etc", "/usr", "/var/lib", "/boot", "/bin", "/sbin", "/lib", "/run", "/proc", "/sys", "/dev", PSK_DIR, NET_DIR)
+# The McEliece 460896 public key's length (rp.pub, gateway.rp.pk).
+RP_PUB_LEN = 524_160
+CONF_KEYS = ("interface", "address", "wg_listen_port", "wg_endpoint", "rp_listen_port", "rp_endpoint", "gw_wg_pub",
+             "gw_rp_pub_path", "allowed_ips")
+
+
+class Refused(Exception):
+    pass
+
+
+class Host:
+    """Every read and change goes through here: fixed paths under the seam's
+    root, changes skipped (and printed) under --dry-run."""
+
+    def __init__(self, a):
+        self.seam = H.Seam(a.root, a.trusted_uid)
+        self.dry = a.dry_run
+        self.root_gid = os.getgid() if self.seam.seamed else 0
+
+    def p(self, fixed: str) -> pathlib.Path:
+        return self.seam.p(fixed)
+
+    def run(self, cmd: list, *, change: bool, ok_codes=(0,)) -> tuple:
+        """(exit, stdout) of `cmd`. A changing command under --dry-run is
+        printed instead. A missing binary or an exit outside `ok_codes` is
+        refused."""
+        cmd = [str(c) for c in cmd]
+        if change and self.dry:
+            print(f"dry-run: would run: {' '.join(cmd)}")
+            return 0, ""
+        try:
+            r = subprocess.run(cmd, capture_output=True, timeout=600)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise Refused(f"client-setup: {pathlib.Path(cmd[0]).name}: {e}")
+        if r.returncode not in ok_codes:
+            what = " ".join([pathlib.Path(cmd[0]).name, *cmd[1:4]])
+            detail = (r.stderr or r.stdout or b"").decode(errors="replace").strip()
+            raise Refused(f"client-setup: {what} exited {r.returncode}" + (f": {detail}" if detail else ""))
+        return r.returncode, r.stdout.decode(errors="replace")
+
+    def change(self, cmd: list, ok_codes=(0,)):
+        self.run(cmd, change=True, ok_codes=ok_codes)
+
+    def names(self, fixed: str) -> set:
+        try:
+            text = self.p(fixed).read_text()
+        except OSError as e:
+            raise Refused(f"client-setup: {fixed}: {e.strerror}")
+        return {line.split(":", 1)[0] for line in text.splitlines() if ":" in line}
+
+    def check_root_dir(self, fixed: str):
+        st = self.p(fixed).lstat()
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != self.seam.trusted_uid or stat.S_IMODE(st.st_mode) & 0o022:
+            raise Refused(f"client-setup: {fixed} is not a root-owned directory only root can write")
+
+    def mkdir(self, fixed: str):
+        path = self.p(fixed)
+        if os.path.lexists(path):
+            return self.check_root_dir(fixed)
+        if self.dry:
+            print(f"dry-run: would make {fixed} (0755)")
+            return
+        path.mkdir(mode=0o755)
+        os.chown(path, self.seam.trusted_uid, self.root_gid)
+        path.chmod(0o755)
+
+    def install(self, fixed: str, data: bytes, mode: int) -> bool:
+        """`data` at `fixed`, root's, `mode`. An equal file (content, mode,
+        owner) is left alone; any other existing entry refuses. Returns
+        whether it wrote."""
+        path = self.p(fixed)
+        if os.path.lexists(path):
+            st = path.lstat()
+            if stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode) == mode and st.st_uid == self.seam.trusted_uid \
+                    and path.read_bytes() == data:
+                return False
+            raise Refused(f"client-setup: {fixed} exists and differs; nothing is written over")
+        if self.dry:
+            print(f"dry-run: would write {fixed} ({mode:04o}, {len(data)} bytes)")
+            return True
+        if not path.parent.is_dir():
+            raise Refused(f"client-setup: {path.parent} is missing")
+        staged = path.with_name(f".{path.name}.client-setup")
+        if os.path.lexists(staged):
+            staged.unlink()
+        fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                os.fchown(f.fileno(), self.seam.trusted_uid, self.root_gid)
+                os.fchmod(f.fileno(), mode)
+                f.write(data)
+            os.link(staged, path)
+        finally:
+            staged.unlink()
+        return True
+
+    def remove(self, fixed: str):
+        path = self.p(fixed)
+        if not os.path.lexists(path):
+            return
+        if self.dry:
+            print(f"dry-run: would remove {fixed}")
+            return
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+
+    def workdir(self) -> pathlib.Path:
+        """A private directory on /run (a tmpfs on the client host), for
+        root's copies of what another user's directory holds."""
+        try:
+            return pathlib.Path(tempfile.mkdtemp(prefix="kozane-client-setup-", dir=self.p(RUN)))
+        except OSError as e:
+            raise Refused(f"client-setup: {RUN}: {e.strerror}")
+
+
+def copy_in(src: pathlib.Path, dst: pathlib.Path) -> bytes:
+    try:
+        return safecopy.copy_in(src, dst).read_bytes()
+    except safecopy.CopyError as e:
+        raise Refused(f"client-setup: {e}")
+
+
+# ---------------------------------------------------------------- install
+
+
+def shipped(host: Host, name: str) -> bytes:
+    src = SHIP / name
+    if not src.is_file():
+        raise Refused(f"client-setup: {src} is missing; run make client")
+    _, info = host.run([src, "--build-info"], change=False)
+    if "SEAMS=0" not in info.splitlines() or "SEAMS=1" in info.splitlines():
+        raise Refused(f"client-setup: {src} reports {info.strip()!r}, not the shipped build (SEAMS=0)")
+    return src.read_bytes()
+
+
+def cmd_install(host: Host, a):
+    binaries = {b: shipped(host, b) for b in BINARIES}
+    units = {}
+    for u in UNITS:
+        try:
+            units[u] = (DIST / u).read_bytes()
+        except OSError as e:
+            raise Refused(f"client-setup: {DIST / u}: {e.strerror}")
+    if GROUP not in host.names("/etc/group"):
+        host.change(["groupadd", "--system", GROUP])
+    users = host.names("/etc/passwd")
+    for name, group in ((NET_USER, ["--gid", GROUP]), (PSK_USER, ["--user-group"])):
+        if name not in users:
+            host.change(["useradd", "--system", *group, "--no-create-home", "--home-dir", "/nonexistent",
+                         "--shell", "/usr/sbin/nologin", name])
+    for b, data in binaries.items():
+        host.install(f"/usr/bin/{b}", data, 0o755)
+    reload = False
+    for u, data in units.items():
+        reload |= host.install(f"{UNIT_DIR}/{u}", data, 0o644)
+    host.mkdir(str(pathlib.PurePosixPath(MODULES_LOAD).parent))
+    host.install(MODULES_LOAD, b"wireguard\n", 0o644)
+    if reload:
+        host.change(["systemctl", "daemon-reload"])
+    host.change(["modprobe", "wireguard"])
+    print("client-setup: installed; next `kzc keygen`, then client-setup export")
+
+
+# ---------------------------------------------------------------- export
+
+
+def cmd_export(host: Host, a):
+    out = pathlib.Path(a.dir).resolve()
+    for d in (PSK_DIR, NET_DIR):
+        k = host.p(d).resolve()
+        if out == k or k in out.parents:
+            raise Refused(f"client-setup: DIR {out} is inside the key directory {d}")
+    if out.is_symlink() or (out.exists() and (not out.is_dir() or any(out.iterdir()))):
+        raise Refused(f"client-setup: DIR {out} is not a new or empty directory; nothing is overwritten")
+    keys = {n: host.p(f"{d}/{n}") for d, n in ((PSK_DIR, "wg.sk"), (PSK_DIR, "wg.pub"), (NET_DIR, "rp.sk"),
+                                                (NET_DIR, "rp.pub"))}
+    missing = [str(p) for p in keys.values() if not os.path.lexists(p)]
+    if missing:
+        raise Refused(f"client-setup: {', '.join(missing)} missing; run kzc keygen first")
+    if host.dry:
+        print(f"dry-run: would write {out}/entry.txt and {out}/rp.pub and check them with tools/handoff.py")
+        return
+    work = host.workdir()
+    try:
+        data = {n: copy_in(p, work / n) for n, p in keys.items()}
+        if len(data["wg.pub"]) != 32 or len(data["rp.pub"]) != RP_PUB_LEN:
+            raise Refused("client-setup: wg.pub or rp.pub is not `kzc keygen`'s length")
+        digest = hashlib.blake2s(data["rp.pub"]).hexdigest()
+        entry = (f"# client-setup export: this client's peers.toml entry (kzc keygen's)\n# rp_digest = {digest}\n"
+                 f'[[peers]]\nwg_pub = "{base64.b64encode(data["wg.pub"]).decode()}"\nrp_pub_path = "rp.pub"\n')
+        out.mkdir(mode=0o755, parents=True, exist_ok=True)
+        out.chmod(0o755)
+        (out / "entry.txt").write_text(entry)
+        (out / "rp.pub").write_bytes(data["rp.pub"])
+        for f in ("entry.txt", "rp.pub"):
+            (out / f).chmod(0o644)
+        try:
+            handoff.check(out, ["entry.txt", "rp.pub"], [work / "wg.sk", work / "rp.sk"])
+        except handoff.Refused as e:
+            raise Refused(f"{e}\nclient-setup: do not hand {out} on")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    print(entry, end="")
+    print(f"client-setup: hand on {out}; confirm rp_digest {digest} out of band")
+
+
+# ---------------------------------------------------------------- configure
+
+
+def conf_fields(text: str) -> dict:
+    fields = {}
+    for line in text.splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        k, sep, v = line.partition(" = ")
+        if not sep or k in fields:
+            raise Refused(f"client-setup: client.conf line {line!r} is not one `key = value`")
+        fields[k] = v
+    if sorted(fields) != sorted(CONF_KEYS):
+        raise Refused(f"client-setup: client.conf holds {sorted(fields)}, not {sorted(CONF_KEYS)}")
+    return fields
+
+
+def cmd_configure(host: Host, a):
+    src = pathlib.Path(a.handoff)
+    if src.is_symlink() or not src.is_dir():
+        raise Refused(f"client-setup: HANDOFF_DIR {src} is not a directory")
+    names = sorted(os.listdir(src))
+    if names != ["client.conf", "gateway.rp.pk"]:
+        raise Refused(f"client-setup: HANDOFF_DIR holds {names}, not exactly client.conf and gateway.rp.pk")
+    for d, n in ((PSK_DIR, "wg.sk"), (NET_DIR, "rp.sk")):
+        if not os.path.lexists(host.p(f"{d}/{n}")):
+            raise Refused(f"client-setup: {d}/{n} is missing; run kzc keygen first")
+    for u in UNITS:
+        if not host.p(f"{UNIT_DIR}/{u}").is_file():
+            raise Refused(f"client-setup: {UNIT_DIR}/{u} is missing; run client-setup install first")
+    if host.dry:
+        for n in names:
+            if not stat.S_ISREG(os.lstat(src / n).st_mode):
+                raise Refused(f"client-setup: {src / n} is not a plain file")
+        conf = rp = None
+    else:
+        work = host.workdir()
+        try:
+            conf, rp = (copy_in(src / n, work / n) for n in names)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        try:
+            fields = conf_fields(conf.decode())
+        except UnicodeDecodeError:
+            raise Refused("client-setup: client.conf is not text")
+        if fields["gw_rp_pub_path"] != GW_RP_PUB:
+            raise Refused(f"client-setup: client.conf names gw_rp_pub_path {fields['gw_rp_pub_path']}, not {GW_RP_PUB}")
+        if len(rp) != RP_PUB_LEN:
+            raise Refused(f"client-setup: gateway.rp.pk holds {len(rp)} bytes, not {RP_PUB_LEN}")
+    host.mkdir(ETC)
+    if conf is None:
+        print(f"dry-run: would write {CLIENT_CONF} and {GW_RP_PUB} (0644) unless equal ones are there")
+    else:
+        host.install(CLIENT_CONF, conf, 0o644)
+        host.install(GW_RP_PUB, rp, 0o644)
+    host.change(["systemctl", "enable", "--now", *UNITS])
+    print(f"client-setup: {CLIENT_CONF} and {GW_RP_PUB} installed; {' and '.join(UNITS)} enabled")
+
+
+# ---------------------------------------------------------------- clean, teardown
+
+
+def manifest(path: str) -> dict:
+    try:
+        return H.parse_manifest(pathlib.Path(path).read_text())
+    except (OSError, ValueError) as e:
+        raise Refused(f"client-setup: {path}: {e}")
+
+
+def unit_state(host: Host, verb: str, unit: str) -> str:
+    _, out = host.run(["systemctl", verb, unit], change=False, ok_codes=range(256))
+    return out.strip()
+
+
+def cmd_clean(host: Host, a):
+    m = manifest(a.manifest)
+    results = []
+    for fixed in dict.fromkeys([m["prefix"], *m["paths"], *CLIENT_STATE]):
+        results.append((f"absent {fixed}", None if not os.path.lexists(host.p(fixed)) else "present"))
+    for unit in dict.fromkeys([*UNITS, *m["units"]]):
+        enabled, active = unit_state(host, "is-enabled", unit), unit_state(host, "is-active", unit)
+        results.append((f"unit {unit} not enabled",
+                        enabled if enabled in ("enabled", "enabled-runtime", "linked", "linked-runtime") else None))
+        results.append((f"unit {unit} not active", active if active in ("active", "activating", "reloading") else None))
+    for name, found in results:
+        print(f"ok {name}" if found is None else f"FAIL {name}: {found}")
+    print(f"checks={len(results)}")
+    if any(found is not None for _, found in results):
+        raise Refused("client-setup: the rehearsal left the items above")
+
+
+def touches(path: str, roots) -> str | None:
+    p = pathlib.PurePosixPath(path)
+    for r in map(pathlib.PurePosixPath, roots):
+        if p == r or r in p.parents or p in r.parents:
+            return str(r)
+    return None
+
+
+def cmd_teardown(host: Host, a):
+    m = manifest(a.manifest)
+    if m["prefix"] != a.confirm:
+        raise Refused(f"client-setup: the manifest's prefix is {m['prefix']}, --confirm says {a.confirm}")
+    hit = touches(m["prefix"], SYSTEM) or touches(m["prefix"], CLIENT_STATE)
+    if m["prefix"] == "/" or hit:
+        raise Refused(f"client-setup: the prefix {m['prefix']} touches the system path {hit or '/'}")
+    prefix = pathlib.PurePosixPath(m["prefix"])
+    for path in m["paths"]:
+        if path not in CLIENT_STATE and prefix not in pathlib.PurePosixPath(path).parents:
+            raise Refused(f"client-setup: the manifest names {path}, neither under {prefix} nor client state")
+    for unit in m["units"]:
+        host.change(["systemctl", "disable", "--now", unit], ok_codes=(0, 1, 5))
+    for path in m["paths"]:
+        host.remove(path)
+    host.remove(m["prefix"])
+    print(f"client-setup: removed the rehearsal under {m['prefix']} and its client state")
+
+
+# ---------------------------------------------------------------- main
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="client-setup", description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    i = sub.add_parser("install")
+    e = sub.add_parser("export")
+    e.add_argument("dir")
+    c = sub.add_parser("configure")
+    c.add_argument("handoff")
+    cl = sub.add_parser("clean")
+    cl.add_argument("manifest")
+    t = sub.add_parser("teardown-rehearsal")
+    t.add_argument("manifest")
+    t.add_argument("--confirm", required=True)
+    for q in (i, e, c, cl, t):
+        q.add_argument("--dry-run", action="store_true")
+        q.add_argument("--root", default="/", help=argparse.SUPPRESS)
+        q.add_argument("--trusted-uid", type=int, default=0, help=argparse.SUPPRESS)
+    a = ap.parse_args(argv)
+    try:
+        host = Host(a)
+        if not host.seam.seamed and os.geteuid() != 0:
+            raise Refused("client-setup: run it as root (sudo)")
+        try:
+            H.check_tree(ROOT, [ROOT / "tools", DIST], [SHIP / "kzc", SHIP / "kzc-psk"], host.seam, "client-setup")
+        except H.TreeError as e:
+            raise Refused(str(e))
+        if a.dry_run:
+            print("client-setup: dry run; nothing is written and no changing command runs")
+        {"install": cmd_install, "export": cmd_export, "configure": cmd_configure, "clean": cmd_clean,
+         "teardown-rehearsal": cmd_teardown}[a.cmd](host, a)
+    except Refused as e:
+        print(e, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

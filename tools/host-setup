@@ -315,44 +315,15 @@ def check_prefix(prefix: str):
 # ---------------------------------------------------------------- preflight
 
 
-def writable_by_others(path: pathlib.Path, seam: H.Seam, sticky_ok: bool) -> str | None:
-    st = path.lstat()
-    if st.st_uid not in (0, seam.trusted_uid):
-        return f"{path} is owned by uid {st.st_uid}"
-    mode = stat.S_IMODE(st.st_mode)
-    if mode & 0o022 and not (sticky_ok and stat.S_ISDIR(st.st_mode) and mode & stat.S_ISVTX and st.st_uid == 0):
-        return f"{path} has mode {mode:04o}"
-    return None
-
-
 def check_tree(seam: H.Seam):
-    """Refuses a tree a non-root user could change under root's feet: the
-    directories down to it, and everything this tool reads or runs from it
-    (tools/, docker/, .git, build/host-setup and the built binaries). The
-    test seam alone admits a root-owned sticky directory (its /tmp), where
-    only an entry's owner or root can replace it."""
-    problems = []
-    for d in [*reversed(ROOT.parents), ROOT]:
-        why = writable_by_others(d, seam, sticky_ok=seam.seamed)
-        if why:
-            problems.append(why)
-    tops = [ROOT / "tools", ROOT / "docker", ROOT / ".git", ROOT / "build/host-setup"]
-    for top in tops:
-        if not os.path.lexists(top):
-            continue
-        for p in [top, *top.rglob("*")]:
-            why = writable_by_others(p, seam, sticky_ok=False)
-            if why:
-                problems.append(why)
-    for b in (POLICY_BIN, RELEASE_BIN, MKSECRETS_BIN):
-        for p in [b, *b.parents]:
-            if p == ROOT or ROOT not in p.parents:
-                break
-            if os.path.lexists(p) and (why := writable_by_others(p, seam, sticky_ok=False)):
-                problems.append(why)
-    if problems:
-        raise Refused("host-setup: refusing to run from a tree a non-root user can write:\n  "
-                      + "\n  ".join(sorted(set(problems))[:20]))
+    """Refuses a tree a non-root user could change under root's feet: what
+    this tool reads or runs from it (tools/, docker/, .git, build/host-setup
+    and the built binaries), through hostspec.check_tree."""
+    try:
+        H.check_tree(ROOT, [ROOT / "tools", ROOT / "docker", ROOT / ".git", ROOT / "build/host-setup"],
+                     [POLICY_BIN, RELEASE_BIN, MKSECRETS_BIN], seam, "host-setup")
+    except H.TreeError as e:
+        raise Refused(str(e))
 
 
 def git(*args) -> str:

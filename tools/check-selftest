@@ -235,7 +235,12 @@ CASES_FOR_GATE = {
              "host-check-ca", "host-setup-writable", "host-setup-commit", "host-setup-dirty",
              "host-setup-node-rerun", "host-setup-state", "host-setup-swap", "host-setup-invocation",
              "host-setup-stop-on-failure", "host-setup-verify-first", "host-setup-sha-first", "host-setup-d8-wipe",
-             "host-setup-dry-run", "host-setup-teardown-confirm", "host-setup-qemu-sha", "host-setup-release-keys", "host-setup-expect-pin", "pins-walk-not-tree", "safecopy-truncates",
+             "host-setup-dry-run", "host-setup-teardown-confirm", "host-setup-qemu-sha", "host-setup-release-keys", "host-setup-expect-pin", "pins-walk-not-tree", "safecopy-truncates", "client-setup-writable-tree",
+             # M10 deploy plan C7: one per client-setup guard and its handoff call site.
+             "client-setup-dry-run", "client-setup-overwrite", "client-setup-seams", "client-setup-handoff",
+             "client-setup-gw-path", "client-setup-etc-mode", "client-setup-teardown-confirm",
+             "client-setup-teardown-paths", "client-setup-teardown-system", "client-setup-clean",
+             "client-setup-safecopy",
              # M10 plan C2, C5: the release verifier and release.py.
              "release-blob-unchecked", "release-seams-field", "release-attach-cross-check", "release-bin-unchecked",
              "package-debug", "package-waiver", "package-waiver-removed", "mkcert-constraints",
@@ -297,6 +302,12 @@ CASES_FOR_GATE = {
                      "keyhost-sign-genesis-first", "keyhost-record-sign-head", "keyhost-release-commit",
                      "keyhost-release-commit-missing", "keyhost-release-dirty", "keyhost-docker-pin-missing",
                      "keyhost-docker-pin-passed", "pin-lf-optional",
+                     # M10 deploy plan C4: each nodehost handoff call site and guard.
+                     "nodehost-handoff-config", "nodehost-handoff-package", "nodehost-handoff-client-conf",
+                     "nodehost-pin", "nodehost-inside-repo", "nodehost-template-overwrite", "nodehost-template-prefix",
+                     "nodehost-config-rerun", "nodehost-dirty", "nodehost-package-rerun", "nodehost-verify",
+                     "nodehost-ct", "nodehost-client-fleet", "nodehost-docker-pin-passed", "nodehost-docker-inputs",
+                     "nodehost-docker-root-state",
                      "handoff-b64-alignment", "handoff-hex-case", "handoff-whitespace", "handoff-link",
                      "handoff-unlisted", "handoff-marker-base64", "handoff-public-mask", "handoff-hex-key-decoded",
                      "handoff-blob-spans", "handoff-unreadable-secret",
@@ -1887,8 +1898,8 @@ CASES = {
                       "FAIL deny: HC-ca-absent a CA key in swtpm-localca"),
     # M10 deploy plan C2, T4, T25: one case per host-setup guard.
     "host-setup-writable": (["pins"], lambda t: edit(
-        t, "tools/host-setup", "    if problems:\n        raise Refused(\"host-setup: refusing",
-        "    if False:\n        raise Refused(\"host-setup: refusing"),
+        t, "tools/hostspec.py", "    if problems:\n        raise TreeError(",
+        "    if False:\n        raise TreeError("),
                             "FAIL guard deny: tools/ world-writable"),
     "host-setup-commit": (["pins"], lambda t: edit(t, "tools/host-setup", "    if head != expect:", "    if False:"),
                           "FAIL guard deny: another commit"),
@@ -1927,6 +1938,45 @@ CASES = {
     "host-setup-release-keys": (["pins"], lambda t: edit(
         t, "tools/host-setup", "            if have != names or any(", "            if False and any("),
                                 "FAIL install-release: release-keys that differ refuse"),
+    # M10 deploy plan C7: one case per client-setup guard.
+    "client-setup-dry-run": (["pins"], lambda t: edit(t, "tools/client-setup", "        if change and self.dry:", "        if False:"),
+                             "FAIL allow: install --dry-run writes nothing and runs no changing command"),
+    "client-setup-overwrite": (["pins"], lambda t: edit(
+        t, "tools/client-setup", '            raise Refused(f"client-setup: {fixed} exists and differs; nothing is written over")',
+        "            path.unlink()"),
+        "FAIL deny: install over another /usr/bin/kzc"),
+    "client-setup-seams": (["pins"], lambda t: edit(
+        t, "tools/client-setup", '    if "SEAMS=0" not in info.splitlines() or "SEAMS=1" in info.splitlines():', "    if False:"),
+        "FAIL deny: install of a kzc built with the test seams"),
+    "client-setup-handoff": (["pins"], lambda t: edit(
+        t, "tools/client-setup", '            handoff.check(out, ["entry.txt", "rp.pub"], [work / "wg.sk", work / "rp.sk"])\n',
+        "            pass\n"),
+        "FAIL deny: export of an rp.pub holding wg.sk"),
+    "client-setup-gw-path": (["pins"], lambda t: edit(
+        t, "tools/client-setup", '        if fields["gw_rp_pub_path"] != GW_RP_PUB:', "        if False:"),
+        "FAIL deny: configure with a client.conf naming another gateway key path"),
+    "client-setup-etc-mode": (["pins"], lambda t: edit(
+        t, "tools/client-setup",
+        "        if not stat.S_ISDIR(st.st_mode) or st.st_uid != self.seam.trusted_uid or stat.S_IMODE(st.st_mode) & 0o022:",
+        "        if False:"),
+        "FAIL deny: configure into a group-writable /etc/kozane"),
+    "client-setup-teardown-confirm": (["pins"], lambda t: edit(
+        t, "tools/client-setup", '    if m["prefix"] != a.confirm:', "    if False:"),
+        "FAIL deny: teardown with --confirm not the manifest's prefix"),
+    "client-setup-teardown-paths": (["pins"], lambda t: edit(
+        t, "tools/client-setup", "        if path not in CLIENT_STATE and prefix not in pathlib.PurePosixPath(path).parents:",
+        "        if False:"),
+        "FAIL deny: teardown of a manifest with a path outside the prefix that is no client state"),
+    "client-setup-teardown-system": (["pins"], lambda t: edit(
+        t, "tools/client-setup", '    if m["prefix"] == "/" or hit:', "    if False:"),
+        "FAIL deny: teardown of a manifest with a system prefix"),
+    "client-setup-clean": (["pins"], lambda t: edit(
+        t, "tools/client-setup", "    if any(found is not None for _, found in results):", "    if False:"),
+        "FAIL deny: clean with the rehearsal's keys, client.conf and enabled units left"),
+    "client-setup-safecopy": (["pins"], lambda t: edit(
+        t, "tools/client-setup", "        data = {n: copy_in(p, work / n) for n, p in keys.items()}",
+        "        data = {n: shutil.copyfile(p, work / n).read_bytes() for n, p in keys.items()}"),
+        "FAIL deny: export with wg.sk a link"),
     "provision-seams-unchecked": (["pins"], lambda t: edit(
         t, "tools/provision", '    if r.returncode != 0 or r.stdout != want + "\\n":', "    if False:"),
                                   "FAIL deny: --policy-bin with the shipped build (SEAMS=0)"),
@@ -2323,6 +2373,59 @@ CASES = {
         "\tmake -s -C /work policy-tool release-tool >&2 || exit 1\n"),
         "FAIL allow: keyhost-docker mounts the repo, KEYDIR, the cwd and the submitter's directory read-only, "
         "and pins the build to roster.sha256"),
+    # M10 deploy plan C4: nodehost's handoff call sites and guards.
+    "nodehost-handoff-config": (["transparency"], lambda t: edit(
+        t, "tools/nodehost", '    handed_on(fleet, nd, ["fleet.toml"])\n', ""),
+        "FAIL deny: config's fleet/ holding the node's secrets blob in base64"),
+    "nodehost-handoff-package": (["transparency"], lambda t: edit(
+        t, "tools/nodehost", '    handed_on(public, nd, [*PACKAGE_PUBLIC, "commit"])\n', ""),
+        "FAIL deny: package's pkg-public holding a secrets blob"),
+    "nodehost-handoff-client-conf": (["transparency"], lambda t: edit(
+        t, "tools/nodehost", '    handed_on(out, nd, ["client.conf", "gateway.rp.pk"])\n', ""),
+        "FAIL deny: client-conf's --out holding the node's TLS blob"),
+    "nodehost-pin": (["transparency"], lambda t: edit(
+        t, "tools/nodehost", "        gpin.check(POLICY_BIN, roster)\n", "        gpin.read_file(roster)\n"),
+        "FAIL deny: config with a policy build pinned to another roster"),
+    "nodehost-inside-repo": (["transparency"], lambda t: edit(
+        t, "tools/nodehost", "    if path == ROOT or ROOT in path.parents:", "    if False:"),
+        "FAIL deny: template with NODEDIR inside the repository"),
+    "nodehost-template-overwrite": (["transparency"], lambda t: edit(
+        t, "tools/nodehost", "os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)", "os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)"),
+        "FAIL deny: template over an existing template"),
+    "nodehost-template-prefix": (["transparency"], lambda t: edit(
+        t, "tools/nodehost", "        if ip not in prefix or ip in (prefix.network_address, prefix.broadcast_address):",
+        "        if False:"),
+        "FAIL deny: template with the backend outside the inside prefix"),
+    "nodehost-config-rerun": (["transparency"], lambda t: edit(
+        t, "tools/nodehost", '            raise Refused(f"nodehost: {d} exists; the node is configured, nothing is overwritten")',
+        "            pass"),
+        "FAIL deny: config over a configured node"),
+    "nodehost-dirty": (["transparency"], lambda t: edit(
+        t, "tools/nodehost", "    if dirty:\n        raise Refused(f\"nodehost: this checkout has changes",
+        "    if False:\n        raise Refused(f\"nodehost: this checkout has changes"),
+        "FAIL deny: package from a checkout with changes"),
+    "nodehost-package-rerun": (["transparency"], lambda t: edit(
+        t, "tools/nodehost", '            raise Refused(f"nodehost: {d} exists; nothing is overwritten (remove', "            pass\n"
+        '            print(f"nodehost: {d} exists; nothing is overwritten (remove'),
+        "FAIL deny: package over an existing package"),
+    "nodehost-verify": (["transparency"], lambda t: edit(
+        t, "tools/nodehost", '    run([POLICY_BIN, "verify", "--fleet", fleet, "--package-node", pkg / "node.sha256"])\n', ""),
+        "FAIL deny: package whose node is not fleet.toml's"),
+    "nodehost-ct": (["transparency"], lambda t: edit(t, "tools/nodehost", "    if not ct_recorded():\n", "    if False:\n"),
+                    "FAIL allow: package builds with [policy] and [transparency]"),
+    "nodehost-client-fleet": (["transparency"], lambda t: edit(
+        t, "tools/nodehost", '    if peers.get("fleet_id") != fid:', "    if False:"),
+        "FAIL deny: client-conf for another fleet's peers.toml"),
+    "nodehost-docker-pin-passed": (["transparency"], lambda t: edit(
+        t, "tools/nodehost-docker", '\tmake -s -C /work policy-tool mksecrets-tool GENESIS_PIN_FILE="$pin" >&2 || exit 1\n',
+        "\tmake -s -C /work policy-tool mksecrets-tool >&2 || exit 1\n"),
+        "FAIL allow: nodehost-docker config pins the build to the handed-on roster.sha256"),
+    "nodehost-docker-inputs": (["transparency"], lambda t: edit(
+        t, "tools/nodehost-docker", '\tcase "$p/" in "$nodedir"/* | "$here"/*) return 0 ;; esac\n', "\treturn 0\n"),
+        "FAIL deny: nodehost-docker with an input outside NODEDIR and the cwd"),
+    "nodehost-docker-root-state": (["transparency"], lambda t: edit(
+        t, "tools/nodehost-docker", "\t/etc/kozane/* | /var/lib/kozane/*) echo", "\t/nonexistent/*) echo"),
+        "FAIL deny: nodehost-docker with NODEDIR in root's node state"),
     # M10 deploy plan C4: the spans handoff scans a secrets blob for.
     "mksecrets-spans": (["unit"], lambda t: edit(
         t, "tools/mksecrets/src/main.rs",
@@ -2390,6 +2493,11 @@ CASES = {
     "pin-lf-optional": (["transparency"], lambda t: edit(
         t, "tools/pin.py", 'PIN_LINE = re.compile(rb"[0-9a-f]{64}\\n")', 'PIN_LINE = re.compile(rb"[0-9a-f]{64}\\n?")'),
         "FAIL file deny: no LF"),
+    "client-setup-writable-tree": (["pins"], lambda t: edit(
+        t, "tools/client-setup",
+        '            H.check_tree(ROOT, [ROOT / "tools", DIST], [SHIP / "kzc", SHIP / "kzc-psk"], host.seam, "client-setup")\n',
+        "            pass\n"),
+        "FAIL deny: tools/client-setup group-writable"),
     "transparency-r-check": (["transparency"], lambda t: edit(
         t, "crates/sigsum-wire/src/lib.rs", "    key_is_sound(key) && sound_r && libcrux_ed25519::verify(",
         "    let _ = sound_r;\n    key_is_sound(key) && libcrux_ed25519::verify("),

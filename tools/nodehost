@@ -1,0 +1,436 @@
+#!/usr/bin/env python3
+"""The gateway node's unprivileged steps on the gateway host (M10 deploy
+plan C4), run by the session in the dev container (tools/nodehost-docker):
+the gateway template, the node's keys and fleet entry, the package, and the
+client's config. NODEDIR lives outside this checkout (deploy plan:
+/var/lib/kozane-node/<node>, 0700); root never writes it (D4).
+
+Usage:
+  nodehost template NODEDIR --outside-ip IP --router-mac MAC --inside-prefix CIDR --inside-ip IP
+                    --backend IP:PORT --backend-mac MAC
+  nodehost config NODEDIR --fleet-id-file F --roster F [--node NAME]
+  nodehost package NODEDIR --keys-pub K --pin-file F --provisioned DIR
+  nodehost client-conf NODEDIR --peers P --wg-endpoint IP:PORT --rp-endpoint IP:PORT
+                       --wg-listen-port N --rp-listen-port N --out DIR
+
+`template` writes NODEDIR/gateway-template.toml: config/gateway.toml with
+the given addresses, the backend as its one inside neighbour, and no
+[transparency] (deploy plan F16, N11f). It is also `host-setup
+install-system --gateway-toml`'s input, which reads the backend's address,
+port and MAC and the inside prefix and address from it.
+`config` runs mksecrets over that template into NODEDIR/node (the gateway's
+keys and the four secrets blobs; no test client, no negative leaves, no
+mismatch blob), copies its gateway.toml to NODEDIR/node/<NAME>.toml (NAME
+defaults to gw1) and writes the fleet entry with `policy fleet` to
+NODEDIR/fleet/fleet.toml, for `keyhost genesis --fleet`. --fleet-id-file is
+the key host's public/fleet-id; --roster its public/roster.sha256.
+`package` reads the key host's keys-pub/ (--keys-pub), the provisioned
+outputs (--provisioned: srk.pub and nv-names) and the roster pin
+(--pin-file); it writes NODEDIR/node/image.toml (<NAME>.toml with [policy]
+and [transparency], the vendored production trust policy and keys-pub's
+submitter, absolute paths), runs `make ct` when its pass record is absent,
+`make image` and `make package` (MICROKIT_CONFIG=release) into
+NODEDIR/pkg, checks the package's node against fleet.toml (`policy verify
+--fleet --package-node`) and writes NODEDIR/pkg-public: the package's
+public part and `commit` (this checkout's HEAD, 40 hex digits and LF; a
+tree with changes is refused, deploy plan D11, keyhost release's B-8). The
+four envelopes stay in NODEDIR/pkg, for `host-setup install-release
+--package`; they never leave the host.
+`client-conf` writes --out/client.conf (`mksecrets client-conf`, the
+client's address its allowed IP in --peers, the key host's peers.toml, the
+gateway's Rosenpass key at /etc/kozane/gw-rp.pub, where `client-setup
+configure` puts it) and --out/gateway.rp.pk.
+
+Every directory handed on (fleet/, pkg-public/, client-conf's --out) passes
+tools/handoff.py with its own names; the secrets are the spans `mksecrets
+spans` reports in NODEDIR/node's four blobs. Nothing is overwritten.
+
+The policy tool is the shipped build; before config and package use it,
+its `--genesis-pin` must equal the handed-on roster.sha256 (deploy plan
+D6). mksecrets is `make mksecrets-tool`'s release build.
+"""
+
+import argparse
+import ipaddress
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tomllib
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+import handoff  # noqa: E402
+import pin as gpin  # noqa: E402
+
+POLICY_BIN = ROOT / "build/policy/target/release/policy"
+MKSECRETS_BIN = ROOT / "build/mksecrets/target/release/mksecrets"
+CT_HARNESS = ROOT / "build/ct/target/aarch64-ct-harness/release/ct-harness"
+CT_RECORD = ROOT / "tools/ct_record.py"
+BASE_CONFIG = ROOT / "config/gateway.toml"
+TRUST_POLICY = ROOT / "crates/sigsum-wire/policy/sigsum-generic-2025-1.policy"
+TEMPLATE = "gateway-template.toml"
+SUBMITTER = "sigsum-submitter.pub"
+MLDSA65_PUB = "policy-mldsa65.pub"
+MLDSA65_PUB_LEN = 1952
+# Where client-setup configure installs the gateway's Rosenpass key.
+GW_RP_PUB = "/etc/kozane/gw-rp.pub"
+BLOBS = ("secrets.bin", "pqkey-secrets.bin", "tls-secrets.bin", "audit-secrets.bin")
+PACKAGE_PUBLIC = ("published.img", "boot.desc", "u-boot.bin", "pcrs", "node.sha256", "audit.pub")
+MAC = re.compile(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}")
+NV_NAME = re.compile(r"000b[0-9a-f]{64}")
+
+
+class Refused(Exception):
+    pass
+
+
+def run(cmd: list, *, capture=True, env=None) -> bytes:
+    """`cmd`'s stdout; a non-zero exit, a missing binary or a hang is refused."""
+    try:
+        r = subprocess.run([str(c) for c in cmd], capture_output=capture, env=env, timeout=600 if capture else None)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Refused(f"nodehost: {pathlib.Path(str(cmd[0])).name}: {e}")
+    if r.returncode != 0:
+        what = " ".join([pathlib.Path(str(cmd[0])).name, *map(str, cmd[1:3])])
+        detail = (r.stderr or r.stdout or b"").decode(errors="replace").strip()
+        raise Refused(f"nodehost: {what} exited {r.returncode}" + (f": {detail}" if detail else ""))
+    return r.stdout or b""
+
+
+def outside_repo(path: pathlib.Path, what: str) -> pathlib.Path:
+    path = path.resolve()
+    if path == ROOT or ROOT in path.parents:
+        raise Refused(f"nodehost: {what} {path} is inside the repository; the node's files live outside it")
+    return path
+
+
+def fresh_dir(path: pathlib.Path, what: str, mode: int) -> None:
+    if path.is_symlink() or (path.exists() and not path.is_dir()):
+        raise Refused(f"nodehost: {what} {path} is not a directory")
+    if path.exists() and any(path.iterdir()):
+        raise Refused(f"nodehost: {what} {path} is not empty; nothing is overwritten")
+    path.mkdir(mode=mode, parents=True, exist_ok=True)
+    path.chmod(mode)
+
+
+def nodedir(a) -> pathlib.Path:
+    nd = outside_repo(pathlib.Path(a.nodedir), "NODEDIR")
+    if nd.is_symlink() or not nd.is_dir():
+        raise Refused(f"nodehost: NODEDIR {nd} is not a directory; nodehost template makes it")
+    return nd
+
+
+def node_files(nd: pathlib.Path) -> pathlib.Path:
+    node = nd / "node"
+    if not (node / "gateway.toml").is_file() or not all((node / b).is_file() for b in BLOBS):
+        raise Refused(f"nodehost: {node} holds no mksecrets output; run nodehost config first")
+    return node
+
+
+def handed_on(out: pathlib.Path, nd: pathlib.Path, admit: list) -> None:
+    """tools/handoff.py over `out`, with the node's secrets: every key and
+    seed inside NODEDIR/node's four blobs."""
+    blobs = [nd / "node" / b for b in BLOBS]
+    try:
+        handoff.check(out, admit, [], blobs=blobs, mksecrets=[MKSECRETS_BIN])
+    except handoff.Refused as e:
+        raise Refused(f"{e}\nnodehost: do not hand {out} on")
+
+
+def check_pin(roster: str) -> None:
+    try:
+        gpin.check(POLICY_BIN, roster)
+    except gpin.PinError as e:
+        raise Refused(f"nodehost: {e}; rebuild it with make policy-tool GENESIS_PIN_FILE={roster} (D6)")
+
+
+def toml_value(v) -> str:
+    if isinstance(v, bool):
+        raise Refused(f"nodehost: {BASE_CONFIG} holds a boolean, which the template does not render")
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, str):
+        if not all(0x20 <= ord(c) < 0x7F and c not in '"\\' for c in v):
+            raise Refused(f"nodehost: {BASE_CONFIG} value {v!r} is not plain printable text")
+        return f'"{v}"'
+    if isinstance(v, dict):
+        return "{ " + ", ".join(f"{k} = {toml_value(x)}" for k, x in v.items()) + " }"
+    raise Refused(f"nodehost: {BASE_CONFIG} holds a {type(v).__name__}, which the template does not render")
+
+
+def ipv4(text: str, what: str) -> ipaddress.IPv4Address:
+    try:
+        return ipaddress.IPv4Address(text)
+    except ValueError:
+        raise Refused(f"nodehost: {what} {text!r} is not an IPv4 address")
+
+
+def mac(text: str, what: str) -> str:
+    if not MAC.fullmatch(text.lower()):
+        raise Refused(f"nodehost: {what} {text!r} is not a MAC address (xx:xx:xx:xx:xx:xx)")
+    return text.lower()
+
+
+def endpoint(text: str, what: str) -> tuple:
+    m = re.fullmatch(r"([0-9.]+):(\d{1,5})", text)
+    if not m or not 0 < int(m[2]) < 65536:
+        raise Refused(f"nodehost: {what} {text!r} is not IP:PORT")
+    return ipv4(m[1], what), int(m[2])
+
+
+def render_template(a) -> str:
+    try:
+        prefix = ipaddress.IPv4Network(a.inside_prefix)
+    except ValueError:
+        prefix = None
+    if not prefix or "/" not in a.inside_prefix:
+        raise Refused(f"nodehost: --inside-prefix {a.inside_prefix!r} is not a network IP/LEN")
+    inside = ipv4(a.inside_ip, "--inside-ip")
+    backend, port = endpoint(a.backend, "--backend")
+    for what, ip in (("--inside-ip", inside), ("--backend", backend)):
+        if ip not in prefix or ip in (prefix.network_address, prefix.broadcast_address):
+            raise Refused(f"nodehost: {what} {ip} is not a host address in --inside-prefix {prefix}")
+    if backend == inside:
+        raise Refused(f"nodehost: --backend {backend} is the gateway's own inside address")
+    outside = ipv4(a.outside_ip, "--outside-ip")
+    if outside in prefix:
+        raise Refused(f"nodehost: --outside-ip {outside} lies in --inside-prefix {prefix}")
+    gw = dict(tomllib.loads(BASE_CONFIG.read_text())["gateway"])
+    gw.update(outside_ip=str(outside), outside_router_mac=mac(a.router_mac, "--router-mac"), inside_ip=str(inside),
+              inside_prefix=str(prefix), backend={"ip": str(backend), "port": port})
+    text = ("# Generated by tools/nodehost template from config/gateway.toml (M10 deploy plan C4).\n"
+            "# Public values only; mksecrets replaces the keys, the certificate and their paths.\n\n[gateway]\n")
+    text += "".join(f"{k} = {toml_value(v)}\n" for k, v in gw.items())
+    text += f'\n[[neighbors]]\nip = "{backend}"\nmac = "{mac(a.backend_mac, "--backend-mac")}"\n'
+    return text
+
+
+def template(a) -> None:
+    nd = outside_repo(pathlib.Path(a.nodedir), "NODEDIR")
+    text = render_template(a)
+    if nd.is_symlink() or (nd.exists() and not nd.is_dir()):
+        raise Refused(f"nodehost: NODEDIR {nd} is not a directory")
+    nd.mkdir(mode=0o700, parents=True, exist_ok=True)
+    out = nd / TEMPLATE
+    try:
+        fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    except FileExistsError:
+        raise Refused(f"nodehost: {out} exists; nothing is overwritten")
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    print(f"nodehost: gateway template in {out}; next nodehost config, and host-setup install-system "
+          f"--gateway-toml {out}")
+
+
+def read_fleet_id(path: str) -> str:
+    try:
+        fid = pathlib.Path(path).read_text()
+    except (OSError, UnicodeDecodeError) as e:
+        raise Refused(f"nodehost: --fleet-id-file {path}: {e}")
+    if not re.fullmatch(r"[0-9a-f]{32}\n", fid):
+        raise Refused(f"nodehost: --fleet-id-file {path} is not 32 lowercase hex digits and LF")
+    return fid.strip()
+
+
+def config(a) -> None:
+    nd = nodedir(a)
+    check_pin(a.roster)
+    fid = read_fleet_id(a.fleet_id_file)
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", a.node) or a.node in ("gateway", "image"):
+        raise Refused(f"nodehost: --node {a.node!r}: use 1-32 of a-z 0-9 _ -, and not gateway or image")
+    tpl = nd / TEMPLATE
+    if not tpl.is_file():
+        raise Refused(f"nodehost: {tpl} is missing; run nodehost template first")
+    node, fleet = nd / "node", nd / "fleet"
+    for d in (node, fleet):
+        if d.exists() or d.is_symlink():
+            raise Refused(f"nodehost: {d} exists; the node is configured, nothing is overwritten")
+    run([MKSECRETS_BIN, "--template", tpl, "--out", node])
+    shutil.copyfile(node / "gateway.toml", node / f"{a.node}.toml")
+    fresh_dir(fleet, "the fleet directory", 0o755)
+    run([POLICY_BIN, "fleet", "--out", fleet / "fleet.toml", "--fleet-id", fid, node / f"{a.node}.toml"])
+    handed_on(fleet, nd, ["fleet.toml"])
+    print(f"nodehost: node {a.node} of fleet {fid} configured in {node}; hand on {fleet}")
+
+
+def fleet_node(nd: pathlib.Path) -> tuple:
+    path = nd / "fleet/fleet.toml"
+    try:
+        fleet = tomllib.loads(path.read_text())
+    except (OSError, tomllib.TOMLDecodeError) as e:
+        raise Refused(f"nodehost: {path}: {e}; run nodehost config first")
+    nodes = fleet.get("node", [])
+    if len(nodes) != 1 or not re.fullmatch(r"[0-9a-f]{32}", str(fleet.get("fleet_id"))):
+        raise Refused(f"nodehost: {path} does not name one fleet_id and one node")
+    return path, fleet["fleet_id"], nodes[0]["name"]
+
+
+def git(*args) -> str:
+    # This checkout's own repository, whatever GIT_* the caller has set.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    return run(["git", "-C", ROOT, *args], env=env).decode()
+
+
+def clean_head() -> str:
+    head = git("rev-parse", "HEAD").strip()
+    dirty = git("status", "--porcelain")
+    if dirty:
+        raise Refused(f"nodehost: this checkout has changes; package from a clean tree (D11):\n{dirty.rstrip()}")
+    if not re.fullmatch(r"[0-9a-f]{40}", head):
+        raise Refused(f"nodehost: git rev-parse HEAD printed {head!r}")
+    return head
+
+
+def keys_pub(path: str) -> tuple:
+    """(ed25519 hex, raw ML-DSA-65 public key, submitter file) from the key
+    host's keys-pub/."""
+    k = pathlib.Path(path)
+    try:
+        ed = (k / "ed25519.pub").read_text().strip()
+        ml = bytes.fromhex((k / "ml-dsa-65.pub").read_text().strip())
+        sub = (k / SUBMITTER).read_text()
+    except (OSError, UnicodeDecodeError, ValueError) as e:
+        raise Refused(f"nodehost: --keys-pub {k}: {e}")
+    if not re.fullmatch(r"[0-9a-f]{64}", ed):
+        raise Refused(f"nodehost: --keys-pub {k}/ed25519.pub is not 64 lowercase hex digits")
+    if len(ml) != MLDSA65_PUB_LEN:
+        raise Refused(f"nodehost: --keys-pub {k}/ml-dsa-65.pub holds {len(ml)} bytes, not {MLDSA65_PUB_LEN}")
+    if not re.fullmatch(r"ssh-ed25519 [A-Za-z0-9+/]{68}(?: [^\n]*)?\n?", sub):
+        raise Refused(f"nodehost: --keys-pub {k}/{SUBMITTER} is not one ssh-ed25519 public key line")
+    return ed, ml, sub
+
+
+def nv_names(path: pathlib.Path) -> dict:
+    try:
+        lines = path.read_text().splitlines()
+    except (OSError, UnicodeDecodeError) as e:
+        raise Refused(f"nodehost: --provisioned {path}: {e}")
+    names = dict(line.split("=", 1) for line in lines if "=" in line)
+    if sorted(names) != ["nv_base_name", "nv_ctr_name", "reset_at_provision"] or len(lines) != 3 \
+            or not all(NV_NAME.fullmatch(names[k]) for k in ("nv_ctr_name", "nv_base_name")):
+        raise Refused(f"nodehost: {path} is not host-setup provision nv's nv-names (nv_ctr_name, nv_base_name, "
+                      "reset_at_provision)")
+    return names
+
+
+def ct_recorded() -> bool:
+    r = subprocess.run([sys.executable, "-B", str(CT_RECORD), "check", "--harness", str(CT_HARNESS), "--root", str(ROOT)],
+                       capture_output=True, text=True)
+    return r.returncode == 0
+
+
+def package(a) -> None:
+    nd = nodedir(a)
+    node = node_files(nd)
+    check_pin(a.pin_file)
+    fleet, fid, name = fleet_node(nd)
+    head = clean_head()
+    pkg, public = nd / "pkg", nd / "pkg-public"
+    for d in (pkg, public):
+        if d.exists() or d.is_symlink():
+            raise Refused(f"nodehost: {d} exists; nothing is overwritten (remove {pkg} and {public} to repackage)")
+    ed, ml, sub = keys_pub(a.keys_pub)
+    prov = pathlib.Path(a.provisioned).resolve()
+    names = nv_names(prov / "nv-names")
+    srk = prov / "srk.pub"
+    if not srk.is_file():
+        raise Refused(f"nodehost: --provisioned {prov} holds no srk.pub")
+
+    (node / MLDSA65_PUB).unlink(missing_ok=True)
+    (node / MLDSA65_PUB).write_bytes(ml)
+    (node / SUBMITTER).unlink(missing_ok=True)
+    (node / SUBMITTER).write_text(sub)
+    image_toml = node / "image.toml"
+    image_toml.unlink(missing_ok=True)
+    image_toml.write_text((node / f"{name}.toml").read_text()
+                          + f'\n[policy]\nfleet_id = "{fid}"\ned25519_pub = "{ed}"\nmldsa65_pub = "{node / MLDSA65_PUB}"\n'
+                          f'nv_ctr_name = "{names["nv_ctr_name"]}"\nnv_base_name = "{names["nv_base_name"]}"\n'
+                          f'\n[transparency]\npolicy = "{TRUST_POLICY}"\nsubmitter = "{node / SUBMITTER}"\n')
+
+    env = dict(os.environ, KOZANE_CONFIG=str(image_toml))
+    make = ["make", "-s", "-C", ROOT, "MICROKIT_CONFIG=release"]
+    run([*make, "ct-harness"], capture=False, env=env)
+    if not ct_recorded():
+        run([*make, "ct"], capture=False, env=env)
+    run([*make, "image"], capture=False, env=env)
+    run([*make, "package", *(f"{k}={node / b}" for k, b in zip(("SECRETS", "PQ_SECRETS", "TLS_SECRETS", "AUDIT_SECRETS"),
+                                                                BLOBS)),
+         f"SRK_PUBLIC={srk}", f"OUT={pkg}"], capture=False, env=env)
+    run([POLICY_BIN, "verify", "--fleet", fleet, "--package-node", pkg / "node.sha256"])
+    if clean_head() != head:
+        raise Refused(f"nodehost: HEAD moved from {head} during the build; {pkg} names no single commit")
+    fresh_dir(public, "the package's public part", 0o755)
+    for f in PACKAGE_PUBLIC:
+        shutil.copyfile(pkg / f, public / f)
+    (public / "commit").write_text(head + "\n")
+    handed_on(public, nd, [*PACKAGE_PUBLIC, "commit"])
+    print(f"nodehost: node {name} packaged at {head}; hand on {public}; the envelopes stay in {pkg}")
+
+
+def client_conf(a) -> None:
+    nd = nodedir(a)
+    node = node_files(nd)
+    _, fid, _ = fleet_node(nd)
+    try:
+        peers = tomllib.loads(pathlib.Path(a.peers).read_text())
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
+        raise Refused(f"nodehost: --peers {a.peers}: {e}")
+    if peers.get("fleet_id") != fid:
+        raise Refused(f"nodehost: --peers names fleet {peers.get('fleet_id')!r}, the node's is {fid}")
+    entries = peers.get("peers", [])
+    allowed = entries[0].get("allowed_ips", []) if len(entries) == 1 else []
+    try:
+        address = ipaddress.IPv4Interface(allowed[0]) if allowed and "/" in allowed[0] else None
+    except ValueError:
+        address = None
+    if address is None:
+        raise Refused(f"nodehost: --peers {a.peers} does not hold one peer whose first allowed IP is IP/LEN")
+    for flag, v in (("--wg-endpoint", a.wg_endpoint), ("--rp-endpoint", a.rp_endpoint)):
+        endpoint(v, flag)
+    out = pathlib.Path(a.out).resolve()
+    if out == nd or node == out or node in out.parents:
+        raise Refused(f"nodehost: --out {out} is NODEDIR or its node directory; it is handed on")
+    fresh_dir(out, "--out", 0o755)
+    run([MKSECRETS_BIN, "client-conf", "--gateway", node / "gateway.toml", "--address", address.with_prefixlen,
+         "--wg-endpoint", a.wg_endpoint, "--rp-endpoint", a.rp_endpoint, "--wg-listen-port", a.wg_listen_port,
+         "--rp-listen-port", a.rp_listen_port, "--gw-rp-pub-path", GW_RP_PUB, "--out", out / "client.conf"])
+    shutil.copyfile(node / "gateway.rp.pk", out / "gateway.rp.pk")
+    handed_on(out, nd, ["client.conf", "gateway.rp.pk"])
+    print(f"nodehost: client.conf for {address}; hand on {out}")
+
+
+COMMANDS = {"template": template, "config": config, "package": package, "client-conf": client_conf}
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="nodehost", description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = {name: sub.add_parser(name) for name in COMMANDS}
+    for flag in ("--outside-ip", "--router-mac", "--inside-prefix", "--inside-ip", "--backend", "--backend-mac"):
+        p["template"].add_argument(flag, required=True)
+    p["config"].add_argument("--fleet-id-file", required=True)
+    p["config"].add_argument("--roster", required=True)
+    p["config"].add_argument("--node", default="gw1")
+    p["package"].add_argument("--keys-pub", required=True)
+    p["package"].add_argument("--pin-file", required=True)
+    p["package"].add_argument("--provisioned", required=True)
+    for flag in ("--peers", "--wg-endpoint", "--rp-endpoint", "--out"):
+        p["client-conf"].add_argument(flag, required=True)
+    for flag in ("--wg-listen-port", "--rp-listen-port"):
+        p["client-conf"].add_argument(flag, required=True, type=int, choices=range(1, 65536), metavar="N")
+    for q in p.values():
+        q.add_argument("nodedir")
+    a = ap.parse_args(argv)
+    try:
+        COMMANDS[a.cmd](a)
+    except Refused as e:
+        print(e, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

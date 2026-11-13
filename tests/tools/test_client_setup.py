@@ -1,0 +1,407 @@
+"""tools/client-setup (M10 deploy plan C7) under its test seam: a throwaway
+tree holding client-setup, handoff.py, hostspec.py, safecopy.py, the units
+of client/dist and stand-ins for the shipped kzc and kzc-psk; a client host
+tree under --root owned by the test's uid (--trusted-uid); and a fake host
+on PATH (groupadd, useradd, systemctl, modprobe, setcap) that logs every
+call and keeps the users and the units' enabled and active states.
+
+Everything the fake host prints is SYNTHETIC; the real run is the owner's
+on the WSL2 client host (deploy plan VE34, P3, C8).
+
+Cases: --dry-run of every subcommand on a populated root leaves it byte-
+and mtime-identical and runs no changing command; install, export and
+configure each never write over an existing file; export through handoff
+(a leaked wg.sk refused); configure's modes and its client.conf checks;
+clean's checks and teardown's confirm and path guards.
+
+Usage: python3 tests/tools/test_client_setup.py
+Prints "CLIENT-SETUP-CASES <n>" and exits non-zero on any mismatch.
+"""
+
+import base64
+import hashlib
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+UNITS = ("kozane-psk.service", "kozane-net.service")
+RP_PUB_LEN = 524_160
+CONF = ("# SYNTHETIC, shaped like mksecrets client-conf's output.\ninterface = kz0\naddress = 10.1.0.2/32\n"
+        "wg_listen_port = 51830\nwg_endpoint = 192.168.20.20:51820\nrp_listen_port = 51831\n"
+        "rp_endpoint = 192.168.20.20:51819\ngw_wg_pub = " + base64.b64encode(bytes(range(32))).decode() + "\n"
+        "gw_rp_pub_path = /etc/kozane/gw-rp.pub\nallowed_ips = 10.98.0.0/24\n")
+
+FAKE = r'''#!/usr/bin/env python3
+import json, os, pathlib, sys
+conf = json.load(open(__CONF__))
+root = pathlib.Path(conf["root"])
+name = os.path.basename(sys.argv[0])
+argv = sys.argv[1:]
+with open(conf["log"], "a") as f:
+    f.write(" ".join([name, *argv]) + "\n")
+spath = pathlib.Path(conf["state"])
+state = json.loads(spath.read_text()) if spath.exists() else {"enabled": [], "active": []}
+if name == "groupadd":
+    with open(root / "etc/group", "a") as f:
+        f.write(f"{argv[-1]}:x:4300:\n")
+elif name == "useradd":
+    with open(root / "etc/passwd", "a") as f:
+        f.write(f"{argv[-1]}:x:4301:4300::/nonexistent:/usr/sbin/nologin\n")
+elif name == "systemctl":
+    if argv[0] == "is-enabled":
+        print("enabled" if argv[1] in state["enabled"] else "disabled")
+        sys.exit(0 if argv[1] in state["enabled"] else 1)
+    if argv[0] == "is-active":
+        print("active" if argv[1] in state["active"] else "inactive")
+        sys.exit(0 if argv[1] in state["active"] else 3)
+    if argv[:2] == ["enable", "--now"]:
+        for u in argv[2:]:
+            state["enabled"].append(u)
+            state["active"].append(u)
+    if argv[:2] == ["disable", "--now"]:
+        state["enabled"] = [u for u in state["enabled"] if u not in argv[2:]]
+        state["active"] = [u for u in state["active"] if u not in argv[2:]]
+    spath.write_text(json.dumps(state))
+'''
+
+SHIPPED = """#!/bin/sh
+echo "$(basename "$0") $*" >> __LOG__
+[ "$1" = --build-info ] && echo "SEAMS=${CS_SEAMS:-0}"
+exit 0
+"""
+
+READ_ONLY = ("systemctl is-enabled ", "systemctl is-active ", "kzc --build-info", "kzc-psk --build-info")
+
+
+def snapshot(d: pathlib.Path) -> dict:
+    """Every entry under `d`: its mode, mtime and (for a file) content."""
+    out = {}
+    for p in sorted([d, *d.rglob("*")]):
+        st = p.lstat()
+        out[str(p.relative_to(d))] = (st.st_mode, st.st_mtime_ns,
+                                      hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() and not p.is_symlink()
+                                      else None)
+    return out
+
+
+class World:
+    def __init__(self, base: pathlib.Path):
+        self.base = base
+        self.tree, self.root, self.bin = base / "tree", base / "root", base / "bin"
+        self.conf, self.log, self.state = base / "fake.json", base / "calls.log", base / "state.json"
+        self.conf.write_text(json.dumps({"root": str(self.root), "log": str(self.log), "state": str(self.state)}))
+        t = self.tree
+        for rel in ("tools/client-setup", "tools/handoff.py", "tools/hostspec.py", "tools/safecopy.py",
+                    *(f"client/dist/{u}" for u in UNITS)):
+            (t / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / rel, t / rel)
+        ship = t / "build/client/target-ship/release"
+        ship.mkdir(parents=True)
+        for b in ("kzc", "kzc-psk"):
+            (ship / b).write_text(SHIPPED.replace("__LOG__", str(self.log)))
+            (ship / b).chmod(0o755)
+        # As a root-owned copy would be: no group or other write (D11).
+        for q in [t, *t.rglob("*")]:
+            q.chmod(q.lstat().st_mode & 0o7755)
+        self.bin.mkdir()
+        (self.bin / "fakehost").write_text(FAKE.replace("__CONF__", repr(str(self.conf))))
+        (self.bin / "fakehost").chmod(0o755)
+        for name in ("groupadd", "useradd", "systemctl", "modprobe", "setcap"):
+            os.symlink("fakehost", self.bin / name)
+        self.reset()
+
+    def reset(self):
+        """An empty client host: /etc/passwd and /etc/group without the
+        client's users, the directories a distribution has."""
+        shutil.rmtree(self.root, ignore_errors=True)
+        self.state.unlink(missing_ok=True)
+        for d in ("etc/systemd/system", "usr/bin", "var/lib", "run", "tmp"):
+            (self.root / d).mkdir(parents=True)
+        (self.root / "etc/passwd").write_text("root:x:0:0:root:/root:/bin/bash\n")
+        (self.root / "etc/group").write_text("root:x:0:\n")
+
+    def keys(self, rp_pub: bytes = None):
+        """kzc keygen's four files (SYNTHETIC bytes)."""
+        psk, net = self.root / "var/lib/kozane-psk", self.root / "var/lib/kozane-net"
+        for d in (psk, net):
+            d.mkdir(mode=0o700)
+        self.wg_sk = hashlib.sha256(b"wg.sk").digest()
+        (psk / "wg.sk").write_bytes(self.wg_sk)
+        (psk / "wg.pub").write_bytes(hashlib.sha256(b"wg.pub").digest())
+        (net / "rp.sk").write_bytes(hashlib.sha512(b"rp.sk").digest() * 200)
+        (net / "rp.pub").write_bytes(rp_pub or (hashlib.sha512(b"rp.pub").digest() * (RP_PUB_LEN // 64 + 1))[:RP_PUB_LEN])
+
+    def handoff_dir(self, name: str, conf: str = CONF, extra: bool = False) -> pathlib.Path:
+        d = self.base / name
+        d.mkdir()
+        (d / "client.conf").write_text(conf)
+        (d / "gateway.rp.pk").write_bytes(bytes([7]) * RP_PUB_LEN)
+        if extra:
+            (d / "notes").write_text("x\n")
+        return d
+
+    def run(self, *args, **env) -> tuple:
+        self.log.write_text("")
+        e = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", **env)
+        r = subprocess.run([sys.executable, "-B", str(self.tree / "tools/client-setup"), *map(str, args),
+                            "--root", str(self.root), "--trusted-uid", str(os.getuid())],
+                           capture_output=True, text=True, env=e)
+        return r.returncode, r.stdout + r.stderr, self.log.read_text().splitlines()
+
+    def installed(self):
+        rc, text, _ = self.run("install")
+        assert rc == 0, text
+
+    def configured(self):
+        self.installed()
+        self.keys()
+        rc, text, _ = self.run("configure", self.handoff_dir(f"h-{len(list(self.base.iterdir()))}"))
+        assert rc == 0, text
+
+    def manifest(self, name: str, prefix: str, paths=(), units=()) -> pathlib.Path:
+        m = self.base / name
+        m.write_text("".join([f"prefix {prefix}\n", *(f"path {p}\n" for p in paths), *(f"unit {u}\n" for u in units)]))
+        return m
+
+    def enabled(self) -> list:
+        return json.loads(self.state.read_text())["enabled"] if self.state.exists() else []
+
+
+def install_cases(w: World) -> list:
+    out = []
+    w.reset()
+    rc, text, calls = w.run("install")
+    r = w.root
+    ok = rc == 0 and all((r / "usr/bin" / b).read_bytes() == (w.tree / "build/client/target-ship/release" / b).read_bytes()
+                         and (r / "usr/bin" / b).stat().st_mode & 0o7777 == 0o755 for b in ("kzc", "kzc-psk")) \
+        and all((r / "etc/systemd/system" / u).read_bytes() == (ROOT / "client/dist" / u).read_bytes() for u in UNITS) \
+        and (r / "etc/modules-load.d/kozane-wireguard.conf").read_text() == "wireguard\n" \
+        and re.search(r"^kozane-net:", (r / "etc/group").read_text(), re.M) is not None \
+        and {line.split(":")[0] for line in (r / "etc/passwd").read_text().splitlines()} >= {"kozane-net", "kozane-psk"} \
+        and "modprobe wireguard" in calls and "systemctl daemon-reload" in calls \
+        and not any(c.startswith("setcap") for c in calls)
+    out.append(("allow: install makes the users, installs kzc, kzc-psk and the units, loads wireguard, no setcap",
+                ok, text + repr(calls)))
+    before = snapshot(r)
+    rc, text, calls = w.run("install")
+    out.append(("allow: install again changes nothing", rc == 0 and snapshot(r) == before
+                and not any(c.startswith(("useradd", "groupadd", "systemctl daemon-reload")) for c in calls),
+                text + repr(calls)))
+
+    w.reset()
+    (w.root / "usr/bin/kzc").write_bytes(b"#!/bin/sh\n# another kzc\n")
+    (w.root / "usr/bin/kzc").chmod(0o755)
+    rc, text, _ = w.run("install")
+    out.append(("deny: install over another /usr/bin/kzc", rc == 1 and "/usr/bin/kzc exists and differs" in text
+                and (w.root / "usr/bin/kzc").read_bytes() == b"#!/bin/sh\n# another kzc\n", text))
+    w.reset()
+    before = snapshot(w.root)
+    rc, text, calls = w.run("install", CS_SEAMS="1")
+    out.append(("deny: install of a kzc built with the test seams", rc == 1 and "not the shipped build" in text
+                and snapshot(w.root) == before and all(c.startswith(READ_ONLY) for c in calls), text))
+    return out
+
+
+def dry_run_cases(w: World) -> list:
+    """Each subcommand with --dry-run on a populated root where it would
+    change something."""
+    out = []
+    w.reset()
+    w.installed()
+    w.keys()
+    (w.root / "usr/bin/kzc").unlink()
+    (w.root / "tmp/kozane-rehearsal").mkdir()
+    w.state.write_text(json.dumps({"enabled": [UNITS[0]], "active": [UNITS[0]]}))
+    h = w.handoff_dir("h-dry")
+    m = w.manifest("m-dry", "/tmp/kozane-rehearsal", ["/var/lib/kozane-psk", "/var/lib/kozane-net"], UNITS)
+    for args in (("install",), ("export", w.base / "export-dry"), ("configure", h),
+                 ("teardown-rehearsal", m, "--confirm", "/tmp/kozane-rehearsal"), ("clean", m)):
+        before, state = snapshot(w.root), w.state.read_text()
+        rc, text, calls = w.run(*args, "--dry-run")
+        changing = [c for c in calls if not c.startswith(READ_ONLY)]
+        expect_rc = 1 if args[0] == "clean" else 0
+        ok = rc == expect_rc and snapshot(w.root) == before and w.state.read_text() == state and not changing \
+            and not (w.base / "export-dry").exists() and (args[0] == "clean" or "dry-run: would" in text)
+        out.append((f"allow: {args[0]} --dry-run writes nothing and runs no changing command", ok,
+                    text + repr(changing)))
+    return out
+
+
+def export_cases(w: World) -> list:
+    out = []
+    w.reset()
+    w.installed()
+    rc, text, _ = w.run("export", w.base / "e-nokeys")
+    out.append(("deny: export before kzc keygen", rc == 1 and "run kzc keygen first" in text
+                and not (w.base / "e-nokeys").exists(), text))
+    w.keys()
+    o = w.base / "e1"
+    rc, text, _ = w.run("export", o)
+    rp_pub = (w.root / "var/lib/kozane-net/rp.pub").read_bytes()
+    wg_pub = (w.root / "var/lib/kozane-psk/wg.pub").read_bytes()
+    ok = rc == 0 and sorted(p.name for p in o.iterdir()) == ["entry.txt", "rp.pub"] and (o / "rp.pub").read_bytes() == rp_pub
+    if ok:
+        entry = (o / "entry.txt").read_text()
+        # keyhost peers' own patterns for the entry.
+        wg = re.search(r'^wg_pub = "([A-Za-z0-9+/]{43}=)"$', entry, re.M)
+        digest = re.search(r"^# rp_digest = ([0-9a-f]{64})$", entry, re.M)
+        ok = wg is not None and base64.b64decode(wg[1]) == wg_pub and digest is not None \
+            and digest[1] == hashlib.blake2s(rp_pub).hexdigest()
+    out.append(("allow: export hands on keygen's entry and rp.pub", ok, text))
+
+    before = snapshot(o)
+    rc, text, _ = w.run("export", o)
+    out.append(("deny: export into a non-empty DIR", rc == 1 and "nothing is overwritten" in text
+                and snapshot(o) == before, text))
+    rc, text, _ = w.run("export", w.root / "var/lib/kozane-net/out")
+    out.append(("deny: export into a key directory", rc == 1 and "inside the key directory" in text
+                and not (w.root / "var/lib/kozane-net/out").exists(), text))
+
+    # rp.pub carrying wg.sk: a key leaked into a handed-on file.
+    shutil.rmtree(w.root / "var/lib/kozane-psk")
+    shutil.rmtree(w.root / "var/lib/kozane-net")
+    w.keys(rp_pub=(bytes(1000) + hashlib.sha256(b"wg.sk").digest()).ljust(RP_PUB_LEN, b"\1"))
+    rc, text, _ = w.run("export", w.base / "e-leak")
+    out.append(("deny: export of an rp.pub holding wg.sk", rc == 1 and "holds a secret's bytes" in text
+                and "do not hand" in text, text))
+
+    k = w.root / "var/lib/kozane-psk/wg.sk"
+    k.unlink()
+    os.symlink("/etc/passwd", k)
+    rc, text, _ = w.run("export", w.base / "e-link")
+    out.append(("deny: export with wg.sk a link", rc == 1 and "wg.sk" in text and not (w.base / "e-link").exists(), text))
+    leftovers = list((w.root / "run").iterdir())
+    out.append(("allow: export leaves no copy of a key on /run", leftovers == [], repr(leftovers)))
+    return out
+
+
+def configure_cases(w: World) -> list:
+    out = []
+    w.reset()
+    w.installed()
+    rc, text, calls = w.run("configure", w.handoff_dir("h-nokeys"))
+    out.append(("deny: configure before kzc keygen", rc == 1 and "run kzc keygen first" in text
+                and not (w.root / "etc/kozane").exists() and not any(c.startswith("systemctl enable") for c in calls),
+                text))
+    w.keys()
+    rc, text, calls = w.run("configure", w.handoff_dir("h1"))
+    e = w.root / "etc/kozane"
+    ok = rc == 0 and (e / "client.conf").read_text() == CONF and (e / "gw-rp.pub").read_bytes() == bytes([7]) * RP_PUB_LEN
+    ok = ok and all(p.stat().st_mode & 0o7777 == mode and p.stat().st_uid == os.getuid()
+                    for p, mode in ((e, 0o755), (e / "client.conf", 0o644), (e / "gw-rp.pub", 0o644)))
+    ok = ok and f"systemctl enable --now {' '.join(UNITS)}" in calls and sorted(w.enabled()) == sorted(UNITS)
+    out.append(("allow: configure installs client.conf and gw-rp.pub root's 0644 and enables both units", ok,
+                text + repr(calls)))
+    before = snapshot(e)
+    rc, text, _ = w.run("configure", w.handoff_dir("h2"))
+    out.append(("allow: configure again with the same files changes nothing", rc == 0 and snapshot(e) == before, text))
+
+    rc, text, calls = w.run("configure", w.handoff_dir("h3", CONF.replace("51830", "51840")))
+    out.append(("deny: configure over another client.conf", rc == 1 and "client.conf exists and differs" in text
+                and snapshot(e) == before and not any(c.startswith("systemctl enable") for c in calls), text))
+
+    w.reset()
+    w.installed()
+    w.keys()
+    for name, h, needle in (
+            ("a client.conf naming another gateway key path",
+             w.handoff_dir("h4", CONF.replace("/etc/kozane/gw-rp.pub", "/tmp/gw.pub")), "not /etc/kozane/gw-rp.pub"),
+            ("a client.conf with an unknown key", w.handoff_dir("h5", CONF + "dns = 1.1.1.1\n"), "holds"),
+            ("a handed-on directory with another file", w.handoff_dir("h6", extra=True), "not exactly client.conf")):
+        rc, text, calls = w.run("configure", h)
+        out.append((f"deny: configure with {name}", rc == 1 and needle in text and not (w.root / "etc/kozane").exists()
+                    and not any(c.startswith("systemctl enable") for c in calls), text))
+    w.reset()
+    w.installed()
+    w.keys()
+    (w.root / "etc/kozane").mkdir(mode=0o775)
+    (w.root / "etc/kozane").chmod(0o775)
+    rc, text, _ = w.run("configure", w.handoff_dir("h7"))
+    out.append(("deny: configure into a group-writable /etc/kozane", rc == 1 and "only root can write" in text
+                and not (w.root / "etc/kozane/client.conf").exists(), text))
+    return out
+
+
+def clean_teardown_cases(w: World) -> list:
+    out = []
+    w.reset()
+    w.installed()
+    m = w.manifest("m1", "/tmp/kozane-rehearsal", ["/var/lib/kozane-psk", "/var/lib/kozane-net", "/etc/kozane/client.conf",
+                                                   "/etc/kozane/gw-rp.pub"], UNITS)
+    rc, text, _ = w.run("clean", m)
+    n = len(text.splitlines()) - 1
+    out.append(("allow: clean on a host without the rehearsal", rc == 0 and f"checks={n}" in text and "FAIL" not in text,
+                text))
+
+    w.configured()
+    (w.root / "tmp/kozane-rehearsal").mkdir()
+    rc, text, _ = w.run("clean", m)
+    out.append(("deny: clean with the rehearsal's keys, client.conf and enabled units left", rc == 1
+                and "FAIL absent /etc/kozane/client.conf" in text and "FAIL absent /var/lib/kozane-psk" in text
+                and f"FAIL unit {UNITS[0]} not enabled" in text, text))
+
+    before, enabled = snapshot(w.root), w.enabled()
+    rc, text, _ = w.run("teardown-rehearsal", m, "--confirm", "/tmp/other")
+    out.append(("deny: teardown with --confirm not the manifest's prefix", rc == 1 and "--confirm says" in text
+                and snapshot(w.root) == before and w.enabled() == enabled, text))
+    for name, mm, needle in (
+            ("a path outside the prefix that is no client state",
+             w.manifest("m2", "/tmp/kozane-rehearsal", ["/etc/passwd"]), "neither under"),
+            ("a system prefix", w.manifest("m3", "/etc/kozane-rehearsal"), "touches the system path"),
+            ("the root prefix", w.manifest("m4", "/"), "touches the system path")):
+        prefix = mm.read_text().split("\n", 1)[0].split(" ", 1)[1]
+        rc, text, _ = w.run("teardown-rehearsal", mm, "--confirm", prefix)
+        out.append((f"deny: teardown of a manifest with {name}", rc == 1 and needle in text
+                    and snapshot(w.root) == before, text))
+
+    rc, text, calls = w.run("teardown-rehearsal", m, "--confirm", "/tmp/kozane-rehearsal")
+    gone = not any(os.path.lexists(w.root / p) for p in ("tmp/kozane-rehearsal", "var/lib/kozane-psk",
+                                                         "var/lib/kozane-net", "etc/kozane/client.conf",
+                                                         "etc/kozane/gw-rp.pub"))
+    rc2, text2, _ = w.run("clean", m)
+    out.append(("allow: teardown removes the rehearsal and clean then passes", rc == 0 and gone and w.enabled() == []
+                and (w.root / "usr/bin/kzc").exists() and rc2 == 0, text + text2))
+    return out
+
+
+def tree_cases(w: World) -> list:
+    """D11 for client-setup: root runs code from the checkout, so a tree a
+    non-root user can write is refused before anything runs."""
+    out = []
+    w.reset()
+    rc, text, calls = w.run("install", "--dry-run")
+    out.append(("allow: a tree only root (here, the trusted uid) can write", rc == 0, text))
+    for rel in ("tools/client-setup", "client/dist", "build/client/target-ship/release/kzc"):
+        q = w.tree / rel
+        mode = q.lstat().st_mode
+        q.chmod(mode | 0o020)
+        rc, text, calls = w.run("install", "--dry-run")
+        q.chmod(mode)
+        out.append((f"deny: {rel} group-writable", rc == 1 and "a non-root user can write" in text
+                    and f"{q} has mode" in text and calls == [], text))
+    return out
+
+
+def main() -> int:
+    results = []
+    with tempfile.TemporaryDirectory(prefix="client-setup-") as d:
+        w = World(pathlib.Path(d))
+        for cases in (tree_cases, install_cases, dry_run_cases, export_cases, configure_cases,
+                      clean_teardown_cases):
+            results += cases(w)
+    bad = 0
+    for name, ok, text in results:
+        bad += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f"\n  {text.strip()}"))
+    print(f"CLIENT-SETUP-CASES {len(results)}")
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

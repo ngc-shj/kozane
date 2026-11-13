@@ -9,8 +9,10 @@ The shipped invocation passes neither, so PATH is `/` and N is 0.
 """
 
 import ipaddress
+import os
 import pathlib
 import re
+import stat
 
 ETC = "/etc/kozane"
 VM_CONF = f"{ETC}/vm.conf"
@@ -192,3 +194,46 @@ def touches_production(path: str) -> str | None:
         if p == prod or prod in p.parents or p in prod.parents:
             return str(prod)
     return None
+
+
+class TreeError(ValueError):
+    pass
+
+
+def writable_by_others(path: pathlib.Path, seam: Seam, sticky_ok: bool) -> str | None:
+    st = path.lstat()
+    if st.st_uid not in (0, seam.trusted_uid):
+        return f"{path} is owned by uid {st.st_uid}"
+    mode = stat.S_IMODE(st.st_mode)
+    if mode & 0o022 and not (sticky_ok and stat.S_ISDIR(st.st_mode) and mode & stat.S_ISVTX and st.st_uid == 0):
+        return f"{path} has mode {mode:04o}"
+    return None
+
+
+def check_tree(root: pathlib.Path, tops: list, files: list, seam: Seam, tool: str):
+    """Refuses, for a tool root runs from a checkout (deploy plan D11), a tree
+    a non-root user could change under root's feet: the directories down to
+    `root`, everything under `tops`, and each of `files` with its directories
+    inside `root`. The test seam alone admits a root-owned sticky directory
+    (its /tmp), where only an entry's owner or root can replace it."""
+    problems = []
+    for d in [*reversed(root.parents), root]:
+        why = writable_by_others(d, seam, sticky_ok=seam.seamed)
+        if why:
+            problems.append(why)
+    for top in tops:
+        if not os.path.lexists(top):
+            continue
+        for p in [top, *top.rglob("*")]:
+            why = writable_by_others(p, seam, sticky_ok=False)
+            if why:
+                problems.append(why)
+    for b in files:
+        for p in [b, *b.parents]:
+            if p == root or root not in p.parents:
+                break
+            if os.path.lexists(p) and (why := writable_by_others(p, seam, sticky_ok=False)):
+                problems.append(why)
+    if problems:
+        raise TreeError(f"{tool}: refusing to run from a tree a non-root user can write:\n  "
+                        + "\n  ".join(sorted(set(problems))[:20]))

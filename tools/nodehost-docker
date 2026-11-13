@@ -1,0 +1,82 @@
+#!/bin/sh
+# tools/nodehost on the gateway host, in the dev image (docker/Makefile's
+# kozane-dev), as the session: the repository is mounted at /work as `make -C
+# docker run` does, and NODEDIR and the current directory at their own
+# paths, so the paths on the command line work unchanged inside. Nothing
+# else is mounted (deploy plan C4, T6): every path argument must lie in
+# NODEDIR or the current directory, so copy the handed-on inputs (the key
+# host's roster.sha256, fleet-id, keys-pub/ and peers.toml, and host-setup
+# provision's outputs) into the current directory first.
+# For config and package the policy tool is built pinned to the handed-on
+# roster.sha256 (--roster, --pin-file: GENESIS_PIN_FILE, deploy plan D5) and
+# its `--genesis-pin` must print that digest (D6); the mksecrets release
+# build is made for every subcommand but template.
+#
+#   tools/nodehost-docker SUBCOMMAND NODEDIR [ARGS...]   (see tools/nodehost)
+#
+# Run it from a directory outside the repository. KOZANE_IMAGE overrides
+# the image.
+set -eu
+[ $# -ge 2 ] || { echo "usage: tools/nodehost-docker SUBCOMMAND NODEDIR [ARGS...]" >&2; exit 2; }
+repo=$(cd "$(dirname "$0")/.." && pwd)
+cmd=$1
+nodedir=$2
+shift 2
+here=$(pwd)
+case "$here/" in
+"$repo"/*) echo "nodehost-docker: run it from outside the repository" >&2; exit 2 ;;
+esac
+nodedir=$(realpath -m -- "$nodedir")
+case "$nodedir/" in
+"$repo"/*) echo "nodehost-docker: NODEDIR $nodedir is inside the repository" >&2; exit 2 ;;
+esac
+# Root's node state (host.md) is never mounted into the container.
+for d in "$here" "$nodedir"; do
+	case "$d/" in
+	/etc/kozane/* | /var/lib/kozane/*) echo "nodehost-docker: $d is root's node state; it is never mounted" >&2; exit 2 ;;
+	esac
+done
+# A bind mount needs its source; template makes NODEDIR.
+[ -d "$nodedir" ] || { [ "$cmd" = template ] && mkdir -p -m 700 "$nodedir"; } \
+	|| { echo "nodehost-docker: NODEDIR $nodedir is missing; nodehost template makes it" >&2; exit 2; }
+inside() {
+	p=$(realpath -m -- "$1")
+	case "$p/" in "$nodedir"/* | "$here"/*) return 0 ;; esac
+	return 1
+}
+pin=
+prev=
+for arg; do
+	case "$prev" in
+	--roster | --pin-file) pin=$arg ;;
+	esac
+	case "$prev" in
+	--roster | --pin-file | --fleet-id-file | --keys-pub | --provisioned | --peers | --out)
+		inside "$arg" || { echo "nodehost-docker: $prev $arg is outside NODEDIR and the current directory; copy it here" >&2; exit 2; } ;;
+	esac
+	prev=$arg
+done
+case "$cmd" in
+config | package)
+	[ -n "$pin" ] || { echo "nodehost-docker: $cmd needs the handed-on roster.sha256 (D6)" >&2; exit 2; }
+	[ -f "$pin" ] || { echo "nodehost-docker: $pin is missing; the policy build has no pin to take (D6)" >&2; exit 2; }
+	pin=$(realpath -- "$pin") ;;
+*) pin= ;;
+esac
+here_mount=
+[ "$here" = "$nodedir" ] || here_mount="type=bind,src=$here,dst=$here"
+exec docker run --rm -i -w "$here" \
+	--mount "type=bind,src=$repo,dst=/work" \
+	--mount "type=bind,src=$nodedir,dst=$nodedir" \
+	${here_mount:+--mount "$here_mount"} \
+	--mount type=volume,src=kozane-cargo-registry,dst=/home/dev/.cargo/registry \
+	"${KOZANE_IMAGE:-kozane-dev:latest}" \
+	sh -c 'pin=$1; shift
+if [ -n "$pin" ]; then
+	make -s -C /work policy-tool mksecrets-tool GENESIS_PIN_FILE="$pin" >&2 || exit 1
+	python3 -B /work/tools/pin.py check /work/build/policy/target/release/policy "$pin" \
+		|| { echo "nodehost-docker: the policy build does not carry the pin in $pin (D6)" >&2; exit 1; }
+elif [ "$1" != template ]; then
+	make -s -C /work mksecrets-tool >&2 || exit 1
+fi
+exec python3 -B /work/tools/nodehost "$@"' nodehost "$pin" "$cmd" "$nodedir" "$@"

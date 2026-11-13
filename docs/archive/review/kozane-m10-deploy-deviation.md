@@ -73,3 +73,20 @@ home LAN whose outside reaches no internet.
 | B-7 | Operator keys: KEYDIR/operators/{record,delete}-{1,2}.pem; their public halves in public/ | public/ is excluded from the secret set; a `.pub.pem` elsewhere would count as secret |
 | B-8 | The package's `commit` file is `<40 hex>` + LF; a `-dirty` value is refused | Slice D's nodehost package must write exactly this |
 | B-9 | keyhost's own pin check applies to the shipped build only; `--genesis-pin` and sigsum-submit's `genesis_pin` key come from slice A | Until A merges, a KEYDIR after add-operators is refused by sigsum-submit (unknown key), and the shipped-build pin case (RT5) and the in-container pin comparison of keyhost-docker are not exercised locally |
+
+## Slice D (C4 nodehost, C7 client-setup)
+
+| ID | Deviation | Why |
+|---|---|---|
+| D-1 | `nodehost config` also takes `--roster F` (required) and `--node NAME` (default gw1) | The D6 pin check needs the handed-on roster.sha256; `policy fleet` names a node by its file's stem |
+| D-2 | `config` reads NODEDIR/gateway-template.toml; it takes no `--template` | One fixed name, the one the handed-on table lists and `host-setup install-system --gateway-toml` reads; NODEHOST-CASES runs host-setup's parser on a real template |
+| D-3 | NODEDIR layout: node/ (mksecrets' output, `<node>.toml`, image.toml), fleet/ (handed on: fleet.toml), pkg/ (the full package, envelopes included; stays), pkg-public/ (handed on: the package's public part and `commit`) | The signature names no output directory for config and package |
+| D-4 | `client-conf` writes `gw_rp_pub_path = /etc/kozane/gw-rp.pub`; `client-setup configure` installs gateway.rp.pk there and refuses a client.conf naming another path | One path, held by both tools; a NODEHOST-CASES case parses the written client.conf with client-setup's own parser |
+| D-5 | `client-setup export DIR` composes entry.txt from wg.pub and rp.pub (`# rp_digest`, `[[peers]]`, `wg_pub`, `rp_pub_path`), not from keygen's saved stdout | No owner act to save the output; the lines are the ones `kzc keygen` prints and `keyhost peers` reads, the digest blake2s over rp.pub as keygen computes it |
+| D-6 | `client-setup install` also writes /etc/modules-load.d/kozane-wireguard.conf | client.md: the unit's ProtectKernelModules may stop an on-demand load; scenario 4's restart needs it loaded at boot |
+| D-7 | An installed binary, unit or config that differs is refused, not replaced | Never-overwrite applied to every file client-setup writes; an upgrade removes the old file first |
+| D-8 | nodehost's handoff secret set is the four blobs' spans only | mksecrets writes no whole-file secret into the node directory; every private key and seed is inside a blob |
+| D-9 | nodehost-docker refuses a path argument outside NODEDIR and the cwd, and a cwd or NODEDIR under /etc/kozane or /var/lib/kozane | Only the checkout, NODEDIR and the cwd are mounted (T6); the owner copies the handed-on inputs and provision's outputs into the cwd |
+| D-10 | client-setup does not refuse a tree a non-root user can write (host-setup does) | Not in C7's contract; root on the client host runs the owner's checkout. Open for the owner: add host-setup's check_tree if the client host ever runs a session |
+
+Tests: NODEHOST-CASES (gate `transparency`, which now builds `mksecrets-tool`) runs real mksecrets, tools/policy (fleet, node-digest, verify --fleet --package-node), handoff and git in a throwaway `git init` tree (T21); `make` (ct-harness, ct, image, package), ct_record's check, the policy build's `--genesis-pin` and `docker` are shimmed. CLIENT-SETUP-CASES (gate `pins`, T27) runs under `--root/--trusted-uid` with a fake host on PATH (groupadd, useradd, systemctl, modprobe, setcap); kzc and kzc-psk are stand-ins. Each check-selftest case of the slice was red-proved against its suite on a scratch copy.
