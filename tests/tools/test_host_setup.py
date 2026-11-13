@@ -790,12 +790,33 @@ def case_text(base) -> list:
     return out
 
 
+def case_one_mksecrets(base) -> list:
+    """The mksecrets provision runs as root is the one host-setup builds and
+    checks for root-only writability, and nodehost's (hostspec's one path)."""
+    import importlib.machinery
+    import importlib.util
+
+    def load(name):
+        loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), str(ROOT / "tools" / name))
+        module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(module)
+        return module.MKSECRETS_BIN
+
+    paths = {name: load(name) for name in ("host-setup", "provision", "nodehost")}
+    text = (ROOT / "tools/host-setup").read_text()
+    build = text.split("def cmd_build(", 1)[1].split("\ndef ", 1)[0]
+    return [("one mksecrets: provision, nodehost and host-setup name the same binary",
+             len(set(paths.values())) == 1, repr(paths)),
+            ("one mksecrets: host-setup build makes it with make mksecrets-tool",
+             "mksecrets-tool" in build and "cargo build" not in build, build)]
+
+
 def main() -> int:
     results = []
     with tempfile.TemporaryDirectory(prefix="host-setup-") as d:
         base = pathlib.Path(d)
         for case in (case_empty_root, case_dry_run, case_reruns, case_tree_guards, case_teardown, case_provision,
-                     case_delete_keys, case_install_release, case_qemu, case_text):
+                     case_delete_keys, case_install_release, case_qemu, case_text, case_one_mksecrets):
             results += case(base)
     bad = 0
     for name, ok, text in results:

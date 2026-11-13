@@ -114,6 +114,12 @@ def cases(run: Run) -> list:
     rc, text, called, _ = run.submit("--release", run.release, "--keys-pub", run.d / "keys", seams=("env", "policy"))
     out.append(("deny: one stand-in missing", rc != 0 and called is None and "give all three or none" in text, text, called))
 
+    # D6: no genesis_pin on the shipped path is a refusal for a bundle, not a
+    # skipped check; the release path does not use tools/policy.
+    rc, text, called, _ = run.submit("--bundle", run.d / "ledger", "3", "--keys-pub", run.d / "keys", seams=())
+    out.append(("deny: a bundle with the shipped tools/policy and no genesis_pin", rc != 0 and called is None
+                and "needs genesis_pin" in text, text, called))
+
     # The shipped builds pass the build check; the real check-sig then
     # refuses the stand-in release (no release keys in keys/), so nothing
     # reaches the real sigsum-submit.

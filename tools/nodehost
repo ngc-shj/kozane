@@ -64,9 +64,10 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import handoff  # noqa: E402
 import pin as gpin  # noqa: E402
+import hostspec  # noqa: E402
 
 POLICY_BIN = ROOT / "build/policy/target/release/policy"
-MKSECRETS_BIN = ROOT / "build/mksecrets/target/release/mksecrets"
+MKSECRETS_BIN = ROOT / hostspec.MKSECRETS_BIN_REL
 CT_HARNESS = ROOT / "build/ct/target/aarch64-ct-harness/release/ct-harness"
 CT_RECORD = ROOT / "tools/ct_record.py"
 BASE_CONFIG = ROOT / "config/gateway.toml"

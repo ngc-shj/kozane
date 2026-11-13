@@ -235,7 +235,7 @@ CASES_FOR_GATE = {
              "host-check-ca", "host-setup-writable", "host-setup-commit", "host-setup-dirty",
              "host-setup-node-rerun", "host-setup-state", "host-setup-swap", "host-setup-invocation",
              "host-setup-stop-on-failure", "host-setup-verify-first", "host-setup-sha-first", "host-setup-d8-wipe",
-             "host-setup-dry-run", "host-setup-teardown-confirm", "host-setup-qemu-sha", "host-setup-release-keys", "host-setup-expect-pin", "pins-walk-not-tree", "safecopy-truncates", "client-setup-writable-tree",
+             "host-setup-dry-run", "host-setup-teardown-confirm", "host-setup-qemu-sha", "host-setup-release-keys", "host-setup-expect-pin", "pins-walk-not-tree", "safecopy-truncates", "host-setup-one-mksecrets", "safecopy-nofollow", "safecopy-excl", "safecopy-fifo", "client-setup-writable-tree",
              # M10 deploy plan C7: one per client-setup guard and its handoff call site.
              "client-setup-dry-run", "client-setup-overwrite", "client-setup-seams", "client-setup-handoff",
              "client-setup-gw-path", "client-setup-etc-mode", "client-setup-teardown-confirm",
@@ -301,7 +301,7 @@ CASES_FOR_GATE = {
                      "keyhost-genesis-restart", "keyhost-genesis-done", "keyhost-diff-binding", "keyhost-sign-pending",
                      "keyhost-sign-genesis-first", "keyhost-record-sign-head", "keyhost-release-commit",
                      "keyhost-release-commit-missing", "keyhost-release-dirty", "keyhost-docker-pin-missing",
-                     "keyhost-docker-pin-passed", "pin-lf-optional",
+                     "keyhost-docker-pin-passed", "pin-lf-optional", "submit-pin-required", "keyhost-docker-link", "nodehost-docker-link", "pin-mismatch", "pin-exit",
                      # M10 deploy plan C4: each nodehost handoff call site and guard.
                      "nodehost-handoff-config", "nodehost-handoff-package", "nodehost-handoff-client-conf",
                      "nodehost-pin", "nodehost-inside-repo", "nodehost-template-overwrite", "nodehost-template-prefix",
@@ -2498,6 +2498,36 @@ CASES = {
         '            H.check_tree(ROOT, [ROOT / "tools", DIST], [SHIP / "kzc", SHIP / "kzc-psk"], host.seam, "client-setup")\n',
         "            pass\n"),
         "FAIL deny: tools/client-setup group-writable"),
+    # Phase 2-5 self-check: one mksecrets path, the shipped-path pin, links.
+    "host-setup-one-mksecrets": (["pins"], lambda t: edit(
+        t, "tools/host-setup", 'MKSECRETS_BIN = ROOT / H.MKSECRETS_BIN_REL', 'MKSECRETS_BIN = ROOT / "target/release/mksecrets"'),
+        "FAIL one mksecrets: provision, nodehost and host-setup name the same binary"),
+    "submit-pin-required": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-submit", '    if pin is None and want == "SEAMS=0" and a.bundle:\n', "    if False:\n"),
+        "FAIL deny: a bundle with the shipped tools/policy and no genesis_pin"),
+    "keyhost-docker-link": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", "here=$(pwd -P)\n", "here=$(pwd)\n"),
+        "FAIL deny: keyhost-docker run through a link into the repository"),
+    "nodehost-docker-link": (["transparency"], lambda t: edit(
+        t, "tools/nodehost-docker", "here=$(pwd -P)\n", "here=$(pwd)\n"),
+        "FAIL deny: nodehost-docker run through a link into the repository"),
+    "safecopy-nofollow": (["pins"], lambda t: edit(
+        t, "tools/safecopy.py", "                child = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)",
+        "                child = os.open(name, os.O_RDONLY | os.O_NONBLOCK, dir_fd=fd)"),
+        "FAIL deny: a link inside the tree"),
+    "safecopy-excl": (["pins"], lambda t: edit(
+        t, "tools/safecopy.py", "os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600",
+        "os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600"),
+        "FAIL deny: an existing destination is never written"),
+    "safecopy-fifo": (["pins"], lambda t: edit(
+        t, "tools/safecopy.py", "    if stat.S_ISREG(mode):\n", "    if stat.S_ISREG(mode) or stat.S_ISFIFO(mode):\n"),
+        "FAIL deny: a FIFO"),
+    "pin-mismatch": (["transparency"], lambda t: edit(
+        t, "tools/pin.py", "    if got != want:\n", "    if False:\n"),
+        "FAIL binary deny: another pin"),
+    "pin-exit": (["transparency"], lambda t: edit(
+        t, "tools/pin.py", "    if r.returncode != 0:\n", "    if False:\n"),
+        "FAIL binary deny: a non-zero exit"),
     "transparency-r-check": (["transparency"], lambda t: edit(
         t, "crates/sigsum-wire/src/lib.rs", "    key_is_sound(key) && sound_r && libcrux_ed25519::verify(",
         "    let _ = sound_r;\n    key_is_sound(key) && libcrux_ed25519::verify("),

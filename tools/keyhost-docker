@@ -16,14 +16,14 @@
 # KOZANE_IMAGE overrides the image.
 set -eu
 [ $# -ge 2 ] || { echo "usage: tools/keyhost-docker SUBCOMMAND KEYDIR [ARGS...]" >&2; exit 2; }
-repo=$(cd "$(dirname "$0")/.." && pwd)
+repo=$(cd "$(dirname "$0")/.." && pwd -P)
 cmd=$1
 keydir=$2
 shift 2
 # A bind mount needs its source; init wants it new or empty.
 [ -d "$keydir" ] || mkdir -m 700 "$keydir"
-keydir=$(cd "$keydir" && pwd)
-here=$(pwd)
+keydir=$(cd "$keydir" && pwd -P)
+here=$(pwd -P)
 case "$here/" in
 "$repo"/*) echo "keyhost-docker: run it from outside the repository" >&2; exit 2 ;;
 esac
@@ -45,7 +45,7 @@ elif [ -f "$keydir/sigsum-submit.toml" ]; then
 fi
 key_mount=
 if [ -n "$key" ] && [ -f "$key" ]; then
-	keyhome=$(cd "$(dirname "$key")" && pwd)
+	keyhome=$(cd "$(dirname "$key")" && pwd -P)
 	case "$keyhome/" in
 	"$keydir"/* | "$here"/) ;;
 	*) key_mount="type=bind,src=$keyhome,dst=$keyhome,readonly" ;;

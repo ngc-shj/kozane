@@ -140,7 +140,6 @@ RELEASE_FILES = ("manifest", "manifest.sig", "manifest.sigsum-proof", "published
 M10_RELEASE_SEQ = 2
 GATEWAY = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")
 STATE_KEYS = {"logs", "fleets", "gateways", "acks", "findings", "cleared", "genesis_pin"}
-# roster.sha256's format, and `policy --genesis-pin`'s output.
 
 
 class Unexaminable(Exception):

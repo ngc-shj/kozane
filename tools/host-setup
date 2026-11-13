@@ -89,7 +89,7 @@ import measure  # noqa: E402  (BUNDLE_MAX, a policy slot's size)
 DOCKERFILE = ROOT / "docker/Dockerfile"
 POLICY_BIN = ROOT / "build/policy/target/release/policy"
 RELEASE_BIN = ROOT / "build/release/target/release/release"
-MKSECRETS_BIN = ROOT / "target/release/mksecrets"
+MKSECRETS_BIN = ROOT / H.MKSECRETS_BIN_REL
 BUILD_COMMIT = ROOT / "build/host-setup/commit"
 PROVISION = ROOT / "tools/provision"
 RELEASE_PY = ROOT / "tools/release.py"
@@ -728,7 +728,7 @@ def cmd_build(host: Host, a, commit: str):
                  "--mount", f"type=bind,src={ROOT},dst=/work",
                  "--mount", f"type=bind,src={pin.parent},dst=/pin,readonly", IMAGE,
                  "sh", "-c", f"make -s -C /work policy-tool GENESIS_PIN_FILE=/pin/{pin.name} release-tool"
-                 " && cd /work && cargo build --locked --release -q -p mksecrets"])
+                 " mksecrets-tool"])
     if host.dry:
         print(f"dry-run: would record {commit} in {BUILD_COMMIT}")
         return

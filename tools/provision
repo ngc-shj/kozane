@@ -98,14 +98,14 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import pin as gpin  # noqa: E402
 import safecopy  # noqa: E402
+import hostspec  # noqa: E402
 import measure  # noqa: E402  (the NV index twins, BUNDLE_MAX)
 
 EK_CERT_NV_RSA = "0x01c00002"
 SRK_TEMPLATE = ["-G", "ecc256:aes128cfb", "-g", "sha256", "-a",
                 "fixedtpm|fixedparent|sensitivedataorigin|userwithauth|noda|restricted|decrypt"]
 POLICY_BIN = ROOT / "build/policy/target/release/policy"
-MKSECRETS_BIN = ROOT / "build/mksecrets/target/release/mksecrets"
-# roster.sha256's format, and `policy --genesis-pin`'s output (D6).
+MKSECRETS_BIN = ROOT / hostspec.MKSECRETS_BIN_REL
 # The fleets' record keys (M8 plan C3): a tracked file, not a flag.
 RECORD_KEYS = ROOT / "tools/provision-record-keys"
 RECORD_DOMAIN = b"kozane-reprovision-v1\0"

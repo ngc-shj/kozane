@@ -123,7 +123,7 @@ class World:
         self.base = base
         self.tree = base / "tree"
         t = self.tree
-        for rel in ("tools/nodehost", "tools/handoff.py", "tools/pin.py", "config/gateway.toml",
+        for rel in ("tools/nodehost", "tools/handoff.py", "tools/pin.py", "tools/hostspec.py", "config/gateway.toml",
                     "crates/sigsum-wire/policy/sigsum-generic-2025-1.policy"):
             (t / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / rel, t / rel)
@@ -467,6 +467,16 @@ def docker_cases(w: World) -> list:
     rc, text, argv = docker(inside, "template", nd, *TEMPLATE_ARGS)
     out.append(("deny: nodehost-docker run from inside the repository", rc == 2 and "outside the repository" in text
                 and argv is None, text))
+    # R47: a link into the repository is judged where it leads ($PWD is what
+    # a shell's logical pwd reports).
+    alias = d / "alias-into-repo"
+    alias.symlink_to(inside)
+    log.unlink(missing_ok=True)
+    r = subprocess.run(["sh", str(ROOT / "tools/nodehost-docker"), "template", str(nd), *TEMPLATE_ARGS], cwd=alias,
+                       capture_output=True, text=True,
+                       env=dict(os.environ, PWD=str(alias), PATH=f"{shim}:{os.environ['PATH']}", NH_DOCKER_LOG=str(log)))
+    out.append(("deny: nodehost-docker run through a link into the repository", r.returncode == 2
+                and "outside the repository" in r.stdout + r.stderr and not log.exists(), r.stdout + r.stderr))
     return out
 
 

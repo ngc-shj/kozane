@@ -26,6 +26,8 @@ private key file and, optionally, the DNS token domain:
 
 With genesis_pin, the policy build's `--genesis-pin` must print it before
 the build is used; a mismatch, or a build that prints no pin, is refused.
+Logging a bundle with the shipped tools/policy requires genesis_pin: the
+check is never skipped by leaving the key out.
 
 The key must lie outside this repository. The proof goes to PROOF; attach
 it with `policy log-attach` (a bundle) or `release.py attach-proof` (a
@@ -107,6 +109,9 @@ def tools(a, pin) -> str:
         r = run([binary, "--build-info"], timeout=60, capture_output=True)
         if r.stdout.strip() != want:
             raise Refused(f"sigsum-submit: {binary} reports {r.stdout.strip() or '?'!s}, want {want}")
+    if pin is None and want == "SEAMS=0" and a.bundle:
+        raise Refused("sigsum-submit: logging a bundle with the shipped tools/policy needs genesis_pin in the "
+                      "config (the fleet's roster.sha256, D6)")
     if pin is not None:
         try:
             got = gpin.of_binary(a.policy_bin)

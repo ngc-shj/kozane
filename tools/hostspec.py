@@ -67,6 +67,12 @@ HOST_CONF_KEYS = ("cpuset", "outside_host_address", "uplink")
 PRODUCTION = (ETC, VAR, LOG_DIR, LAUNCHER, QEMU_PREFIX, f"{UNIT_DIR}/{UNIT}", NETPLAN)
 
 
+# The shipped mksecrets that tools/provision runs as root (check-srk), built
+# by `make mksecrets-tool`: one path for provision, nodehost and host-setup,
+# which builds it and checks it is root's alone (D11).
+MKSECRETS_BIN_REL = "build/mksecrets/target/release/mksecrets"
+
+
 class Seam:
     """Where a fixed path is, and whose ownership counts as root's."""
 

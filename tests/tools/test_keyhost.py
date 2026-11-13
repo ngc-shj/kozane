@@ -609,6 +609,16 @@ def docker_cases(w: World) -> list:
     rc, text, argv = docker(inside, "log-bundle", w.kd, "--out", "o")
     out.append(("deny: keyhost-docker run from inside the repository", rc == 2 and "outside the repository" in text
                 and argv is None, text))
+    # R47: a link outside the repository into it is judged where it leads,
+    # not by its spelling ($PWD is what a shell's logical pwd reports).
+    alias = w.d / "alias-into-repo"
+    alias.symlink_to(inside)
+    log.unlink(missing_ok=True)
+    r = subprocess.run(["sh", str(ROOT / "tools/keyhost-docker"), "log-bundle", str(w.kd), "--out", "o"], cwd=alias,
+                       capture_output=True, text=True,
+                       env=dict(os.environ, PWD=str(alias), PATH=f"{shim}:{os.environ['PATH']}", KH_DOCKER_LOG=str(log)))
+    out.append(("deny: keyhost-docker run through a link into the repository", r.returncode == 2
+                and "outside the repository" in r.stdout + r.stderr and not log.exists(), r.stdout + r.stderr))
     return out
 
 

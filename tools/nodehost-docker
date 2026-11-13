@@ -18,11 +18,11 @@
 # the image.
 set -eu
 [ $# -ge 2 ] || { echo "usage: tools/nodehost-docker SUBCOMMAND NODEDIR [ARGS...]" >&2; exit 2; }
-repo=$(cd "$(dirname "$0")/.." && pwd)
+repo=$(cd "$(dirname "$0")/.." && pwd -P)
 cmd=$1
 nodedir=$2
 shift 2
-here=$(pwd)
+here=$(pwd -P)
 case "$here/" in
 "$repo"/*) echo "nodehost-docker: run it from outside the repository" >&2; exit 2 ;;
 esac
