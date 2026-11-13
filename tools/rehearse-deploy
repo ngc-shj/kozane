@@ -1,0 +1,1237 @@
+#!/usr/bin/env python3
+"""The deployment rehearsed end to end on the test log (M10 deploy plan C8,
+D10, D11): docs/operations/deploy.md's sequence with throwaway keys, the
+local Sigsum test log and the test-seams launcher, under a prefix of its
+own on the gateway host and on the client host, then torn down.
+
+Usage, in this order (gx10: as root from the root-owned copy at X, as
+host-setup runs; ul9c: with sudo from a root-owned checkout at X, as
+client-setup runs):
+  gx10  rehearse-deploy prepare  --log LOG --expect-commit X --template F [--client-ip IP] [--prefix P]
+  ul9c  rehearse-deploy client-keys --log CLOG [--prefix P]
+  gx10  rehearse-deploy gateway  --log LOG
+  ul9c  rehearse-deploy client   --log CLOG --url URL
+        (owner, on the Windows host: wsl --shutdown; start WSL again)
+  ul9c  rehearse-deploy resume   --log CLOG
+  gx10  rehearse-deploy reprovision --log LOG
+  gx10  rehearse-deploy seams0   --log LOG
+  ul9c  rehearse-deploy client-teardown --log CLOG
+  gx10  rehearse-deploy teardown --log LOG
+  gx10  rehearse-deploy finish   --log LOG       prints REHEARSAL-OK <commit>
+  any   rehearse-deploy check-evidence FILE --release DIR   (C9/C10, T26)
+
+Each phase prints exactly what to copy between the hosts and what to run
+next. LOG and CLOG are kept (transcripts, results.txt, the manifest, the
+inventory); everything else lives under the prefix (default
+/opt/kozane-rehearsal, whose last component must start with
+`kozane-rehearsal`) and in the manifest (hostspec's format), which
+`host-setup teardown-rehearsal` / `client-setup teardown-rehearsal` remove
+and `host-check clean` / `client-setup clean` verify.
+
+Shared, assumed installed: `host-setup install-system` on gx10 (users,
+bridges, QEMU, the backend) and `make client` + `client-setup install`'s
+inputs on ul9c. --template is the gateway template install-system was run
+with, so the rehearsal's backend is the installed one. The taps are fixed
+names: every gx10 phase refuses while kozane-vm.service or host-setup's
+provisioning swtpm is active, and production stays stopped throughout. In
+place of refusing when production paths exist, `prepare` records an
+inventory (sha256, mode, owner, mtime) of every production path and
+`teardown` requires it unchanged (N3). The client refuses when any client
+state (keys, client.conf, enabled units) exists before it.
+
+The production tools serve every step they can: keyhost (with the test
+seams the test log needs), nodehost config and client-conf, host-setup
+install-node and manufacture-tpm under --prefix, client-setup, and the real
+`nodehost package` and `keyhost release` in the SEAMS=0 leg. The
+rehearsal-only paths, each because a production tool refuses the test log
+by design: provisioning (host-setup provision takes only the shipped
+policy build), the seams package (nodehost package with the test trust
+policy and the pinned seams policy build swapped into its module), the
+seams release (release.py make --release-bin) and the install under the
+prefix with the seams launcher (install-release has no prefix and takes
+only a SEAMS=0 launcher), run as its own transient unit.
+
+The builds (keys, nodehost, images) run in the dev image as root over this
+tree, as `host-setup build` does. They leave the shipped policy build
+pinned to the throwaway roster: C9's `host-setup build` rebuilds it.
+"""
+
+import argparse
+import hashlib
+import importlib.machinery
+import importlib.util
+import ipaddress
+import json
+import os
+import pathlib
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import time
+import tomllib
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+import hostspec as H  # noqa: E402
+import safecopy  # noqa: E402
+
+
+def load(name: str):
+    """A tool of tools/ without a .py name, as a module."""
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), str(ROOT / "tools" / name))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+HS = load("host-setup")
+Refused = HS.Refused
+
+HOST_SETUP = ROOT / "tools/host-setup"
+HOST_CHECK = ROOT / "tools/host-check"
+CLIENT_SETUP = ROOT / "tools/client-setup"
+KEYHOST = ROOT / "tools/keyhost"
+NODEHOST = ROOT / "tools/nodehost"
+PROVISION = ROOT / "tools/provision"
+RELEASE_PY = ROOT / "tools/release.py"
+TESTLOG = ROOT / "tools/sigsum-testlog"
+TEST_POLICY = ROOT / "crates/sigsum-wire/policy/test.policy"
+# The rehearsal's own build, removed by teardown: the seams policy tool
+# pinned to the throwaway roster.
+REHEARSAL_BUILD = ROOT / "build/rehearsal"
+POLICY_SEAMS = REHEARSAL_BUILD / "policy-seams/release/policy"
+RELEASE_SEAMS = ROOT / "build/release-seams/target/release/release"
+VM_SEAMS = ROOT / "build/host/target/debug/kozane-vm"
+POLICY_BIN = ROOT / "build/policy/target/release/policy"
+RELEASE_BIN = ROOT / "build/release/target/release/release"
+IMAGE = "kozane-dev:latest"
+
+PREFIX = "/opt/kozane-rehearsal"
+PREFIX_NAME = "kozane-rehearsal"
+PROD_UNIT = H.UNIT
+PROVISION_UNIT = HS.PROVISION_UNIT
+SWTPM_UNIT = "kozane-rehearsal-swtpm.service"
+VM_UNIT = "kozane-rehearsal-vm.service"
+SOCKETS = "/run/kozane-swtpm"
+ACTIVE = ("active", "activating", "reloading", "deactivating")
+NODE = "gw1"
+CLIENT_IP = "10.200.0.10"
+WG_LISTEN, RP_LISTEN = 51830, 51831
+BACKEND_BODY = b"kozane backend\n"
+CONSOLE_WAIT_S = 900
+TUNNEL_WAIT_S = 180
+BOOT_ID = "/proc/sys/kernel/random/boot_id"
+# client-setup's state and units (CLIENT_STATE, UNITS there).
+CLIENT_STATE = ("/etc/kozane/client.conf", "/etc/kozane/gw-rp.pub", "/var/lib/kozane-psk", "/var/lib/kozane-net")
+CLIENT_UNITS = ("kozane-psk.service", "kozane-net.service")
+
+GATEWAY_CHECKS = ("pin-firmware", "console", "swtpm-eacces", "reprovision", "seams0", "host-clean", "inventory",
+                  "git-clean")
+CLIENT_CHECKS = ("curl", "restart", "curl-after-restart", "client-clean")
+
+STANDIN = """#!/usr/bin/env python3
+# rehearse-deploy's KOZANE_SIGSUM_SUBMIT: a proof from the local test log.
+import subprocess, sys
+out = sys.argv[sys.argv.index("-o") + 1]
+message = sys.stdin.read().strip()
+proof = subprocess.run([sys.executable, "-B", {testlog!r}, "proof", "--message", message], capture_output=True, check=True)
+open(out, "wb").write(proof.stdout)
+"""
+
+PROBE = ("import errno, socket, sys\ns = socket.socket(socket.AF_UNIX)\ntry:\n    s.connect(sys.argv[1])\n"
+         "    print('ok')\nexcept OSError as e:\n    print(errno.errorcode.get(e.errno, str(e.errno)))\n")
+
+
+# ---------------------------------------------------------------- assertions
+#
+# Each takes a recorded transcript and raises Failed naming what is wrong;
+# tests/tools/test_rehearse_deploy.py runs each on recorded passing and
+# failing transcripts (deploy plan T24).
+
+
+class Failed(Exception):
+    pass
+
+
+HEX40 = re.compile(r"[0-9a-f]{40}")
+HEX64 = re.compile(r"[0-9a-f]{64}")
+UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+# The console's derived view, as tests/integration/run.py reads it: each
+# line's ` seq=<n>` trailer and other PDs' ready lines removed.
+SEQ_TRAILER = re.compile(r" seq=\d+(?=\r*$)", re.M)
+READY_LINE = re.compile(r"(eth_out|eth_in|ingress|inner|data|hs|audit|pq|tls|policy): ready\r*\n")
+
+
+def kv_lines(text: str) -> dict:
+    """`key=value` lines; a key given twice is refused."""
+    out = {}
+    for line in text.splitlines():
+        k, sep, v = line.partition("=")
+        if not sep:
+            continue
+        if k in out:
+            raise Failed(f"{k} appears twice")
+        out[k] = v
+    return out
+
+
+def assert_curl(text: str):
+    """`curl -sS -w '\\ncurl: http=%{http_code}\\n'` from the client: the
+    backend's body, exactly, with HTTP 200."""
+    want = BACKEND_BODY.decode() + "\ncurl: http=200\n"
+    if text != want:
+        raise Failed(f"curl printed {text[:200]!r}, not the backend's {want!r}")
+
+
+def console_view(text: str) -> str:
+    return READY_LINE.sub("", SEQ_TRAILER.sub("", text.replace("\r", "")))
+
+
+def assert_console(text: str, release_seq: str):
+    """The console accepted version 0 from slot A and reported the release's
+    release_seq; nothing unavailable, rejected or halted."""
+    view = console_view(text)
+    lines = view.splitlines()
+    if "policy: accepted version=0 slot=A lost=0" not in lines:
+        raise Failed("no `policy: accepted version=0 slot=A lost=0` line")
+    if f"policy: release_seq={release_seq} lost=0" not in lines:
+        seen = [line for line in lines if line.startswith("policy: release_seq=")]
+        raise Failed(f"no `policy: release_seq={release_seq} lost=0` line (seen: {seen})")
+    bad = [line for line in lines if re.match(r"policy: (unavailable|rejected)", line) or "Halted reason=" in line]
+    if bad:
+        raise Failed(f"the console says {bad[0]!r}")
+
+
+def assert_pin(text: str, release_seq: str):
+    """`kozane-vm pin-firmware`'s one line, for the release's release_seq."""
+    m = re.fullmatch(r"kozane-vm: pinned firmware [0-9a-f]{64} from release_seq (\d+)\n", text)
+    if not m:
+        raise Failed(f"pin-firmware printed {text.strip()[:200]!r}")
+    if m[1] != release_seq:
+        raise Failed(f"pin-firmware pinned release_seq {m[1]}, the release says {release_seq}")
+
+
+def assert_swtpm_eacces(text: str):
+    """S1: each swtpm socket exists (root saw a socket), and a connect from a
+    uid that is not root's fails with EACCES; the control socket among them."""
+    exists = set(re.findall(r"^socket path=(\S+) exists=yes$", text, re.M))
+    probes = re.findall(r"^probe uid=(\d+) path=(\S+) result=(\S+)$", text, re.M)
+    if not any(p.endswith("/tpm.sock.ctrl") for _, p, _ in probes):
+        raise Failed("no probe of the control socket")
+    for uid, path, result in probes:
+        if path not in exists:
+            raise Failed(f"{path} was not seen as a socket; an EACCES there proves nothing")
+        if uid == "0":
+            raise Failed(f"the probe of {path} ran as root")
+        if result != "EACCES":
+            raise Failed(f"a connect to {path} as uid {uid} gave {result}, not EACCES")
+
+
+def assert_restart(text: str):
+    """Scenario 4: the client host restarted (another boot ID) and both
+    units came back active."""
+    f = kv_lines(text)
+    before, after = f.get("boot_id_before", ""), f.get("boot_id_after", "")
+    if not UUID.fullmatch(before) or not UUID.fullmatch(after):
+        raise Failed(f"boot IDs {before!r} and {after!r} are not both boot IDs")
+    if before == after:
+        raise Failed("the boot ID is unchanged: the client host did not restart")
+    for unit in CLIENT_UNITS:
+        if f.get(f"unit {unit}") != "active":
+            raise Failed(f"{unit} is {f.get(f'unit {unit}')!r} after the restart, not active")
+
+
+def assert_reprovision(text: str):
+    """Scenario 3: over the NV indices the first provisioning left, `nv`
+    without the delete keys refuses because they exist, and with them it
+    completes and prints the new Names."""
+    f = kv_lines(text)
+    if f.get("nv_without_delete_keys_exit") in (None, "0"):
+        raise Failed(f"nv without the delete keys exited {f.get('nv_without_delete_keys_exit')!r}, not refused")
+    if "already exists" not in f.get("nv_without_delete_keys", ""):
+        raise Failed("nv without the delete keys refused for another reason than existing NV indices")
+    if f.get("nv_with_delete_keys_exit") != "0":
+        raise Failed(f"nv with the delete keys exited {f.get('nv_with_delete_keys_exit')!r}")
+    for k in ("nv_ctr_name", "nv_base_name"):
+        if not re.fullmatch(r"000b[0-9a-f]{64}", f.get(k, "")):
+            raise Failed(f"{k} is {f.get(k)!r}")
+    if not re.fullmatch(r"\d+", f.get("reset_at_provision", "")):
+        raise Failed(f"reset_at_provision is {f.get('reset_at_provision')!r}")
+
+
+def assert_seams0(text: str, commit: str):
+    """The SEAMS=0 leg: check-image, verify --fleet --package-node and the
+    real keyhost release passed, and the release names X and SEAMS=0."""
+    f = kv_lines(text)
+    for step in ("nodehost_package", "check_image", "verify_package_node", "keyhost_release"):
+        if f.get(f"{step}_exit") != "0":
+            raise Failed(f"{step} exited {f.get(f'{step}_exit')!r}")
+    if f.get("manifest_seams") != "0":
+        raise Failed(f"the release's manifest says seams={f.get('manifest_seams')!r}")
+    if f.get("manifest_commit") != commit:
+        raise Failed(f"the release names commit {f.get('manifest_commit')!r}, not {commit}")
+
+
+def assert_host_clean(text: str, rc: int):
+    """`host-check clean` (or `client-setup clean`): every check ok."""
+    lines = text.splitlines()
+    fails = [line for line in lines if line.startswith("FAIL ")]
+    if rc != 0 or fails or not any(re.fullmatch(r"checks=[1-9]\d*", line) for line in lines):
+        raise Failed(f"exit {rc}: {fails[0] if fails else 'no checks= line'}")
+
+
+def assert_git_clean(text: str):
+    if text.strip():
+        raise Failed(f"git status --porcelain prints {text.strip()[:200]!r}")
+
+
+def assert_inventory(before: dict, after: dict):
+    diff = inventory_diff(before, after)
+    if diff:
+        raise Failed(f"production paths changed: {'; '.join(diff[:10])}")
+
+
+# ---------------------------------------------------------------- inventory (N3)
+
+
+def inventory(seam: H.Seam) -> dict:
+    """Every production path (hostspec.PRODUCTION) and what lies under it:
+    type, mode, owner, mtime and, for a file, its sha256; never following a
+    link. An absent path is recorded as absent."""
+    out = {}
+
+    def entry(fixed: str, path: pathlib.Path):
+        st = path.lstat()
+        e = {"mode": stat.S_IMODE(st.st_mode), "uid": st.st_uid, "gid": st.st_gid, "mtime_ns": st.st_mtime_ns}
+        if stat.S_ISLNK(st.st_mode):
+            e["type"], e["target"] = "link", os.readlink(path)
+        elif stat.S_ISDIR(st.st_mode):
+            e["type"] = "dir"
+        elif stat.S_ISREG(st.st_mode):
+            h = hashlib.sha256()
+            with open(path, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+            e["type"], e["sha256"] = "file", h.hexdigest()
+        else:
+            e["type"] = f"other:{stat.S_IFMT(st.st_mode):o}"
+        out[fixed] = e
+
+    for prod in H.PRODUCTION:
+        top = seam.p(prod)
+        if not os.path.lexists(top):
+            out[prod] = {"type": "absent"}
+            continue
+        entry(prod, top)
+        if top.is_dir() and not top.is_symlink():
+            for dirpath, dirs, files in os.walk(top):
+                dirs.sort()
+                for name in sorted(dirs + files):
+                    p = pathlib.Path(dirpath) / name
+                    entry(f"{prod}/{p.relative_to(top)}", p)
+    return out
+
+
+def inventory_diff(before: dict, after: dict) -> list:
+    out = []
+    for k in sorted(set(before) | set(after)):
+        if k not in after:
+            out.append(f"{k} is gone")
+        elif k not in before:
+            out.append(f"{k} is new")
+        elif "absent" in (before[k]["type"], after[k]["type"]) and before[k] != after[k]:
+            out.append(f"{k} {'appeared' if before[k]['type'] == 'absent' else 'disappeared'}")
+        elif before[k] != after[k]:
+            what = sorted(f for f in set(before[k]) | set(after[k]) if before[k].get(f) != after[k].get(f))
+            out.append(f"{k}: {', '.join(what)} changed")
+    return out
+
+
+# ---------------------------------------------------------------- the verdict
+
+
+def results(text: str) -> dict:
+    """results.txt: name -> [ok|FAIL ...]."""
+    out = {}
+    for line in text.splitlines():
+        m = re.fullmatch(r"(ok|FAIL) ([a-z0-9-]+)(?:: .*)?", line)
+        if not m:
+            raise Failed(f"results line {line!r}")
+        out.setdefault(m[2], []).append(m[1])
+    return out
+
+
+def verdict(gateway: str, client: str) -> list:
+    """What keeps REHEARSAL-OK from printing: a check missing, or failed
+    anywhere, on either host."""
+    problems = []
+    for name, text, required in (("gateway", gateway, GATEWAY_CHECKS), ("client", client, CLIENT_CHECKS)):
+        try:
+            got = results(text)
+        except Failed as e:
+            problems.append(f"{name}: {e}")
+            continue
+        for check in required:
+            if check not in got:
+                problems.append(f"{name}: {check} never ran")
+            elif "FAIL" in got[check]:
+                problems.append(f"{name}: {check} failed")
+    return problems
+
+
+def rehearsal_ok_commit(text: str) -> str:
+    """The commit of a rehearsal log's one `REHEARSAL-OK <commit>` line
+    (the C10 tie, T24)."""
+    hits = re.findall(r"^REHEARSAL-OK (\S+)$", text, re.M)
+    if len(hits) != 1 or not HEX40.fullmatch(hits[0]):
+        raise Failed(f"the log holds {len(hits)} REHEARSAL-OK lines ({hits[:3]}), not one naming a commit")
+    return hits[0]
+
+
+# ---------------------------------------------------------------- the C9 evidence block (T26)
+#
+# C9's deviation entry carries one block in this form; C10's tie gate
+# parses it and ties each field that has a fixture counterpart to the
+# fixture release (its manifest's sha256, release_seq and commit) and to
+# the rehearsal log (REHEARSAL-OK's commit).
+
+EVIDENCE_BEGIN = "--- kozane-deploy-evidence v1 ---"
+EVIDENCE_END = "--- end kozane-deploy-evidence ---"
+EVIDENCE = {
+    "commit": r"[0-9a-f]{40}",
+    "release_manifest_sha256": r"[0-9a-f]{64}",
+    "release_seq": r"\d+",
+    "bundle_leaf_index": r"\d+",
+    "release_leaf_index": r"\d+",
+    "rehearsal_ok": r"[0-9a-f]{40}",
+    "root": r"/",
+    "pin_firmware": r"kozane-vm: pinned firmware [0-9a-f]{64} from release_seq \d+",
+    "host_check_install": r"checks=[1-9]\d* failed=0",
+    "host_check_start": r"checks=[1-9]\d* failed=0",
+    "console_policy": r"policy: accepted version=0 slot=A lost=0",
+    "console_release_seq": r"policy: release_seq=\d+ lost=0",
+    "curl_body_sha256": r"[0-9a-f]{64}",
+    "kzc_status": r"[ -~]+",
+    "monitor_exit": r"0",
+}
+
+
+def parse_evidence(text: str) -> dict:
+    """The one evidence block in `text`: every key of EVIDENCE once, each
+    value in its form, nothing else. Raises Failed."""
+    blocks = re.findall(rf"^{re.escape(EVIDENCE_BEGIN)}\n(.*?)^{re.escape(EVIDENCE_END)}$", text, re.M | re.S)
+    if len(blocks) != 1:
+        raise Failed(f"{len(blocks)} evidence blocks, not one")
+    fields = {}
+    for line in blocks[0].splitlines():
+        k, sep, v = line.partition("=")
+        if not sep or k not in EVIDENCE:
+            raise Failed(f"evidence line {line!r} is not a known `key=value`")
+        if k in fields:
+            raise Failed(f"evidence key {k} appears twice")
+        if not re.fullmatch(EVIDENCE[k], v):
+            raise Failed(f"evidence {k}={v!r} is not of the form {EVIDENCE[k]}")
+        fields[k] = v
+    missing = sorted(set(EVIDENCE) - set(fields))
+    if missing:
+        raise Failed(f"evidence lacks {', '.join(missing)}")
+    return fields
+
+
+def check_evidence(ev: dict, manifest: bytes) -> list:
+    """Every evidence field with a counterpart in the fixture release's
+    manifest, tied to it; the rehearsal's commit to the package's (T24)."""
+    fields = dict(line.split("=", 1) for line in manifest.decode(errors="replace").splitlines() if "=" in line)
+    seq = fields.get("release_seq")
+    problems = []
+    if ev["release_manifest_sha256"] != hashlib.sha256(manifest).hexdigest():
+        problems.append("release_manifest_sha256 is not the fixture manifest's sha256")
+    if ev["release_seq"] != seq:
+        problems.append(f"release_seq {ev['release_seq']} is not the fixture's {seq}")
+    if not ev["pin_firmware"].endswith(f" from release_seq {seq}"):
+        problems.append(f"pin_firmware names another release_seq than the fixture's {seq}")
+    if ev["console_release_seq"] != f"policy: release_seq={seq} lost=0":
+        problems.append(f"console_release_seq is not the fixture's release_seq {seq}")
+    if ev["commit"] != fields.get("commit"):
+        problems.append(f"commit {ev['commit']} is not the fixture release's {fields.get('commit')}")
+    if ev["rehearsal_ok"] != ev["commit"]:
+        problems.append(f"the rehearsal ran at {ev['rehearsal_ok']}, the release is {ev['commit']}")
+    if fields.get("seams") != "0":
+        problems.append(f"the fixture release says seams={fields.get('seams')}")
+    if ev["curl_body_sha256"] != hashlib.sha256(BACKEND_BODY).hexdigest():
+        problems.append("curl_body_sha256 is not the backend's body")
+    return problems
+
+
+# ---------------------------------------------------------------- the run's record
+
+
+class Run:
+    """A phase's context: the seam, the host, the log directory and the
+    state `prepare` (or `client-keys`) recorded there."""
+
+    def __init__(self, a, *, fresh: bool = False):
+        self.a = a
+        self.seam = H.Seam(a.root, a.trusted_uid)
+        a.dry_run = False
+        self.host = HS.Host(a)
+        if not self.seam.seamed and os.geteuid() != 0:
+            raise Refused("rehearse-deploy: run it as root (sudo)")
+        self.log = pathlib.Path(a.log).resolve()
+        if fresh:
+            if os.path.lexists(self.log) and (not self.log.is_dir() or any(self.log.iterdir())):
+                raise Refused(f"rehearse-deploy: --log {self.log} is not a new or empty directory; each rehearsal "
+                              "has its own")
+            self.state = {}
+        else:
+            try:
+                self.state = json.loads((self.log / "state.json").read_text())
+            except (OSError, ValueError) as e:
+                raise Refused(f"rehearse-deploy: {self.log}/state.json: {e}; run the first phase first")
+
+    def save(self):
+        (self.log / "state.json").write_text(json.dumps(self.state, indent=1, sort_keys=True) + "\n")
+
+    def owner(self) -> tuple:
+        """Who invoked sudo: the inbox and outbox are theirs, and S1's probe
+        runs as them."""
+        if self.seam.seamed:
+            return os.getuid(), os.getgid()
+        uid, gid = int(os.environ.get("SUDO_UID", "65534")), int(os.environ.get("SUDO_GID", "65534"))
+        return (uid, gid) if uid != 0 else (65534, 65534)
+
+    def mkdirs(self):
+        self.log.mkdir(mode=0o755, parents=True, exist_ok=True)
+        uid, gid = self.owner()
+        for box in ("inbox", "outbox"):
+            (self.log / box).mkdir(mode=0o755, exist_ok=True)
+        os.chown(self.log / "inbox", uid, gid)
+
+    def judge(self, name: str, fn, *args):
+        """Runs one assertion, records it in results.txt; a failure stops
+        the phase."""
+        try:
+            fn(*args)
+        except Failed as e:
+            with open(self.log / "results.txt", "a") as f:
+                f.write(f"FAIL {name}: {e}\n")
+            raise Refused(f"rehearse-deploy: FAIL {name}: {e}")
+        with open(self.log / "results.txt", "a") as f:
+            f.write(f"ok {name}\n")
+        print(f"rehearse-deploy: ok {name}")
+
+    def transcript(self, name: str, text: str) -> str:
+        (self.log / name).write_text(text)
+        return text
+
+    def seam_args(self) -> list:
+        return ["--root", str(self.seam.root), "--trusted-uid", str(self.seam.trusted_uid)] if self.seam.seamed else []
+
+
+class Manifest:
+    """The rehearsal manifest (hostspec.parse_manifest's format), each item
+    appended before the object is made, so a failure halfway leaves
+    nothing teardown does not know of."""
+
+    def __init__(self, path: pathlib.Path, client: bool = False):
+        self.path = path
+        # On the client host /etc/kozane is the client's: its state may be
+        # listed there, and nowhere else (host-setup's teardown refuses it).
+        self.client = client
+
+    @classmethod
+    def create(cls, path: pathlib.Path, prefix: str, client: bool = False):
+        check_prefix(prefix)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        with os.fdopen(fd, "w") as f:
+            f.write(f"prefix {prefix}\n")
+        return cls(path, client)
+
+    def parsed(self) -> dict:
+        return H.parse_manifest(self.path.read_text())
+
+    def add(self, kind: str, value: str):
+        m = self.parsed()
+        if kind == "path" and not (self.client and value in CLIENT_STATE):
+            hit = H.touches_production(value)
+            if hit:
+                raise Refused(f"rehearse-deploy: {value} touches the production path {hit}; never a rehearsal item")
+        elif kind == "unit" and not value.startswith("kozane-rehearsal-") and value not in CLIENT_UNITS:
+            raise Refused(f"rehearse-deploy: unit {value} is not a rehearsal unit")
+        if value in (m["paths"] if kind == "path" else m["units"]):
+            return
+        line = f"{kind} {value}\n"
+        H.parse_manifest(self.path.read_text() + line)
+        with open(self.path, "a") as f:
+            f.write(line)
+            f.flush()
+            os.fsync(f.fileno())
+
+
+def check_prefix(prefix: str):
+    """A plain absolute path, its own `kozane-rehearsal*` directory, and no
+    production or system path: teardown removes it whole."""
+    p = pathlib.PurePosixPath(prefix)
+    if not p.is_absolute() or ".." in p.parts or str(p) != prefix or len(p.parts) < 3:
+        raise Refused(f"rehearse-deploy: --prefix {prefix!r} is not a plain absolute path two levels deep")
+    if not p.name.startswith(PREFIX_NAME):
+        raise Refused(f"rehearse-deploy: --prefix {prefix}: its last component must start with {PREFIX_NAME}")
+    hit = H.touches_production(prefix)
+    if hit:
+        raise Refused(f"rehearse-deploy: --prefix {prefix} touches the production path {hit}")
+    for system in ("/etc", "/usr", "/var/lib", "/run", "/proc", "/sys", "/dev", "/boot", *CLIENT_STATE):
+        s = pathlib.PurePosixPath(system)
+        if p == s or s in p.parents or p in s.parents:
+            raise Refused(f"rehearse-deploy: --prefix {prefix} touches the system path {system}")
+
+
+def refuse_production_active(run: Run):
+    """The rehearsal and production share the taps' names and the
+    provisioning swtpm's sockets: never beside a running production unit."""
+    for unit in (PROD_UNIT, PROVISION_UNIT):
+        state = run.host.unit_value(unit, "ActiveState")
+        if state in ACTIVE:
+            raise Refused(f"rehearse-deploy: {unit} is {state}; the rehearsal never runs beside production "
+                          f"(fixed tap names, one swtpm socket path): systemctl stop {unit} first, and keep it "
+                          "stopped until the rehearsal's teardown")
+
+
+def refuse_client_state(run: Run):
+    """The client's teardown removes the client state: none may exist
+    before the rehearsal, or teardown would remove production's."""
+    present = [p for p in CLIENT_STATE if os.path.lexists(run.seam.p(p))]
+    for unit in CLIENT_UNITS:
+        for verb in ("is-enabled", "is-active"):
+            _, out = run.host.rc(["systemctl", verb, unit])
+            if out.strip() in ("enabled", "enabled-runtime", "linked", "linked-runtime", "active", "activating"):
+                present.append(f"{unit} {out.strip()}")
+    if present:
+        raise Refused(f"rehearse-deploy: the client already holds {', '.join(present)}; the rehearsal's teardown "
+                      "would remove it, so it never runs over a configured client")
+
+
+# ---------------------------------------------------------------- helpers
+
+
+def sh(cmd: list, *, env=None, capture=False, check=True) -> subprocess.CompletedProcess:
+    cmd = [str(c) for c in cmd]
+    print(f"+ {' '.join(cmd)}", flush=True)
+    r = subprocess.run(cmd, env=env, capture_output=capture, text=True)
+    if capture:
+        sys.stdout.write(r.stdout)
+        sys.stderr.write(r.stderr)
+    if check and r.returncode != 0:
+        raise Refused(f"rehearse-deploy: {pathlib.Path(cmd[0]).name} {' '.join(cmd[1:3])} exited {r.returncode}")
+    return r
+
+
+def tool(path: pathlib.Path, *args, **kw) -> subprocess.CompletedProcess:
+    return sh([sys.executable, "-B", path, *args], **kw)
+
+
+def dev(run: Run, step: str, params: dict):
+    """One step of a phase in the dev image, as root over this tree (as
+    `host-setup build` runs), with the work directory at its own path."""
+    work = run.state["work"]
+    run.host.change(["docker", "run", "--rm", "--user", "0:0", "--network", "host",
+                     "--mount", f"type=bind,src={ROOT},dst=/work", "--mount", f"type=bind,src={work},dst={work}",
+                     "-w", work, IMAGE, "python3", "-B", "/work/tools/rehearse-deploy", "_dev", step,
+                     json.dumps({**params, "work": work})], interactive=True)
+
+
+def copy_in(src: pathlib.Path, dst: pathlib.Path):
+    try:
+        safecopy.copy_in(src, dst)
+    except safecopy.CopyError as e:
+        raise Refused(f"rehearse-deploy: {e}")
+
+
+def to_outbox(run: Run, src: pathlib.Path, name: str):
+    dst = run.log / "outbox" / name
+    if dst.exists():
+        shutil.rmtree(dst) if dst.is_dir() else dst.unlink()
+    shutil.copytree(src, dst) if src.is_dir() else shutil.copyfile(src, dst)
+    for p in [dst, *dst.rglob("*")]:
+        p.chmod(0o755 if p.is_dir() else 0o644)
+
+
+def pp(run: Run, fixed: str) -> str:
+    return HS.prefixed(run.state["prefix"], fixed)
+
+
+def head_commit() -> str:
+    return HS.git("rev-parse", "HEAD").strip()
+
+
+def template_values(path: str) -> dict:
+    """The gateway's outside address, ports and backend from the gateway
+    template (host-setup install-system's input, so the installed backend)."""
+    b = HS.backend_config(path)
+    gw = tomllib.loads(pathlib.Path(path).read_text())["gateway"]
+    return {"outside_ip": gw["outside_ip"], "wg_port": int(gw["listen_port"]), "rp_port": int(gw["rp_port"]),
+            "backend_ip": b["ip"], "backend_port": b["port"]}
+
+
+def manifest_fields(release: pathlib.Path) -> dict:
+    return dict(line.split("=", 1) for line in (release / "manifest").read_text().splitlines() if "=" in line)
+
+
+# ---------------------------------------------------------------- gx10: prepare
+
+
+def cmd_prepare(a):
+    run = Run(a, fresh=True)
+    check_prefix(a.prefix)
+    try:
+        ipaddress.IPv4Address(a.client_ip)
+    except ValueError:
+        raise Refused(f"rehearse-deploy: --client-ip {a.client_ip!r} is not an IPv4 address")
+    HS.check_tree(run.seam)
+    commit = HS.check_commit(a.expect_commit)
+    refuse_production_active(run)
+    if os.path.lexists(run.seam.p(a.prefix)):
+        raise Refused(f"rehearse-deploy: {a.prefix} exists; tear the last rehearsal down first")
+    values = template_values(a.template)
+    if H.touches_production(str(run.log)) or run.log == pathlib.Path(a.prefix) \
+            or pathlib.Path(a.prefix) in run.log.parents:
+        raise Refused(f"rehearse-deploy: --log {run.log} lies in the prefix or a production path; it is kept")
+
+    run.mkdirs()
+    before = inventory(run.seam)
+    (run.log / "inventory-before.json").write_text(json.dumps(before, indent=0, sort_keys=True) + "\n")
+    manifest = Manifest.create(run.log / "manifest", a.prefix)
+    run.state = {"prefix": a.prefix, "commit": commit, "work": str(run.seam.p(f"{a.prefix}/work")),
+                 "client_ip": a.client_ip, **values}
+    run.save()
+    print(f"rehearse-deploy: commit {commit}; production inventory of {len(before)} entries recorded")
+
+    work = pathlib.Path(run.state["work"])
+    run.host.mkdir(a.prefix, 0o755)
+    run.host.mkdir(f"{a.prefix}/work", 0o700)
+    (work / "node").mkdir(mode=0o700)
+    copy_in(pathlib.Path(a.template), work / "node" / "gateway-template.toml")
+    manifest.add("path", str(REHEARSAL_BUILD))
+    dev(run, "prepare", {})
+    HS.check_commit(commit)
+    tool(HOST_SETUP, "install-node", "--prefix", a.prefix, "--expect-commit", commit, *run.seam_args())
+    tool(HOST_SETUP, "manufacture-tpm", "--prefix", a.prefix, "--expect-commit", commit, *run.seam_args())
+    print(f"""
+rehearse-deploy: gx10 prepared. Next, on the client host (ul9c), from a root-owned checkout at {commit}:
+  sudo tools/rehearse-deploy client-keys --log <CLOG>
+then copy <CLOG>/outbox/client-entry/ (entry.txt, rp.pub) to gx10:{run.log}/inbox/client-entry/ and run here:
+  sudo tools/rehearse-deploy gateway --log {run.log}""")
+
+
+# ---------------------------------------------------------------- gx10: gateway
+
+
+def swtpm_start(run: Run):
+    """The provisioning swtpm as host-setup provision starts it, under the
+    rehearsal's own unit name and socket directory (D4, S1)."""
+    sockets = pp(run, SOCKETS)
+    run.host.remove(sockets)
+    run.host.mkdir(sockets, 0o700, H.SWTPM_USER)
+    script = ('exec setpriv --reuid=kozane-swtpm --regid=kozane-swtpm --init-groups -- "$0" socket --tpm2 '
+              '--tpmstate dir="$1" --server type=unixio,path="$2"/tpm.sock --ctrl type=unixio,path="$2"/tpm.sock.ctrl '
+              '--key fd=3,mode=aes-256-cbc --flags not-need-init,startup-clear 3<"$3"')
+    Manifest(run.log / "manifest").add("unit", SWTPM_UNIT)
+    run.host.change(["systemd-run", f"--unit={SWTPM_UNIT}", f"--property=RuntimeMaxSec={HS.PROVISION_MAX_S}",
+                     "--collect", "--quiet", "--", "/bin/sh", "-c", script, run.host.p(H.SWTPM),
+                     run.host.p(pp(run, H.SWTPM_STATE)), run.host.p(sockets), run.host.p(pp(run, H.SWTPM_KEY))])
+    deadline = time.monotonic() + 10
+    while not run.host.p(f"{sockets}/tpm.sock").exists():
+        if time.monotonic() > deadline:
+            raise Refused("rehearse-deploy: the rehearsal swtpm did not come up (no data socket)")
+        time.sleep(0.1)
+
+
+def swtpm_stop(run: Run):
+    run.host.change(["systemctl", "stop", SWTPM_UNIT], ok_codes=(0, 5))
+    run.host.remove(pp(run, SOCKETS))
+    state = pp(run, H.SWTPM_STATE)
+    run.host.remove(f"{state}/.lock")
+    left = sorted(os.listdir(run.host.p(state)))
+    if left != [H.PERMALL]:
+        raise Refused(f"rehearse-deploy: {state} holds {left} after provisioning, not {H.PERMALL} alone")
+
+
+def probe_sockets(run: Run) -> str:
+    """S1, measured: each swtpm socket is a socket, and a connect to it from
+    the invoking user's uid (never root's) is refused by the kernel."""
+    uid, gid = run.owner()
+    lines = []
+    for name in ("tpm.sock", "tpm.sock.ctrl"):
+        path = run.host.p(f"{pp(run, SOCKETS)}/{name}")
+        is_sock = path.exists() and stat.S_ISSOCK(path.lstat().st_mode)
+        lines.append(f"socket path={path} exists={'yes' if is_sock else 'no'}")
+        r = subprocess.run(["setpriv", f"--reuid={uid}", f"--regid={gid}", "--clear-groups", "--",
+                            sys.executable, "-I", "-c", PROBE, str(path)], capture_output=True, text=True)
+        result = r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else f"probe-exit-{r.returncode}"
+        lines.append(f"probe uid={uid} path={path} result={result}")
+    return "\n".join(lines) + "\n"
+
+
+def provision_args(run: Run) -> dict:
+    work = pathlib.Path(run.state["work"])
+    kd, h = work / "keys", work / "h"
+    return {"tcti": f"swtpm:path={run.host.p(pp(run, SOCKETS))}/tpm.sock",
+            "common": ["--ledger", h / "v0/ledger", "--keys-pub", h / "v0/keys-pub", "--node", NODE,
+                       "--policy-bin", POLICY_SEAMS, "--expect-pin", kd / "public/roster.sha256"],
+            "out": run.host.p(pp(run, H.PROVISIONED)), "h": h, "kd": kd}
+
+
+def provision(run: Run, round_: int, delete_keys: bool) -> str:
+    """clear, record, record-sign (keyhost, in the dev image), nv: host-setup
+    provision's steps on the rehearsal's own swtpm, with the pinned seams
+    policy build the test log's proofs need. Returns nv's transcript."""
+    p = provision_args(run)
+    out, h, kd = p["out"], p["h"], p["kd"]
+    for f in os.listdir(out):
+        (out / f).unlink()
+    transcript = []
+    swtpm_start(run)
+    try:
+        if round_ == 1:
+            run.judge("swtpm-eacces", assert_swtpm_eacces, run.transcript("swtpm-probe.txt", probe_sockets(run)))
+        tool(PROVISION, "--tcti", p["tcti"], "--ek-root", run.host.p(pp(run, H.EK_ROOT)),
+             "--ek-intermediates", run.host.p(pp(run, H.EK_INTERMEDIATES)), "--out", out / "srk.pub")
+        tool(PROVISION, "record", "--tcti", p["tcti"], *p["common"], "--out", out / f"{NODE}.record")
+        rec = h / f"record-{round_}"
+        rec.mkdir(mode=0o755)
+        shutil.copyfile(out / f"{NODE}.record", rec / f"{NODE}.record")
+        dev(run, "record-sign", {"record": str(rec / f"{NODE}.record"), "out": str(h / f"sigs-{round_}")})
+        sigs = h / f"sigs-{round_}"
+        rk = h / "record-keys"
+        nv = ["nv", "--tcti", p["tcti"], *p["common"], "--record", out / f"{NODE}.record",
+              "--record-sigs", sigs / f"{NODE}.record.sig1", sigs / f"{NODE}.record.sig2",
+              "--delete-pub", rk / "delete-1.pub.pem", rk / "delete-2.pub.pem", "--slot-a", out / "slot-a.bin",
+              "--record-keys", rk / "record-keys",
+              "--record-keys-sha256", (rk / "record-keys.sha256").read_text().strip()]
+        if delete_keys:
+            r = tool(PROVISION, *nv, capture=True, check=False)
+            transcript.append(f"nv_without_delete_keys_exit={r.returncode}")
+            transcript.append("nv_without_delete_keys=" + " ".join((r.stderr + r.stdout).split())[:400])
+            nv += ["--delete-keys", kd / "operators/delete-1.pem", kd / "operators/delete-2.pem"]
+        r = tool(PROVISION, *nv, capture=True, check=False)
+        transcript.append(f"nv_with_delete_keys_exit={r.returncode}" if delete_keys else f"nv_exit={r.returncode}")
+        names = [line for line in r.stdout.splitlines()
+                 if re.fullmatch(r"(nv_ctr_name|nv_base_name|reset_at_provision)=[0-9a-f]+", line)]
+        transcript += names
+        if r.returncode != 0 or len(names) != 3:
+            if not delete_keys:
+                raise Refused(f"rehearse-deploy: provision nv exited {r.returncode}: {r.stderr.strip()[:400]}")
+        else:
+            (out / "nv-names").write_text("\n".join(names) + "\n")
+            dst = h / "provisioned"
+            shutil.rmtree(dst, ignore_errors=True)
+            dst.mkdir(mode=0o755)
+            for f in ("srk.pub", "nv-names"):
+                shutil.copyfile(out / f, dst / f)
+    finally:
+        swtpm_stop(run)
+    return "\n".join(transcript) + "\n"
+
+
+def install_under_prefix(run: Run) -> str:
+    """host-setup install-release's steps, under the prefix and for the
+    seams launcher: the release and each envelope verified with the seams
+    verifier, then release-keys, the media, the envelopes and the slots
+    into the prefix's node, the seams launcher installed and pin-firmware
+    run. Returns pin-firmware's line."""
+    work = pathlib.Path(run.state["work"])
+    rel, pub, pkg = work / "h/release/release", work / "h/release/release-pub", work / "node/pkg"
+    tool(RELEASE_PY, "verify", "--pub", pub, "--release", rel, "--release-bin", RELEASE_SEAMS)
+    for name, kind in H.ENVELOPES.items():
+        tool(RELEASE_PY, "verify", "--pub", pub, "--release", rel, "--envelope", pkg / name, "--kind", kind,
+             "--release-bin", RELEASE_SEAMS)
+    host = run.host
+    host.mkdir(pp(run, H.RELEASE_KEYS), 0o755)
+    for n in H.RELEASE_KEY_FILES:
+        host.write(pp(run, f"{H.RELEASE_KEYS}/{n}"), (pub / n).read_bytes(), 0o644)
+    node = pp(run, H.NODE)
+    for name in H.MEDIA:
+        host.write(f"{node}/{name}", (rel / name).read_bytes(), 0o644)
+    for name in H.ENVELOPES:
+        host.write(f"{node}/{name}", (pkg / name).read_bytes(), 0o644)
+    host.write(f"{node}/slot-a.bin", host.p(f"{pp(run, H.PROVISIONED)}/slot-a.bin").read_bytes(), 0o644)
+    host.write(f"{node}/slot-b.bin", bytes(HS.measure.BUNDLE_MAX), 0o644)
+    launcher = pp(run, H.LAUNCHER)
+    host.mkdir(str(pathlib.PurePosixPath(launcher).parent), 0o755)
+    host.write(launcher, VM_SEAMS.read_bytes(), 0o755)
+    info = host.ro([host.p(launcher), "--build-info"])
+    if info.splitlines()[:1] != ["SEAMS=1"]:
+        raise Refused(f"rehearse-deploy: {launcher} reports {info.splitlines()[:1]}, not the seams build")
+    return host.change([host.p(launcher), "--root-prefix", host.p(run.state["prefix"]), "pin-firmware", rel])
+
+
+def boot(run: Run, release_seq: str):
+    """The seams launcher as its own transient unit (the production unit's
+    limits and cores), then the console's policy lines."""
+    refuse_production_active(run)
+    cpuset = HS.host_conf(run.host)["cpuset"]
+    Manifest(run.log / "manifest").add("unit", VM_UNIT)
+    run.host.change(["systemd-run", f"--unit={VM_UNIT}", "--collect", "--quiet", "--property=KillMode=mixed",
+                     "--property=TimeoutStopSec=30", "--property=LimitMEMLOCK=infinity", "--property=LimitCORE=0",
+                     f"--property=CPUAffinity={cpuset}", "--", run.host.p(pp(run, H.LAUNCHER)),
+                     "--root-prefix", run.host.p(run.state["prefix"])])
+    log = run.host.p(pp(run, "/var/log/kozane/console.log"))
+    deadline = time.monotonic() + CONSOLE_WAIT_S
+    while True:
+        text = log.read_text(errors="replace") if log.exists() else ""
+        # Only the policy lines leave the root-only console log.
+        lines = "".join(line + "\n" for line in console_view(text).splitlines() if line.startswith("policy:"))
+        try:
+            assert_console(lines, release_seq)
+            break
+        except Failed:
+            if time.monotonic() > deadline or run.host.unit_value(VM_UNIT, "ActiveState") not in ACTIVE:
+                break
+            time.sleep(2)
+    run.judge("console", assert_console, run.transcript("console.txt", lines), release_seq)
+
+
+def cmd_gateway(a):
+    run = Run(a)
+    refuse_production_active(run)
+    HS.check_commit(run.state["commit"])
+    work = pathlib.Path(run.state["work"])
+    h = work / "h"
+    copy_in(run.log / "inbox/client-entry", h / "client-entry")
+    s = run.state
+    dev(run, "ledger", {"client_ip": s["client_ip"], "rule": f"tcp:{s['backend_ip']}/32:{s['backend_port']}",
+                        "wg_endpoint": f"{s['outside_ip']}:{s['wg_port']}",
+                        "rp_endpoint": f"{s['outside_ip']}:{s['rp_port']}"})
+    provision(run, 1, delete_keys=False)
+    dev(run, "package", {})
+    seq = manifest_fields(h / "release/release")["release_seq"]
+    run.judge("pin-firmware", assert_pin, run.transcript("pin-firmware.txt", install_under_prefix(run)), seq)
+    try:
+        boot(run, seq)
+    except BaseException:
+        run.host.change(["systemctl", "stop", VM_UNIT], ok_codes=(0, 5))
+        raise
+    to_outbox(run, h / "client-conf", "client-conf")
+    url = f"http://{s['backend_ip']}:{s['backend_port']}/"
+    print(f"""
+rehearse-deploy: the gateway runs ({VM_UNIT}). Copy {run.log}/outbox/client-conf/ to the client host's
+<CLOG>/inbox/client-conf/ and run there:
+  sudo tools/rehearse-deploy client --log <CLOG> --url {url}""")
+
+
+# ---------------------------------------------------------------- gx10: reprovision, seams0
+
+
+def cmd_reprovision(a):
+    run = Run(a)
+    refuse_production_active(run)
+    run.host.change(["systemctl", "stop", VM_UNIT], ok_codes=(0, 5))
+    text = provision(run, 2, delete_keys=True)
+    run.judge("reprovision", assert_reprovision, run.transcript("reprovision.txt", text))
+    print(f"rehearse-deploy: re-provisioned with the delete keys. Next: sudo tools/rehearse-deploy seams0 --log {run.log}")
+
+
+def cmd_seams0(a):
+    run = Run(a)
+    HS.check_commit(run.state["commit"])
+    dev(run, "seams0", {})
+    text = (pathlib.Path(run.state["work"]) / "h/seams0.txt").read_text()
+    run.judge("seams0", assert_seams0, run.transcript("seams0.txt", text), run.state["commit"])
+    print("rehearse-deploy: SEAMS=0 leg done. Next, on the client host: sudo tools/rehearse-deploy client-teardown "
+          f"--log <CLOG>; then here: sudo tools/rehearse-deploy teardown --log {run.log}")
+
+
+# ---------------------------------------------------------------- gx10: teardown, finish
+
+
+def cmd_teardown(a):
+    run = Run(a)
+    commit, prefix = run.state["commit"], run.state["prefix"]
+    for unit in (VM_UNIT, SWTPM_UNIT):
+        run.host.change(["systemctl", "stop", unit], ok_codes=(0, 5))
+    tool(HOST_SETUP, "teardown-rehearsal", run.log / "manifest", "--confirm", prefix, "--expect-commit", commit,
+         *run.seam_args())
+    r = tool(HOST_CHECK, "clean", "--manifest", run.log / "manifest", *run.seam_args(), capture=True, check=False)
+    run.judge("host-clean", assert_host_clean, run.transcript("host-check-clean.txt", r.stdout), r.returncode)
+    before = json.loads((run.log / "inventory-before.json").read_text())
+    after = inventory(run.seam)
+    (run.log / "inventory-after.json").write_text(json.dumps(after, indent=0, sort_keys=True) + "\n")
+    run.judge("inventory", assert_inventory, before, after)
+    run.judge("git-clean", assert_git_clean, run.transcript("git-status.txt", HS.git("status", "--porcelain")))
+    print(f"rehearse-deploy: torn down. Copy the client's <CLOG>/outbox/ to {run.log}/inbox/client/ and run "
+          f"sudo tools/rehearse-deploy finish --log {run.log}")
+
+
+def cmd_finish(a):
+    run = Run(a)
+    commit = run.state["commit"]
+    if head_commit() != commit:
+        raise Refused(f"rehearse-deploy: the rehearsal ran at {commit}, this tree is at {head_commit()}")
+    gateway = (run.log / "results.txt").read_text() if (run.log / "results.txt").exists() else ""
+    client_results = run.log / "inbox/client/results.txt"
+    client = client_results.read_text() if client_results.exists() else ""
+    problems = verdict(gateway, client)
+    if problems:
+        raise Refused("rehearse-deploy: no REHEARSAL-OK:\n  " + "\n  ".join(problems))
+    line = f"REHEARSAL-OK {commit}"
+    (run.log / "rehearsal-ok").write_text(line + "\n")
+    print(line)
+
+
+# ---------------------------------------------------------------- ul9c
+
+
+def curl(url: str) -> str:
+    r = subprocess.run(["curl", "-sS", "--max-time", "5", "-w", "\ncurl: http=%{http_code}\n", url],
+                       capture_output=True, text=True)
+    return r.stdout if r.returncode == 0 else f"curl exited {r.returncode}: {r.stderr.strip()}\n"
+
+
+def curl_until(url: str) -> str:
+    deadline = time.monotonic() + TUNNEL_WAIT_S
+    while True:
+        text = curl(url)
+        try:
+            assert_curl(text)
+            return text
+        except Failed:
+            if time.monotonic() > deadline:
+                return text
+            time.sleep(3)
+
+
+def cmd_client_keys(a):
+    run = Run(a, fresh=True)
+    check_prefix(a.prefix)
+    refuse_client_state(run)
+    if os.path.lexists(run.seam.p(a.prefix)):
+        raise Refused(f"rehearse-deploy: {a.prefix} exists; tear the last rehearsal down first")
+    run.mkdirs()
+    manifest = Manifest.create(run.log / "manifest", a.prefix, client=True)
+    for p in CLIENT_STATE:
+        manifest.add("path", p)
+    for u in CLIENT_UNITS:
+        manifest.add("unit", u)
+    run.state = {"prefix": a.prefix}
+    run.save()
+    run.host.mkdir(a.prefix, 0o700)
+    tool(CLIENT_SETUP, "install", *run.seam_args())
+    run.host.change(["kzc", "keygen"])
+    tool(CLIENT_SETUP, "export", run.seam.p(f"{a.prefix}/client-entry"), *run.seam_args())
+    to_outbox(run, run.seam.p(f"{a.prefix}/client-entry"), "client-entry")
+    print(f"rehearse-deploy: client keys made. Copy {run.log}/outbox/client-entry/ to gx10:<LOG>/inbox/client-entry/ "
+          "and run there: sudo tools/rehearse-deploy gateway --log <LOG>")
+
+
+def cmd_client(a):
+    run = Run(a)
+    prefix = run.state["prefix"]
+    copy_in(run.log / "inbox/client-conf", run.seam.p(f"{prefix}/client-conf"))
+    tool(CLIENT_SETUP, "configure", run.seam.p(f"{prefix}/client-conf"), *run.seam_args())
+    run.state["url"] = a.url
+    run.state["boot_id_before"] = run.seam.p(BOOT_ID).read_text().strip()
+    run.save()
+    run.judge("curl", assert_curl, run.transcript("curl.txt", curl_until(a.url)))
+    print(f"""
+rehearse-deploy: the tunnel reaches the backend. Owner act on the Windows host (deploy plan T28):
+  wsl --shutdown
+then start the WSL distribution again and run here:
+  sudo tools/rehearse-deploy resume --log {run.log}""")
+
+
+def cmd_resume(a):
+    run = Run(a)
+    url = run.state["url"]
+    text = f"boot_id_before={run.state['boot_id_before']}\nboot_id_after={run.seam.p(BOOT_ID).read_text().strip()}\n"
+    deadline = time.monotonic() + TUNNEL_WAIT_S
+    while True:
+        states = {u: run.host.rc(["systemctl", "is-active", u])[1].strip() for u in CLIENT_UNITS}
+        if all(v == "active" for v in states.values()) or time.monotonic() > deadline:
+            break
+        time.sleep(3)
+    text += "".join(f"unit {u}={v}\n" for u, v in states.items())
+    run.judge("restart", assert_restart, run.transcript("resume.txt", text))
+    run.judge("curl-after-restart", assert_curl, run.transcript("curl-after-restart.txt", curl_until(url)))
+    print("rehearse-deploy: the client came back. Next, on gx10: sudo tools/rehearse-deploy reprovision --log <LOG>")
+
+
+def cmd_client_teardown(a):
+    run = Run(a)
+    prefix = run.state["prefix"]
+    tool(CLIENT_SETUP, "teardown-rehearsal", run.log / "manifest", "--confirm", prefix, *run.seam_args())
+    r = tool(CLIENT_SETUP, "clean", run.log / "manifest", *run.seam_args(), capture=True, check=False)
+    run.judge("client-clean", assert_host_clean, run.transcript("client-clean.txt", r.stdout), r.returncode)
+    for name in ("results.txt", "curl.txt", "resume.txt", "curl-after-restart.txt", "client-clean.txt"):
+        if (run.log / name).exists():
+            to_outbox(run, run.log / name, name)
+    print(f"rehearse-deploy: the client is clean. Copy {run.log}/outbox/ to gx10:<LOG>/inbox/client/")
+
+
+# ---------------------------------------------------------------- in the dev image
+
+
+def dev_main(step: str, p: dict) -> int:
+    """The dev-image half of a phase: keyhost, nodehost and the builds,
+    over the throwaway key directory and node directory in the work dir."""
+    work = pathlib.Path(p["work"])
+    kd, h, node = work / "keys", work / "h", work / "node"
+    roster = kd / "public/roster.sha256"
+    seams = ["--policy-bin", POLICY_SEAMS, "--release-bin", RELEASE_SEAMS]
+    env = dict(os.environ, KOZANE_SIGSUM_SUBMIT=str(work / "sigsum-submit-standin"))
+    h.mkdir(mode=0o755, exist_ok=True)
+    try:
+        if step == "prepare":
+            sh(["make", "-s", "-C", ROOT, "policy-tool", "release-tool", "release-seams", "mksecrets-tool", "vm-seams"])
+            (work / "submitter").write_text("-----BEGIN OPENSSH PRIVATE KEY-----\n")
+            (work / "submitter.pub").write_text(sh([sys.executable, "-B", TESTLOG, "submitter", "--ssh"],
+                                                   capture=True).stdout)
+            (work / "sigsum-submit-standin").write_text(STANDIN.format(testlog=str(TESTLOG)))
+            (work / "sigsum-submit-standin").chmod(0o755)
+            tool(KEYHOST, "init", kd, "--domain", "rehearsal.invalid", "--approver", "alice", "--approver", "bob",
+                 "--submitter-key", work / "submitter")
+            tool(KEYHOST, "add-operators", kd)
+            tool(KEYHOST, "record-keys", kd, "--out", h / "record-keys")
+            pin = roster.read_text().strip()
+            sh(["cargo", "build", "--locked", "--release", "--manifest-path", ROOT / "tools/policy/Cargo.toml",
+                "--features", "test-seams", "--target-dir", REHEARSAL_BUILD / "policy-seams"],
+               env=dict(os.environ, KOZANE_POLICY_GENESIS_PIN=pin))
+            if sh([POLICY_SEAMS, "--build-info"], capture=True).stdout != "SEAMS=1\n" \
+                    or sh([POLICY_SEAMS, "--genesis-pin"], capture=True).stdout != pin + "\n":
+                raise Refused(f"rehearse-deploy: {POLICY_SEAMS} is not the seams build pinned to {roster}")
+            sh(["make", "-s", "-C", ROOT, "policy-tool", f"GENESIS_PIN_FILE={roster}"])
+            tool(NODEHOST, "config", node, "--fleet-id-file", kd / "public/fleet-id", "--roster", roster,
+                 "--node", NODE)
+        elif step == "ledger":
+            tool(KEYHOST, "peers", kd, "--entry", h / "client-entry/entry.txt", "--rp-pub", h / "client-entry/rp.pub",
+                 "--allowed-ip", f"{p['client_ip']}/32", "--rule", p["rule"], "--fleet", node / "fleet/fleet.toml",
+                 "--out", h / "peers")
+            out = tool(KEYHOST, "genesis", kd, "--work", work / "genesis", "--fleet", node / "fleet/fleet.toml",
+                       "--peers", h / "peers/peers.toml", *seams, capture=True).stdout
+            digest = re.search(r"--diff-sha256 ([0-9a-f]{64})$", out, re.M)
+            if not digest:
+                raise Refused("rehearse-deploy: keyhost genesis printed no digest")
+            tool(KEYHOST, "genesis", kd, "--work", work / "genesis", "--diff-sha256", digest[1], *seams)
+            tool(KEYHOST, "log-bundle", kd, "--ledger", work / "genesis/ledger", "--version", "0", "--out", h / "v0",
+                 *seams, env=env)
+            tool(NODEHOST, "client-conf", node, "--peers", h / "peers/peers.toml", "--wg-endpoint", p["wg_endpoint"],
+                 "--rp-endpoint", p["rp_endpoint"], "--wg-listen-port", WG_LISTEN, "--rp-listen-port", RP_LISTEN,
+                 "--out", h / "client-conf")
+        elif step == "record-sign":
+            tool(KEYHOST, "record-sign", kd, "--work", work / "genesis", "--record", p["record"], "--out", p["out"],
+                 *seams)
+        elif step == "package":
+            # nodehost package itself, with the test log's trust policy and
+            # the seams policy build pinned to this roster in place of the
+            # vendored production policy and the shipped build.
+            nh = load("nodehost")
+            nh.TRUST_POLICY, nh.POLICY_BIN = TEST_POLICY, POLICY_SEAMS
+            try:
+                nh.package(argparse.Namespace(nodedir=str(node), keys_pub=str(h / "v0/keys-pub"),
+                                              pin_file=str(roster), provisioned=str(h / "provisioned")))
+            except nh.Refused as e:
+                raise Refused(str(e))
+            sh(["make", "-s", "-C", ROOT, "host-launcher"])
+            tool(RELEASE_PY, "make", "--keys", kd / "release-keys", "--pkg", node / "pkg-public",
+                 "--out", work / "release-raw", "--release-bin", RELEASE_SEAMS)
+            tool(KEYHOST, "log-release", kd, "--release", work / "release-raw", "--out", h / "release", *seams, env=env)
+        elif step == "seams0":
+            dev_seams0(work, kd, h, node, roster)
+        else:
+            raise Refused(f"rehearse-deploy: no dev step {step}")
+    except Refused as e:
+        print(e, file=sys.stderr)
+        return 1
+    return 0
+
+
+def dev_seams0(work, kd, h, node, roster):
+    """T9, T21: the shipped builds with the throwaway keys, no submission:
+    the real nodehost package (MICROKIT_CONFIG=release, the production
+    trust policy), release check-image, policy verify --fleet
+    --package-node and the real keyhost release."""
+    node0 = work / "node0"
+    node0.mkdir(mode=0o700)
+    shutil.copyfile(node / "gateway-template.toml", node0 / "gateway-template.toml")
+    for d in ("node", "fleet"):
+        shutil.copytree(node / d, node0 / d, symlinks=True)
+    for f in ("image.toml", "policy-mldsa65.pub", "sigsum-submitter.pub"):
+        (node0 / "node" / f).unlink(missing_ok=True)
+    sh(["make", "-s", "-C", ROOT, "policy-tool", f"GENESIS_PIN_FILE={roster}", "release-tool", "mksecrets-tool",
+        "host-launcher"])
+    out = []
+    steps = (
+        ("nodehost_package", [sys.executable, "-B", NODEHOST, "package", node0, "--keys-pub", h / "v0/keys-pub",
+                              "--pin-file", roster, "--provisioned", h / "provisioned"]),
+        ("check_image", [RELEASE_BIN, "check-image", "--image", node0 / "pkg/published.img",
+                         "--submitter", h / "v0/keys-pub/sigsum-submitter.pub"]),
+        ("verify_package_node", [POLICY_BIN, "verify", "--fleet", node0 / "fleet/fleet.toml",
+                                 "--package-node", node0 / "pkg/node.sha256"]),
+        ("keyhost_release", [sys.executable, "-B", KEYHOST, "release", kd, "--pkg", node0 / "pkg-public",
+                             "--out", work / "release0"]))
+    try:
+        for name, cmd in steps:
+            rc = sh(cmd, check=False).returncode
+            out.append(f"{name}_exit={rc}")
+            if rc:
+                return
+        fields = manifest_fields(work / "release0/release")
+        out += [f"manifest_seams={fields.get('seams')}", f"manifest_commit={fields.get('commit')}"]
+    finally:
+        (h / "seams0.txt").write_text("\n".join(out) + "\n")
+
+
+# ---------------------------------------------------------------- check-evidence
+
+
+def cmd_check_evidence(a):
+    try:
+        ev = parse_evidence(pathlib.Path(a.evidence).read_text())
+        problems = check_evidence(ev, (pathlib.Path(a.release) / "manifest").read_bytes())
+    except (OSError, Failed) as e:
+        raise Refused(f"rehearse-deploy: check-evidence: {e}")
+    if problems:
+        raise Refused("rehearse-deploy: the evidence is not the fixture's:\n  " + "\n  ".join(problems))
+    print("rehearse-deploy: the evidence ties to the fixture release")
+
+
+# ---------------------------------------------------------------- main
+
+
+COMMANDS = {"prepare": cmd_prepare, "gateway": cmd_gateway, "reprovision": cmd_reprovision, "seams0": cmd_seams0,
+            "teardown": cmd_teardown, "finish": cmd_finish, "client-keys": cmd_client_keys, "client": cmd_client,
+            "resume": cmd_resume, "client-teardown": cmd_client_teardown, "check-evidence": cmd_check_evidence}
+
+
+def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["_dev"]:
+        return dev_main(argv[1], json.loads(argv[2]))
+    ap = argparse.ArgumentParser(prog="rehearse-deploy", description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = {name: sub.add_parser(name) for name in COMMANDS}
+    p["prepare"].add_argument("--expect-commit", required=True)
+    p["prepare"].add_argument("--template", required=True)
+    p["prepare"].add_argument("--client-ip", default=CLIENT_IP)
+    p["client"].add_argument("--url", required=True)
+    p["check-evidence"].add_argument("evidence")
+    p["check-evidence"].add_argument("--release", required=True)
+    for name in ("prepare", "client-keys"):
+        p[name].add_argument("--prefix", default=PREFIX)
+    for name, q in p.items():
+        if name != "check-evidence":
+            q.add_argument("--log", required=True)
+            q.add_argument("--root", default="/", help=argparse.SUPPRESS)
+            q.add_argument("--trusted-uid", type=int, default=0, help=argparse.SUPPRESS)
+    a = ap.parse_args(argv)
+    try:
+        COMMANDS[a.cmd](a)
+    except Refused as e:
+        print(e, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

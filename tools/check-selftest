@@ -241,6 +241,12 @@ CASES_FOR_GATE = {
              "client-setup-gw-path", "client-setup-etc-mode", "client-setup-teardown-confirm",
              "client-setup-teardown-paths", "client-setup-teardown-system", "client-setup-clean",
              "client-setup-safecopy",
+             # M10 deploy plan C8: one per rehearse-deploy assertion and guard.
+             "rehearse-curl", "rehearse-console", "rehearse-pin", "rehearse-eacces", "rehearse-restart",
+             "rehearse-reprovision", "rehearse-seams0", "rehearse-host-clean", "rehearse-git-clean",
+             "rehearse-inventory", "rehearse-production-active", "rehearse-client-state", "rehearse-prefix",
+             "rehearse-manifest-production", "rehearse-verdict", "rehearse-evidence-tie", "rehearse-evidence-sha",
+             "rehearse-ok-commit",
              # M10 plan C2, C5: the release verifier and release.py.
              "release-blob-unchecked", "release-seams-field", "release-attach-cross-check", "release-bin-unchecked",
              "package-debug", "package-waiver", "package-waiver-removed", "mkcert-constraints",
@@ -1977,6 +1983,79 @@ CASES = {
         t, "tools/client-setup", "        data = {n: copy_in(p, work / n) for n, p in keys.items()}",
         "        data = {n: shutil.copyfile(p, work / n).read_bytes() for n, p in keys.items()}"),
         "FAIL deny: export with wg.sk a link"),
+    # M10 deploy plan C8, T24, T26: one case per rehearse-deploy assertion and guard.
+    "rehearse-curl": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '    if text != want:',
+        '    if False:'),
+        'FAIL deny: curl: another body'),
+    "rehearse-console": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '    if "policy: accepted version=0 slot=A lost=0" not in lines:',
+        '    if False:'),
+        'FAIL deny: console: no accepted line'),
+    "rehearse-pin": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '    if m[1] != release_seq:',
+        '    if False:'),
+        'FAIL deny: pin-firmware: another release_seq'),
+    "rehearse-eacces": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '        if result != "EACCES":',
+        '        if False:'),
+        'FAIL deny: swtpm: the control socket accepts'),
+    "rehearse-restart": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '    if before == after:',
+        '    if False:'),
+        'FAIL deny: restart: the same boot ID'),
+    "rehearse-reprovision": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '    if f.get("nv_without_delete_keys_exit") in (None, "0"):',
+        '    if False:'),
+        'FAIL deny: reprovision: nv without the delete keys passed'),
+    "rehearse-seams0": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '    if f.get("manifest_seams") != "0":',
+        '    if False:'),
+        'FAIL deny: seams0: a seams release'),
+    "rehearse-host-clean": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '    if rc != 0 or fails or not any(',
+        '    if False and not any('),
+        'FAIL deny: host-check clean: a FAIL line'),
+    "rehearse-git-clean": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '    if text.strip():\n        raise Failed(f"git status',
+        '    if False:\n        raise Failed(f"git status'),
+        'FAIL deny: git status: a modified file'),
+    "rehearse-inventory": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '            e["type"], e["sha256"] = "file", h.hexdigest()',
+        '            e["type"] = "file"'),
+        'FAIL deny: inventory a changed byte, mtime kept'),
+    "rehearse-production-active": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '        if state in ACTIVE:',
+        '        if False:'),
+        'FAIL deny: prepare while kozane-vm.service is active'),
+    "rehearse-client-state": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '    if present:\n',
+        '    if False:\n'),
+        'FAIL deny: client-keys over an existing client.conf'),
+    "rehearse-prefix": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '    if not p.name.startswith(PREFIX_NAME):',
+        '    if False:'),
+        'FAIL deny: prefix not a rehearsal directory'),
+    "rehearse-manifest-production": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '            hit = H.touches_production(value)',
+        '            hit = None'),
+        'FAIL deny: manifest item a production path'),
+    "rehearse-verdict": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '            elif "FAIL" in got[check]:',
+        '            elif False:'),
+        'FAIL deny: verdict with a failure then a pass'),
+    "rehearse-evidence-tie": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '    if ev["rehearsal_ok"] != ev["commit"]:',
+        '    if False:'),
+        'FAIL deny: evidence the rehearsal at another commit (T24)'),
+    "rehearse-evidence-sha": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '    if ev["release_manifest_sha256"] != hashlib.sha256(manifest).hexdigest():',
+        '    if False:'),
+        'FAIL deny: evidence a fixture manifest one byte off'),
+    "rehearse-ok-commit": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '    if len(hits) != 1 or not HEX40.fullmatch(hits[0]):',
+        '    if not hits:'),
+        'FAIL deny: REHEARSAL-OK two'),
     "provision-seams-unchecked": (["pins"], lambda t: edit(
         t, "tools/provision", '    if r.returncode != 0 or r.stdout != want + "\\n":', "    if False:"),
                                   "FAIL deny: --policy-bin with the shipped build (SEAMS=0)"),
