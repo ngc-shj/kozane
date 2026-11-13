@@ -853,6 +853,7 @@ def case_seams_binary_at_the_default_path(d):
     tree = d / "tree"
     (tree / "tools").mkdir(parents=True)
     shutil.copyfile(MONITOR[-1], tree / "tools/sigsum-monitor")
+    shutil.copyfile(ROOT / "tools/pin.py", tree / "tools/pin.py")
     for rel, src in (("build/release/target/release/release", test_release.SEAMS_BIN),
                      ("build/policy/target/release/policy", W.policy_bin)):
         (tree / rel).parent.mkdir(parents=True)
@@ -1233,6 +1234,7 @@ def case_shipped_binaries_at_the_default_paths(d):
     tree = d / "tree"
     (tree / "tools").mkdir(parents=True)
     shutil.copyfile(MONITOR[-1], tree / "tools/sigsum-monitor")
+    shutil.copyfile(ROOT / "tools/pin.py", tree / "tools/pin.py")
     for rel in ("build/release/target/release/release", "build/policy/target/release/policy",
                 "crates/sigsum-wire/policy/sigsum-generic-2025-1.policy"):
         (tree / rel).parent.mkdir(parents=True)
@@ -1310,7 +1312,7 @@ def case_run_refuses_a_build_without_a_pin(d):
     stub.chmod(0o755)
     before = c.snapshot()
     rc, out = c.monitor("run", "--release-bin", test_release.SEAMS_BIN, "--policy-bin", stub, "--now", NOW, seams=False)
-    return unchanged(c, before, rc, out, "prints no genesis pin ('nope')")
+    return unchanged(c, before, rc, out, "--genesis-pin's output is not 64 lowercase hex digits and LF")
 
 
 def case_shipped_build_with_another_pin(d):
@@ -1319,6 +1321,7 @@ def case_shipped_build_with_another_pin(d):
     tree = d / "tree"
     (tree / "tools").mkdir(parents=True)
     shutil.copyfile(MONITOR[-1], tree / "tools/sigsum-monitor")
+    shutil.copyfile(ROOT / "tools/pin.py", tree / "tools/pin.py")
     for rel in ("build/release/target/release/release", "build/policy/target/release/policy",
                 "crates/sigsum-wire/policy/sigsum-generic-2025-1.policy"):
         (tree / rel).parent.mkdir(parents=True)

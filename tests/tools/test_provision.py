@@ -271,7 +271,7 @@ def seams_fixtures(run_dir: pathlib.Path, ledger: "Ledger", results: list):
                     rc != 0 and "genesis" not in text and "UnknownLog" in text and not out.exists(), text))
     rc, text = default_path("pinned-zero", ledger.shipped_pinned, "--expect-pin", zero)
     results.append(("deny: a pinned shipped build with another --expect-pin",
-                    rc != 0 and f"carries genesis pin {ledger.pin}, --expect-pin" in text and not out.exists(), text))
+                    rc != 0 and f"carries genesis pin {ledger.pin}, " in text and "expect-pin is 0000" in text and not out.exists(), text))
     rc, text = default_path("pinned-upper", ledger.shipped_pinned, "--expect-pin", upper)
     results.append(("deny: a malformed --expect-pin (uppercase)",
                     rc != 0 and "is not 64 lowercase hex digits and LF" in text and not out.exists(), text))
@@ -285,7 +285,7 @@ def seams_fixtures(run_dir: pathlib.Path, ledger: "Ledger", results: list):
     rc, text = tool(run_dir / "none", "record", "--tcti", "none", "--ledger", ledger.dir, "--keys-pub", ledger.keys,
                     "--node", "n1", "--out", out, "--policy-bin", stub, "--expect-pin", pin)
     results.append(("deny: a tools/policy that prints no genesis pin",
-                    rc != 0 and "prints no genesis pin ('pin')" in text and not out.exists(), text))
+                    rc != 0 and "--genesis-pin's output is not 64 lowercase hex digits and LF" in text and not out.exists(), text))
 
 
 def provision(tcti: str, ca: pathlib.Path, out: pathlib.Path, env=None):

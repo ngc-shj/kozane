@@ -43,6 +43,8 @@ import tempfile
 import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+import pin as gpin  # noqa: E402
 CONFIG = pathlib.Path("/etc/kozane/sigsum-submit.toml")
 DEFAULT_DOMAIN = "jpng.jp"
 POLICY_FILE = ROOT / "crates/sigsum-wire/policy/sigsum-generic-2025-1.policy"
@@ -106,12 +108,12 @@ def tools(a, pin) -> str:
         if r.stdout.strip() != want:
             raise Refused(f"sigsum-submit: {binary} reports {r.stdout.strip() or '?'!s}, want {want}")
     if pin is not None:
-        r = run([a.policy_bin, "--genesis-pin"], timeout=60, capture_output=True)
-        if r.returncode != 0 or not re.fullmatch(r"[0-9a-f]{64}\n", r.stdout):
-            raise Refused(f"sigsum-submit: {a.policy_bin} prints no genesis pin ({r.stdout.strip() or '?'!s})")
-        if r.stdout.strip() != pin:
-            raise Refused(f"sigsum-submit: {a.policy_bin} carries genesis pin {r.stdout.strip()}, the config's "
-                          f"genesis_pin is {pin}")
+        try:
+            got = gpin.of_binary(a.policy_bin)
+        except gpin.PinError as e:
+            raise Refused(f"sigsum-submit: {e}")
+        if got != pin:
+            raise Refused(f"sigsum-submit: {a.policy_bin} carries genesis pin {got}, the config's genesis_pin is {pin}")
     return env or SIGSUM_SUBMIT
 
 

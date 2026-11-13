@@ -118,6 +118,8 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+import pin as gpin  # noqa: E402
 RELEASE_BIN = ROOT / "build/release/target/release/release"
 POLICY_BIN = ROOT / "build/policy/target/release/policy"
 AUDIT_VERIFY = ROOT / "tools/audit-verify"
@@ -139,7 +141,6 @@ M10_RELEASE_SEQ = 2
 GATEWAY = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")
 STATE_KEYS = {"logs", "fleets", "gateways", "acks", "findings", "cleared", "genesis_pin"}
 # roster.sha256's format, and `policy --genesis-pin`'s output.
-PIN_LINE = re.compile(r"[0-9a-f]{64}\n")
 
 
 class Unexaminable(Exception):
@@ -450,13 +451,11 @@ def tools(a) -> str:
 def check_pin(a, want: str):
     """D6: the policy build's compiled-in genesis pin is `want`."""
     try:
-        r = subprocess.run([a.policy_bin_path, "--genesis-pin"], capture_output=True, text=True, timeout=30)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        raise Unexaminable(f"{a.policy_bin_path} --genesis-pin: {e}")
-    if r.returncode != 0 or not PIN_LINE.fullmatch(r.stdout):
-        raise Unexaminable(f"{a.policy_bin_path} prints no genesis pin ({(r.stdout or r.stderr).strip()!r})")
-    if r.stdout.strip() != want:
-        raise Unexaminable(f"{a.policy_bin_path} carries genesis pin {r.stdout.strip()}, the monitor's roster.sha256 is {want}")
+        got = gpin.of_binary(a.policy_bin_path)
+    except gpin.PinError as e:
+        raise Unexaminable(str(e))
+    if got != want:
+        raise Unexaminable(f"{a.policy_bin_path} carries genesis pin {got}, the monitor's roster.sha256 is {want}")
 
 
 def run_tool(binary: str, args: list) -> str:
@@ -823,12 +822,10 @@ def cmd_init(a, d: pathlib.Path) -> int:
     if not names or len(set(names)) != len(names) or not all(n.isidentifier() for n in names):
         raise Unexaminable("init needs --fleet NAME KEYS_PUB LEDGER, names distinct identifiers")
     try:
-        pin = pathlib.Path(a.roster_sha256).read_text()
-    except (OSError, UnicodeDecodeError) as e:
-        raise Unexaminable(f"--roster-sha256 {a.roster_sha256}: {e}")
-    if not PIN_LINE.fullmatch(pin):
-        raise Unexaminable(f"--roster-sha256 {a.roster_sha256} is not 64 lowercase hex digits and LF")
-    check_pin(a, pin.strip())
+        pin = gpin.read_file(a.roster_sha256)
+    except gpin.PinError as e:
+        raise Unexaminable(f"--roster-sha256: {e}")
+    check_pin(a, pin)
     logs = {}
     for item in a.checkpoint:
         log_hex, _, rest = item.partition("=")

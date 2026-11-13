@@ -89,7 +89,6 @@ import os
 import pathlib
 import re
 import shutil
-import stat
 import struct
 import subprocess
 import sys
@@ -97,6 +96,8 @@ import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
+import pin as gpin  # noqa: E402
+import safecopy  # noqa: E402
 import measure  # noqa: E402  (the NV index twins, BUNDLE_MAX)
 
 EK_CERT_NV_RSA = "0x01c00002"
@@ -105,7 +106,6 @@ SRK_TEMPLATE = ["-G", "ecc256:aes128cfb", "-g", "sha256", "-a",
 POLICY_BIN = ROOT / "build/policy/target/release/policy"
 MKSECRETS_BIN = ROOT / "build/mksecrets/target/release/mksecrets"
 # roster.sha256's format, and `policy --genesis-pin`'s output (D6).
-PIN_LINE = re.compile(r"[0-9a-f]{64}\n")
 # The fleets' record keys (M8 plan C3): a tracked file, not a flag.
 RECORD_KEYS = ROOT / "tools/provision-record-keys"
 RECORD_DOMAIN = b"kozane-reprovision-v1\0"
@@ -260,41 +260,12 @@ def write_new(path: pathlib.Path, data: bytes, mode: int = 0o644):
 
 def copy_in(src: str, dst: pathlib.Path, what: str) -> pathlib.Path:
     """`src`, a file or a directory tree, copied to the new path `dst` in
-    the scratch directory (M10 Phase 4 D4): every component opened with
-    O_NOFOLLOW (a link is refused, not followed), regular files and
-    directories only, so root never reads the caller's directory in
-    place."""
+    the scratch directory without following a link (tools/safecopy.py, M10
+    Phase 4 D4), so root never reads the caller's directory in place."""
     try:
-        fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError as e:
-        raise Refused(f"provision: {what} {src}: {e.strerror}")
-    try:
-        _copy_fd(fd, dst, what, str(src))
-    finally:
-        os.close(fd)
-    return dst
-
-
-def _copy_fd(fd: int, dst: pathlib.Path, what: str, shown: str):
-    mode = os.fstat(fd).st_mode
-    if stat.S_ISREG(mode):
-        with os.fdopen(os.dup(fd), "rb") as f:
-            data = f.read()
-        with open(dst, "xb") as f:
-            f.write(data)
-    elif stat.S_ISDIR(mode):
-        dst.mkdir(mode=0o700)
-        for name in sorted(os.listdir(fd)):
-            try:
-                child = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
-            except OSError as e:
-                raise Refused(f"provision: {what} {shown}/{name}: {e.strerror}")
-            try:
-                _copy_fd(child, dst / name, what, f"{shown}/{name}")
-            finally:
-                os.close(child)
-    else:
-        raise Refused(f"provision: {what} {shown} is not a regular file or a directory")
+        return safecopy.copy_in(src, dst)
+    except safecopy.CopyError as e:
+        raise Refused(f"provision: {what} {e}")
 
 
 def inside(path: str, root: str) -> bool:
@@ -329,18 +300,10 @@ def check_pin(a, path: str, scratch: pathlib.Path):
         if a.policy_bin:
             return
         raise Refused("provision: the shipped tools/policy needs --expect-pin (the key host's roster.sha256)")
-    want = copy_in(a.expect_pin, scratch / "expect-pin", "--expect-pin").read_bytes().decode("ascii", "replace")
-    if not PIN_LINE.fullmatch(want):
-        raise Refused(f"provision: --expect-pin {a.expect_pin} is not 64 lowercase hex digits and LF")
     try:
-        r = subprocess.run([path, "--genesis-pin"], capture_output=True, text=True, cwd=ROOT)
-    except OSError as e:
-        raise Refused(f"provision: cannot run tools/policy {path}: {e}")
-    if r.returncode != 0 or not PIN_LINE.fullmatch(r.stdout):
-        raise Refused(f"provision: tools/policy {path} prints no genesis pin ({(r.stdout or r.stderr).strip()!r})")
-    if r.stdout != want:
-        raise Refused(f"provision: tools/policy {path} carries genesis pin {r.stdout.strip()}, --expect-pin "
-                      f"{a.expect_pin} is {want.strip()}")
+        gpin.check(path, copy_in(a.expect_pin, scratch / "expect-pin", "--expect-pin"))
+    except gpin.PinError as e:
+        raise Refused(f"provision: --expect-pin {a.expect_pin}: {e}")
 
 
 def policy_binary(a, scratch: pathlib.Path) -> str:

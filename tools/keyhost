@@ -100,6 +100,7 @@ import tomllib
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import handoff  # noqa: E402
+import pin as gpin  # noqa: E402
 
 POLICY_BIN = ROOT / "build/policy/target/release/policy"
 RELEASE_BIN = ROOT / "build/release/target/release/release"
@@ -248,12 +249,10 @@ def policy_of(a, kd: pathlib.Path):
     if a.policy_bin:
         return a.policy_bin
     want = kd / "public/roster.sha256"
-    if not want.is_file():
-        raise Refused(f"keyhost: {want} is missing; the shipped policy build's pin cannot be checked (D6)")
-    got = run([POLICY_BIN, "--genesis-pin"]).decode()
-    if not re.fullmatch(r"[0-9a-f]{64}\n", got) or got != want.read_text():
-        raise Refused(f"keyhost: the shipped policy build pins {got.strip()!r}, not {want}'s "
-                      f"{want.read_text().strip()}; rebuild it with make policy-tool GENESIS_PIN_FILE={want} (D6)")
+    try:
+        gpin.check(POLICY_BIN, want)
+    except gpin.PinError as e:
+        raise Refused(f"keyhost: {e}; rebuild it with make policy-tool GENESIS_PIN_FILE={want} (D6)")
     return POLICY_BIN
 
 
@@ -270,9 +269,10 @@ def fleet_id(kd: pathlib.Path) -> str:
 def add_operators(a) -> None:
     kd, config = known_keydir(a)
     roster = kd / "public/roster.sha256"
-    if not roster.is_file() or not re.fullmatch(r"[0-9a-f]{64}\n", roster.read_text()):
-        raise Refused(f"keyhost: {roster} is missing or malformed; init the key directory with --approver")
-    pin = roster.read_text().strip()
+    try:
+        pin = gpin.read_file(roster)
+    except gpin.PinError as e:
+        raise Refused(f"keyhost: {e}; init the key directory with --approver")
     ops, public = kd / "operators", kd / "public"
     targets = [ops, public / "fleet-id", *(public / f"{n}.pub.pem" for n in RECORD_KEYS + DELETE_KEYS)]
     there = [str(t) for t in targets if t.exists() or t.is_symlink()]

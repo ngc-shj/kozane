@@ -82,6 +82,8 @@ import tomllib
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import hostspec as H  # noqa: E402
+import pin as gpin  # noqa: E402
+import safecopy  # noqa: E402
 import measure  # noqa: E402  (BUNDLE_MAX, a policy slot's size)
 
 DOCKERFILE = ROOT / "docker/Dockerfile"
@@ -388,12 +390,9 @@ def check_build(commit: str):
 
 def read_pin_file(path: str) -> str:
     try:
-        text = pathlib.Path(path).read_text()
-    except OSError as e:
-        raise Refused(f"host-setup: {path}: {e.strerror}")
-    if not re.fullmatch(r"[0-9a-f]{64}\n?", text):
-        raise Refused(f"host-setup: {path} is not 64 lowercase hex digits")
-    return text.strip()
+        return gpin.read_file(path)
+    except gpin.PinError as e:
+        raise Refused(f"host-setup: {e}")
 
 
 def check_policy(host: Host, pin_file: str):
@@ -402,7 +401,10 @@ def check_policy(host: Host, pin_file: str):
     info = host.ro([POLICY_BIN, "--build-info"])
     if info != "SEAMS=0\n":
         raise Refused(f"host-setup: {POLICY_BIN} reports {info.strip()!r}, not SEAMS=0")
-    got = host.ro([POLICY_BIN, "--genesis-pin"]).strip()
+    try:
+        got = gpin.parse(host.ro([POLICY_BIN, "--genesis-pin"]).encode(), f"{POLICY_BIN} --genesis-pin's output")
+    except gpin.PinError as e:
+        raise Refused(f"host-setup: {e}")
     if got != want:
         raise Refused(f"host-setup: {POLICY_BIN} pins {got}, {pin_file} says {want}")
 
@@ -840,29 +842,11 @@ def manufacture_inner(host: Host, a):
 
 def copy_in(src: pathlib.Path, dst: pathlib.Path):
     """A regular file, or a tree of them, copied without following any link
-    (deploy plan D4): a link, a device or a FIFO is refused."""
+    (deploy plan D4; tools/safecopy.py, shared with tools/provision)."""
     try:
-        st = os.lstat(src)
-    except OSError as e:
-        raise Refused(f"host-setup: {src}: {e.strerror}")
-    if stat.S_ISDIR(st.st_mode):
-        dst.mkdir(mode=0o700)
-        for name in sorted(os.listdir(src)):
-            copy_in(src / name, dst / name)
-        return
-    if not stat.S_ISREG(st.st_mode):
-        raise Refused(f"host-setup: {src} is not a regular file or directory")
-    try:
-        fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError as e:
-        raise Refused(f"host-setup: {src}: {e.strerror}")
-    with os.fdopen(fd, "rb") as f:
-        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
-            raise Refused(f"host-setup: {src} is not a regular file")
-        data = f.read(64 << 20)
-    out = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(out, "wb") as f:
-        f.write(data)
+        safecopy.copy_in(src, dst)
+    except safecopy.CopyError as e:
+        raise Refused(f"host-setup: {e}")
 
 
 def inside(path: pathlib.Path, top: pathlib.Path) -> bool:

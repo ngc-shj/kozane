@@ -317,7 +317,7 @@ def operator_cases(w: World) -> list:
     bare = d / "bare"
     assert keyhost("init", bare, "--domain", "example.org")[0] == 0
     rc, text = keyhost("add-operators", bare)
-    out.append(("deny: add-operators without a roster", rc == 1 and "roster.sha256 is missing" in text
+    out.append(("deny: add-operators without a roster", rc == 1 and "roster.sha256: No such file or directory" in text
                 and not (bare / "operators").exists(), text))
 
     rc, text = keyhost("record-keys", kd, "--out", d / "rk")
@@ -509,7 +509,7 @@ def release_cases(w: World) -> list:
     out, d = [], w.d / "rel-repo"
     repo = d / "repo"
     (repo / "tools").mkdir(parents=True)
-    for f in ("keyhost", "handoff.py"):
+    for f in ("keyhost", "handoff.py", "pin.py"):
         shutil.copyfile(ROOT / "tools" / f, repo / "tools" / f)
     (repo / "README").write_text("throwaway\n")
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -586,7 +586,7 @@ def docker_cases(w: World) -> list:
     if ok:
         i = argv.index("-c")
         ok = (argv[i + 2:i + 5] == ["keyhost", str(pin), "log-bundle"] and 'GENESIS_PIN_FILE="$pin"' in argv[i + 1]
-              and "--genesis-pin" in argv[i + 1] and argv[-6:] == ["--ledger", "l", "--version", "0", "--out", "o"])
+              and "tools/pin.py check" in argv[i + 1] and argv[-6:] == ["--ledger", "l", "--version", "0", "--out", "o"])
     out.append(("allow: keyhost-docker mounts the repo, KEYDIR, the cwd and the submitter's directory read-only, "
                 "and pins the build to roster.sha256", ok, text + repr(argv)))
 

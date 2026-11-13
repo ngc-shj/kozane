@@ -63,7 +63,7 @@ if [ -z "$pin" ]; then
 	make -s -C /work policy-tool release-tool >&2 || exit 1
 else
 	make -s -C /work policy-tool release-tool GENESIS_PIN_FILE="$pin" >&2 || exit 1
-	got=$(/work/build/policy/target/release/policy --genesis-pin) || exit 1
-	[ "$got" = "$(cat "$pin")" ] || { echo "keyhost-docker: the policy build pins $got, not $pin (D6)" >&2; exit 1; }
+	python3 -B /work/tools/pin.py check /work/build/policy/target/release/policy "$pin" \
+		|| { echo "keyhost-docker: the policy build does not carry the pin in $pin (D6)" >&2; exit 1; }
 fi
 exec python3 -B /work/tools/keyhost "$@"' keyhost "$pin" "$cmd" "$keydir" "$@"

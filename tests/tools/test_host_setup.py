@@ -295,7 +295,7 @@ class World:
 
     def make_tree(self):
         t = self.tree
-        for rel in ("tools/host-setup", "tools/host-check", "tools/hostspec.py", "tools/measure.py",
+        for rel in ("tools/host-setup", "tools/host-check", "tools/hostspec.py", "tools/pin.py", "tools/safecopy.py", "tools/measure.py",
                     "crates/limits/src/lib.rs"):
             (t / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / rel, t / rel)
@@ -677,7 +677,7 @@ def case_provision(base) -> list:
     os.unlink(w.nodedir / "keys-pub")
     link.rename(w.nodedir / "keys-pub")
     out.append(("provision: a link in NODEDIR is refused, never followed",
-                rc == 0 and rc2 == 1 and "is not a regular file or directory" in text2 and clean(), text + text2))
+                rc == 0 and rc2 == 1 and "keys-pub: Too many levels of symbolic links" in text2 and clean(), text + text2))
     rc, text = w.provision("clear", "--record-keys", w.nodedir / "ledger/v0", "--record-keys-sha256", "0" * 64)
     out.append(("provision: --record-keys inside NODEDIR is refused", rc == 1 and "inside the node directory" in text, text))
     return out

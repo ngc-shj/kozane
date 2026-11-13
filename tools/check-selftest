@@ -235,7 +235,7 @@ CASES_FOR_GATE = {
              "host-check-ca", "host-setup-writable", "host-setup-commit", "host-setup-dirty",
              "host-setup-node-rerun", "host-setup-state", "host-setup-swap", "host-setup-invocation",
              "host-setup-stop-on-failure", "host-setup-verify-first", "host-setup-sha-first", "host-setup-d8-wipe",
-             "host-setup-dry-run", "host-setup-teardown-confirm", "host-setup-qemu-sha", "host-setup-release-keys", "host-setup-expect-pin", "pins-walk-not-tree",
+             "host-setup-dry-run", "host-setup-teardown-confirm", "host-setup-qemu-sha", "host-setup-release-keys", "host-setup-expect-pin", "pins-walk-not-tree", "safecopy-truncates",
              # M10 plan C2, C5: the release verifier and release.py.
              "release-blob-unchecked", "release-seams-field", "release-attach-cross-check", "release-bin-unchecked",
              "package-debug", "package-waiver", "package-waiver-removed", "mkcert-constraints",
@@ -296,7 +296,7 @@ CASES_FOR_GATE = {
                      "keyhost-genesis-restart", "keyhost-genesis-done", "keyhost-diff-binding", "keyhost-sign-pending",
                      "keyhost-sign-genesis-first", "keyhost-record-sign-head", "keyhost-release-commit",
                      "keyhost-release-commit-missing", "keyhost-release-dirty", "keyhost-docker-pin-missing",
-                     "keyhost-docker-pin-passed",
+                     "keyhost-docker-pin-passed", "pin-lf-optional",
                      "handoff-b64-alignment", "handoff-hex-case", "handoff-whitespace", "handoff-link",
                      "handoff-unlisted", "handoff-marker-base64", "handoff-public-mask", "handoff-hex-key-decoded",
                      "handoff-blob-spans", "handoff-unreadable-secret",
@@ -1940,16 +1940,17 @@ CASES = {
     # M10 Phase 4 D6, C3: each consumer's pin comparison and the record
     # keys' sha256, each red alone.
     "provision-pin-unchecked": (["pins"], lambda t: edit(
-        t, "tools/provision", "    if r.stdout != want:\n", "    if False:\n"),
+        t, "tools/provision", "        gpin.check(path, copy_in(", "        gpin.read_file(copy_in("),
                                 "FAIL deny: a pinned shipped build with another --expect-pin"),
     "provision-record-keys-sha-unchecked": (["pins"], lambda t: edit(
         t, "tools/provision", "    if got != a.record_keys_sha256:\n", "    if False:\n"),
                                             "FAIL deny: --record-keys with one extra line under the original sha256"),
     "submit-pin-unchecked": (["transparency"], lambda t: edit(
-        t, "tools/sigsum-submit", "        if r.stdout.strip() != pin:\n", "        if False:\n"),
+        t, "tools/sigsum-submit", "        if got != pin:\n", "        if False:\n"),
                              "FAIL deny: genesis_pin other than the policy build's"),
     "monitor-pin-unchecked": (["transparency"], lambda t: edit(
-        t, "tools/sigsum-monitor", "    if r.stdout.strip() != want:\n", "    if False:\n"),
+        t, "tools/sigsum-monitor", "    if got != want:\n        raise Unexaminable(f\"{a.policy_bin_path} carries",
+        "    if False:\n        raise Unexaminable(f\"{a.policy_bin_path} carries"),
                               "FAIL run refuses a policy build whose pin is not the state's (D6)"),
     # check-pins P43 over the real PD: a decode of another blob.
     "pins-trust-reader": (["pins"], lambda t: edit(
@@ -2268,8 +2269,7 @@ CASES = {
         t, "tools/keyhost", "    if there:\n", "    if False:\n"),
         "FAIL deny: add-operators twice changes nothing"),
     "keyhost-operators-roster": (["transparency"], lambda t: edit(
-        t, "tools/keyhost", '    if not roster.is_file() or not re.fullmatch(r"[0-9a-f]{64}\\n", roster.read_text()):\n',
-        "    if False:\n"),
+        t, "tools/keyhost", "        pin = gpin.read_file(roster)\n", "        pin = \"0\" * 64\n"),
         "FAIL deny: add-operators without a roster"),
     "keyhost-operators-pin-line": (["transparency"], lambda t: edit(
         t, "tools/keyhost", """config.read_text() + f'genesis_pin = "{pin}"\\n')""", "config.read_text())"),
@@ -2383,6 +2383,13 @@ CASES = {
         t, "tools/check-pins", '        if any(part in NOT_TREE + ("third_party",) for part in p.relative_to(root).parts) or rel in allowed:',
         '        if any(part in ("target", "build", "third_party") for part in p.relative_to(root).parts) or rel in allowed:'),
         "FAIL allow a whole other checkout under .claude/worktrees"),
+    # Simplify pass: the one pin reader and the one root-safe copy.
+    "safecopy-truncates": (["pins"], lambda t: edit(
+        t, "tools/safecopy.py", "        if len(data) > limit:\n", "        if False:\n"),
+        "FAIL deny: a file one byte over the limit, not truncated"),
+    "pin-lf-optional": (["transparency"], lambda t: edit(
+        t, "tools/pin.py", 'PIN_LINE = re.compile(rb"[0-9a-f]{64}\\n")', 'PIN_LINE = re.compile(rb"[0-9a-f]{64}\\n?")'),
+        "FAIL file deny: no LF"),
     "transparency-r-check": (["transparency"], lambda t: edit(
         t, "crates/sigsum-wire/src/lib.rs", "    key_is_sound(key) && sound_r && libcrux_ed25519::verify(",
         "    let _ = sound_r;\n    key_is_sound(key) && libcrux_ed25519::verify("),

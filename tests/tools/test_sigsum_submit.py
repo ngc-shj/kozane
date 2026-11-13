@@ -164,7 +164,7 @@ def cases(run: Run) -> list:
     run.stub_policy(f"print({MESSAGE!r}) if sys.argv[1] == 'log-message' else sys.exit(2)\n", pin="not a pin")
     rc, text, called, _ = run.submit(*bundle, config=pinned)
     out.append(("deny: a policy build that prints no genesis pin", rc != 0 and called is None
-                and "prints no genesis pin (not a pin)" in text, text, called))
+                and "--genesis-pin's output is not 64 lowercase hex digits and LF" in text, text, called))
     run.stub_policy(f"print({MESSAGE!r}) if sys.argv[1] == 'log-message' else sys.exit(2)\n")
     upper = run.config_with("upper.toml", f'genesis_pin = "{PIN.upper()}"\n')
     rc, text, called, _ = run.submit(*bundle, config=upper)

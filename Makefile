@@ -356,7 +356,9 @@ transparency: release-tool release-seams policy-tool | $(counts)
 		|| { cat $(counts)/transparency.log; exit 1; }
 	python3 -B tests/tools/test_keyhost.py >> $(counts)/transparency.log 2>&1 \
 		|| { cat $(counts)/transparency.log; exit 1; }
-	grep -E '^(DIFF-ACCEPT|DIFF-REFUSE|DIFF-ASYMMETRIC|SIGSUM-TESTLOG-FIXTURES|SUBMIT-CASES|MONITOR-CASES|HANDOFF-CASES|KEYHOST-CASES) ' $(counts)/transparency.log > $(counts)/transparency
+	python3 -B tests/tools/test_pin.py >> $(counts)/transparency.log 2>&1 \
+		|| { cat $(counts)/transparency.log; exit 1; }
+	grep -E '^(DIFF-ACCEPT|DIFF-REFUSE|DIFF-ASYMMETRIC|SIGSUM-TESTLOG-FIXTURES|SUBMIT-CASES|MONITOR-CASES|HANDOFF-CASES|KEYHOST-CASES|PIN-CASES) ' $(counts)/transparency.log > $(counts)/transparency
 
 bolero_targets := wire/tests::fuzz_parse_never_panics_and_round_trips \
 	policy-wire/tests::fuzz_render_round_trips_and_parse_never_panics \
@@ -452,6 +454,7 @@ pins: release-tool release-seams policy-tool policy-seams mksecrets-tool | $(cou
 	# M10 deploy plan C1, C2: host-check and host-setup under their test seam.
 	python3 -B tests/tools/test_host_check.py >> $(counts)/pins.log || { cat $(counts)/pins.log; exit 1; }
 	python3 -B tests/tools/test_host_setup.py >> $(counts)/pins.log || { cat $(counts)/pins.log; exit 1; }
+	python3 -B tests/tools/test_safecopy.py >> $(counts)/pins.log || { cat $(counts)/pins.log; exit 1; }
 	python3 tests/tools/test_mkcert.py >> $(counts)/pins.log || { cat $(counts)/pins.log; exit 1; }
 	python3 tests/tools/test_policy.py >> $(counts)/pins.log || { cat $(counts)/pins.log; exit 1; }
 	python3 tests/tools/test_audit_verify.py >> $(counts)/pins.log || { cat $(counts)/pins.log; exit 1; }
@@ -471,7 +474,7 @@ pins: release-tool release-seams policy-tool policy-seams mksecrets-tool | $(cou
 	@# M10 plan C11: no suite leaves a test-seams build at a shipped path.
 	@for b in $(release_bin) $(policy_bin); do $$b --build-info | grep -qx 'SEAMS=0' \
 		|| { echo "pins: $$b is not the shipped build after the tool suites"; exit 1; }; done
-	grep -E '^(CHECK-(PINS-RULES|PINS-FIXTURES|SELFTEST-FIXTURES)|PACKAGE-FIXTURES|SECCOMP-FIXTURES|CONFIG-BUILD-FIXTURES|CHECK-MANIFEST-FIXTURES|HARNESS-SIGNAL-FIXTURES|AUDIT-GATE-FIXTURES|RP-COOKIE-TWIN-FIXTURES|CT-RECORD-FIXTURES|CT-SHAPE-FIXTURES|STACK-HEADROOM-FIXTURES|UNIT-COUNTS-FIXTURES|PROOF-LOCK-FIXTURES|SELFTEST-SPLIT-FIXTURES|KANI-GUARD-FIXTURES|VERUS-PAIRING-FIXTURES|VERUS-PAIRED|MIR-GATE-FIXTURES|MEASURE-FIXTURES|VM-FIXTURES|TIMER-SCAN-FIXTURES|KERNEL-CONFIG-FIXTURES|SDK-REPRO-FIXTURES|RELEASE-FIXTURES|IMAGE-CHECK-FIXTURES|PROVISION-FIXTURES|HOST-CHECK-CASES|HOST-SETUP-CASES|MKCERT-FIXTURES|POLICY-FIXTURES|AUDIT-VERIFY-FIXTURES|UNIT-RELEASE-TOOL|UNIT-POLICY-TOOL)' $(counts)/pins.log > $(counts)/pins
+	grep -E '^(CHECK-(PINS-RULES|PINS-FIXTURES|SELFTEST-FIXTURES)|PACKAGE-FIXTURES|SECCOMP-FIXTURES|CONFIG-BUILD-FIXTURES|CHECK-MANIFEST-FIXTURES|HARNESS-SIGNAL-FIXTURES|AUDIT-GATE-FIXTURES|RP-COOKIE-TWIN-FIXTURES|CT-RECORD-FIXTURES|CT-SHAPE-FIXTURES|STACK-HEADROOM-FIXTURES|UNIT-COUNTS-FIXTURES|PROOF-LOCK-FIXTURES|SELFTEST-SPLIT-FIXTURES|KANI-GUARD-FIXTURES|VERUS-PAIRING-FIXTURES|VERUS-PAIRED|MIR-GATE-FIXTURES|MEASURE-FIXTURES|VM-FIXTURES|TIMER-SCAN-FIXTURES|KERNEL-CONFIG-FIXTURES|SDK-REPRO-FIXTURES|RELEASE-FIXTURES|IMAGE-CHECK-FIXTURES|PROVISION-FIXTURES|HOST-CHECK-CASES|HOST-SETUP-CASES|SAFECOPY-CASES|MKCERT-FIXTURES|POLICY-FIXTURES|AUDIT-VERIFY-FIXTURES|UNIT-RELEASE-TOOL|UNIT-POLICY-TOOL)' $(counts)/pins.log > $(counts)/pins
 
 # Builds its own deployment (fresh keys, generated config, release package);
 # see run.py. Packaging a release kernel needs the C9 pass record, hence
