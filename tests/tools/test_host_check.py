@@ -53,6 +53,7 @@ def load(path: pathlib.Path, name: str):
 
 
 HC = load(TOOL, "host_check")
+RD = load(ROOT / "tools/rehearse-deploy", "rehearse_deploy")
 
 # A command stand-in: answers from responses.json by its argv (the tree's
 # root spelled $ROOT), exactly or by the longest `prefix *` key, and logs
@@ -113,7 +114,8 @@ def responses() -> dict:
         show.format("CPUAffinity", H.UNIT): [0, f"{CPUSET}\n"],
         show.format("LimitCORE", H.UNIT): [0, "0\n"],
         show.format("LimitMEMLOCK", H.UNIT): [0, "infinity\n"],
-        show.format("LoadState", "kozane-vm-rehearsal.service"): [0, "not-found\n"],
+        show.format("LoadState", "kozane-rehearsal-swtpm.service"): [0, "not-found\n"],
+        show.format("LoadState", "kozane-rehearsal-vm.service"): [0, "not-found\n"],
         f"findmnt -J -b -o TARGET,SIZE --mountpoint $ROOT{H.LOG_DIR}": [0, json.dumps(
             {"filesystems": [{"target": H.LOG_DIR, "size": 4227842048}]}) + "\n"],
         f"openssl x509 -noout -in $ROOT{H.EK_ROOT}": [0, ""],
@@ -232,9 +234,17 @@ class World:
         self.release.mkdir()
         digest = hashlib.sha256(self.p(H.LAUNCHER).read_bytes()).hexdigest()
         (self.release / "manifest").write_text(f"commit={'0' * 40}\nkozane_vm_sha256={digest}\nrelease_seq=1\n")
+        # The key host's `sha256sum` of release-pub (S5's anchor).
+        self.expect_sums = self.base / "release-pub.sha256"
+        self.expect_sums.write_text("".join(f"{hashlib.sha256((self.expect_keys / n).read_bytes()).hexdigest()}  {n}\n"
+                                            for n in H.RELEASE_KEY_FILES))
+        # T8: the manifest rehearse-deploy writes, through its Manifest: its
+        # build in the tree and its two transient units (no unit file).
         self.manifest = self.base / "rehearsal.manifest"
-        self.manifest.write_text("prefix /srv/kozane-rehearsal\npath /etc/systemd/system/kozane-vm-rehearsal.service\n"
-                                 "unit kozane-vm-rehearsal.service\n")
+        m = RD.Manifest.create(self.manifest, "/srv/kozane-rehearsal")
+        m.add("path", str(RD.REHEARSAL_BUILD))
+        m.add("unit", RD.SWTPM_UNIT)
+        m.add("unit", RD.VM_UNIT)
         for name in ("ip", "systemctl", "findmnt", "openssl", "pgrep"):
             self.shim(name)
 
@@ -242,6 +252,7 @@ class World:
         class A:
             release = str(self.release)
             expect_release_keys = str(self.expect_keys)
+            expect_release_keys_sha256 = None
             manifest = str(self.manifest)
         for k, v in kw.items():
             setattr(A, k, v)
@@ -419,8 +430,14 @@ CASES = {
     "HC-release-keys": ([("another key", lambda w: (w.expect_keys / "ml-dsa-65.pub").write_text("rotated\n"),
                           "ml-dsa-65.pub differs from --expect-release-keys"),
                          ("an extra file", write(f"{H.RELEASE_KEYS}/old.pub", "x\n"), "holds ['ed25519.pub', 'ml-dsa-65.pub', "
-                                                                                     "'old.pub'")],
-                        (args(expect_release_keys=None), "--expect-release-keys is missing")),
+                                                                                     "'old.pub'"),
+                         ("a digest off --expect-release-keys-sha256", lambda w: (
+                             w.expect_sums.write_text(w.expect_sums.read_text().replace(
+                                 hashlib.sha256(b"synthetic ml-dsa-65.pub\n").hexdigest(), "5" * 64)),
+                             {"expect_release_keys": None, "expect_release_keys_sha256": str(w.expect_sums)})[1],
+                          "ml-dsa-65.pub has sha256")],
+                        (args(expect_release_keys=None), "--expect-release-keys and --expect-release-keys-sha256 "
+                                                         "are missing")),
     "HC-node-files": ([("another image", write(f"{H.NODE}/published.img", "another image\n"),
                         "published.img has sha256"),
                        ("an envelope 0666", chmod(f"{H.NODE}/tls_secrets.env", 0o666), "tls_secrets.env has mode 0666")],
@@ -430,14 +447,18 @@ CASES = {
                       "the release manifest says 1111"),
                      ("0775", chmod(H.LAUNCHER, 0o775), "kozane-vm is uid")],
                     (args(release=None), "--release is missing")),
-    "CL-paths": ([("a unit file left", write("/etc/systemd/system/kozane-vm-rehearsal.service", "[Unit]\n"),
-                   "left /etc/systemd/system/kozane-vm-rehearsal.service")],
+    "CL-paths": ([("the rehearsal's build left", write(f"{RD.REHEARSAL_BUILD}/policy-seams/release/policy", "x\n"),
+                   f"left {RD.REHEARSAL_BUILD}")],
                  (args(manifest=None), "--manifest is missing")),
     "CL-prefix": ([("the prefix left", lambda w: w.dir("/srv/kozane-rehearsal/etc"), "prefix /srv/kozane-rehearsal exists")],
                   (lambda w: w.manifest.write_text("path relative\n"), "is not a plain absolute path")),
-    "CL-units": ([("the unit loaded", respond(SHOW.format("LoadState", "kozane-vm-rehearsal.service"), 0, "loaded\n"),
-                   "kozane-vm-rehearsal.service is loaded")],
-                 (unrespond(SHOW.format("LoadState", "kozane-vm-rehearsal.service")), "exited 99")),
+    "CL-units": ([("the rehearsal VM's transient unit loaded",
+                   respond(SHOW.format("LoadState", "kozane-rehearsal-vm.service"), 0, "loaded\n"),
+                   "kozane-rehearsal-vm.service is loaded"),
+                  ("the rehearsal swtpm's transient unit loaded",
+                   respond(SHOW.format("LoadState", "kozane-rehearsal-swtpm.service"), 0, "loaded\n"),
+                   "kozane-rehearsal-swtpm.service is loaded")],
+                 (unrespond(SHOW.format("LoadState", "kozane-rehearsal-swtpm.service")), "exited 99")),
     "CL-processes": ([("a swtpm left", respond(f"pgrep -u {H.SWTPM_USER},{H.QEMU_USER}", 0, "4242\n"), "run: 4242")],
                      (respond(f"pgrep -u {H.SWTPM_USER},{H.QEMU_USER}", 2, ""), "pgrep -u kozane-swtpm,kozane-qemu exited 2")),
 }
@@ -546,6 +567,12 @@ def cli_cases(base: pathlib.Path) -> list:
         ok = (rc == 0 and lines[0] == f"root={w.root}" and lines[1:-1] == [f"ok {c}" for c in want]
               and lines[-1] == f"checks={len(want)}")
         out.append((f"cli: {phase} all ok, checks={len(want)}", ok, text))
+    d = base / "cli-sums"
+    d.mkdir()
+    w = World(d)
+    rc, text = w.cli("start", "--release", str(w.release), "--expect-release-keys-sha256", str(w.expect_sums))
+    out.append(("cli: start against the key host's sha256 list alone (S5) all ok",
+                rc == 0 and "ok HC-release-keys" in text and "FAIL" not in text, text))
     d = base / "cli-deny"
     d.mkdir()
     w = World(d)

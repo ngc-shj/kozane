@@ -30,11 +30,17 @@ nodedir=$(realpath -m -- "$nodedir")
 case "$nodedir/" in
 "$repo"/*) echo "nodehost-docker: NODEDIR $nodedir is inside the repository" >&2; exit 2 ;;
 esac
-# Root's node state (host.md) is never mounted into the container.
+# Root's node state (host.md) is never mounted into the container: neither
+# a directory in it nor one holding it (/, /etc, /var/lib).
 for d in "$here" "$nodedir"; do
 	case "$d/" in
 	/etc/kozane/* | /var/lib/kozane/*) echo "nodehost-docker: $d is root's node state; it is never mounted" >&2; exit 2 ;;
 	esac
+	for s in /etc/kozane /var/lib/kozane; do
+		case "$s/" in
+		"${d%/}"/*) echo "nodehost-docker: $d holds root's node state ($s); it is never mounted" >&2; exit 2 ;;
+		esac
+	done
 done
 # A bind mount needs its source; template makes NODEDIR.
 [ -d "$nodedir" ] || { [ "$cmd" = template ] && mkdir -p -m 700 "$nodedir"; } \
@@ -73,7 +79,7 @@ exec docker run --rm -i -w "$here" \
 	"${KOZANE_IMAGE:-kozane-dev:latest}" \
 	sh -c 'pin=$1; shift
 if [ -n "$pin" ]; then
-	make -s -C /work policy-tool mksecrets-tool GENESIS_PIN_FILE="$pin" >&2 || exit 1
+	GENESIS_PIN_FILE="$pin" make -s -C /work policy-tool mksecrets-tool >&2 || exit 1
 	python3 -B /work/tools/pin.py check /work/build/policy/target/release/policy "$pin" \
 		|| { echo "nodehost-docker: the policy build does not carry the pin in $pin (D6)" >&2; exit 1; }
 elif [ "$1" != template ]; then

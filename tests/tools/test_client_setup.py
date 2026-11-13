@@ -385,6 +385,15 @@ def tree_cases(w: World) -> list:
         q.chmod(mode)
         out.append((f"deny: {rel} group-writable", rc == 1 and "a non-root user can write" in text
                     and f"{q} has mode" in text and calls == [], text))
+    # S10: the seam with geteuid() answering 0.
+    w.log.write_text("")
+    as_root = ("import os, runpy, sys\nos.geteuid = lambda: 0\nsys.argv = sys.argv[1:]\n"
+               "runpy.run_path(sys.argv[0], run_name='__main__')\n")
+    r = subprocess.run([sys.executable, "-B", "-c", as_root, str(w.tree / "tools/client-setup"), "install", "--dry-run",
+                        "--root", str(w.root), "--trusted-uid", str(os.getuid())], capture_output=True, text=True,
+                       env=dict(os.environ, PATH=f"{w.bin}:{os.environ['PATH']}"))
+    out.append(("deny: the test seam as root (S10)", r.returncode == 1 and "test seam; refused as root" in r.stderr
+                and w.log.read_text() == "", r.stdout + r.stderr))
     return out
 
 

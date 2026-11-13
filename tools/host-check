@@ -3,8 +3,13 @@
 
 Usage:
   host-check install
-  host-check start --release DIR --expect-release-keys DIR
+  host-check start --release DIR (--expect-release-keys DIR | --expect-release-keys-sha256 FILE)
   host-check clean --manifest FILE
+
+--expect-release-keys is a copy of the release public keys, and
+--expect-release-keys-sha256 their `sha256sum` lines, carried from the key
+host apart from the hand-off: the hand-off's own release-pub/ is no anchor
+for the keys installed from it.
 
 It prints `root=<path>`, then `ok <check>` or `FAIL <check>: <found>` for
 each check of the phase, then `checks=<n>`, and exits 0 only when every
@@ -497,20 +502,35 @@ def pin(ctx):
 
 @check("HC-release-keys", START, f"{H.RELEASE_KEYS}/", *H.RELEASE_KEY_FILES)
 def release_keys(ctx):
-    if not ctx.args.expect_release_keys:
-        raise unevaluable("--expect-release-keys is missing")
+    # Either anchor must come from the key host apart from the hand-off:
+    # the hand-off's own release-pub would only compare a copy with itself.
+    keys_dir = ctx.args.expect_release_keys
+    sums_file = getattr(ctx.args, "expect_release_keys_sha256", None)
+    if not keys_dir and not sums_file:
+        raise unevaluable("--expect-release-keys and --expect-release-keys-sha256 are missing")
+    sums = None
+    if sums_file:
+        try:
+            sums = H.parse_sha256sums(pathlib.Path(sums_file).read_text(), H.RELEASE_KEY_FILES)
+        except (OSError, UnicodeDecodeError, ValueError) as e:
+            raise unevaluable(f"--expect-release-keys-sha256 {sums_file}: {e}")
     ctx.owned(H.RELEASE_KEYS, dir=True, max_mode=0o755)
     names = sorted(os.listdir(ctx.p(H.RELEASE_KEYS)))
     if names != sorted(H.RELEASE_KEY_FILES):
         raise Fail(f"{H.RELEASE_KEYS} holds {names}, want {sorted(H.RELEASE_KEY_FILES)}")
     for name in H.RELEASE_KEY_FILES:
         ctx.owned(f"{H.RELEASE_KEYS}/{name}", dir=False, max_mode=0o644)
-        try:
-            want = (pathlib.Path(ctx.args.expect_release_keys) / name).read_bytes()
-        except OSError as e:
-            raise unevaluable(f"--expect-release-keys {name}: {e.strerror}")
-        if ctx.p(f"{H.RELEASE_KEYS}/{name}").read_bytes() != want:
-            raise Fail(f"{H.RELEASE_KEYS}/{name} differs from --expect-release-keys")
+        have = ctx.p(f"{H.RELEASE_KEYS}/{name}").read_bytes()
+        if keys_dir:
+            try:
+                want = (pathlib.Path(keys_dir) / name).read_bytes()
+            except OSError as e:
+                raise unevaluable(f"--expect-release-keys {name}: {e.strerror}")
+            if have != want:
+                raise Fail(f"{H.RELEASE_KEYS}/{name} differs from --expect-release-keys")
+        if sums is not None and hashlib.sha256(have).hexdigest() != sums[name]:
+            raise Fail(f"{H.RELEASE_KEYS}/{name} has sha256 {hashlib.sha256(have).hexdigest()}, "
+                       f"--expect-release-keys-sha256 says {sums[name]}")
 
 
 @check("HC-node-files", START, *H.MEDIA, *H.ENVELOPES, *H.SLOTS)
@@ -581,6 +601,7 @@ def main(argv=None) -> int:
     ap.add_argument("phase", choices=(INSTALL, START, CLEAN))
     ap.add_argument("--release")
     ap.add_argument("--expect-release-keys")
+    ap.add_argument("--expect-release-keys-sha256")
     ap.add_argument("--manifest")
     ap.add_argument("--root", default="/", help=argparse.SUPPRESS)
     ap.add_argument("--trusted-uid", type=int, default=0, help=argparse.SUPPRESS)

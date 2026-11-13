@@ -14,13 +14,22 @@ install` all ok; re-runs over the key, the state and the pin leave them
 byte-identical; the tree's guards (a user-writable path, --expect-commit);
 teardown's confirm; provision's cleanup, stop-on-failure and InvocationID;
 D8's wipe; install-release's verify-before-install and kozane-vm's sha256
-before it runs; QEMU from the Dockerfile's pin.
+before it runs; QEMU from the Dockerfile's pin. Code review round 1:
+teardown on rehearse-deploy's own manifest and its membership, manifest and
+walk denials (S1, T8); the pin's floor and pin-firmware before the launcher
+(S4); the release-pub sha256 list (S5); the sources in the tree check (S6);
+the pin file's name (S7); the unmount when the wipe raises (S8); handoff
+over each output (S9); the seam refused as root (S10); provision's inputs
+from their own flags (F2).
 
 Usage: python3 tests/tools/test_host_setup.py
 Prints "HOST-SETUP-CASES <n>" and exits non-zero on any mismatch.
 """
 
+import base64
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 import pathlib
@@ -39,8 +48,13 @@ import test_host_check as THC  # noqa: E402
 UPLINK, CPUSET, HOST_ADDR = THC.UPLINK, THC.CPUSET, THC.HOST_ADDR
 PIN = "7e" * 32
 PAYLOAD = b"SYNTHETIC qemu-9.0.0.tar.xz\n"
-DELETE_KEYS = (b"-----BEGIN PRIVATE KEY-----\nSYNTHETICONE\n-----END PRIVATE KEY-----\n"
-               b"-----BEGIN PRIVATE KEY-----\nSYNTHETICTWO\n-----END PRIVATE KEY-----\n")
+# Bodies long enough to hold handoff's 16-byte windows (S9's deny).
+DELETE_BODIES = (b"SYNTHETIC delete key one 0123456789A", b"SYNTHETIC delete key two 0123456789A")
+DELETE_KEYS = b"".join(b"-----BEGIN PRIVATE KEY-----\n" + base64.b64encode(body) + b"\n-----END PRIVATE KEY-----\n"
+                       for body in DELETE_BODIES)
+# Runs a tool with os.geteuid() answering 0: the seam refused as root (S10).
+AS_ROOT = ("import os, runpy, sys\nos.geteuid = lambda: 0\nsys.argv = sys.argv[1:]\n"
+           "runpy.run_path(sys.argv[0], run_name='__main__')\n")
 GATEWAY_TOML = """[gateway]
 inside_ip = "10.99.0.1"
 inside_prefix = "10.99.0.0/24"
@@ -199,16 +213,29 @@ elif name == "kozane-vm":
     elif argv[0] == "pin-firmware":
         rel = pathlib.Path(argv[1])
         import hashlib
+        if os.environ.get("HS_PIN_FAIL"):
+            sys.stderr.write("kozane-vm: the release does not verify (as told)\n")
+            sys.exit(1)
+        if not all((P("/etc/kozane/release-keys") / n).is_file()
+                   for n in ("ed25519.pub", "ml-dsa-65.pub", "sigsum-submitter.pub")):
+            sys.stderr.write("kozane-vm: no release-keys\n")
+            sys.exit(1)
+        seq = int(next(l for l in (rel / "manifest").read_text().splitlines() if l.startswith("release_seq="))[12:])
         d = {n: hashlib.sha256((rel / n).read_bytes()).hexdigest() for n in ("boot.desc", "u-boot.bin", "published.img")}
         pin = P("/etc/kozane/firmware.pin")
+        if pin.exists():
+            cur = int(next(l for l in pin.read_text().splitlines() if l.startswith("release_seq="))[12:])
+            if seq < cur:
+                sys.stderr.write(f"kozane-vm: release_seq {seq} is below the pinned {cur}\n")
+                sys.exit(1)
         text = (f"boot_desc_sha256={d['boot.desc']}\nfirmware_sha256={d['u-boot.bin']}\n"
-                f"loader_img_sha256={d['published.img']}\nrelease_seq=1\n")
+                f"loader_img_sha256={d['published.img']}\nrelease_seq={seq}\n")
         if not pin.exists() or pin.read_text() != text:
             tmp = pin.with_name(".pin.new")
             tmp.write_text(text)
             os.chmod(tmp, 0o600)
             os.rename(tmp, pin)
-        print("kozane-vm: pinned release_seq=1")
+        print(f"kozane-vm: pinned release_seq={seq}")
 '''
 
 # tools/provision's stand-in: logs, fails on HS_PROVISION_FAIL=<step>,
@@ -230,12 +257,23 @@ if "--delete-keys" in argv:
 if os.environ.get("HS_PROVISION_FAIL") == step:
     print("provision: failing as told")
     sys.exit(1)
+if "--delete-keys" in argv and os.environ.get("HS_PROVISION_PLANT_DIR"):
+    # A directory among the keys: host-setup's wipe raises on it.
+    (pathlib.Path(arg("--delete-keys", 2)[0]).parent / "planted").mkdir()
+# A secret leaked into an output (S9): swtpm.key's bytes, or a delete
+# key's decoded body.
+leak = b""
+if os.environ.get("HS_PROVISION_LEAK") == "swtpm":
+    leak = bytes.fromhex(pathlib.Path(conf["root"], "etc/kozane/swtpm.key").read_text().strip())
+elif os.environ.get("HS_PROVISION_LEAK") == "delete" and "--delete-keys" in argv:
+    import base64
+    leak = base64.b64decode(pathlib.Path(arg("--delete-keys", 2)[1]).read_bytes().split(b"\n")[1])
 if step == "clear":
-    pathlib.Path(arg("--out")).write_bytes(b"SYNTHETIC srk")
+    pathlib.Path(arg("--out")).write_bytes(b"SYNTHETIC srk" + leak)
 elif step == "record":
     pathlib.Path(arg("--out")).write_text("body_sha256=00\nfleet_id=cd\nnode=gw1\nreset_at_provision=0\nsrk_name=00\nv0=0\n")
 else:
-    pathlib.Path(arg("--slot-a")).write_bytes(b"SYNTHETIC slot")
+    pathlib.Path(arg("--slot-a")).write_bytes(b"SYNTHETIC slot" + leak)
     print("nv_ctr_name=000b11\nnv_base_name=000b22\nreset_at_provision=0\nprovision: NV state at version 0")
 '''
 
@@ -296,9 +334,15 @@ class World:
     def make_tree(self):
         t = self.tree
         for rel in ("tools/host-setup", "tools/host-check", "tools/hostspec.py", "tools/pin.py", "tools/safecopy.py", "tools/measure.py",
-                    "crates/limits/src/lib.rs"):
+                    "tools/handoff.py", "crates/limits/src/lib.rs"):
             (t / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / rel, t / rel)
+        # Stand-ins for the other sources host-setup checks (S6), as a
+        # fresh clone has them.
+        for rel in ("third_party/README", "host/Cargo.toml", "client/Cargo.toml", "Makefile", "Cargo.toml", "Cargo.lock",
+                    "rust-toolchain.toml"):
+            (t / rel).parent.mkdir(parents=True, exist_ok=True)
+            (t / rel).write_text(f"SYNTHETIC {rel}\n")
         conf = repr(str(self.conf))
         for rel, text in (("tools/provision", PROVISION), ("tools/release.py", RELEASE_PY)):
             (t / rel).write_text(text.replace("__CONF__", conf))
@@ -350,13 +394,33 @@ class World:
         (self.root / "usr/bin/swtpm").chmod(0o755)
 
     def make_nodedir(self):
-        n = self.nodedir
-        (n / "ledger").mkdir(parents=True)
-        (n / "ledger/v0").write_text("SYNTHETIC ledger\n")
-        (n / "keys-pub").mkdir()
-        (n / "keys-pub/ed25519.pub").write_text("SYNTHETIC\n")
-        for name in ("gw1.record.sig1", "gw1.record.sig2", "delete-1.pub.pem", "delete-2.pub.pem"):
-            (n / name).write_text(f"SYNTHETIC {name}\n")
+        """NODEDIR, and the handed-on inputs where rehearse-deploy keeps
+        them (h/v0: log-bundle's out; h/sigs-1: record-sign's; h/record-keys:
+        record-keys')."""
+        self.nodedir.mkdir()
+        h = self.base / "h"
+        self.bundle, self.sigs, self.record_keys = h / "v0", h / "sigs-1", h / "record-keys/record-keys"
+        (self.bundle / "ledger").mkdir(parents=True)
+        (self.bundle / "ledger/v0").write_text("SYNTHETIC ledger\n")
+        (self.bundle / "keys-pub").mkdir()
+        (self.bundle / "keys-pub/ed25519.pub").write_text("SYNTHETIC\n")
+        self.sigs.mkdir()
+        for name in ("gw1.record.sig1", "gw1.record.sig2"):
+            (self.sigs / name).write_text(f"SYNTHETIC {name}\n")
+        self.record_keys.parent.mkdir()
+        self.record_keys.write_text(f"{'cd' * 16} {'ab' * 32}\n")
+        for name in ("delete-1.pub.pem", "delete-2.pub.pem"):
+            (self.record_keys.parent / name).write_text(f"SYNTHETIC {name}\n")
+
+    def inputs(self, step: str) -> list:
+        """provision's input flags for `step`."""
+        if step == "clear":
+            return []
+        out = ["--bundle", self.bundle]
+        if step == "nv":
+            out += ["--record-sigs", self.sigs, "--record-keys", self.record_keys,
+                    "--record-keys-sha256", hashlib.sha256(self.record_keys.read_bytes()).hexdigest()]
+        return out
 
     def make_release(self):
         rel = self.handoff / "release"
@@ -371,6 +435,10 @@ class World:
         pub.mkdir()
         for name in H.RELEASE_KEY_FILES:
             (pub / name).write_text(f"SYNTHETIC {name}\n")
+        # The key host's `sha256sum` of release-pub, carried apart (S5).
+        self.pub_sums = self.base / "release-pub.sha256"
+        self.pub_sums.write_text("".join(f"{hashlib.sha256((pub / n).read_bytes()).hexdigest()}  {n}\n"
+                                         for n in H.RELEASE_KEY_FILES))
         self.package.mkdir()
         for name in H.ENVELOPES:
             (self.package / name).write_text(f"SYNTHETIC {name}\n")
@@ -401,12 +469,21 @@ class World:
     def system(self) -> tuple:
         return self.setup("install-system", "--uplink", UPLINK, "--cpuset", CPUSET, "--gateway-toml", self.gateway_toml)
 
-    def provision(self, step: str, *extra, **env) -> tuple:
+    def provision(self, step: str, *extra, stdin: bytes = None, inputs: list = None, **env) -> tuple:
         node = () if step == "clear" else ("--node", "gw1")
-        return self.setup("provision", step, self.nodedir, "--expect-pin", self.pin_file, *node, *extra, **env)
+        return self.setup("provision", step, self.nodedir, "--expect-pin", self.pin_file, *node,
+                          *(self.inputs(step) if inputs is None else inputs), *extra, stdin=stdin, **env)
 
-    def install_release(self, **env) -> tuple:
-        return self.setup("install-release", self.handoff, "--package", self.package, **env)
+    def install_release(self, *extra, sums: bool = True, **env) -> tuple:
+        return self.setup("install-release", self.handoff, "--package", self.package,
+                          *(["--expect-release-pub-sha256", self.pub_sums] if sums else []), *extra, **env)
+
+    def as_root(self, tool: str, *args) -> tuple:
+        """`tool` under the seam with geteuid() answering 0 (S10)."""
+        r = subprocess.run([sys.executable, "-B", "-c", AS_ROOT, str(self.tree / "tools" / tool), *map(str, args),
+                            "--root", str(self.root), "--trusted-uid", str(os.getuid())],
+                           capture_output=True, text=True, env=self.env())
+        return r.returncode, r.stdout + r.stderr
 
     def p(self, fixed: str) -> pathlib.Path:
         return self.root / fixed.lstrip("/")
@@ -449,6 +526,31 @@ def fresh(base: pathlib.Path, name: str) -> World:
     return World(d)
 
 
+_RD = []
+
+
+def rehearse_deploy():
+    """tools/rehearse-deploy as a module: its Manifest and unit names are
+    what teardown-rehearsal and host-check clean receive (T8)."""
+    if not _RD:
+        loader = importlib.machinery.SourceFileLoader("rehearse_deploy", str(ROOT / "tools/rehearse-deploy"))
+        module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(module)
+        _RD.append(module)
+    return _RD[0]
+
+
+def rehearsal_manifest(w: World, path: pathlib.Path, prefix: str = "/srv/kozane-rehearsal") -> pathlib.Path:
+    """The manifest a gx10 rehearsal leaves: the prefix, its build in the
+    tree (rehearse-deploy's REHEARSAL_BUILD there) and both transient units."""
+    rd = rehearse_deploy()
+    m = rd.Manifest.create(path, prefix)
+    m.add("path", str(w.tree / "build/rehearsal"))
+    m.add("unit", rd.SWTPM_UNIT)
+    m.add("unit", rd.VM_UNIT)
+    return path
+
+
 def populated(base: pathlib.Path, name: str) -> tuple:
     w = fresh(base, name)
     steps = full(w)
@@ -460,7 +562,7 @@ def populated(base: pathlib.Path, name: str) -> tuple:
 
 def case_empty_root(base) -> list:
     w = fresh(base, "empty")
-    steps = full(w)
+    steps = sequence = full(w)
     ran = all(rc == 0 for _, rc, _ in steps) and len(steps) == 7
     out = [("run: the whole sequence on an empty root", ran, "\n".join(f"{n} {rc}\n{o}" for n, rc, o in steps))]
     rc, text = w.check("install")
@@ -481,14 +583,19 @@ def case_empty_root(base) -> list:
     out.append(("run: provision's outputs are new 0644 files in the root-owned output dir",
                 names == ["gw1.record", "nv-names", "slot-a.bin", "srk.pub"] and set(modes.values()) == {"0o644"},
                 f"{names} {modes}"))
-    copied = [c for c in w.calls() if c.startswith("provision ") and "$BASE/node" in c]
-    out.append(("run: provision reads copies, never NODEDIR in place", not copied and any(
+    copied = [c for c in w.calls() if c.startswith("provision ") and "$BASE/" in c]
+    out.append(("run: provision reads copies, never NODEDIR or the handed-on inputs in place", not copied and any(
         c.startswith("provision record") for c in w.calls()), "\n".join(copied)))
     steps = [c for c in w.calls() if c.startswith(("provision record", "provision nv"))]
     out.append(("run: record and nv hand tools/provision the expected pin", len(steps) == 2 and all(
         "--expect-pin" in c for c in steps), "\n".join(steps)))
-    rc, text = w.check("start", "--release", w.handoff / "release", "--expect-release-keys", w.handoff / "release-pub")
+    rc, text = w.check("start", "--release", w.handoff / "release", "--expect-release-keys-sha256", w.pub_sums)
     out.append(("run: install-release ends with host-check start all ok", rc == 0 and "FAIL" not in text, text))
+    printed = "\n".join(o for n, _, o in sequence if n == "install-release")
+    want = [f"host-setup: release-pub {n} sha256 {hashlib.sha256((w.handoff / 'release-pub' / n).read_bytes()).hexdigest()}"
+            for n in H.RELEASE_KEY_FILES]
+    out.append(("run: install-release prints each installed release-pub sha256 (S5)",
+                all(line in printed.splitlines() for line in want), printed))
     netplan = w.p(H.NETPLAN).read_text() if w.p(H.NETPLAN).exists() else ""
     out.append(("run: the uplink's address moved onto br-kozane-out and was recorded",
                 f'addresses: ["{HOST_ADDR}"]' in netplan and "netplan try --timeout 120" in w.calls()
@@ -510,15 +617,14 @@ def case_dry_run(base) -> list:
     out = []
     if any(rc for _, rc, _ in steps):
         return [("dry-run: the populated root", False, "\n".join(o for _, _, o in steps))]
-    manifest = w.base / "rehearsal.manifest"
-    manifest.write_text("prefix /srv/kozane-rehearsal\nunit kozane-vm-rehearsal.service\n")
+    manifest = rehearsal_manifest(w, w.base / "rehearsal.manifest")
     (w.root / "srv/kozane-rehearsal").mkdir(parents=True)
     before = snapshot(w.root, w.tree)
     w.log.unlink()
     runs = [w.setup("install-system", "--uplink", UPLINK, "--cpuset", CPUSET, "--gateway-toml", w.gateway_toml, "--dry-run"),
             w.setup("install-node", "--prefix", "/srv/kozane-r2", "--dry-run"),
             w.setup("provision", "clear", w.nodedir, "--expect-pin", w.pin_file, "--dry-run"),
-            w.setup("install-release", w.handoff, "--package", w.package, "--dry-run"),
+            w.install_release("--dry-run"),
             w.setup("teardown-rehearsal", manifest, "--confirm", "/srv/kozane-rehearsal", "--dry-run")]
     text = "\n".join(o for _, o in runs)
     out.append(("dry-run: each subcommand exits 0 on a populated root", all(rc == 0 for rc, _ in runs), text))
@@ -530,8 +636,8 @@ def case_dry_run(base) -> list:
         c.startswith("release.py verify") for c in w.calls()), "\n".join(bad)))
     out.append(("dry-run: the changes are listed", all(n in text for n in (
         "dry-run: would make /srv/kozane-r2/etc/kozane", "dry-run: would run provision clear",
-        "dry-run: would run /usr/local/sbin/kozane-vm pin-firmware", "dry-run: would remove /srv/kozane-rehearsal",
-        "dry-run: would run: systemctl stop kozane-vm-rehearsal.service")), text))
+        "dry-run: would run the release's kozane-vm pin-firmware", "dry-run: would remove /srv/kozane-rehearsal",
+        "dry-run: would run: systemctl stop kozane-rehearsal-vm.service")), text))
     # An empty root: the QEMU build and every system change listed, none run.
     e = fresh(base, "dry-empty")
     snap = snapshot(e.root)
@@ -582,12 +688,27 @@ def case_tree_guards(base) -> list:
     out.append(("guard allow: a root-owned tree at the commit", rc == 0 and f"host-setup: commit {w.commit}" in text, text))
     for name, path, mode in (("tools/ world-writable", w.tree / "tools", 0o777),
                              (".git/config group-writable", w.tree / ".git/config", 0o664),
-                             ("a built binary writable", w.tree / "build/policy/target/release/policy", 0o777)):
+                             ("a built binary writable", w.tree / "build/policy/target/release/policy", 0o777),
+                             ("a crate source group-writable (S6)", w.tree / "crates/limits/src/lib.rs", 0o664),
+                             ("Cargo.lock group-writable (S6)", w.tree / "Cargo.lock", 0o664)):
         old = path.stat().st_mode & 0o7777
         path.chmod(mode)
         rc, text = w.setup(*args)
         path.chmod(old)
         out.append((f"guard deny: {name}", rc == 1 and "a non-root user can write" in text and str(path) in text, text))
+    rc, text = w.as_root("host-setup", *args, "--expect-commit", w.commit)
+    out.append(("guard deny: the test seam as root (S10)", rc == 1 and "test seam; refused as root" in text, text))
+    # S7: the pin file's name rides in the container's environment.
+    w.log.unlink(missing_ok=True)
+    rc, text = w.setup("build", "--pin-file", w.pin_file, "--dry-run")
+    out.append(("guard allow: build passes the pin file through the environment, not a command line (S7)",
+                rc == 0 and f"--env GENESIS_PIN_FILE=/pin/{w.pin_file.name} kozane-dev:latest make -s -C /work "
+                "policy-tool release-tool mksecrets-tool" in text and "sh -c" not in text, text))
+    odd = w.base / "roster$(id).sha256"
+    odd.write_text(PIN + "\n")
+    rc, text = w.setup("build", "--pin-file", odd, "--dry-run")
+    out.append(("guard deny: build with a pin file named outside [A-Za-z0-9._-] (S7)",
+                rc == 1 and "the file's name must be" in text and "docker" not in text, text))
     rc, text = w.setup(*args, commit="0" * 40)
     out.append(("guard deny: another commit", rc == 1 and "not --expect-commit 0000" in text, text))
     (w.tree / "tools/hostspec.py").write_text((w.tree / "tools/hostspec.py").read_text() + "# drift\n")
@@ -607,17 +728,77 @@ def case_teardown(base) -> list:
             ("a production path listed", "prefix /srv/kozane-rehearsal\npath /var/lib/kozane/node/slot-a.bin\n",
              "/srv/kozane-rehearsal", "touches the production path /var/lib/kozane")):
         m.write_text(text)
+        m.chmod(0o644)
         (w.root / "srv/kozane-rehearsal").mkdir(parents=True, exist_ok=True)
         rc, got = w.setup("teardown-rehearsal", m, "--confirm", confirm)
         out.append((f"teardown deny: {name}", rc == 1 and needle in got and (w.root / "srv/kozane-rehearsal").exists(), got))
-    (w.root / "srv/kozane-rehearsal/etc").mkdir(parents=True, exist_ok=True)
-    (w.root / "run/kozane-rehearsal.sock").write_text("")
-    m.write_text("prefix /srv/kozane-rehearsal\npath /run/kozane-rehearsal.sock\nunit kozane-vm-rehearsal.service\n")
+
+    # S1, T8: rehearse-deploy's own manifest (its Manifest class, its unit
+    # names: transient units, no unit file) tears down; host-check clean ok.
+    prefix = w.root / "srv/kozane-rehearsal"
+    (prefix / "run/kozane-swtpm").mkdir(parents=True, exist_ok=True)
+    (prefix / "var/lib/kozane/swtpm").mkdir(parents=True)
+    (prefix / "var/lib/kozane/swtpm" / H.PERMALL).write_bytes(b"SYNTHETIC state")
+    (w.tree / "build/rehearsal/policy-seams").mkdir(parents=True)
+    (w.tree / "build/rehearsal/policy-seams/policy").write_text("SYNTHETIC\n")
+    m = rehearsal_manifest(w, w.base / "m-ok")
+    w.log.unlink(missing_ok=True)
     rc, got = w.setup("teardown-rehearsal", m, "--confirm", "/srv/kozane-rehearsal")
     rc2, check = w.check("clean", "--manifest", m)
-    out.append(("teardown allow: every item and the prefix gone, the unit stopped; host-check clean ok",
-                rc == 0 and not (w.root / "srv/kozane-rehearsal").exists() and not (w.root / "run/kozane-rehearsal.sock").exists()
-                and "systemctl stop kozane-vm-rehearsal.service" in w.calls() and rc2 == 0, got + check))
+    rd = rehearse_deploy()
+    out.append(("teardown allow: rehearse-deploy's manifest: the prefix and build/rehearsal gone, both units "
+                "stopped; host-check clean ok",
+                rc == 0 and not prefix.exists() and not (w.tree / "build/rehearsal").exists()
+                and f"systemctl stop {rd.SWTPM_UNIT}" in w.calls() and f"systemctl stop {rd.VM_UNIT}" in w.calls()
+                and rc2 == 0 and "FAIL" not in check, got + check))
+
+    # Each deny: nothing stopped or removed; what the item names is intact.
+    def staged(name: str, *, add=(), raw: str = "") -> pathlib.Path:
+        (prefix / "etc").mkdir(parents=True, exist_ok=True)
+        mf = rehearsal_manifest(w, w.base / f"m-{name}")
+        for kind, value in add:
+            rd.Manifest(mf).add(kind, value)
+        if raw:
+            with open(mf, "a") as f:
+                f.write(raw)
+        w.log.unlink(missing_ok=True)
+        return mf
+
+    def refused(mf, needle: str, *keep: pathlib.Path) -> tuple:
+        rc, got = w.setup("teardown-rehearsal", mf, "--confirm", "/srv/kozane-rehearsal")
+        ok = (rc == 1 and needle in got and prefix.exists() and all(k.exists() for k in keep)
+              and not any(c.startswith("systemctl stop") for c in w.calls()))
+        return ok, got
+
+    for path, keep in (("/var/lib/kozane-node", "/var/lib/kozane-node/state"), ("/root/.ssh", "/root/.ssh/authorized_keys")):
+        w.p(keep).parent.mkdir(parents=True, exist_ok=True)
+        w.p(keep).write_text("SYNTHETIC\n")
+        ok, got = refused(staged(path.strip("/").replace("/", "-"), add=[("path", path)]),
+                          f"names {path}, outside the prefix", w.p(keep))
+        out.append((f"teardown deny: a path outside the prefix ({path})", ok, got))
+    for unit in ("kozane-vm.service", "ssh.service"):
+        ok, got = refused(staged(unit, raw=f"unit {unit}\n"), f"names the unit {unit}, not a kozane-rehearsal-")
+        out.append((f"teardown deny: a unit that is not the rehearsal's ({unit})", ok, got))
+    # Root's file under the seam is "another user's": the trusted uid is
+    # the test's.
+    ok, got = refused(pathlib.Path("/etc/passwd"), "is owned by uid 0, not root's")
+    out.append(("teardown deny: a manifest another user owns", ok, got))
+    mf = staged("mode")
+    mf.chmod(0o664)
+    ok, got = refused(mf, "has mode 0664")
+    out.append(("teardown deny: a group-writable manifest", ok, got))
+    link = w.base / "m-link"
+    link.symlink_to(staged("target"))
+    ok, got = refused(link, "Too many levels of symbolic links")
+    out.append(("teardown deny: a manifest that is a link", ok, got))
+    victim = w.base / "victim"
+    (victim / "lib").mkdir(parents=True)
+    (victim / "lib/keep").write_text("SYNTHETIC\n")
+    mf = staged("walk", add=[("path", "/srv/kozane-rehearsal/var/lib")])
+    (prefix / "var").symlink_to(victim)
+    rc, got = w.setup("teardown-rehearsal", mf, "--confirm", "/srv/kozane-rehearsal")
+    out.append(("teardown deny: a link on the way to an item is never followed",
+                rc == 1 and "is a link or not a directory" in got and (victim / "lib/keep").exists(), got))
     return out
 
 
@@ -669,17 +850,47 @@ def case_provision(base) -> list:
     other.write_text("00" * 32 + "\n")
     rc, text = w.setup("provision", "clear", w.nodedir, "--expect-pin", other)
     out.append(("provision: a policy build pinned to another roster refuses", rc == 1 and "pins 7e7e" in text, text))
-    link = w.nodedir / "keys-pub-link"
-    (w.nodedir / "keys-pub").rename(link)
-    os.symlink(link, w.nodedir / "keys-pub")
+    link = w.bundle / "keys-pub-link"
+    (w.bundle / "keys-pub").rename(link)
+    os.symlink(link, w.bundle / "keys-pub")
     rc, text = w.provision("clear")
     rc2, text2 = w.provision("record")
-    os.unlink(w.nodedir / "keys-pub")
-    link.rename(w.nodedir / "keys-pub")
-    out.append(("provision: a link in NODEDIR is refused, never followed",
+    os.unlink(w.bundle / "keys-pub")
+    link.rename(w.bundle / "keys-pub")
+    out.append(("provision: a link among the inputs is refused, never followed",
                 rc == 0 and rc2 == 1 and "keys-pub: Too many levels of symbolic links" in text2 and clean(), text + text2))
-    rc, text = w.provision("clear", "--record-keys", w.nodedir / "ledger/v0", "--record-keys-sha256", "0" * 64)
+    (w.nodedir / "planted").write_text("SYNTHETIC\n")
+    rc, text = w.provision("clear", "--record-keys", w.nodedir / "planted", "--record-keys-sha256", "0" * 64)
     out.append(("provision: --record-keys inside NODEDIR is refused", rc == 1 and "inside the node directory" in text, text))
+
+    # F2: each input from its own flag; NODEDIR's top level is never read.
+    for name in ("ledger", "keys-pub"):
+        shutil.copytree(w.bundle / name, w.nodedir / name)
+    for name in ("gw1.record.sig1", "gw1.record.sig2"):
+        shutil.copyfile(w.sigs / name, w.nodedir / name)
+    for step, inputs, needle in (
+            ("record", [], "provision record needs --bundle"),
+            ("nv", ["--bundle", w.bundle, "--record-keys", w.record_keys, "--record-keys-sha256", "0" * 64],
+             "provision nv needs --record-sigs"),
+            ("nv", ["--bundle", w.bundle, "--record-sigs", w.sigs], "provision nv needs --record-keys")):
+        w.log.unlink(missing_ok=True)
+        rc, text = w.provision(step, inputs=inputs)
+        out.append((f"provision deny F2: {step} with inputs in NODEDIR but {needle.split()[-1]} not given",
+                    rc == 1 and needle in text and not any(c.startswith("provision ") for c in w.calls()), text))
+    w.provision("clear")
+    w.provision("record")
+    gone = w.record_keys.parent / "delete-2.pub.pem"
+    gone.rename(w.base / "delete-2.pub.pem")
+    rc, text = w.provision("nv")
+    (w.base / "delete-2.pub.pem").rename(gone)
+    out.append(("provision deny F2: nv with delete-2.pub.pem missing beside --record-keys names the file",
+                rc == 1 and f"{gone}: No such file" in text and "Traceback" not in text and clean(), text))
+
+    # S9: an output carrying swtpm.key's bytes is never published.
+    rc, text = w.provision("clear", HS_PROVISION_LEAK="swtpm")
+    out.append(("provision deny S9: an output holding swtpm.key's bytes is not published",
+                rc == 1 and "srk.pub is not published" in text and "holds a secret's bytes" in text
+                and not w.p(f"{H.PROVISIONED}/srk.pub").exists() and clean(), text))
     return out
 
 
@@ -693,20 +904,35 @@ def case_delete_keys(base) -> list:
         w.provision("clear")
         w.provision("record")
         env = {"HS_PROVISION_FAIL": fail} if fail else {}
-        rc, text = w.setup("provision", "nv", w.nodedir, "--expect-pin", w.pin_file, "--node", "gw1",
-                           "--delete-keys-stdin", stdin=DELETE_KEYS, **env)
+        rc, text = w.provision("nv", "--delete-keys-stdin", stdin=DELETE_KEYS, **env)
         st = w.state()
         um = [u for u in st.get("umounts", []) if u[0].endswith("/run/kozane-delete-keys")]
         ok = (rc == (1 if fail else 0) and "provision saw delete keys [2, 2]" in w.calls()
               and um and um[-1][1] == [] and not w.p("/run/kozane-delete-keys").exists()
-              and "mount -t tmpfs -o noswap,mode=0700,size=1m tmpfs $ROOT/run/kozane-delete-keys" in w.calls())
+              and "mount -t tmpfs -o noswap,mode=0700,size=1m tmpfs $ROOT/run/kozane-delete-keys" in w.calls()
+              and any(c.startswith("unshare -m --propagation private --") for c in w.calls()))
         out.append((f"D8: the delete keys are wiped before their tmpfs is unmounted, {name}", ok,
                     text + json.dumps(um)))
+    # S8: a wipe that raises still unmounts the tmpfs.
+    w.provision("clear")
+    w.provision("record")
+    n = len(w.state().get("umounts", []))
+    rc, text = w.provision("nv", "--delete-keys-stdin", stdin=DELETE_KEYS, HS_PROVISION_PLANT_DIR="1")
+    um = [u for u in w.state().get("umounts", [])[n:] if u[0].endswith("/run/kozane-delete-keys")]
+    out.append(("D8: a wipe that raises still unmounts the delete keys' tmpfs (S8)",
+                rc == 1 and "IsADirectoryError" in text and len(um) == 1 and not w.p("/run/kozane-delete-keys").exists(),
+                text + json.dumps(um)))
+    # S9: an output carrying a delete key's bytes is never published.
+    w.provision("clear")
+    w.provision("record")
+    rc, text = w.provision("nv", "--delete-keys-stdin", stdin=DELETE_KEYS, HS_PROVISION_LEAK="delete")
+    out.append(("D8 deny S9: an output holding a delete key's bytes is not published",
+                rc == 1 and "slot-a.bin is not published" in text and "holds a secret's bytes" in text
+                and not w.p(f"{H.PROVISIONED}/slot-a.bin").exists(), text))
     w.provision("clear")
     w.provision("record")
     w.p("/proc/swaps").write_text("Filename\tType\tSize\tUsed\tPriority\n/swap.img file 8 0 -2\n")
-    rc, text = w.setup("provision", "nv", w.nodedir, "--expect-pin", w.pin_file, "--node", "gw1",
-                       "--delete-keys-stdin", stdin=DELETE_KEYS)
+    rc, text = w.provision("nv", "--delete-keys-stdin", stdin=DELETE_KEYS)
     out.append(("D8: refused with swap on", rc == 1 and "while swap is on" in text, text))
     rc, text = w.setup("manufacture-tpm", "--prefix", "/srv/kozane-m")
     out.append(("D3: manufacture-tpm refused with swap on", rc == 1 and "while swap is on" in text, text))
@@ -736,11 +962,60 @@ def case_install_release(base) -> list:
     steps = full(w)
     pub = w.handoff / "release-pub/ml-dsa-65.pub"
     pub.write_text("SYNTHETIC rotated\n")
+    # The sha256 list moved with it: only the installed keys differ.
+    w.pub_sums.write_text("".join(f"{hashlib.sha256((pub.parent / n).read_bytes()).hexdigest()}  {n}\n"
+                                  for n in H.RELEASE_KEY_FILES))
     pin = w.p(H.PIN).read_bytes()
     rc, text = w.install_release()
     out.append(("install-release: release-keys that differ refuse (a rotation is its own step)",
                 all(r == 0 for _, r, _ in steps) and rc == 1 and "a key rotation is its own step" in text
                 and w.p(H.PIN).read_bytes() == pin, text))
+
+    # S5: the first install takes the key host's sha256 list, apart from
+    # the hand-off; without it, or off it, nothing is installed.
+    for name, sums, needle in (("without --expect-release-pub-sha256", None, "needs --expect-release-pub-sha256"),
+                               ("a release-pub off the sha256 list", "off", "--expect-release-pub-sha256 says")):
+        w = fresh(base, f"rel-sums-{sums or 'none'}")
+        steps = full(w, release=False)
+        if sums == "off":
+            (w.handoff / "release-pub/ml-dsa-65.pub").write_text("SYNTHETIC substituted\n")
+        w.log.unlink(missing_ok=True)
+        rc, text = w.install_release(sums=sums is not None)
+        nothing = not any(w.p(f).exists() for f in (H.LAUNCHER, H.PIN, H.RELEASE_KEYS))
+        out.append((f"install-release deny S5: first install {name}: refused, nothing installed",
+                    all(r == 0 for _, r, _ in steps) and rc == 1 and needle in text and nothing
+                    and not any(c.startswith("kozane-vm pin-firmware") for c in w.calls()), text))
+
+    # S4: the pin's floor before anything is written; pin-firmware run from
+    # the verified copy, the launcher renamed in only after it succeeded.
+    w = fresh(base, "rel-seq")
+    steps = full(w)
+    launcher = w.p(H.LAUNCHER).read_bytes()
+
+    def next_release(seq: int):
+        rel = w.handoff / "release"
+        with open(rel / "kozane-vm", "a") as f:
+            f.write(f"# release {seq}\n")
+        sha = hashlib.sha256((rel / "kozane-vm").read_bytes()).hexdigest()
+        (rel / "manifest").write_text(f"commit={w.commit}\nkozane_vm_sha256={sha}\nrelease_seq={seq}\n")
+
+    pin = w.p(H.PIN)
+    pin.write_text(pin.read_text().replace("release_seq=1", "release_seq=3"))
+    next_release(2)
+    w.log.unlink(missing_ok=True)
+    rc, text = w.install_release()
+    out.append(("install-release deny S4: a release_seq below the pin's: refused before anything, launcher kept",
+                all(r == 0 for _, r, _ in steps) and rc == 1 and "release_seq 2 is below the pinned 3" in text
+                and w.p(H.LAUNCHER).read_bytes() == launcher and "release_seq=3" in pin.read_text()
+                and not any(c.startswith("kozane-vm pin-firmware") for c in w.calls()), text))
+    next_release(4)
+    rc, text = w.install_release(HS_PIN_FAIL="1")
+    out.append(("install-release deny S4: pin-firmware failing leaves the installed launcher byte-identical",
+                rc == 1 and "pin-firmware" in text and w.p(H.LAUNCHER).read_bytes() == launcher, text))
+    rc, text = w.install_release()
+    out.append(("install-release allow S4: a higher release_seq installs and re-pins",
+                rc == 0 and w.p(H.LAUNCHER).read_bytes() == (w.handoff / "release/kozane-vm").read_bytes()
+                and "release_seq=4" in pin.read_text() and "pinned release_seq=4" in text, text))
     return out
 
 
@@ -812,6 +1087,8 @@ def case_one_mksecrets(base) -> list:
 
 
 def main() -> int:
+    # The manifest and tree checks judge modes: the gate's umask, on any host.
+    os.umask(0o022)
     results = []
     with tempfile.TemporaryDirectory(prefix="host-setup-") as d:
         base = pathlib.Path(d)

@@ -365,8 +365,9 @@ producing directory (S7).
       byte-equal. A key rotation is its own subcommand, outside M10 (N2).
     - The pin is written only by `kozane-vm pin-firmware`, which keeps the
       `release_seq` floor; install-release never deletes or writes it
-      directly. A re-release with a higher seq passes; an equal or lower
-      one refuses (N2).
+      directly. A re-release with a higher seq passes; a lower one
+      refuses; an equal one re-pins the same release (pin-firmware's floor
+      is `<`) (N2).
     - `pin-firmware`; then the media, the package's four envelopes,
       `slot-a.bin` and a zeroed `slot-b.bin` into the node directory.
     - It ends with `host-check start` (F10).

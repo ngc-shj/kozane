@@ -236,6 +236,14 @@ CASES_FOR_GATE = {
              "host-setup-node-rerun", "host-setup-state", "host-setup-swap", "host-setup-invocation",
              "host-setup-stop-on-failure", "host-setup-verify-first", "host-setup-sha-first", "host-setup-d8-wipe",
              "host-setup-dry-run", "host-setup-teardown-confirm", "host-setup-qemu-sha", "host-setup-release-keys", "host-setup-expect-pin", "pins-walk-not-tree", "safecopy-truncates", "host-setup-one-mksecrets", "safecopy-nofollow", "safecopy-excl", "safecopy-fifo", "client-setup-writable-tree",
+             # M10 deploy code review round 1 (batch 1): one per new guard.
+             "host-setup-teardown-outside", "host-setup-teardown-unit", "host-setup-teardown-owner",
+             "host-setup-teardown-mode", "host-setup-teardown-manifest-link", "host-setup-teardown-walk",
+             "host-setup-sources-tree", "host-setup-pin-name", "host-setup-seam-root", "host-setup-d8-umount",
+             "host-setup-d8-namespace", "host-setup-handoff-swtpm", "host-setup-handoff-delete",
+             "host-setup-step-inputs", "host-setup-seq-floor", "host-setup-launcher-after-pin",
+             "host-setup-release-pub-required", "host-setup-release-pub-sha", "host-check-release-keys-sha",
+             "rehearse-swtpm-shared", "rehearse-seam-root", "client-setup-seam-root",
              # M10 deploy plan C7: one per client-setup guard and its handoff call site.
              "client-setup-dry-run", "client-setup-overwrite", "client-setup-seams", "client-setup-handoff",
              "client-setup-gw-path", "client-setup-etc-mode", "client-setup-teardown-confirm",
@@ -313,7 +321,7 @@ CASES_FOR_GATE = {
                      "nodehost-pin", "nodehost-inside-repo", "nodehost-template-overwrite", "nodehost-template-prefix",
                      "nodehost-config-rerun", "nodehost-dirty", "nodehost-package-rerun", "nodehost-verify",
                      "nodehost-ct", "nodehost-client-fleet", "nodehost-docker-pin-passed", "nodehost-docker-inputs",
-                     "nodehost-docker-root-state",
+                     "nodehost-docker-root-state", "nodehost-docker-ancestor",
                      "handoff-b64-alignment", "handoff-hex-case", "handoff-whitespace", "handoff-link",
                      "handoff-unlisted", "handoff-marker-base64", "handoff-public-mask", "handoff-hex-key-decoded",
                      "handoff-blob-spans", "handoff-unreadable-secret",
@@ -1893,7 +1901,7 @@ CASES = {
         "    if False:\n        raise Fail(f\"{H.LAUNCHER} has sha256"),
                                 "FAIL deny: HC-launcher another binary"),
     "host-check-clean": (["pins"], lambda t: edit(t, "tools/host-check", "    if left:", "    if False:"),
-                         "FAIL deny: CL-paths a unit file left"),
+                         "FAIL deny: CL-paths the rehearsal's build left"),
     "host-check-unevaluable": (["pins"], lambda t: edit(
         t, "tools/host-check", 'return Fail(f"cannot evaluate: {why}")', "return Fail(why)"),
                                "FAIL unevaluable: HC-kvm"),
@@ -1932,7 +1940,7 @@ CASES = {
         t, "tools/host-setup", "        if digest != want:\n            raise Refused(f\"host-setup: the release's kozane-vm",
         "        if False:\n            raise Refused(f\"host-setup: the release's kozane-vm"),
                              "FAIL install-release: kozane-vm is not the signed one"),
-    "host-setup-d8-wipe": (["pins"], lambda t: edit(t, "tools/host-setup", "            wipe(keys)\n", ""),
+    "host-setup-d8-wipe": (["pins"], lambda t: edit(t, "tools/host-setup", "            wipe(keys)\n", "            pass\n"),
                            "FAIL D8: the delete keys are wiped before their tmpfs is unmounted"),
     "host-setup-dry-run": (["pins"], lambda t: edit(t, "tools/host-setup", "        if change and self.dry:", "        if False:"),
                            "FAIL dry-run: no changing command ran"),
@@ -1944,6 +1952,84 @@ CASES = {
     "host-setup-release-keys": (["pins"], lambda t: edit(
         t, "tools/host-setup", "            if have != names or any(", "            if False and any("),
                                 "FAIL install-release: release-keys that differ refuse"),
+    # M10 deploy code review round 1 (batch 1): one case per new guard.
+    "host-setup-teardown-outside": (["pins"], lambda t: edit(
+        t, "tools/host-setup", "        if not (p == prefix or prefix in p.parents or p == build):", "        if False:"),
+        "FAIL teardown deny: a path outside the prefix (/var/lib/kozane-node)"),
+    "host-setup-teardown-unit": (["pins"], lambda t: edit(
+        t, "tools/host-setup", "        if not REHEARSAL_UNIT.fullmatch(unit):", "        if False:"),
+        "FAIL teardown deny: a unit that is not the rehearsal's (kozane-vm.service)"),
+    "host-setup-teardown-owner": (["pins"], lambda t: edit(
+        t, "tools/host-setup", "        if st.st_uid != host.seam.trusted_uid:", "        if False:"),
+        "FAIL teardown deny: a manifest another user owns"),
+    "host-setup-teardown-mode": (["pins"], lambda t: edit(
+        t, "tools/host-setup", "        if stat.S_IMODE(st.st_mode) & 0o022:\n            raise Refused(f\"host-setup: {path} has mode",
+        "        if False:\n            raise Refused(f\"host-setup: {path} has mode"),
+        "FAIL teardown deny: a group-writable manifest"),
+    "host-setup-teardown-manifest-link": (["pins"], lambda t: edit(
+        t, "tools/host-setup", "        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)",
+        "        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)"),
+        "FAIL teardown deny: a manifest that is a link"),
+    "host-setup-teardown-walk": (["pins"], lambda t: edit(
+        t, "tools/host-setup", "nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)",
+        "nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)"),
+        "FAIL teardown deny: a link on the way to an item is never followed"),
+    "host-setup-sources-tree": (["pins"], lambda t: edit(
+        t, "tools/host-setup", "\"build/host-setup\",\n                            *(ROOT / s for s in CHECKED_SOURCES)],",
+        "\"build/host-setup\"],"),
+        "FAIL guard deny: a crate source group-writable (S6)"),
+    "host-setup-pin-name": (["pins"], lambda t: edit(
+        t, "tools/host-setup", "    if not PIN_NAME.fullmatch(pin.name) or pin.name in (\".\", \"..\"):", "    if False:"),
+        "FAIL guard deny: build with a pin file named outside"),
+    "host-setup-seam-root": (["pins"], lambda t: edit(
+        t, "tools/host-setup", "        if os.geteuid() == 0 and H.Seam(a.root, a.trusted_uid).seamed:", "        if False:"),
+        "FAIL guard deny: the test seam as root (S10)"),
+    "host-setup-d8-umount": (["pins"], lambda t: edit(
+        t, "tools/host-setup", "            wipe(keys)\n    finally:\n        host.change([\"umount\", keys])\n",
+        "            wipe(keys)\n            host.change([\"umount\", keys])\n    finally:\n"),
+        "FAIL D8: a wipe that raises still unmounts"),
+    "host-setup-d8-namespace": (["pins"], lambda t: edit(
+        t, "tools/host-setup", "host.change([\"unshare\", \"-m\", \"--propagation\", \"private\", \"--\", sys.executable, \"-B\",\n"
+        "                               ROOT / \"tools/host-setup\", \"_nv-delete-keys\"",
+        "host.change([sys.executable, \"-B\",\n                               ROOT / \"tools/host-setup\", \"_nv-delete-keys\""),
+        "FAIL D8: the delete keys are wiped before their tmpfs is unmounted, on failure"),
+    "host-setup-handoff-swtpm": (["pins"], lambda t: edit(
+        t, "tools/host-setup", "    check_output(work, work / name, name, [host.p(prefixed(prefix, H.SWTPM_KEY))])\n", ""),
+        "FAIL provision deny S9: an output holding swtpm.key's bytes"),
+    "host-setup-handoff-delete": (["pins"], lambda t: edit(
+        t, "tools/host-setup", "            secrets = [host.p(prefixed(p[\"prefix\"], H.SWTPM_KEY)), *delete_keys]",
+        "            secrets = [host.p(prefixed(p[\"prefix\"], H.SWTPM_KEY))]"),
+        "FAIL D8 deny S9: an output holding a delete key's bytes"),
+    "host-setup-step-inputs": (["pins"], lambda t: edit(
+        t, "tools/host-setup", "        if not getattr(a, flag[2:].replace(\"-\", \"_\")):", "        if False:"),
+        "FAIL provision deny F2: record with inputs in NODEDIR but --bundle not given"),
+    "host-setup-seq-floor": (["pins"], lambda t: edit(t, "tools/host-setup", "            if seq < pinned:", "            if False:"),
+                             "FAIL install-release deny S4: a release_seq below the pin's"),
+    "host-setup-launcher-after-pin": (["pins"], lambda t: edit(
+        t, "tools/host-setup", "        if host.dry:\n            print(f\"dry-run: would run the release's kozane-vm pin-firmware",
+        "        host.write(H.LAUNCHER, (rel / \"kozane-vm\").read_bytes(), 0o755)\n"
+        "        if host.dry:\n            print(f\"dry-run: would run the release's kozane-vm pin-firmware"),
+        "FAIL install-release deny S4: pin-firmware failing leaves the installed launcher byte-identical"),
+    "host-setup-release-pub-required": (["pins"], lambda t: edit(
+        t, "tools/host-setup", "    if not path:\n        raise Refused(\"host-setup: install-release needs",
+        "    if False:\n        raise Refused(\"host-setup: install-release needs"),
+        "FAIL install-release deny S5: first install without --expect-release-pub-sha256"),
+    "host-setup-release-pub-sha": (["pins"], lambda t: edit(t, "tools/host-setup", "            if got != expected[n]:",
+                                                           "            if False:"),
+                                   "FAIL install-release deny S5: first install a release-pub off the sha256 list"),
+    "host-check-release-keys-sha": (["pins"], lambda t: edit(
+        t, "tools/host-check", "        if sums is not None and hashlib.sha256(have).hexdigest() != sums[name]:", "        if False:"),
+        "FAIL deny: HC-release-keys a digest off --expect-release-keys-sha256"),
+    "rehearse-swtpm-shared": (["pins"], lambda t: edit(
+        t, "tools/host-setup", "f\"--property=RuntimeMaxSec={PROVISION_MAX_S}\",",
+        "f\"--property=RuntimeMaxSec={PROVISION_MAX_S if unit == PROVISION_UNIT else 99}\","),
+        "FAIL allow: the rehearsal's swtpm argv is host-setup provision's"),
+    "rehearse-seam-root": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", "        if self.seam.seamed and os.geteuid() == 0:", "        if False:"),
+        "FAIL deny: rehearse-deploy's test seam as root (S10)"),
+    "client-setup-seam-root": (["pins"], lambda t: edit(
+        t, "tools/client-setup", "        if host.seam.seamed and os.geteuid() == 0:", "        if False:"),
+        "FAIL deny: the test seam as root (S10)"),
     # M10 deploy plan C7: one case per client-setup guard.
     "client-setup-dry-run": (["pins"], lambda t: edit(t, "tools/client-setup", "        if change and self.dry:", "        if False:"),
                              "FAIL allow: install --dry-run writes nothing and runs no changing command"),
@@ -2448,7 +2534,7 @@ CASES = {
         'to take (D6)" >&2; exit 2; }\n', ""),
         "FAIL deny: keyhost-docker without KEYDIR's roster.sha256"),
     "keyhost-docker-pin-passed": (["transparency"], lambda t: edit(
-        t, "tools/keyhost-docker", '\tmake -s -C /work policy-tool release-tool GENESIS_PIN_FILE="$pin" >&2 || exit 1\n',
+        t, "tools/keyhost-docker", '\tGENESIS_PIN_FILE="$pin" make -s -C /work policy-tool release-tool >&2 || exit 1\n',
         "\tmake -s -C /work policy-tool release-tool >&2 || exit 1\n"),
         "FAIL allow: keyhost-docker mounts the repo, KEYDIR, the cwd and the submitter's directory read-only, "
         "and pins the build to roster.sha256"),
@@ -2496,7 +2582,7 @@ CASES = {
         t, "tools/nodehost", '    if peers.get("fleet_id") != fid:', "    if False:"),
         "FAIL deny: client-conf for another fleet's peers.toml"),
     "nodehost-docker-pin-passed": (["transparency"], lambda t: edit(
-        t, "tools/nodehost-docker", '\tmake -s -C /work policy-tool mksecrets-tool GENESIS_PIN_FILE="$pin" >&2 || exit 1\n',
+        t, "tools/nodehost-docker", '\tGENESIS_PIN_FILE="$pin" make -s -C /work policy-tool mksecrets-tool >&2 || exit 1\n',
         "\tmake -s -C /work policy-tool mksecrets-tool >&2 || exit 1\n"),
         "FAIL allow: nodehost-docker config pins the build to the handed-on roster.sha256"),
     "nodehost-docker-inputs": (["transparency"], lambda t: edit(
@@ -2505,6 +2591,9 @@ CASES = {
     "nodehost-docker-root-state": (["transparency"], lambda t: edit(
         t, "tools/nodehost-docker", "\t/etc/kozane/* | /var/lib/kozane/*) echo", "\t/nonexistent/*) echo"),
         "FAIL deny: nodehost-docker with NODEDIR in root's node state"),
+    "nodehost-docker-ancestor": (["transparency"], lambda t: edit(
+        t, "tools/nodehost-docker", '\t\t"${d%/}"/*) echo', "\t\t/nonexistent/*) echo"),
+        "FAIL deny: nodehost-docker with NODEDIR /etc, which holds /etc/kozane"),
     # M10 deploy plan C4: the spans handoff scans a secrets blob for.
     "mksecrets-spans": (["unit"], lambda t: edit(
         t, "tools/mksecrets/src/main.rs",

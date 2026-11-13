@@ -433,6 +433,58 @@ def guard_cases(base: pathlib.Path) -> list:
     return out
 
 
+def swtpm_cases(base: pathlib.Path) -> list:
+    """F8: the rehearsal's provisioning swtpm is host-setup's, run through
+    the same code: its systemd-run argv equals host-setup provision's apart
+    from the unit name and the prefix."""
+    out = []
+    (base / "swtpm").mkdir(mode=0o755)
+    (base / "swtpm").chmod(0o755)
+    w = World(base / "swtpm")
+    w.p("/etc/passwd").write_text(w.p("/etc/passwd").read_text()
+                                  + f"{H.SWTPM_USER}:x:{os.getuid()}:{os.getgid()}::/:/sbin/nologin\n")
+    for prefix in ("", RD.PREFIX):
+        state = w.p(RD.HS.prefixed(prefix, H.SWTPM_STATE))
+        state.mkdir(parents=True, exist_ok=True)
+        (state / H.PERMALL).write_bytes(b"SYNTHETIC state")
+        key = w.p(RD.HS.prefixed(prefix, H.SWTPM_KEY))
+        key.parent.mkdir(parents=True, exist_ok=True)
+        key.write_text("ab" * 32 + "\n")
+    log = base / "swtpm-log"
+    log.mkdir()
+    RD.Manifest.create(log / "manifest", RD.PREFIX)
+    (log / "state.json").write_text(json.dumps({"prefix": RD.PREFIX}))
+    a = type("A", (), {"root": str(w.root), "trusted_uid": os.getuid(), "log": str(log)})()
+    path = os.environ["PATH"]
+    os.environ["PATH"] = f"{w.bin}:{path}"
+    try:
+        run = RD.Run(a)
+        RD.swtpm_start(run)
+        RD.swtpm_stop(run)
+        RD.HS.start_swtpm(run.host, "")
+        RD.HS.stop_swtpm(run.host, "")
+        got = ""
+    except RD.Refused as e:
+        got = str(e)
+    finally:
+        os.environ["PATH"] = path
+    units = w.state().get("units", {})
+    rehearsal = units.get(RD.SWTPM_UNIT, {}).get("argv", [])
+    production = units.get(RD.PROVISION_UNIT, {}).get("argv", [])
+    seen = [a.replace(RD.SWTPM_UNIT, RD.PROVISION_UNIT).replace(f"{w.root}{RD.PREFIX}/", f"{w.root}/")
+            for a in rehearsal]
+    out.append(("allow: the rehearsal's swtpm argv is host-setup provision's but for the unit name and the prefix (F8)",
+                got == "" and production != [] and seen == production
+                and f"unit {RD.SWTPM_UNIT}" in (log / "manifest").read_text().splitlines()
+                and units[RD.SWTPM_UNIT].get("ActiveState") == "inactive", got + "\n" + repr(seen) + "\n"
+                + repr(production)))
+    rc, text = w.as_root("rehearse-deploy", "prepare", "--log", base / "log-root", "--expect-commit", w.commit,
+                         "--template", w.gateway_toml)
+    out.append(("deny: rehearse-deploy's test seam as root (S10)", rc == 1 and "test seam; refused as root" in text
+                and not (base / "log-root").exists(), text))
+    return out
+
+
 def teardown_cases(base: pathlib.Path) -> list:
     out = []
     (base / "teardown").mkdir(mode=0o755)
@@ -448,12 +500,15 @@ def teardown_cases(base: pathlib.Path) -> list:
         (log / "inbox").mkdir()
         (log / "outbox").mkdir()
         (log / "inventory-before.json").write_text(json.dumps(RD.inventory(seam)))
+        # What prepare and gateway add (T8): the build in the tree (the
+        # World tree's rehearse-deploy's REHEARSAL_BUILD) and both units.
         m = RD.Manifest.create(log / "manifest", "/opt/kozane-rehearsal")
+        m.add("path", str(w.tree / "build/rehearsal"))
+        m.add("unit", RD.SWTPM_UNIT)
         m.add("unit", RD.VM_UNIT)
-        m.add("path", "/run/kozane-rehearsal.sock")
         (w.root / "opt/kozane-rehearsal/work").mkdir(parents=True)
         (w.root / "opt/kozane-rehearsal/etc/kozane").mkdir(parents=True)
-        (w.root / "run/kozane-rehearsal.sock").write_text("")
+        (w.tree / "build/rehearsal/policy-seams").mkdir(parents=True, exist_ok=True)
         (log / "state.json").write_text(json.dumps({"prefix": "/opt/kozane-rehearsal", "commit": w.commit,
                                                     "work": str(w.root / "opt/kozane-rehearsal/work")}))
         return log
@@ -463,8 +518,9 @@ def teardown_cases(base: pathlib.Path) -> list:
     res = (log / "results.txt").read_text() if (log / "results.txt").exists() else ""
     out.append(("allow: teardown removes every item and the prefix; host-check clean, inventory, git status ok",
                 rc == 0 and res == "ok host-clean\nok inventory\nok git-clean\n"
-                and not (w.root / "opt/kozane-rehearsal").exists() and not (w.root / "run/kozane-rehearsal.sock").exists()
-                and f"systemctl stop {RD.VM_UNIT}" in w.calls(), text + res))
+                and not (w.root / "opt/kozane-rehearsal").exists() and not (w.tree / "build/rehearsal").exists()
+                and f"systemctl stop {RD.VM_UNIT}" in w.calls() and f"systemctl stop {RD.SWTPM_UNIT}" in w.calls(),
+                text + res))
 
     (log / "inbox/client").mkdir()
     (log / "inbox/client/results.txt").write_text("".join(f"ok {c}\n" for c in RD.CLIENT_CHECKS))
@@ -499,6 +555,7 @@ def main() -> int:
         results += verdict_cases()
         results += evidence_cases(base)
         results += guard_cases(base)
+        results += swtpm_cases(base)
         results += teardown_cases(base)
     bad = 0
     for name, ok, text in results:

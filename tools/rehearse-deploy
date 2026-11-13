@@ -478,6 +478,8 @@ class Run:
         self.seam = H.Seam(a.root, a.trusted_uid)
         a.dry_run = False
         self.host = HS.Host(a)
+        if self.seam.seamed and os.geteuid() == 0:
+            raise Refused("rehearse-deploy: --root and --trusted-uid are the test seam; refused as root")
         if not self.seam.seamed and os.geteuid() != 0:
             raise Refused("rehearse-deploy: run it as root (sudo)")
         self.log = pathlib.Path(a.log).resolve()
@@ -730,32 +732,14 @@ then copy <CLOG>/outbox/client-entry/ (entry.txt, rp.pub) to gx10:{run.log}/inbo
 
 def swtpm_start(run: Run):
     """The provisioning swtpm as host-setup provision starts it, under the
-    rehearsal's own unit name and socket directory (D4, S1)."""
-    sockets = pp(run, SOCKETS)
-    run.host.remove(sockets)
-    run.host.mkdir(sockets, 0o700, H.SWTPM_USER)
-    script = ('exec setpriv --reuid=kozane-swtpm --regid=kozane-swtpm --init-groups -- "$0" socket --tpm2 '
-              '--tpmstate dir="$1" --server type=unixio,path="$2"/tpm.sock --ctrl type=unixio,path="$2"/tpm.sock.ctrl '
-              '--key fd=3,mode=aes-256-cbc --flags not-need-init,startup-clear 3<"$3"')
+    rehearsal's own unit name and socket directory (D4, S1): host-setup's
+    own start_swtpm, without its invocation record (F8)."""
     Manifest(run.log / "manifest").add("unit", SWTPM_UNIT)
-    run.host.change(["systemd-run", f"--unit={SWTPM_UNIT}", f"--property=RuntimeMaxSec={HS.PROVISION_MAX_S}",
-                     "--collect", "--quiet", "--", "/bin/sh", "-c", script, run.host.p(H.SWTPM),
-                     run.host.p(pp(run, H.SWTPM_STATE)), run.host.p(sockets), run.host.p(pp(run, H.SWTPM_KEY))])
-    deadline = time.monotonic() + 10
-    while not run.host.p(f"{sockets}/tpm.sock").exists():
-        if time.monotonic() > deadline:
-            raise Refused("rehearse-deploy: the rehearsal swtpm did not come up (no data socket)")
-        time.sleep(0.1)
+    HS.start_swtpm(run.host, run.state["prefix"], SWTPM_UNIT, pp(run, SOCKETS), invocation=False)
 
 
 def swtpm_stop(run: Run):
-    run.host.change(["systemctl", "stop", SWTPM_UNIT], ok_codes=(0, 5))
-    run.host.remove(pp(run, SOCKETS))
-    state = pp(run, H.SWTPM_STATE)
-    run.host.remove(f"{state}/.lock")
-    left = sorted(os.listdir(run.host.p(state)))
-    if left != [H.PERMALL]:
-        raise Refused(f"rehearse-deploy: {state} holds {left} after provisioning, not {H.PERMALL} alone")
+    HS.stop_swtpm(run.host, run.state["prefix"], SWTPM_UNIT, pp(run, SOCKETS), invocation=False)
 
 
 def probe_sockets(run: Run) -> str:

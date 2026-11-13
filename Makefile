@@ -659,11 +659,18 @@ client: | $(counts)
 # M10 Phase 4 C6, D5: `make policy-tool GENESIS_PIN_FILE=F` compiles F's pin
 # in (the key host's roster.sha256), passed byte for byte so the compiler's
 # check judges the file as it is; without it, the tracked zero pin, whatever
-# the environment holds.
+# the environment holds. F is read from the environment as "$$GENESIS_PIN_FILE"
+# (a make argument is exported there too), never expanded by make or pasted
+# into the recipe's text (deploy review S7).
 policy-tool:
-	$(if $(GENESIS_PIN_FILE),test -f '$(GENESIS_PIN_FILE)' || { echo "policy-tool: GENESIS_PIN_FILE $(GENESIS_PIN_FILE) is not a file"; exit 1; })
-	$(if $(GENESIS_PIN_FILE),pin="$$(cat '$(GENESIS_PIN_FILE)'; echo x)" && KOZANE_POLICY_GENESIS_PIN="$${pin%x}",env -u KOZANE_POLICY_GENESIS_PIN) \
-		cargo build --locked --release --manifest-path tools/policy/Cargo.toml --target-dir $(policy_target)
+	if [ -n "$${GENESIS_PIN_FILE-}" ]; then \
+		test -f "$$GENESIS_PIN_FILE" || { echo "policy-tool: GENESIS_PIN_FILE $$GENESIS_PIN_FILE is not a file"; exit 1; }; \
+		pin="$$(cat "$$GENESIS_PIN_FILE"; echo x)" && KOZANE_POLICY_GENESIS_PIN="$${pin%x}" \
+			cargo build --locked --release --manifest-path tools/policy/Cargo.toml --target-dir $(policy_target); \
+	else \
+		env -u KOZANE_POLICY_GENESIS_PIN \
+			cargo build --locked --release --manifest-path tools/policy/Cargo.toml --target-dir $(policy_target); \
+	fi
 	$(policy_bin) --build-info | grep -qx 'SEAMS=0' || { echo "policy-tool: the shipped build is not SEAMS=0"; exit 1; }
 
 # M10 Phase 4 C3, D11: the mksecrets tools/provision runs, a release build

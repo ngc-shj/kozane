@@ -190,6 +190,22 @@ def parse_manifest(text: str) -> dict:
     return {"prefix": prefix, "paths": paths, "units": units}
 
 
+def parse_sha256sums(text: str, names: tuple) -> dict:
+    """`sha256sum`'s output for exactly `names` (`<sha256>  <name>` per
+    line; `*` for the second space is admitted): {name: sha256}. Raises
+    ValueError naming what is wrong or missing."""
+    out = {}
+    for n, line in enumerate(text.splitlines(), 1):
+        m = re.fullmatch(r"([0-9a-f]{64}) [ *]([^/\s]+)", line)
+        if not m or m.group(2) not in names or m.group(2) in out:
+            raise ValueError(f"line {n}: {line[:120]!r} is not `<sha256>  <name>` for one of {', '.join(names)}")
+        out[m.group(2)] = m.group(1)
+    missing = [name for name in names if name not in out]
+    if missing:
+        raise ValueError(f"no sha256 for {', '.join(missing)}")
+    return out
+
+
 def touches_production(path: str) -> str | None:
     """The production path `path` is, lies under, or lies above; None if
     none."""

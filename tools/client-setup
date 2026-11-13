@@ -425,6 +425,8 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     try:
         host = Host(a)
+        if host.seam.seamed and os.geteuid() == 0:
+            raise Refused("client-setup: --root and --trusted-uid are the test seam; refused as root")
         if not host.seam.seamed and os.geteuid() != 0:
             raise Refused("client-setup: run it as root (sudo)")
         try:

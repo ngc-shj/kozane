@@ -462,6 +462,13 @@ def docker_cases(w: World) -> list:
     rc, text, argv = docker(here, "template", "/etc/kozane/node", *TEMPLATE_ARGS)
     out.append(("deny: nodehost-docker with NODEDIR in root's node state", rc == 2 and "root's node state" in text
                 and argv is None, text))
+    # S11: a directory holding root's node state would mount it too.
+    rc, text, argv = docker(here, "template", "/etc", *TEMPLATE_ARGS)
+    out.append(("deny: nodehost-docker with NODEDIR /etc, which holds /etc/kozane", rc == 2
+                and "/etc holds root's node state (/etc/kozane)" in text and argv is None, text))
+    rc, text, argv = docker("/", "template", nd, *TEMPLATE_ARGS)
+    out.append(("deny: nodehost-docker run from /, which holds /etc/kozane", rc == 2
+                and "/ holds root's node state (/etc/kozane)" in text and argv is None, text))
     inside = ROOT / "build/nodehost"
     inside.mkdir(parents=True, exist_ok=True)
     rc, text, argv = docker(inside, "template", nd, *TEMPLATE_ARGS)
