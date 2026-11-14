@@ -86,16 +86,17 @@ tools/nodehost-docker template <NODEDIR> --outside-ip <IP> --router-mac <client 
 Then, on the gateway host as root, from the root-owned copy:
 
 ```
-host-setup install-system --uplink <wired NIC> --cpuset <VM cores> --gateway-toml <NODEDIR>/gateway-template.toml --expect-commit X
+host-setup install-system --uplink <wired NIC> --cpuset <VM cores> --gateway-toml <NODEDIR>/gateway-template.toml --outside-host-address <its address/prefix, or none> --expect-commit X
 host-setup install-node --expect-commit X
 host-setup manufacture-tpm --expect-commit X
 host-check install
 ```
 
 - `install-system` builds the pinned QEMU 9.0. It moves the uplink and
-  its address onto `br-kozane-out` with `netplan apply` and reads the
-  result back; on a mismatch it removes its netplan file and applies the
-  rest. Run it from a session that does not ride the uplink (Wi-Fi,
+  `--outside-host-address` onto `br-kozane-out` with `netplan apply` and
+  reads the result back; on a mismatch it removes its netplan file,
+  applies the rest and puts the address back on the uplink. The uplink
+  must hold that address or none: a bare uplink takes it. Run it from a session that does not ride the uplink (Wi-Fi,
   tailscale): `netplan try` cannot revert bridge parameters, so there is
   no timed confirmation.
 - If another netplan file names the uplink, move it aside first (for a

@@ -170,7 +170,8 @@ elif name == "swtpm":
 elif name == "ip":
     if argv[:3] == ["-j", "addr", "show"]:
         dev = argv[-1]
-        print(addr(dev, [conf["host_addr"]] if (dev == "br-kozane-out" and moved) or (dev == conf["uplink"] and not moved) else []))
+        print(addr(dev, [conf["host_addr"]] if (dev == "br-kozane-out" and moved)
+                   or (dev == conf["uplink"] and not moved and not conf.get("bare")) else []))
     elif argv[:4] == ["-j", "link", "show", "master"]:
         print(json.dumps([{"ifname": conf["uplink"]}] if moved else []))
     elif "route" in argv:
@@ -473,7 +474,8 @@ class World:
         return json.loads(p.read_text()) if p.exists() else {}
 
     def system(self) -> tuple:
-        return self.setup("install-system", "--uplink", UPLINK, "--cpuset", CPUSET, "--gateway-toml", self.gateway_toml)
+        return self.setup("install-system", "--uplink", UPLINK, "--cpuset", CPUSET, "--gateway-toml", self.gateway_toml,
+                          "--outside-host-address", HOST_ADDR)
 
     def provision(self, step: str, *extra, stdin: bytes = None, inputs: list = None, **env) -> tuple:
         node = () if step == "clear" else ("--node", "gw1")
@@ -627,7 +629,8 @@ def case_dry_run(base) -> list:
     (w.root / "srv/kozane-rehearsal").mkdir(parents=True)
     before = snapshot(w.root, w.tree)
     w.log.unlink()
-    runs = [w.setup("install-system", "--uplink", UPLINK, "--cpuset", CPUSET, "--gateway-toml", w.gateway_toml, "--dry-run"),
+    runs = [w.setup("install-system", "--uplink", UPLINK, "--cpuset", CPUSET, "--gateway-toml", w.gateway_toml,
+                    "--outside-host-address", HOST_ADDR, "--dry-run"),
             w.setup("install-node", "--prefix", "/srv/kozane-r2", "--dry-run"),
             w.setup("provision", "clear", w.nodedir, "--expect-pin", w.pin_file, "--dry-run"),
             w.install_release("--dry-run"),
@@ -648,7 +651,7 @@ def case_dry_run(base) -> list:
     e = fresh(base, "dry-empty")
     snap = snapshot(e.root)
     rc, text = e.setup("install-system", "--uplink", UPLINK, "--cpuset", CPUSET,
-                       "--gateway-toml", e.gateway_toml, "--dry-run")
+                       "--gateway-toml", e.gateway_toml, "--outside-host-address", HOST_ADDR, "--dry-run")
     out.append(("dry-run: on an empty root it lists the QEMU build and the changes, and runs none",
                 rc == 0 and changing(e.calls()) == [] and snapshot(e.root) == snap
                 and "dry-run: would build QEMU 9.0.0 (https://download.qemu.org/qemu-9.0.0.tar.xz" in text
@@ -661,7 +664,7 @@ def case_dry_run(base) -> list:
 def case_netplan(base) -> list:
     """`netplan try` cannot revert bridge parameters, so install-system
     applies and reads back; a failure leaves neither kozane's netplan file
-    nor host.conf, and applies the rest again."""
+    nor host.conf, applies the rest again and puts the address back."""
     out = []
     for name, setting, needle in (("apply leaves the uplink where it was", ("stuck", True),
                                    "after netplan apply br-kozane-out holds []"),
@@ -672,9 +675,30 @@ def case_netplan(base) -> list:
         rc, text = w.system()
         applies = [c for c in w.calls() if c.startswith("netplan apply")]
         ok = (rc == 1 and needle in text and not w.p(H.NETPLAN).exists() and not w.p(H.HOST_CONF).exists()
-              and (len(applies) == 2 if setting[0] == "stuck" else True))
-        out.append((f"install-system deny: {name}; kozane's netplan file removed, no host.conf", ok,
-                    text + "\n".join(w.calls())))
+              and (len(applies) == 2 if setting[0] == "stuck" else True)
+              and f"ip addr replace {HOST_ADDR} dev {UPLINK}" in w.calls())
+        out.append((f"install-system deny: {name}; kozane's netplan file removed, no host.conf, "
+                    "the address put back on the uplink", ok, text + "\n".join(w.calls())))
+    # The address is the operator's: a bare uplink (an earlier failed run)
+    # takes it, an uplink holding another refuses before anything changes.
+    w = fresh(base, "netplan-bare")
+    w.settings["bare"] = True
+    w.save()
+    rc, text = w.system()
+    out.append(("install-system allow: a bare uplink; --outside-host-address moves onto the bridge and is recorded",
+                rc == 0 and f'addresses: ["{HOST_ADDR}"]' in w.p(H.NETPLAN).read_text()
+                and f"outside_host_address={HOST_ADDR}" in w.p(H.HOST_CONF).read_text(), text))
+    w = fresh(base, "netplan-other")
+    rc, text = w.setup("install-system", "--uplink", UPLINK, "--cpuset", CPUSET, "--gateway-toml", w.gateway_toml,
+                       "--outside-host-address", "192.0.2.99/24")
+    out.append(("install-system deny: the uplink holds another address than --outside-host-address",
+                rc == 1 and f"holds ['{HOST_ADDR}'], --outside-host-address says ['192.0.2.99/24']" in text
+                and not w.p(H.NETPLAN).exists() and not any(c.startswith("netplan") for c in w.calls()), text))
+    w = fresh(base, "netplan-none")
+    rc, text = w.setup("install-system", "--uplink", UPLINK, "--cpuset", CPUSET, "--gateway-toml", w.gateway_toml,
+                       "--outside-host-address", "none")
+    out.append(("install-system deny: the uplink holds an address, --outside-host-address none",
+                rc == 1 and "--outside-host-address says none" in text and not w.p(H.NETPLAN).exists(), text))
     return out
 
 

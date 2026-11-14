@@ -3,7 +3,7 @@
 command, run as root from a root-owned copy of the tree at commit X.
 
 Usage (every subcommand also takes --expect-commit X and --dry-run):
-  host-setup install-system --uplink IF --cpuset CPUS --gateway-toml F
+  host-setup install-system --uplink IF --cpuset CPUS --gateway-toml F --outside-host-address CIDR|none
   host-setup install-node [--prefix P]
   host-setup build --pin-file F
   host-setup manufacture-tpm [--prefix P]
@@ -27,8 +27,9 @@ install-system (shared system state, D10; a re-run changes nothing):
 packages, QEMU built from the dev image's pinned source (docker/Dockerfile:
 its URL, sha256 and configure flags, --prefix /opt/kozane-qemu; the
 distribution's QEMU is below host.md's), the service users, the bridges
-through netplan (the uplink's addresses and routes move onto
-br-kozane-out and are recorded in /etc/kozane/host.conf, RM10-P7;
+through netplan (--outside-host-address, which the uplink must hold or
+lack, and the uplink's routes move onto br-kozane-out and are recorded in
+/etc/kozane/host.conf, RM10-P7;
 `netplan generate`, `apply`, then read back, and a failure removes
 kozane's file and applies the rest), swap, KSM and the sleep targets off, the
 AllowedCPUs drop-ins (the complement of --cpuset), the console log's own
@@ -512,6 +513,30 @@ def uplink_addrs(host: Host, dev: str) -> list:
     return addrs
 
 
+# How long networkd may take to make the bridge after `netplan apply`.
+BRIDGE_SETTLE_S = 30
+
+
+def bridge_settled(host: Host, uplink: str, addrs: list):
+    """br-kozane-out exists with exactly `addrs` and `uplink` as its one
+    port, within BRIDGE_SETTLE_S; else Refused naming what it holds."""
+    found = None
+    for _ in range(BRIDGE_SETTLE_S):
+        try:
+            have = uplink_addrs(host, H.BRIDGE_OUT)
+            ports = {link.get("ifname") for link in
+                     json.loads(host.ro(["ip", "-j", "link", "show", "master", H.BRIDGE_OUT]) or "[]")}
+        except Refused as e:
+            found = str(e)
+        else:
+            if sorted(have) == sorted(addrs) and ports == {uplink}:
+                return
+            found = f"{have} with ports {sorted(ports)}"
+        time.sleep(1)
+    raise Refused(f"host-setup: {BRIDGE_SETTLE_S} s after netplan apply {H.BRIDGE_OUT} holds {found}, "
+                  f"want {addrs} with [{uplink}]")
+
+
 def uplink_state(host: Host, uplink: str) -> tuple:
     """The uplink's static addresses and its routes through a gateway."""
     addrs = uplink_addrs(host, uplink)
@@ -539,7 +564,7 @@ def render_netplan(uplink: str, addrs: list, routes: list) -> str:
     return out
 
 
-def install_network(host: Host, uplink: str, cpuset: str):
+def install_network(host: Host, uplink: str, cpuset: str, wanted: list):
     """The bridges and host.conf, once (D1, RM10-P7)."""
     netplan, conf_path = host.p(H.NETPLAN), host.p(H.HOST_CONF)
     if conf_path.exists():
@@ -547,9 +572,10 @@ def install_network(host: Host, uplink: str, cpuset: str):
             conf = H.parse_host_conf(conf_path.read_text())
         except ValueError as e:
             raise Refused(f"host-setup: {H.HOST_CONF}: {e}")
-        if (conf["uplink"], H.parse_cpus(conf["cpuset"])) != (uplink, H.parse_cpus(cpuset)):
-            raise Refused(f"host-setup: {H.HOST_CONF} records uplink={conf['uplink']} cpuset={conf['cpuset']}; "
-                          "install-system does not change them")
+        recorded = sorted(x for x in conf["outside_host_address"].split(",") if x != "none")
+        if (conf["uplink"], H.parse_cpus(conf["cpuset"]), recorded) != (uplink, H.parse_cpus(cpuset), sorted(wanted)):
+            raise Refused(f"host-setup: {H.HOST_CONF} records uplink={conf['uplink']} cpuset={conf['cpuset']} "
+                          f"outside_host_address={conf['outside_host_address']}; install-system does not change them")
         if not netplan.exists():
             raise Refused(f"host-setup: {H.HOST_CONF} exists without {H.NETPLAN}")
         return
@@ -560,29 +586,32 @@ def install_network(host: Host, uplink: str, cpuset: str):
     if others:
         raise Refused(f"host-setup: {', '.join(map(str, others))} configure {uplink}; netplan merges them, "
                       f"so remove {uplink} from them first")
+    # The address comes from the operator, never from the uplink alone: a
+    # failed earlier run can leave the uplink bare, and reading that back
+    # would record `none` and lose the host's address.
     addrs, routes = uplink_state(host, uplink)
+    if addrs and sorted(addrs) != sorted(wanted):
+        raise Refused(f"host-setup: {uplink} holds {addrs}, --outside-host-address says {wanted or 'none'}")
+    addrs = wanted
     record = H.render_kv({"cpuset": H.render_cpus(H.parse_cpus(cpuset)),
                           "outside_host_address": ",".join(addrs) or "none", "uplink": uplink})
     host.mkdir("/etc/netplan", 0o755)
     host.write(H.NETPLAN, render_netplan(uplink, addrs, routes).encode(), 0o600, new=True)
     # `netplan try` refuses bridge parameters (it cannot revert them), and
     # stp: false is one: generate checks the whole set, apply moves the
-    # uplink, and the result is read back. A failure removes the file and
-    # applies the rest; the uplink is left unconfigured, management being
-    # off the wired segment (D1, D-P5).
+    # uplink, and the result is read back once networkd has made the bridge
+    # (apply returns before it does). A failure removes the file, applies
+    # the rest and puts the addresses back on the uplink for this boot.
     try:
         host.change(["netplan", "generate"])
         host.change(["netplan", "apply"])
         if not host.dry:
-            moved_addrs = uplink_addrs(host, H.BRIDGE_OUT)
-            ports = {link.get("ifname") for link in
-                     json.loads(host.ro(["ip", "-j", "link", "show", "master", H.BRIDGE_OUT]) or "[]")}
-            if sorted(moved_addrs) != sorted(addrs) or ports != {uplink}:
-                raise Refused(f"host-setup: after netplan apply {H.BRIDGE_OUT} holds {moved_addrs} with ports "
-                              f"{sorted(ports)}, want {addrs} with [{uplink}]")
+            bridge_settled(host, uplink, addrs)
     except Refused:
         host.remove(H.NETPLAN)
         host.change(["netplan", "apply"], ok_codes=(0, 1))
+        for a in addrs:
+            host.change(["ip", "addr", "replace", a, "dev", uplink], ok_codes=(0, 1, 2))
         raise
     host.mkdir(H.ETC, 0o755)
     host.write(H.HOST_CONF, record.encode(), 0o644, new=True)
@@ -710,7 +739,12 @@ def cmd_install_system(host: Host, a):
     install_packages(host, qemu)
     build_qemu(host, qemu)
     install_users(host)
-    install_network(host, a.uplink, a.cpuset)
+    try:
+        wanted = [] if a.outside_host_address == "none" else [
+            str(ipaddress.ip_interface(x)) for x in a.outside_host_address.split(",")]
+    except ValueError as e:
+        raise Refused(f"host-setup: --outside-host-address: {e}")
+    install_network(host, a.uplink, a.cpuset, wanted)
     install_memory(host)
     reload = install_cpuset(host, a.cpuset)
     log_fs = install_log_fs(host)
@@ -1343,6 +1377,7 @@ def main(argv=None) -> int:
     s.add_argument("--uplink", required=True)
     s.add_argument("--cpuset", required=True)
     s.add_argument("--gateway-toml", required=True)
+    s.add_argument("--outside-host-address", required=True, metavar="CIDR[,CIDR]|none")
     n = sub.add_parser("install-node")
     b = sub.add_parser("build")
     b.add_argument("--pin-file", required=True)
