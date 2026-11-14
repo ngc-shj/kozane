@@ -239,7 +239,7 @@ CASES_FOR_GATE = {
              # M10 deploy code review round 1 (batch 1): one per new guard.
              "host-setup-teardown-outside", "host-setup-teardown-unit", "host-setup-teardown-owner",
              "host-setup-teardown-mode", "host-setup-teardown-manifest-link", "host-setup-teardown-walk",
-             "host-setup-teardown-prefix-rule", "host-setup-netplan-readback", "host-setup-address-flag", "host-setup-address-restore", "host-setup-networkd", "host-setup-linklocal", "host-setup-apparmor-other", "host-setup-apparmor-write", "host-check-apparmor", "check-pins-p45-import",
+             "host-setup-teardown-prefix-rule", "host-setup-netplan-readback", "host-setup-address-flag", "host-setup-address-restore", "host-setup-networkd", "host-setup-linklocal", "host-setup-uplink-flush", "host-setup-uplink-readback", "host-setup-apparmor-other", "host-setup-apparmor-write", "host-check-apparmor", "check-pins-p45-import",
              "host-setup-sources-tree", "host-setup-pin-name", "host-setup-seam-root", "host-setup-d8-umount",
              "host-setup-d8-namespace", "host-setup-handoff-swtpm", "host-setup-handoff-delete",
              "host-setup-step-inputs", "host-setup-seq-floor", "host-setup-launcher-after-pin",
@@ -2012,6 +2012,13 @@ CASES = {
         t, "tools/host-setup", '                  for a in link.get("addr_info", []))',
         '                  for a in link.get("addr_info", []) if a.get("scope") != "link")'),
         "FAIL install-system deny: a bridge keeps a link-local address"),
+    "host-setup-uplink-flush": (["pins"], lambda t: edit(
+        t, "tools/host-setup", '        host.change(["ip", "addr", "flush", "dev", uplink, "scope", "link"])\n', ""),
+        "FAIL install-system allow: the old renderer's fe80:: on the uplink is flushed"),
+    "host-setup-uplink-readback": (["pins"], lambda t: edit(
+        t, "tools/host-setup", "            inside = all_addrs(host, H.BRIDGE_IN) + all_addrs(host, uplink)",
+        "            inside = all_addrs(host, H.BRIDGE_IN)"),
+        "FAIL install-system deny: the uplink keeps a link-local address after the flush"),
     "host-setup-apparmor-other": (["pins"], lambda t: edit(
         t, "tools/host-setup", "    if local.exists() and local.read_text().strip() and local.read_text() != H.SWTPM_APPARMOR_TEXT:",
         "    if False:"),

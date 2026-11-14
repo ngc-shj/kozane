@@ -173,9 +173,15 @@ elif name == "ip":
         dev = argv[-1]
         # "linklocal": the bridges as NetworkManager left them on gx10.
         ll = {"br-kozane-out": ["fe80::508b:9fff:fe18:8e09/64"], "br-kozane-in": ["169.254.21.206/16"]}
+        # "stale": the uplink keeps the old renderer's fe80:: until a flush.
+        stale = (["fe80::a378:221d:3c16:fa84/64"] if conf.get("stale") and dev == conf["uplink"]
+                 and not state.get("flushed") else [])
         print(addr(dev, ([conf["host_addr"]] if (dev == "br-kozane-out" and moved)
                          or (dev == conf["uplink"] and not moved and not conf.get("bare")) else [])
-                   + (ll.get(dev, []) if moved and conf.get("linklocal") else [])))
+                   + (ll.get(dev, []) if moved and conf.get("linklocal") else []) + stale))
+    elif argv[:2] == ["addr", "flush"]:
+        state["flushed"] = not conf.get("sticky")
+        save()
     elif argv[:4] == ["-j", "link", "show", "master"]:
         print(json.dumps([{"ifname": conf["uplink"]}] if moved else []))
     elif "route" in argv:
@@ -706,8 +712,20 @@ def case_netplan(base) -> list:
     w.save()
     rc, text = w.system()
     out.append(("install-system deny: a bridge keeps a link-local address; the address put back on the uplink",
-                rc == 1 and "br-kozane-in ['169.254.21.206/16']" in text and not w.p(H.HOST_CONF).exists()
+                rc == 1 and f"br-kozane-in and {UPLINK} ['169.254.21.206/16']" in text and not w.p(H.HOST_CONF).exists()
                 and f"ip addr replace {HOST_ADDR} dev {UPLINK}" in w.calls(), text))
+    w = fresh(base, "netplan-stale")
+    w.settings["stale"] = True
+    w.save()
+    rc, text = w.system()
+    out.append(("install-system allow: the old renderer's fe80:: on the uplink is flushed",
+                rc == 0 and f"ip addr flush dev {UPLINK} scope link" in w.calls(), text))
+    w = fresh(base, "netplan-sticky")
+    w.settings.update(stale=True, sticky=True)
+    w.save()
+    rc, text = w.system()
+    out.append(("install-system deny: the uplink keeps a link-local address after the flush",
+                rc == 1 and f"{UPLINK} ['fe80::a378:221d:3c16:fa84/64']" in text and not w.p(H.HOST_CONF).exists(), text))
     w = fresh(base, "apparmor-other")
     w.p(H.SWTPM_APPARMOR_LOCAL).write_text("/srv/libvirt/** rw,\n")
     rc, text = w.system()

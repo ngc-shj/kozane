@@ -528,13 +528,13 @@ def all_addrs(host: Host, dev: str) -> list:
 
 def bridge_settled(host: Host, uplink: str, addrs: list):
     """br-kozane-out exists with exactly `addrs` (no link-local beside them)
-    and `uplink` as its one port, and br-kozane-in with no address, within
-    BRIDGE_SETTLE_S; else Refused naming what they hold."""
+    and `uplink` as its one port, and br-kozane-in and `uplink` with no
+    address, within BRIDGE_SETTLE_S; else Refused naming what they hold."""
     found = None
     for _ in range(BRIDGE_SETTLE_S):
         try:
             have = all_addrs(host, H.BRIDGE_OUT)
-            inside = all_addrs(host, H.BRIDGE_IN)
+            inside = all_addrs(host, H.BRIDGE_IN) + all_addrs(host, uplink)
             ports = {link.get("ifname") for link in
                      json.loads(host.ro(["ip", "-j", "link", "show", "master", H.BRIDGE_OUT]) or "[]")}
         except Refused as e:
@@ -542,10 +542,10 @@ def bridge_settled(host: Host, uplink: str, addrs: list):
         else:
             if have == sorted(addrs) and inside == [] and ports == {uplink}:
                 return
-            found = f"{have} with ports {sorted(ports)}, {H.BRIDGE_IN} {inside}"
+            found = f"{have} with ports {sorted(ports)}, {H.BRIDGE_IN} and {uplink} {inside}"
         time.sleep(1)
     raise Refused(f"host-setup: {BRIDGE_SETTLE_S} s after netplan apply {H.BRIDGE_OUT} holds {found}, "
-                  f"want {sorted(addrs)} with [{uplink}] and {H.BRIDGE_IN} bare")
+                  f"want {sorted(addrs)} with [{uplink}], {H.BRIDGE_IN} and {uplink} bare")
 
 
 def uplink_state(host: Host, uplink: str) -> tuple:
@@ -620,6 +620,9 @@ def install_network(host: Host, uplink: str, cpuset: str, wanted: list):
     try:
         host.change(["netplan", "generate"])
         host.change(["netplan", "apply"])
+        # networkd stops new link-local addresses on the uplink, but keeps
+        # one the previous renderer left there (gx10: NetworkManager's).
+        host.change(["ip", "addr", "flush", "dev", uplink, "scope", "link"])
         if not host.dry:
             bridge_settled(host, uplink, addrs)
     except Refused:
