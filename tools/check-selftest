@@ -243,7 +243,7 @@ CASES_FOR_GATE = {
              "host-setup-d8-namespace", "host-setup-handoff-swtpm", "host-setup-handoff-delete",
              "host-setup-step-inputs", "host-setup-seq-floor", "host-setup-launcher-after-pin",
              "host-setup-release-pub-required", "host-setup-release-pub-sha", "host-check-release-keys-sha",
-             "rehearse-swtpm-shared", "rehearse-seam-root", "client-setup-seam-root",
+             "rehearse-swtpm-shared",
              # M10 deploy plan C7: one per client-setup guard and its handoff call site.
              "client-setup-dry-run", "client-setup-overwrite", "client-setup-seams", "client-setup-handoff",
              "client-setup-gw-path", "client-setup-etc-mode", "client-setup-teardown-confirm",
@@ -255,6 +255,18 @@ CASES_FOR_GATE = {
              "rehearse-inventory", "rehearse-production-active", "rehearse-client-state", "rehearse-prefix",
              "rehearse-manifest-production", "rehearse-verdict", "rehearse-evidence-tie", "rehearse-evidence-sha",
              "rehearse-ok-commit",
+             # Code review round 1 (batch 2).
+             "rehearse-console-view", "rehearse-console-unavailable", "rehearse-console-trailer-anchor",
+             "rehearse-console-verdict-view", "rehearse-console-verdict-policy", "rehearse-host-clean-rc",
+             "rehearse-host-clean-zero", "rehearse-restart-uuid", "rehearse-manifest-client-unit",
+             "rehearse-client-constants", "rehearse-log-exists", "rehearse-log-parents", "rehearse-log-owner",
+             "rehearse-log-mode", "rehearse-log-nofollow", "rehearse-log-files", "rehearse-log-prefix",
+             "rehearse-log-work", "rehearse-inbox-safecopy", "rehearse-evidence-log-tie",
+             "rehearse-evidence-log-line", "rehearse-evidence-firmware", "rehearse-evidence-leaf",
+             "rehearse-evidence-proof-parse", "rehearse-evidence-unreadable", "rehearse-evidence-host-check-exit",
+             "rehearse-seam-as-root", "client-setup-seam-as-root", "client-setup-export-nofollow",
+             "client-setup-export-empty", "client-setup-export-owner", "client-setup-export-excl",
+             "client-setup-export-by-fd",
              # M10 plan C2, C5: the release verifier and release.py.
              "release-blob-unchecked", "release-seams-field", "release-attach-cross-check", "release-bin-unchecked",
              "package-debug", "package-waiver", "package-waiver-removed", "mkcert-constraints",
@@ -2024,12 +2036,6 @@ CASES = {
         t, "tools/host-setup", "f\"--property=RuntimeMaxSec={PROVISION_MAX_S}\",",
         "f\"--property=RuntimeMaxSec={PROVISION_MAX_S if unit == PROVISION_UNIT else 99}\","),
         "FAIL allow: the rehearsal's swtpm argv is host-setup provision's"),
-    "rehearse-seam-root": (["pins"], lambda t: edit(
-        t, "tools/rehearse-deploy", "        if self.seam.seamed and os.geteuid() == 0:", "        if False:"),
-        "FAIL deny: rehearse-deploy's test seam as root (S10)"),
-    "client-setup-seam-root": (["pins"], lambda t: edit(
-        t, "tools/client-setup", "        if host.seam.seamed and os.geteuid() == 0:", "        if False:"),
-        "FAIL deny: the test seam as root (S10)"),
     # M10 deploy plan C7: one case per client-setup guard.
     "client-setup-dry-run": (["pins"], lambda t: edit(t, "tools/client-setup", "        if change and self.dry:", "        if False:"),
                              "FAIL allow: install --dry-run writes nothing and runs no changing command"),
@@ -2041,7 +2047,7 @@ CASES = {
         t, "tools/client-setup", '    if "SEAMS=0" not in info.splitlines() or "SEAMS=1" in info.splitlines():', "    if False:"),
         "FAIL deny: install of a kzc built with the test seams"),
     "client-setup-handoff": (["pins"], lambda t: edit(
-        t, "tools/client-setup", '            handoff.check(out, ["entry.txt", "rp.pub"], [work / "wg.sk", work / "rp.sk"])\n',
+        t, "tools/client-setup", '            handoff.check(staged, list(files), [work / "wg.sk", work / "rp.sk"])\n',
         "            pass\n"),
         "FAIL deny: export of an rp.pub holding wg.sk"),
     "client-setup-gw-path": (["pins"], lambda t: edit(
@@ -2099,9 +2105,8 @@ CASES = {
         '    if False:'),
         'FAIL deny: seams0: a seams release'),
     "rehearse-host-clean": (["pins"], lambda t: edit(
-        t, "tools/rehearse-deploy", '    if rc != 0 or fails or not any(',
-        '    if False and not any('),
-        'FAIL deny: host-check clean: a FAIL line'),
+        t, "tools/rehearse-deploy", '    if fails:\n        raise Failed(f"exit 0 beside', '    if False:\n        raise Failed(f"exit 0 beside'),
+        'FAIL deny: host-check clean: a FAIL line, exit 0'),
     "rehearse-git-clean": (["pins"], lambda t: edit(
         t, "tools/rehearse-deploy", '    if text.strip():\n        raise Failed(f"git status',
         '    if False:\n        raise Failed(f"git status'),
@@ -2142,6 +2147,123 @@ CASES = {
         t, "tools/rehearse-deploy", '    if len(hits) != 1 or not HEX40.fullmatch(hits[0]):',
         '    if not hits:'),
         'FAIL deny: REHEARSAL-OK two'),
+    # M10 Phase 4 code review round 1 (batch 2): one case per new guard or
+    # clause of rehearse-deploy and client-setup.
+    "rehearse-console-view": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '    return READY_LINE.sub("", SEQ_TRAILER.sub("", text.replace("\\r", "")))',
+        '    return SEQ_TRAILER.sub("", READY_LINE.sub("", text.replace("\\r", "")))'),
+        'FAIL allow: console: v0 from slot A'),
+    "rehearse-console-unavailable": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", 're.match(r"policy: (unavailable|rejected)", line)', 're.match(r"policy: (rejected)", line)'),
+        'FAIL deny: console: policy unavailable'),
+    "rehearse-console-trailer-anchor": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", 'SEQ_TRAILER = re.compile(r" seq=\\d+(?=\\r*$)", re.M)', 'SEQ_TRAILER = re.compile(r" seq=\\d+", re.M)'),
+        'FAIL deny: console: a seq= inside the line is not a trailer'),
+    "rehearse-console-verdict-view": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '        assert_console(view, release_seq)\n    except Failed as e:\n        return policy',
+        '        assert_console(policy, release_seq)\n    except Failed as e:\n        return policy'),
+        'FAIL deny: console verdict: a PD halted outside the policy lines'),
+    "rehearse-console-verdict-policy": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy",
+        '    policy = "".join(line + "\\n" for line in view.splitlines() if line.startswith("policy:"))',
+        '    policy = "".join(line + "\\n" for line in view.splitlines())'),
+        'FAIL allow: console verdict: the transcript holds only policy lines'),
+    "rehearse-host-clean-rc": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '    if rc != 0:\n        raise Failed(f"exit {rc}"', '    if False:\n        raise Failed(f"exit {rc}"'),
+        'FAIL deny: host-check clean: exit 1 with every check ok'),
+    "rehearse-host-clean-zero": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", 'if not any(re.fullmatch(r"checks=[1-9]\\d*", line) for line in lines):',
+        'if not any(re.fullmatch(r"checks=\\d+", line) for line in lines):'),
+        'FAIL deny: host-check clean: checks=0'),
+    "rehearse-restart-uuid": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '    if not UUID.fullmatch(before) or not UUID.fullmatch(after):',
+        '    if not before or not after:'),
+        'FAIL deny: restart: a boot ID that is no UUID'),
+    "rehearse-manifest-client-unit": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '                and not (self.client and value in CLIENT_UNITS):',
+        '                and value not in CLIENT_UNITS:'),
+        'FAIL deny: manifest item a client unit in a gateway manifest'),
+    "rehearse-client-constants": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", 'CLIENT_UNITS = CS.UNITS\n', 'CLIENT_UNITS = ("kozane-psk.service", "kozane-net.service")\n'),
+        'FAIL deny: a unit added only in client-setup reaches the refusal'),
+    "rehearse-log-exists": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '            if os.path.lexists(self.log):\n', '            if False:\n'),
+        'FAIL deny: prepare over an existing log'),
+    "rehearse-log-parents": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '    if problems:\n        raise Refused(f"rehearse-deploy: --log {log} lies under',
+        '    if False:\n        raise Refused(f"rehearse-deploy: --log {log} lies under'),
+        'FAIL deny: a log under a directory others can write'),
+    "rehearse-log-owner": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '    if st.st_uid != seam.trusted_uid:\n', '    if False:\n'),
+        "FAIL deny: a log not root's"),
+    "rehearse-log-mode": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '    if stat.S_IMODE(st.st_mode) & 0o022:\n        raise Refused(f"rehearse-deploy: {shown} has mode',
+        '    if False:\n        raise Refused(f"rehearse-deploy: {shown} has mode'),
+        'FAIL deny: a group-writable state.json'),
+    "rehearse-log-nofollow": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)',
+        '                fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK, dir_fd=dfd)'),
+        'FAIL deny: state.json a link'),
+    "rehearse-log-files": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", 'LOG_FILES = {"gateway": ("state.json", "manifest", "inventory-before.json"),',
+        'LOG_FILES = {"gateway": ("state.json", "manifest"),'),
+        'FAIL deny: a gateway log without inventory-before.json'),
+    "rehearse-log-prefix": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '        check_prefix(prefix)\n    except Refused as e:', '        pass\n    except Refused as e:'),
+        'FAIL deny: state.json with an edited prefix'),
+    "rehearse-log-work": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '    if role == "gateway" and work != str(seam.p(f"{prefix}/work")):', '    if False:'),
+        'FAIL deny: state.json with an edited work path'),
+    "rehearse-inbox-safecopy": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '        copy_in(self.log / "inbox" / name, dst)', '        shutil.copytree(self.log / "inbox" / name, dst)'),
+        'FAIL deny: finish with inbox/client a link'),
+    "rehearse-evidence-log-tie": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '        if logged != ev["commit"]:', '        if False:'),
+        'FAIL deny: evidence a rehearsal log at another commit'),
+    "rehearse-evidence-log-line": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '        problems.append(f"the rehearsal log: {e}")', '        pass'),
+        'FAIL deny: evidence a rehearsal log without REHEARSAL-OK'),
+    "rehearse-evidence-firmware": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '    if pinned[1] != fields.get("firmware_sha256"):', '    if False:'),
+        'FAIL deny: evidence pin-firmware of another firmware'),
+    "rehearse-evidence-leaf": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '        if int(ev[key]) != index:', '        if False:'),
+        'FAIL deny: evidence another release leaf index'),
+    "rehearse-evidence-proof-parse": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '    if int(sizes[0]) > 1 and len(indices) == 1:', '    if int(sizes[0]) > 1 and indices:'),
+        'FAIL deny: evidence a proof with two leaf_index lines'),
+    "rehearse-evidence-unreadable": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '        raise Refused(f"rehearse-deploy: check-evidence: {what} {path}: {e.strerror}")',
+        '        return b""'),
+        "FAIL deny: check-evidence's CLI without the release manifest"),
+    "rehearse-evidence-host-check-exit": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '    "host_check_install_exit": r"0",', '    "host_check_install_exit": r"\\d+",'),
+        'FAIL deny: evidence host-check install exited 1'),
+    "rehearse-seam-as-root": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy",
+        '        if a.cmd != "check-evidence" and os.geteuid() == 0 and H.Seam(a.root, a.trusted_uid).seamed:',
+        '        if False:'),
+        'FAIL deny: rehearse-deploy with the seam as root'),
+    "client-setup-seam-as-root": (["pins"], lambda t: edit(
+        t, "tools/client-setup", '        if host.seam.seamed and os.geteuid() == 0:', '        if False:'),
+        'FAIL deny: client-setup with the seam as root'),
+    "client-setup-export-nofollow": (["pins"], lambda t: edit(
+        t, "tools/client-setup", '        dfd = os.open(out, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)',
+        '        dfd = os.open(out, os.O_RDONLY | os.O_DIRECTORY)'),
+        'FAIL deny: export to a DIR that is a link'),
+    "client-setup-export-empty": (["pins"], lambda t: edit(
+        t, "tools/client-setup", '        if os.listdir(dfd):', '        if False:'),
+        'FAIL deny: export into a DIR holding another file'),
+    "client-setup-export-owner": (["pins"], lambda t: edit(
+        t, "tools/client-setup", '        if st.st_uid != owner:', '        if False:'),
+        'FAIL deny: export into an empty DIR another uid owns'),
+    "client-setup-export-excl": (["pins"], lambda t: edit(
+        t, "tools/client-setup", 'os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=dfd)',
+        'os.open(name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644, dir_fd=dfd)'),
+        'FAIL deny: export with a link planted in DIR after its open'),
+    "client-setup-export-by-fd": (["pins"], lambda t: edit(
+        t, "tools/client-setup", '                create_in(dfd, name, body)', '                (out / name).write_bytes(body)'),
+        'FAIL allow: export into DIR swapped for a link after its open'),
     "provision-seams-unchecked": (["pins"], lambda t: edit(
         t, "tools/provision", '    if r.returncode != 0 or r.stdout != want + "\\n":', "    if False:"),
                                   "FAIL deny: --policy-bin with the shipped build (SEAMS=0)"),

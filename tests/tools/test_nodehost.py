@@ -470,20 +470,26 @@ def docker_cases(w: World) -> list:
     out.append(("deny: nodehost-docker run from /, which holds /etc/kozane", rc == 2
                 and "/ holds root's node state (/etc/kozane)" in text and argv is None, text))
     inside = ROOT / "build/nodehost"
-    inside.mkdir(parents=True, exist_ok=True)
-    rc, text, argv = docker(inside, "template", nd, *TEMPLATE_ARGS)
-    out.append(("deny: nodehost-docker run from inside the repository", rc == 2 and "outside the repository" in text
-                and argv is None, text))
-    # R47: a link into the repository is judged where it leads ($PWD is what
-    # a shell's logical pwd reports).
-    alias = d / "alias-into-repo"
-    alias.symlink_to(inside)
-    log.unlink(missing_ok=True)
-    r = subprocess.run(["sh", str(ROOT / "tools/nodehost-docker"), "template", str(nd), *TEMPLATE_ARGS], cwd=alias,
-                       capture_output=True, text=True,
-                       env=dict(os.environ, PWD=str(alias), PATH=f"{shim}:{os.environ['PATH']}", NH_DOCKER_LOG=str(log)))
-    out.append(("deny: nodehost-docker run through a link into the repository", r.returncode == 2
-                and "outside the repository" in r.stdout + r.stderr and not log.exists(), r.stdout + r.stderr))
+    shutil.rmtree(inside, ignore_errors=True)
+    inside.mkdir(parents=True)
+    try:
+        rc, text, argv = docker(inside, "template", nd, *TEMPLATE_ARGS)
+        out.append(("deny: nodehost-docker run from inside the repository", rc == 2 and "outside the repository" in text
+                    and argv is None and not any(inside.iterdir()), text))
+        # R47: a link into the repository is judged where it leads ($PWD is what
+        # a shell's logical pwd reports).
+        alias = d / "alias-into-repo"
+        alias.symlink_to(inside)
+        log.unlink(missing_ok=True)
+        r = subprocess.run(["sh", str(ROOT / "tools/nodehost-docker"), "template", str(nd), *TEMPLATE_ARGS], cwd=alias,
+                           capture_output=True, text=True,
+                           env=dict(os.environ, PWD=str(alias), PATH=f"{shim}:{os.environ['PATH']}",
+                                    NH_DOCKER_LOG=str(log)))
+        out.append(("deny: nodehost-docker run through a link into the repository", r.returncode == 2
+                    and "outside the repository" in r.stdout + r.stderr and not log.exists()
+                    and not any(inside.iterdir()), r.stdout + r.stderr))
+    finally:
+        shutil.rmtree(inside, ignore_errors=True)
     return out
 
 

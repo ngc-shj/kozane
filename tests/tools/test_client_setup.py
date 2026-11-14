@@ -11,15 +11,23 @@ on the WSL2 client host (deploy plan VE34, P3, C8).
 Cases: --dry-run of every subcommand on a populated root leaves it byte-
 and mtime-identical and runs no changing command; install, export and
 configure each never write over an existing file; export through handoff
-(a leaked wg.sk refused); configure's modes and its client.conf checks;
-clean's checks and teardown's confirm and path guards.
+(a leaked wg.sk refused); export's DIR opened once and written only
+through that descriptor (a link, another file, another uid's directory
+refused; a link planted, or DIR swapped, right after the open, in
+process); configure's modes and its client.conf checks; clean's checks and
+teardown's confirm and path guards; the seam refused as root (euid 0
+simulated in the interpreter).
 
 Usage: python3 tests/tools/test_client_setup.py
 Prints "CLIENT-SETUP-CASES <n>" and exits non-zero on any mismatch.
 """
 
 import base64
+import contextlib
 import hashlib
+import importlib.machinery
+import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -281,6 +289,114 @@ def export_cases(w: World) -> list:
     return out
 
 
+def load_client_setup(w: World):
+    """The tree's client-setup as a module, for the cases that act between
+    its open of DIR and its writes."""
+    loader = importlib.machinery.SourceFileLoader("client_setup_under_test", str(w.tree / "tools/client-setup"))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def export_dir_cases(w: World) -> list:
+    """S3: DIR is opened once (O_DIRECTORY, O_NOFOLLOW) and must be new
+    (root makes it) or empty and the invoking user's; each file is created
+    new through that descriptor, never by path."""
+    out = []
+    w.reset()
+    w.installed()
+    w.keys()
+
+    target = w.base / "x-target"
+    target.mkdir()
+    link = w.base / "x-link"
+    link.symlink_to(target)
+    rc, text, _ = w.run("export", link)
+    out.append(("deny: export to a DIR that is a link", rc == 1 and "never a link" in text
+                and not any(target.iterdir()), text))
+
+    other = w.base / "x-other"
+    other.mkdir()
+    (other / "notes").write_text("x\n")
+    rc, text, _ = w.run("export", other)
+    out.append(("deny: export into a DIR holding another file", rc == 1 and "not a new or empty directory" in text
+                and sorted(p.name for p in other.iterdir()) == ["notes"], text))
+
+    empty = w.base / "x-empty-mine"
+    empty.mkdir()
+    rc, text, _ = w.run("export", empty, SUDO_UID=str(os.getuid()))
+    out.append(("allow: export into an empty DIR of the invoking user's", rc == 0
+                and sorted(p.name for p in empty.iterdir()) == ["entry.txt", "rp.pub"]
+                and all(p.stat().st_mode & 0o7777 == 0o644 for p in empty.iterdir()), text))
+    empty = w.base / "x-empty-theirs"
+    empty.mkdir()
+    rc, text, _ = w.run("export", empty, SUDO_UID=str(os.getuid() + 1))
+    out.append(("deny: export into an empty DIR another uid owns", rc == 1 and "not the invoking user's" in text
+                and not any(empty.iterdir()), text))
+
+    cs = load_client_setup(w)
+    a = type("A", (), {"root": str(w.root), "trusted_uid": os.getuid(), "dry_run": False})()
+    real_open = cs.open_out
+
+    def export_racing(name: str, act) -> tuple:
+        """export with `act(out)` run right after DIR is opened."""
+        def racing(host, out):
+            dfd = real_open(host, out)
+            act(out)
+            return dfd
+        cs.open_out = racing
+        a.dir = str(w.base / name)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                cs.cmd_export(cs.Host(a), a)
+            return ""
+        except cs.Refused as e:
+            return str(e)
+        finally:
+            cs.open_out = real_open
+
+    victim = w.base / "x-victim"
+    victim.write_text("SYNTHETIC victim\n")
+    got = export_racing("x-planted", lambda out: (out / "entry.txt").symlink_to(victim))
+    out.append(("deny: export with a link planted in DIR after its open", "DIR/entry.txt" in got
+                and victim.read_text() == "SYNTHETIC victim\n", got))
+
+    decoy = w.base / "x-decoy"
+    decoy.mkdir()
+
+    def swap(out: pathlib.Path):
+        out.rename(w.base / "x-swapped-away")
+        out.symlink_to(decoy)
+    got = export_racing("x-swapped", swap)
+    away = w.base / "x-swapped-away"
+    out.append(("allow: export into DIR swapped for a link after its open writes only the opened directory",
+                got == "" and not any(decoy.iterdir())
+                and sorted(p.name for p in away.iterdir()) == ["entry.txt", "rp.pub"], got))
+    return out
+
+
+def seam_root_cases(w: World) -> list:
+    """S10: the seam is the tests'; as root it is refused. euid 0 is
+    simulated in the interpreter, so nothing runs as root."""
+    out = []
+    w.reset()
+    m = w.manifest("m-seam", "/tmp/kozane-rehearsal")
+    as_root = ("import os, runpy, sys; os.geteuid = lambda: 0; sys.argv = sys.argv[1:]; "
+               "runpy.run_path(sys.argv[0], run_name='__main__')")
+    tool = str(w.tree / "tools/client-setup")
+    r = subprocess.run([sys.executable, "-B", "-c", as_root, tool, "clean", str(m), "--root", str(w.root),
+                        "--trusted-uid", str(os.getuid())], capture_output=True, text=True)
+    out.append(("deny: client-setup with the seam as root", r.returncode == 1 and "test seam; refused as root" in r.stderr,
+                r.stdout + r.stderr))
+    r = subprocess.run([sys.executable, "-B", "-c", as_root, tool, "clean", str(m), "--dry-run"],
+                       capture_output=True, text=True)
+    out.append(("allow: as root without the seam, the seam guard passes (the tree check refuses next)",
+                r.returncode == 1 and "refusing to run from a tree" in r.stderr and "test seam" not in r.stderr,
+                r.stdout + r.stderr))
+    return out
+
+
 def configure_cases(w: World) -> list:
     out = []
     w.reset()
@@ -385,15 +501,6 @@ def tree_cases(w: World) -> list:
         q.chmod(mode)
         out.append((f"deny: {rel} group-writable", rc == 1 and "a non-root user can write" in text
                     and f"{q} has mode" in text and calls == [], text))
-    # S10: the seam with geteuid() answering 0.
-    w.log.write_text("")
-    as_root = ("import os, runpy, sys\nos.geteuid = lambda: 0\nsys.argv = sys.argv[1:]\n"
-               "runpy.run_path(sys.argv[0], run_name='__main__')\n")
-    r = subprocess.run([sys.executable, "-B", "-c", as_root, str(w.tree / "tools/client-setup"), "install", "--dry-run",
-                        "--root", str(w.root), "--trusted-uid", str(os.getuid())], capture_output=True, text=True,
-                       env=dict(os.environ, PATH=f"{w.bin}:{os.environ['PATH']}"))
-    out.append(("deny: the test seam as root (S10)", r.returncode == 1 and "test seam; refused as root" in r.stderr
-                and w.log.read_text() == "", r.stdout + r.stderr))
     return out
 
 
@@ -401,8 +508,8 @@ def main() -> int:
     results = []
     with tempfile.TemporaryDirectory(prefix="client-setup-") as d:
         w = World(pathlib.Path(d))
-        for cases in (tree_cases, install_cases, dry_run_cases, export_cases, configure_cases,
-                      clean_teardown_cases):
+        for cases in (tree_cases, install_cases, dry_run_cases, export_cases, export_dir_cases, seam_root_cases,
+                      configure_cases, clean_teardown_cases):
             results += cases(w)
     bad = 0
     for name, ok, text in results:

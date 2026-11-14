@@ -1,7 +1,7 @@
 # Executed counts per gate (plan C2). `make check` fails if a gate reports
 # zero, fewer than listed, or more than listed: raise a number when you add
 # tests, never lower it to make a failure go away.
-UNIT-TESTS 1665
+UNIT-TESTS 1667
 KANI-HARNESSES 177
 CHECK-PINS-RULES 44
 CHECK-PINS-FIXTURES 447
@@ -26,8 +26,8 @@ IMAGE-CHECK-FIXTURES 8
 PROVISION-FIXTURES 46
 HOST-CHECK-CASES 141
 HOST-SETUP-CASES 79
-CLIENT-SETUP-CASES 36
-REHEARSE-CASES 103
+CLIENT-SETUP-CASES 43
+REHEARSE-CASES 150
 SAFECOPY-CASES 9
 MKCERT-FIXTURES 18
 POLICY-FIXTURES 92

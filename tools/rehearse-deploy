@@ -18,11 +18,16 @@ client-setup runs):
   ul9c  rehearse-deploy client-teardown --log CLOG
   gx10  rehearse-deploy teardown --log LOG
   gx10  rehearse-deploy finish   --log LOG       prints REHEARSAL-OK <commit>
-  any   rehearse-deploy check-evidence FILE --release DIR   (C9/C10, T26)
+  any   rehearse-deploy check-evidence FILE --release DIR --bundle-proof F --rehearsal-log F   (C9/C10, T26)
 
 Each phase prints exactly what to copy between the hosts and what to run
 next. LOG and CLOG are kept (transcripts, results.txt, the manifest, the
-inventory); everything else lives under the prefix (default
+inventory). The first phase makes the log (it must not exist; its parents
+are root's alone) and it stays root's: every later phase refuses a log, or
+a file of it, that is not root's or that another can write, and checks
+the prefix and the work path it names again. Only LOG/inbox/ is the
+invoking user's, where the other host's files are copied in; it is read
+through tools/safecopy.py. Everything else lives under the prefix (default
 /opt/kozane-rehearsal, whose last component must start with
 `kozane-rehearsal`) and in the manifest (hostspec's format), which
 `host-setup teardown-rehearsal` / `client-setup teardown-rehearsal` remove
@@ -69,6 +74,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 
@@ -88,6 +94,7 @@ def load(name: str):
 
 
 HS = load("host-setup")
+CS = load("client-setup")
 Refused = HS.Refused
 
 HOST_SETUP = ROOT / "tools/host-setup"
@@ -124,9 +131,18 @@ BACKEND_BODY = b"kozane backend\n"
 CONSOLE_WAIT_S = 900
 TUNNEL_WAIT_S = 180
 BOOT_ID = "/proc/sys/kernel/random/boot_id"
-# client-setup's state and units (CLIENT_STATE, UNITS there).
-CLIENT_STATE = ("/etc/kozane/client.conf", "/etc/kozane/gw-rp.pub", "/var/lib/kozane-psk", "/var/lib/kozane-net")
-CLIENT_UNITS = ("kozane-psk.service", "kozane-net.service")
+# client-setup's own state and units: what its teardown removes is what
+# the rehearsal refuses to run over.
+CLIENT_STATE = CS.CLIENT_STATE
+CLIENT_UNITS = CS.UNITS
+# Which host each phase runs on; `prepare` and `client-keys` make the log.
+PHASES = {"prepare": "gateway", "gateway": "gateway", "reprovision": "gateway", "seams0": "gateway",
+          "teardown": "gateway", "finish": "gateway", "client-keys": "client", "client": "client", "resume": "client",
+          "client-teardown": "client"}
+FRESH = ("prepare", "client-keys")
+# What every later phase reads from the log, each root's alone; results.txt
+# too once a check has run.
+LOG_FILES = {"gateway": ("state.json", "manifest", "inventory-before.json"), "client": ("state.json", "manifest")}
 
 GATEWAY_CHECKS = ("pin-firmware", "console", "swtpm-eacces", "reprovision", "seams0", "host-clean", "inventory",
                   "git-clean")
@@ -187,6 +203,9 @@ def assert_curl(text: str):
 
 
 def console_view(text: str) -> str:
+    """Trailers first: audit prints every line, ready lines included, with
+    its ` seq=<n>` trailer, so a ready line matches READY_LINE only once
+    its trailer is gone."""
     return READY_LINE.sub("", SEQ_TRAILER.sub("", text.replace("\r", "")))
 
 
@@ -203,6 +222,25 @@ def assert_console(text: str, release_seq: str):
     bad = [line for line in lines if re.match(r"policy: (unavailable|rejected)", line) or "Halted reason=" in line]
     if bad:
         raise Failed(f"the console says {bad[0]!r}")
+
+
+def console_verdict(raw: str, release_seq: str) -> tuple:
+    """(the `policy:` lines of the derived view, what is wrong with the
+    whole view). The judgment reads every line, another PD's Halted
+    included; only the policy lines leave the root-only console log
+    (E-14)."""
+    view = console_view(raw)
+    policy = "".join(line + "\n" for line in view.splitlines() if line.startswith("policy:"))
+    try:
+        assert_console(view, release_seq)
+    except Failed as e:
+        return policy, [str(e)]
+    return policy, []
+
+
+def assert_no_problems(problems: list):
+    if problems:
+        raise Failed("; ".join(problems))
 
 
 def assert_pin(text: str, release_seq: str):
@@ -276,11 +314,16 @@ def assert_seams0(text: str, commit: str):
 
 
 def assert_host_clean(text: str, rc: int):
-    """`host-check clean` (or `client-setup clean`): every check ok."""
+    """`host-check clean` (or `client-setup clean`): exit 0, no FAIL line
+    and a `checks=<n>` line with n > 0; each alone refuses."""
     lines = text.splitlines()
     fails = [line for line in lines if line.startswith("FAIL ")]
-    if rc != 0 or fails or not any(re.fullmatch(r"checks=[1-9]\d*", line) for line in lines):
-        raise Failed(f"exit {rc}: {fails[0] if fails else 'no checks= line'}")
+    if rc != 0:
+        raise Failed(f"exit {rc}" + (f": {fails[0]}" if fails else ""))
+    if fails:
+        raise Failed(f"exit 0 beside {fails[0]}")
+    if not any(re.fullmatch(r"checks=[1-9]\d*", line) for line in lines):
+        raise Failed("no checks=<n> line with n > 0")
 
 
 def assert_git_clean(text: str):
@@ -409,8 +452,11 @@ EVIDENCE = {
     "rehearsal_ok": r"[0-9a-f]{40}",
     "root": r"/",
     "pin_firmware": r"kozane-vm: pinned firmware [0-9a-f]{64} from release_seq \d+",
-    "host_check_install": r"checks=[1-9]\d* failed=0",
-    "host_check_start": r"checks=[1-9]\d* failed=0",
+    # host-check's last line and its exit status, as it prints them.
+    "host_check_install": r"checks=[1-9]\d*",
+    "host_check_install_exit": r"0",
+    "host_check_start": r"checks=[1-9]\d*",
+    "host_check_start_exit": r"0",
     "console_policy": r"policy: accepted version=0 slot=A lost=0",
     "console_release_seq": r"policy: release_seq=\d+ lost=0",
     "curl_body_sha256": r"[0-9a-f]{64}",
@@ -441,9 +487,25 @@ def parse_evidence(text: str) -> dict:
     return fields
 
 
-def check_evidence(ev: dict, manifest: bytes) -> list:
-    """Every evidence field with a counterpart in the fixture release's
-    manifest, tied to it; the rehearsal's commit to the package's (T24)."""
+def proof_leaf_index(text: str) -> int:
+    """A Sigsum proof's leaf index (crates/sigsum-wire's proof.rs): its one
+    `leaf_index=` line, or 0 for a tree of one leaf, which has none."""
+    sizes = re.findall(r"^size=(\d+)$", text, re.M)
+    indices = re.findall(r"^leaf_index=(\d+)$", text, re.M)
+    if len(sizes) != 1:
+        raise Failed(f"{len(sizes)} size= lines, not one")
+    if int(sizes[0]) > 1 and len(indices) == 1:
+        return int(indices[0])
+    if int(sizes[0]) == 1 and not indices:
+        return 0
+    raise Failed(f"size={sizes[0]} with {len(indices)} leaf_index= lines")
+
+
+def check_evidence(ev: dict, manifest: bytes, *, release_proof: str, bundle_proof: str, rehearsal_log: str) -> list:
+    """Every evidence field with a counterpart in the fixture release (its
+    manifest and proof), the bundle's proof or the committed rehearsal log,
+    tied to it: the log's one REHEARSAL-OK commit, the evidence's commit and
+    its rehearsal_ok are one commit (T24)."""
     fields = dict(line.split("=", 1) for line in manifest.decode(errors="replace").splitlines() if "=" in line)
     seq = fields.get("release_seq")
     problems = []
@@ -451,8 +513,28 @@ def check_evidence(ev: dict, manifest: bytes) -> list:
         problems.append("release_manifest_sha256 is not the fixture manifest's sha256")
     if ev["release_seq"] != seq:
         problems.append(f"release_seq {ev['release_seq']} is not the fixture's {seq}")
-    if not ev["pin_firmware"].endswith(f" from release_seq {seq}"):
+    pinned = re.fullmatch(r"kozane-vm: pinned firmware ([0-9a-f]{64}) from release_seq (\d+)", ev["pin_firmware"])
+    if pinned[2] != seq:
         problems.append(f"pin_firmware names another release_seq than the fixture's {seq}")
+    if pinned[1] != fields.get("firmware_sha256"):
+        problems.append(f"pin_firmware pinned {pinned[1]}, the fixture's firmware_sha256 is "
+                        f"{fields.get('firmware_sha256')}")
+    for key, name, proof in (("release_leaf_index", "the release proof", release_proof),
+                             ("bundle_leaf_index", "the bundle proof", bundle_proof)):
+        try:
+            index = proof_leaf_index(proof)
+        except Failed as e:
+            problems.append(f"{name}: {e}")
+            continue
+        if int(ev[key]) != index:
+            problems.append(f"{key} {ev[key]} is not {name}'s leaf_index {index}")
+    try:
+        logged = rehearsal_ok_commit(rehearsal_log)
+    except Failed as e:
+        problems.append(f"the rehearsal log: {e}")
+    else:
+        if logged != ev["commit"]:
+            problems.append(f"the rehearsal log's REHEARSAL-OK names {logged}, the evidence {ev['commit']}")
     if ev["console_release_seq"] != f"policy: release_seq={seq} lost=0":
         problems.append(f"console_release_seq is not the fixture's release_seq {seq}")
     if ev["commit"] != fields.get("commit"):
@@ -473,29 +555,48 @@ class Run:
     """A phase's context: the seam, the host, the log directory and the
     state `prepare` (or `client-keys`) recorded there."""
 
-    def __init__(self, a, *, fresh: bool = False):
+    def __init__(self, a, phase: str):
         self.a = a
         self.seam = H.Seam(a.root, a.trusted_uid)
         a.dry_run = False
         self.host = HS.Host(a)
-        if self.seam.seamed and os.geteuid() == 0:
-            raise Refused("rehearse-deploy: --root and --trusted-uid are the test seam; refused as root")
         if not self.seam.seamed and os.geteuid() != 0:
             raise Refused("rehearse-deploy: run it as root (sudo)")
-        self.log = pathlib.Path(a.log).resolve()
-        if fresh:
-            if os.path.lexists(self.log) and (not self.log.is_dir() or any(self.log.iterdir())):
-                raise Refused(f"rehearse-deploy: --log {self.log} is not a new or empty directory; each rehearsal "
-                              "has its own")
+        # The last component is never followed: LOG is the directory itself.
+        given = pathlib.Path(a.log).absolute()
+        self.log = given.parent.resolve() / given.name
+        self.role = PHASES[phase]
+        if phase in FRESH:
+            if os.path.lexists(self.log):
+                raise Refused(f"rehearse-deploy: --log {self.log} exists; each rehearsal makes its own new log "
+                              "directory")
+            check_log_parents(self.log, self.seam)
             self.state = {}
         else:
-            try:
-                self.state = json.loads((self.log / "state.json").read_text())
-            except (OSError, ValueError) as e:
-                raise Refused(f"rehearse-deploy: {self.log}/state.json: {e}; run the first phase first")
+            self.state = open_log(self.log, self.seam, self.role)
+
+    def write(self, name: str, data: str, append: bool = False):
+        """A file of the log, root's 0644, never through a link."""
+        flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | (os.O_APPEND if append else os.O_TRUNC)
+        fd = os.open(self.log / name, flags, 0o644)
+        with os.fdopen(fd, "w") as f:
+            os.fchmod(f.fileno(), 0o644)
+            f.write(data)
 
     def save(self):
-        (self.log / "state.json").write_text(json.dumps(self.state, indent=1, sort_keys=True) + "\n")
+        self.write("state.json", json.dumps(self.state, indent=1, sort_keys=True) + "\n")
+
+    def start(self, prefix: str, state: dict, before: dict | None = None):
+        """The new log, as the first phase leaves it: the directories, the
+        inventory (the gateway's), the manifest and state.json. Returns the
+        manifest."""
+        self.mkdirs()
+        if before is not None:
+            self.write("inventory-before.json", json.dumps(before, indent=0, sort_keys=True) + "\n")
+        manifest = Manifest.create(self.log / "manifest", prefix, client=self.role == "client")
+        self.state = state
+        self.save()
+        return manifest
 
     def owner(self) -> tuple:
         """Who invoked sudo: the inbox and outbox are theirs, and S1's probe
@@ -506,10 +607,18 @@ class Run:
         return (uid, gid) if uid != 0 else (65534, 65534)
 
     def mkdirs(self):
-        self.log.mkdir(mode=0o755, parents=True, exist_ok=True)
+        """LOG and outbox root's, 0755; inbox alone the invoking user's, the
+        one place they copy into. The parents passed check_log_parents, so
+        nobody else can swap LOG between these calls."""
+        try:
+            os.mkdir(self.log, 0o755)
+        except OSError as e:
+            raise Refused(f"rehearse-deploy: --log {self.log}: {e.strerror}")
+        os.chmod(self.log, 0o755)
         uid, gid = self.owner()
         for box in ("inbox", "outbox"):
-            (self.log / box).mkdir(mode=0o755, exist_ok=True)
+            os.mkdir(self.log / box, 0o755)
+            os.chmod(self.log / box, 0o755)
         os.chown(self.log / "inbox", uid, gid)
 
     def judge(self, name: str, fn, *args):
@@ -518,16 +627,20 @@ class Run:
         try:
             fn(*args)
         except Failed as e:
-            with open(self.log / "results.txt", "a") as f:
-                f.write(f"FAIL {name}: {e}\n")
+            self.write("results.txt", f"FAIL {name}: {e}\n", append=True)
             raise Refused(f"rehearse-deploy: FAIL {name}: {e}")
-        with open(self.log / "results.txt", "a") as f:
-            f.write(f"ok {name}\n")
+        self.write("results.txt", f"ok {name}\n", append=True)
         print(f"rehearse-deploy: ok {name}")
 
     def transcript(self, name: str, text: str) -> str:
-        (self.log / name).write_text(text)
+        self.write(name, text)
         return text
+
+    def inbox(self, name: str, dst: pathlib.Path) -> pathlib.Path:
+        """inbox/NAME (the invoking user's) copied to root's `dst` through
+        tools/safecopy.py: no link followed, no FIFO or device read."""
+        copy_in(self.log / "inbox" / name, dst)
+        return dst
 
     def seam_args(self) -> list:
         return ["--root", str(self.seam.root), "--trusted-uid", str(self.seam.trusted_uid)] if self.seam.seamed else []
@@ -549,6 +662,7 @@ class Manifest:
         check_prefix(prefix)
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
         with os.fdopen(fd, "w") as f:
+            os.fchmod(f.fileno(), 0o644)
             f.write(f"prefix {prefix}\n")
         return cls(path, client)
 
@@ -561,8 +675,10 @@ class Manifest:
             hit = H.touches_production(value)
             if hit:
                 raise Refused(f"rehearse-deploy: {value} touches the production path {hit}; never a rehearsal item")
-        elif kind == "unit" and not value.startswith("kozane-rehearsal-") and value not in CLIENT_UNITS:
-            raise Refused(f"rehearse-deploy: unit {value} is not a rehearsal unit")
+        elif kind == "unit" and not value.startswith("kozane-rehearsal-") \
+                and not (self.client and value in CLIENT_UNITS):
+            raise Refused(f"rehearse-deploy: unit {value} is not a rehearsal unit"
+                          + (" (a client unit, in a gateway manifest)" if value in CLIENT_UNITS else ""))
         if value in (m["paths"] if kind == "path" else m["units"]):
             return
         line = f"{kind} {value}\n"
@@ -588,6 +704,81 @@ def check_prefix(prefix: str):
         s = pathlib.PurePosixPath(system)
         if p == s or s in p.parents or p in s.parents:
             raise Refused(f"rehearse-deploy: --prefix {prefix} touches the system path {system}")
+
+
+# ---------------------------------------------------------------- the log, root's (S2)
+#
+# What a phase reads from the log steers what it removes and installs as
+# root, so the log is root's: made by the first phase under parents only
+# root can write, and every later phase refuses it unless LOG and each file
+# it reads are root's, a directory or plain file (never followed), and
+# neither group- nor other-writable. inbox/ alone is the invoking user's,
+# read only through tools/safecopy.py. The prefix and the work path in
+# state.json are checked again on every load.
+
+
+def check_log_parents(log: pathlib.Path, seam: H.Seam):
+    """hostspec.check_tree's rule for the directories above LOG: root's (the
+    trusted uid), writable by nobody else; the seam alone admits a sticky
+    directory (its /tmp)."""
+    problems = [why for d in [*reversed(log.parents)] if (why := H.writable_by_others(d, seam, sticky_ok=seam.seamed))]
+    if problems:
+        raise Refused(f"rehearse-deploy: --log {log} lies under a directory a non-root user can write: "
+                      + "; ".join(problems))
+
+
+def root_only(st: os.stat_result, shown: str, seam: H.Seam, directory: bool = False):
+    """`st` (an fstat, never through a link) is root's (the trusted uid), of
+    the expected type, and neither group- nor other-writable."""
+    if st.st_uid != seam.trusted_uid:
+        raise Refused(f"rehearse-deploy: {shown} is owned by uid {st.st_uid}, not root's; the log is root's alone")
+    if not (stat.S_ISDIR(st.st_mode) if directory else stat.S_ISREG(st.st_mode)):
+        raise Refused(f"rehearse-deploy: {shown} is not a {'directory' if directory else 'plain file'}")
+    if stat.S_IMODE(st.st_mode) & 0o022:
+        raise Refused(f"rehearse-deploy: {shown} has mode {stat.S_IMODE(st.st_mode):04o}; only root may write the log")
+
+
+def open_log(log: pathlib.Path, seam: H.Seam, role: str) -> dict:
+    """state.json of a log a first phase made, every file the phase reads
+    checked (root_only) through one O_NOFOLLOW descriptor of LOG, and the
+    prefix and work path in it checked again. Raises Refused."""
+    try:
+        dfd = os.open(log, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as e:
+        raise Refused(f"rehearse-deploy: --log {log}: {e.strerror}; run the first phase first")
+    texts = {}
+    try:
+        root_only(os.fstat(dfd), str(log), seam, directory=True)
+        check_log_parents(log, seam)
+        for name in (*LOG_FILES[role], "results.txt"):
+            try:
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+            except FileNotFoundError:
+                if name == "results.txt":
+                    continue
+                raise Refused(f"rehearse-deploy: {log}/{name} is missing; run the first phase first")
+            except OSError as e:
+                raise Refused(f"rehearse-deploy: {log}/{name}: {e.strerror}")
+            with os.fdopen(fd, "rb") as f:
+                root_only(os.fstat(f.fileno()), f"{log}/{name}", seam)
+                texts[name] = f.read()
+    finally:
+        os.close(dfd)
+    try:
+        state = json.loads(texts["state.json"])
+        prefix = state["prefix"]
+        work = state.get("work")
+        if not isinstance(prefix, str):
+            raise TypeError("prefix is not a string")
+    except (ValueError, KeyError, TypeError) as e:
+        raise Refused(f"rehearse-deploy: {log}/state.json: {e!r}")
+    try:
+        check_prefix(prefix)
+    except Refused as e:
+        raise Refused(f"{e} (state.json)")
+    if role == "gateway" and work != str(seam.p(f"{prefix}/work")):
+        raise Refused(f"rehearse-deploy: state.json names the work directory {work!r}, not {seam.p(f'{prefix}/work')}")
+    return state
 
 
 def refuse_production_active(run: Run):
@@ -685,7 +876,7 @@ def manifest_fields(release: pathlib.Path) -> dict:
 
 
 def cmd_prepare(a):
-    run = Run(a, fresh=True)
+    run = Run(a, a.cmd)
     check_prefix(a.prefix)
     try:
         ipaddress.IPv4Address(a.client_ip)
@@ -701,13 +892,9 @@ def cmd_prepare(a):
             or pathlib.Path(a.prefix) in run.log.parents:
         raise Refused(f"rehearse-deploy: --log {run.log} lies in the prefix or a production path; it is kept")
 
-    run.mkdirs()
     before = inventory(run.seam)
-    (run.log / "inventory-before.json").write_text(json.dumps(before, indent=0, sort_keys=True) + "\n")
-    manifest = Manifest.create(run.log / "manifest", a.prefix)
-    run.state = {"prefix": a.prefix, "commit": commit, "work": str(run.seam.p(f"{a.prefix}/work")),
-                 "client_ip": a.client_ip, **values}
-    run.save()
+    manifest = run.start(a.prefix, {"prefix": a.prefix, "commit": commit, "work": str(run.seam.p(f"{a.prefix}/work")),
+                                    "client_ip": a.client_ip, **values}, before)
     print(f"rehearse-deploy: commit {commit}; production inventory of {len(before)} entries recorded")
 
     work = pathlib.Path(run.state["work"])
@@ -864,26 +1051,23 @@ def boot(run: Run, release_seq: str):
     log = run.host.p(pp(run, "/var/log/kozane/console.log"))
     deadline = time.monotonic() + CONSOLE_WAIT_S
     while True:
-        text = log.read_text(errors="replace") if log.exists() else ""
-        # Only the policy lines leave the root-only console log.
-        lines = "".join(line + "\n" for line in console_view(text).splitlines() if line.startswith("policy:"))
-        try:
-            assert_console(lines, release_seq)
+        raw = log.read_text(errors="replace") if log.exists() else ""
+        lines, problems = console_verdict(raw, release_seq)
+        if not problems or time.monotonic() > deadline \
+                or run.host.unit_value(VM_UNIT, "ActiveState") not in ACTIVE:
             break
-        except Failed:
-            if time.monotonic() > deadline or run.host.unit_value(VM_UNIT, "ActiveState") not in ACTIVE:
-                break
-            time.sleep(2)
-    run.judge("console", assert_console, run.transcript("console.txt", lines), release_seq)
+        time.sleep(2)
+    run.transcript("console.txt", lines)
+    run.judge("console", assert_no_problems, problems)
 
 
 def cmd_gateway(a):
-    run = Run(a)
+    run = Run(a, a.cmd)
     refuse_production_active(run)
     HS.check_commit(run.state["commit"])
     work = pathlib.Path(run.state["work"])
     h = work / "h"
-    copy_in(run.log / "inbox/client-entry", h / "client-entry")
+    run.inbox("client-entry", h / "client-entry")
     s = run.state
     dev(run, "ledger", {"client_ip": s["client_ip"], "rule": f"tcp:{s['backend_ip']}/32:{s['backend_port']}",
                         "wg_endpoint": f"{s['outside_ip']}:{s['wg_port']}",
@@ -909,7 +1093,7 @@ rehearse-deploy: the gateway runs ({VM_UNIT}). Copy {run.log}/outbox/client-conf
 
 
 def cmd_reprovision(a):
-    run = Run(a)
+    run = Run(a, a.cmd)
     refuse_production_active(run)
     run.host.change(["systemctl", "stop", VM_UNIT], ok_codes=(0, 5))
     text = provision(run, 2, delete_keys=True)
@@ -918,7 +1102,7 @@ def cmd_reprovision(a):
 
 
 def cmd_seams0(a):
-    run = Run(a)
+    run = Run(a, a.cmd)
     HS.check_commit(run.state["commit"])
     dev(run, "seams0", {})
     text = (pathlib.Path(run.state["work"]) / "h/seams0.txt").read_text()
@@ -931,7 +1115,7 @@ def cmd_seams0(a):
 
 
 def cmd_teardown(a):
-    run = Run(a)
+    run = Run(a, a.cmd)
     commit, prefix = run.state["commit"], run.state["prefix"]
     for unit in (VM_UNIT, SWTPM_UNIT):
         run.host.change(["systemctl", "stop", unit], ok_codes=(0, 5))
@@ -941,7 +1125,7 @@ def cmd_teardown(a):
     run.judge("host-clean", assert_host_clean, run.transcript("host-check-clean.txt", r.stdout), r.returncode)
     before = json.loads((run.log / "inventory-before.json").read_text())
     after = inventory(run.seam)
-    (run.log / "inventory-after.json").write_text(json.dumps(after, indent=0, sort_keys=True) + "\n")
+    run.write("inventory-after.json", json.dumps(after, indent=0, sort_keys=True) + "\n")
     run.judge("inventory", assert_inventory, before, after)
     run.judge("git-clean", assert_git_clean, run.transcript("git-status.txt", HS.git("status", "--porcelain")))
     print(f"rehearse-deploy: torn down. Copy the client's <CLOG>/outbox/ to {run.log}/inbox/client/ and run "
@@ -949,18 +1133,24 @@ def cmd_teardown(a):
 
 
 def cmd_finish(a):
-    run = Run(a)
+    run = Run(a, a.cmd)
     commit = run.state["commit"]
     if head_commit() != commit:
         raise Refused(f"rehearse-deploy: the rehearsal ran at {commit}, this tree is at {head_commit()}")
     gateway = (run.log / "results.txt").read_text() if (run.log / "results.txt").exists() else ""
-    client_results = run.log / "inbox/client/results.txt"
-    client = client_results.read_text() if client_results.exists() else ""
+    client = ""
+    if os.path.lexists(run.log / "inbox/client"):
+        work = pathlib.Path(tempfile.mkdtemp(prefix="rehearse-deploy-"))
+        try:
+            copied = run.inbox("client", work / "client") / "results.txt"
+            client = copied.read_text() if copied.exists() else ""
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
     problems = verdict(gateway, client)
     if problems:
         raise Refused("rehearse-deploy: no REHEARSAL-OK:\n  " + "\n  ".join(problems))
     line = f"REHEARSAL-OK {commit}"
-    (run.log / "rehearsal-ok").write_text(line + "\n")
+    run.write("rehearsal-ok", line + "\n")
     print(line)
 
 
@@ -987,19 +1177,16 @@ def curl_until(url: str) -> str:
 
 
 def cmd_client_keys(a):
-    run = Run(a, fresh=True)
+    run = Run(a, a.cmd)
     check_prefix(a.prefix)
     refuse_client_state(run)
     if os.path.lexists(run.seam.p(a.prefix)):
         raise Refused(f"rehearse-deploy: {a.prefix} exists; tear the last rehearsal down first")
-    run.mkdirs()
-    manifest = Manifest.create(run.log / "manifest", a.prefix, client=True)
+    manifest = run.start(a.prefix, {"prefix": a.prefix})
     for p in CLIENT_STATE:
         manifest.add("path", p)
     for u in CLIENT_UNITS:
         manifest.add("unit", u)
-    run.state = {"prefix": a.prefix}
-    run.save()
     run.host.mkdir(a.prefix, 0o700)
     tool(CLIENT_SETUP, "install", *run.seam_args())
     run.host.change(["kzc", "keygen"])
@@ -1010,9 +1197,9 @@ def cmd_client_keys(a):
 
 
 def cmd_client(a):
-    run = Run(a)
+    run = Run(a, a.cmd)
     prefix = run.state["prefix"]
-    copy_in(run.log / "inbox/client-conf", run.seam.p(f"{prefix}/client-conf"))
+    run.inbox("client-conf", run.seam.p(f"{prefix}/client-conf"))
     tool(CLIENT_SETUP, "configure", run.seam.p(f"{prefix}/client-conf"), *run.seam_args())
     run.state["url"] = a.url
     run.state["boot_id_before"] = run.seam.p(BOOT_ID).read_text().strip()
@@ -1026,7 +1213,7 @@ then start the WSL distribution again and run here:
 
 
 def cmd_resume(a):
-    run = Run(a)
+    run = Run(a, a.cmd)
     url = run.state["url"]
     text = f"boot_id_before={run.state['boot_id_before']}\nboot_id_after={run.seam.p(BOOT_ID).read_text().strip()}\n"
     deadline = time.monotonic() + TUNNEL_WAIT_S
@@ -1042,7 +1229,7 @@ def cmd_resume(a):
 
 
 def cmd_client_teardown(a):
-    run = Run(a)
+    run = Run(a, a.cmd)
     prefix = run.state["prefix"]
     tool(CLIENT_SETUP, "teardown-rehearsal", run.log / "manifest", "--confirm", prefix, *run.seam_args())
     r = tool(CLIENT_SETUP, "clean", run.log / "manifest", *run.seam_args(), capture=True, check=False)
@@ -1169,12 +1356,28 @@ def dev_seams0(work, kd, h, node, roster):
 # ---------------------------------------------------------------- check-evidence
 
 
-def cmd_check_evidence(a):
+def read_named(what: str, path) -> bytes:
+    """One input of check-evidence; a missing or unreadable one is refused
+    by name."""
     try:
-        ev = parse_evidence(pathlib.Path(a.evidence).read_text())
-        problems = check_evidence(ev, (pathlib.Path(a.release) / "manifest").read_bytes())
-    except (OSError, Failed) as e:
+        return pathlib.Path(path).read_bytes()
+    except OSError as e:
+        raise Refused(f"rehearse-deploy: check-evidence: {what} {path}: {e.strerror}")
+
+
+def cmd_check_evidence(a):
+    evidence = read_named("the evidence", a.evidence)
+    manifest = read_named("the release manifest", pathlib.Path(a.release) / "manifest")
+    release_proof = read_named("the release proof", pathlib.Path(a.release) / "manifest.sigsum-proof")
+    bundle_proof = read_named("the bundle proof", a.bundle_proof)
+    log = read_named("the rehearsal log", a.rehearsal_log)
+    try:
+        ev = parse_evidence(evidence.decode(errors="replace"))
+    except Failed as e:
         raise Refused(f"rehearse-deploy: check-evidence: {e}")
+    problems = check_evidence(ev, manifest, release_proof=release_proof.decode(errors="replace"),
+                              bundle_proof=bundle_proof.decode(errors="replace"),
+                              rehearsal_log=log.decode(errors="replace"))
     if problems:
         raise Refused("rehearse-deploy: the evidence is not the fixture's:\n  " + "\n  ".join(problems))
     print("rehearse-deploy: the evidence ties to the fixture release")
@@ -1201,6 +1404,8 @@ def main(argv=None) -> int:
     p["client"].add_argument("--url", required=True)
     p["check-evidence"].add_argument("evidence")
     p["check-evidence"].add_argument("--release", required=True)
+    p["check-evidence"].add_argument("--bundle-proof", required=True)
+    p["check-evidence"].add_argument("--rehearsal-log", required=True)
     for name in ("prepare", "client-keys"):
         p[name].add_argument("--prefix", default=PREFIX)
     for name, q in p.items():
@@ -1210,6 +1415,9 @@ def main(argv=None) -> int:
             q.add_argument("--trusted-uid", type=int, default=0, help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
     try:
+        # The seam is the tests' (deploy plan T15): never as root.
+        if a.cmd != "check-evidence" and os.geteuid() == 0 and H.Seam(a.root, a.trusted_uid).seamed:
+            raise Refused("rehearse-deploy: --root and --trusted-uid are the test seam; refused as root")
         COMMANDS[a.cmd](a)
     except Refused as e:
         print(e, file=sys.stderr)

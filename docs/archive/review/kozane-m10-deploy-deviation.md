@@ -13,8 +13,8 @@ Each entry below is settled in the slice named. None is dropped.
 | T19 | A | per-consumer pin cases plus one real pinned build |
 | T20 | B | keyhost-docker under a docker argv stub |
 | T21 | B/D | throwaway `git init` repositories, `make` shimmed |
-| T22 | A | `policy_target` in the test's temp dir; shared target unchanged |
-| T23 | A | malformed-pin `cargo check` in `transparency`, persistent target, cost recorded |
+| T22 | A | persistent sibling targets instead of the test's temp dir: build/policy/target-pinned (and -shipped), build/policy/target-make, build/keyhost/policy-pinned; the shared build/policy/target's sha256 is compared before and after the suite (tests/tools/test_policy.py `main`) |
+| T23 | A | malformed-pin `cargo check` in `transparency`, persistent target, cost recorded (Slice A below) |
 | T24, T26 | E/C10 | tie gate and parseable evidence; assertion functions red-proved on transcripts |
 | T25 | C | host-setup guard cases |
 | T27 | all | gate names as corrected |
@@ -60,6 +60,14 @@ established ssh in both directions with z1mn (.11), .12 and ul9c's host
 gateway's outside. host.md's "nothing of the host's management network"
 is not met on this host. It is accepted for the same reason as RM10-P5: a
 home LAN whose outside reaches no internet.
+## Slice A (C6 pin)
+
+**T23 cost, measured 2026-11-14** in the dev container (20 cores),
+`KOZANE_POLICY_GENESIS_PIN=<63 zeros> cargo check --locked --manifest-path
+tools/policy/Cargo.toml --target-dir build/policy-badpin/target`: cold
+(the target removed first) 5.5 s, warm (rerun) 0.5 s; exit 101 with the
+const check's message both times; the target is 105 MB.
+
 ## Slice B (C4 handoff, C5 keyhost)
 
 | ID | Deviation | Why |
@@ -137,3 +145,23 @@ Findings reported at f65ba85; each fixed with paired allow/deny cases and one ch
 New CLI: `host-setup provision record|nv ... --bundle DIR`, `provision nv ... --record-sigs DIR --record-keys F --record-keys-sha256 H` (all required for nv), `host-setup install-release HANDOFF --package PKG --expect-release-pub-sha256 FILE` (required), `host-check start --release DIR (--expect-release-keys DIR | --expect-release-keys-sha256 FILE)`.
 
 Tests: HOST-SETUP-CASES 53 → 79, HOST-CHECK-CASES 138 → 141, REHEARSE-CASES 101 → 103, CLIENT-SETUP-CASES 35 → 36, NODEHOST-CASES 36 → 38. 23 new check-selftest cases (22 in gate `pins`, 1 in `transparency`); the anchors of three existing ones followed the code (keyhost-docker-pin-passed, nodehost-docker-pin-passed, host-check-clean's needle).
+## Code review round 1 (batch 2)
+
+| Finding | Fix | Tests (allow / deny) and self-test cases |
+|---|---|---|
+| S2 | rehearse-deploy's log is root's. `prepare` and `client-keys` refuse an existing LOG and a LOG under a directory others can write (hostspec.writable_by_others on every parent, the seam alone admitting its sticky /tmp), then make LOG and outbox/ root's 0755 and inbox/ alone the invoking user's. Every later phase opens LOG once (O_DIRECTORY, O_NOFOLLOW) and refuses unless LOG and state.json, manifest, inventory-before.json (gateway) and results.txt (once present) are the trusted uid's, of their type, read through O_NOFOLLOW, and neither group- nor other-writable; the prefix in state.json passes check_prefix again (hostspec.touches_production), and the gateway's work path must equal PREFIX/work. Files of the log are written O_NOFOLLOW and fchmod 0644. inbox/ is read only through tools/safecopy.py (`Run.inbox`), finish's client results included. Boundary: root's own writes to its log, and the parents as checked at the moment of the check | allow: an untouched gateway and client log through every later phase's guards; deny: LOG existing, a parent group-writable, LOG not root's, LOG group-writable, state.json group-writable, state.json a link, inventory-before.json missing, an edited prefix, an edited work path, inbox/client a link. Self-test `rehearse-log-exists`, `-log-parents`, `-log-owner`, `-log-mode`, `-log-nofollow`, `-log-files`, `-log-prefix`, `-log-work`, `rehearse-inbox-safecopy` |
+| S3 | client-setup export composes entry.txt and rp.pub in root's private work directory and runs handoff there; only then opens DIR once (O_DIRECTORY, O_NOFOLLOW): a directory it made (the trusted uid's) or an existing one of SUDO_UID's, empty, and whose real path (/proc/self/fd) is in no key directory. Each file is created through that descriptor, O_CREAT, O_EXCL, O_NOFOLLOW, then fchmod 0644; nothing by path. A handoff refusal leaves no DIR | allow: a fresh DIR gets entry.txt and rp.pub (handoff passes); an empty DIR of the invoking user's; DIR swapped for a link after its open (only the opened directory written). deny: DIR a link, DIR holding another file, an empty DIR another uid owns, a link planted in DIR after its open. Self-test `client-setup-export-nofollow`, `-export-empty`, `-export-owner`, `-export-excl`, `-export-by-fd`; `client-setup-handoff` re-anchored |
+| S10 | client-setup and rehearse-deploy refuse `--root`/`--trusted-uid` when geteuid() is 0 | euid 0 simulated in the interpreter (`os.geteuid` replaced; nothing runs as root): deny with the seam, allow without it (the next check refuses). Self-test `client-setup-seam-as-root`, `rehearse-seam-as-root` |
+| F9 | rehearse-deploy loads tools/client-setup as it loads host-setup; CLIENT_STATE and CLIENT_UNITS are its CLIENT_STATE and UNITS | a unit added to client-setup alone (scratch tree) reaches refuse_client_state and is a client manifest's item. Self-test `rehearse-client-constants` |
+| T1 | The console fixture carries audit's ` seq=<n>` on every line, ready lines included; the Halted line has `lost=`. console_view's order (trailers, then ready lines) is the one that works on it | allow: v0 from slot A with trailered, interleaved ready lines; a ` seq=` inside a line is text (deny, and console_view keeps it). Self-test `rehearse-console-view` (order swapped), `rehearse-console-trailer-anchor` |
+| T2 | `console_verdict(raw, release_seq) -> (policy_lines, problems)`: boot() judges the whole derived view and writes only the policy lines to console.txt | deny: raw with `audit: src=tls Halted reason=3 lost=0 seq=44`; allow: the same without it, the transcript only policy lines. Self-test `rehearse-console-verdict-view`, `rehearse-console-verdict-policy` |
+| T3 | `check-evidence FILE --release DIR --bundle-proof F --rehearsal-log F`: the log's one REHEARSAL-OK commit must equal the evidence's commit (which must equal rehearsal_ok). Each input missing or unreadable is refused by name | deny: another commit, no line, two lines; CLI: no release manifest, no release proof, no bundle proof, no log, unreadable evidence. Self-test `rehearse-evidence-log-tie`, `rehearse-evidence-log-line`, `rehearse-evidence-unreadable` (`rehearse-evidence-tie` and `rehearse-ok-commit` kept) |
+| T4 | The fixture manifest has tools/release's 13 keys in render's order (pinned against manifest.rs's KEYS). pin_firmware's digest is tied to firmware_sha256; each leaf index to its proof's `leaf_index` (0 for a one-leaf proof, which has none; DIR/manifest.sigsum-proof and --bundle-proof). The evidence's host-check fields are what host-check prints: `host_check_{install,start}=checks=<n>` (its last line) and `host_check_{install,start}_exit=0`; `failed=` is gone | allow: a one-leaf proof; host-check install's real last line and exit from test_host_check's World. deny: another firmware, either leaf index off, two leaf_index lines, exit 1, checks=0, an invented `failed=`, a failing host-check's real output. Self-test `rehearse-evidence-firmware`, `-evidence-leaf`, `-evidence-proof-parse`, `-evidence-host-check-exit` |
+| T5 | assert_host_clean judges exit, FAIL lines and `checks=<n>` (n > 0) as three clauses | deny: exit 1 with every check ok, a FAIL line at exit 0, `checks=0`, a non-UUID boot ID, `policy: unavailable reason=NoSlot current=unknown lost=0`. Self-test `rehearse-host-clean` (re-anchored), `-host-clean-rc`, `-host-clean-zero`, `rehearse-restart-uuid`, `rehearse-console-unavailable` |
+| T6 | Manifest.add takes client units only in a client manifest | deny: kozane-psk.service in a gateway manifest; allow: in a client manifest, and /var/lib/kozane-rehearsal-x beside production. Self-test `rehearse-manifest-client-unit` |
+| T7 | UNIT-TESTS 1665 → 1667: `make unit` in the container reports 1667 (the two UNIT-MKSECRETS tests of a33ecdc); every per-crate UNIT- count it prints equals the manifest's | gate `unit` |
+| T9, T10 | T23's cost in Slice A above; the T22 row corrected | — |
+| T11 | test_keyhost's `init` inside the repository and keyhost-docker's in-repository cwd (now build/keyhost/docker-cwd, beside the persistent policy-pinned target), and test_nodehost's build/nodehost, are removed in a `finally`; each still asserts nothing was written | — |
+| T12 | test_pin's `refused` returns the message; every deny asserts its own needle (the file or binary named, the reason) | PIN-CASES unchanged (20) |
+
+Counts: REHEARSE-CASES 101 → 149, CLIENT-SETUP-CASES 35 → 43, UNIT-TESTS 1665 → 1667. 33 new check-selftest cases (two re-anchored), each red-proved on a scratch copy against its suite (needle printed, suite exit 1); `check-selftest --dry` applies every case.

@@ -16,8 +16,11 @@ each reporting SEAMS=0) to /usr/bin, the units from client/dist to
 wireguard`. It runs before `kzc keygen`, and never setcaps a binary.
 export: after `kzc keygen`, DIR/entry.txt (the client's peers.toml entry
 as keygen prints it: rp_digest over rp.pub, and wg_pub) and DIR/rp.pub,
-for `keyhost peers --entry --rp-pub`. DIR passes tools/handoff.py with the
-client's secrets, wg.sk and rp.sk.
+for `keyhost peers --entry --rp-pub`. Both are composed in a private
+directory and pass tools/handoff.py with the client's secrets, wg.sk and
+rp.sk, there; then DIR (a new directory root makes, or an empty one of the
+invoking user's, never a link) is opened once and each file created new
+through that descriptor.
 configure: HANDOFF_DIR is `nodehost client-conf`'s --out, exactly
 client.conf and gateway.rp.pk. They go to /etc/kozane/client.conf and
 /etc/kozane/gw-rp.pub (the path client.conf names), root's, 0644; then
@@ -244,20 +247,85 @@ def cmd_install(host: Host, a):
 # ---------------------------------------------------------------- export
 
 
-def cmd_export(host: Host, a):
-    out = pathlib.Path(a.dir).resolve()
+def invoking_uid(host: Host) -> int | None:
+    """Who ran sudo (the test's uid under the seam); None for none."""
+    if host.seam.seamed:
+        return int(os.environ.get("SUDO_UID", os.getuid()))
+    uid = os.environ.get("SUDO_UID")
+    return int(uid) if uid and uid != "0" else None
+
+
+def inside_key_dir(host: Host, out: pathlib.Path) -> str | None:
     for d in (PSK_DIR, NET_DIR):
         k = host.p(d).resolve()
         if out == k or k in out.parents:
-            raise Refused(f"client-setup: DIR {out} is inside the key directory {d}")
-    if out.is_symlink() or (out.exists() and (not out.is_dir() or any(out.iterdir()))):
-        raise Refused(f"client-setup: DIR {out} is not a new or empty directory; nothing is overwritten")
+            return d
+    return None
+
+
+def open_out(host: Host, out: pathlib.Path) -> int:
+    """DIR, opened once (O_DIRECTORY, O_NOFOLLOW): a new directory root
+    makes, or an empty one of the invoking user's. Its descriptor is the
+    only way export writes into it, so a DIR swapped for a link afterwards
+    redirects nothing."""
+    made = False
+    if not os.path.lexists(out):
+        try:
+            os.mkdir(out, 0o755)
+        except OSError as e:
+            raise Refused(f"client-setup: DIR {out}: {e.strerror}")
+        made = True
+    try:
+        dfd = os.open(out, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as e:
+        raise Refused(f"client-setup: DIR {out}: {e.strerror}; it must be a directory, never a link")
+    try:
+        st = os.fstat(dfd)
+        owner = host.seam.trusted_uid if made else invoking_uid(host)
+        if st.st_uid != owner:
+            raise Refused(f"client-setup: DIR {out} is owned by uid {st.st_uid}, not "
+                          + ("root's, who made it" if made else "the invoking user's"))
+        if os.listdir(dfd):
+            raise Refused(f"client-setup: DIR {out} is not a new or empty directory; nothing is overwritten")
+        # Where the descriptor really is, judged again: a parent swapped
+        # for a link before the open cannot steer it into a key directory.
+        real = pathlib.Path(os.readlink(f"/proc/self/fd/{dfd}"))
+        if (hit := inside_key_dir(host, real)) is not None:
+            raise Refused(f"client-setup: DIR {real} is inside the key directory {hit}")
+        if made:
+            os.fchmod(dfd, 0o755)
+    except BaseException:
+        os.close(dfd)
+        raise
+    return dfd
+
+
+def create_in(dfd: int, name: str, data: bytes):
+    """A new file in the directory `dfd`, 0644: never through a link, never
+    over an existing entry."""
+    try:
+        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=dfd)
+    except OSError as e:
+        raise Refused(f"client-setup: DIR/{name}: {e.strerror}; nothing is overwritten")
+    with os.fdopen(fd, "wb") as f:
+        os.fchmod(f.fileno(), 0o644)
+        f.write(data)
+
+
+def cmd_export(host: Host, a):
+    out = pathlib.Path(a.dir).absolute()
+    out = out.parent.resolve() / out.name
+    if (hit := inside_key_dir(host, out)) is not None:
+        raise Refused(f"client-setup: DIR {out} is inside the key directory {hit}")
     keys = {n: host.p(f"{d}/{n}") for d, n in ((PSK_DIR, "wg.sk"), (PSK_DIR, "wg.pub"), (NET_DIR, "rp.sk"),
                                                 (NET_DIR, "rp.pub"))}
     missing = [str(p) for p in keys.values() if not os.path.lexists(p)]
     if missing:
         raise Refused(f"client-setup: {', '.join(missing)} missing; run kzc keygen first")
     if host.dry:
+        # A preview only; open_out decides on the real run.
+        if out.is_symlink() or (out.exists() and (not out.is_dir() or any(out.iterdir()))):
+            raise Refused(f"client-setup: DIR {out} is not a new or empty directory; nothing is overwritten")
         print(f"dry-run: would write {out}/entry.txt and {out}/rp.pub and check them with tools/handoff.py")
         return
     work = host.workdir()
@@ -268,16 +336,23 @@ def cmd_export(host: Host, a):
         digest = hashlib.blake2s(data["rp.pub"]).hexdigest()
         entry = (f"# client-setup export: this client's peers.toml entry (kzc keygen's)\n# rp_digest = {digest}\n"
                  f'[[peers]]\nwg_pub = "{base64.b64encode(data["wg.pub"]).decode()}"\nrp_pub_path = "rp.pub"\n')
-        out.mkdir(mode=0o755, parents=True, exist_ok=True)
-        out.chmod(0o755)
-        (out / "entry.txt").write_text(entry)
-        (out / "rp.pub").write_bytes(data["rp.pub"])
-        for f in ("entry.txt", "rp.pub"):
-            (out / f).chmod(0o644)
+        files = {"entry.txt": entry.encode(), "rp.pub": data["rp.pub"]}
+        # Composed and checked in root's private work directory; DIR gets
+        # exactly the bytes handoff passed.
+        staged = work / "out"
+        staged.mkdir(mode=0o700)
+        for name, body in files.items():
+            (staged / name).write_bytes(body)
         try:
-            handoff.check(out, ["entry.txt", "rp.pub"], [work / "wg.sk", work / "rp.sk"])
+            handoff.check(staged, list(files), [work / "wg.sk", work / "rp.sk"])
         except handoff.Refused as e:
-            raise Refused(f"{e}\nclient-setup: do not hand {out} on")
+            raise Refused(f"{e}\nclient-setup: do not hand {out} on; nothing was written to it")
+        dfd = open_out(host, out)
+        try:
+            for name, body in files.items():
+                create_in(dfd, name, body)
+        finally:
+            os.close(dfd)
     finally:
         shutil.rmtree(work, ignore_errors=True)
     print(entry, end="")
@@ -425,6 +500,7 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     try:
         host = Host(a)
+        # The seam is the tests' (deploy plan T15): never as root.
         if host.seam.seamed and os.geteuid() == 0:
             raise Refused("client-setup: --root and --trusted-uid are the test seam; refused as root")
         if not host.seam.seamed and os.geteuid() != 0:
