@@ -30,8 +30,10 @@ distribution's QEMU is below host.md's), the service users, the bridges
 through netplan (--outside-host-address, which the uplink must hold or
 lack, and the uplink's routes move onto br-kozane-out and are recorded in
 /etc/kozane/host.conf, RM10-P7;
+each link rendered by networkd, which keeps link-local addresses off;
 `netplan generate`, `apply`, then read back, and a failure removes
-kozane's file and applies the rest), swap, KSM and the sleep targets off, the
+kozane's file and applies the rest), swtpm's AppArmor site include
+(kozane's paths; other rules there refuse), swap, KSM and the sleep targets off, the
 AllowedCPUs drop-ins (the complement of --cpuset), the console log's own
 filesystem, and the backend: a network namespace on br-kozane-in alone,
 its address, MAC and route from --gateway-toml, serving a fixed response
@@ -517,24 +519,33 @@ def uplink_addrs(host: Host, dev: str) -> list:
 BRIDGE_SETTLE_S = 30
 
 
+def all_addrs(host: Host, dev: str) -> list:
+    """Every address on `dev`, link-local ones included, as host-check reads it."""
+    return sorted(str(ipaddress.ip_interface(f"{a['local']}/{a['prefixlen']}"))
+                  for link in json.loads(host.ro(["ip", "-j", "addr", "show", "dev", dev]) or "[]")
+                  for a in link.get("addr_info", []))
+
+
 def bridge_settled(host: Host, uplink: str, addrs: list):
-    """br-kozane-out exists with exactly `addrs` and `uplink` as its one
-    port, within BRIDGE_SETTLE_S; else Refused naming what it holds."""
+    """br-kozane-out exists with exactly `addrs` (no link-local beside them)
+    and `uplink` as its one port, and br-kozane-in with no address, within
+    BRIDGE_SETTLE_S; else Refused naming what they hold."""
     found = None
     for _ in range(BRIDGE_SETTLE_S):
         try:
-            have = uplink_addrs(host, H.BRIDGE_OUT)
+            have = all_addrs(host, H.BRIDGE_OUT)
+            inside = all_addrs(host, H.BRIDGE_IN)
             ports = {link.get("ifname") for link in
                      json.loads(host.ro(["ip", "-j", "link", "show", "master", H.BRIDGE_OUT]) or "[]")}
         except Refused as e:
             found = str(e)
         else:
-            if sorted(have) == sorted(addrs) and ports == {uplink}:
+            if have == sorted(addrs) and inside == [] and ports == {uplink}:
                 return
-            found = f"{have} with ports {sorted(ports)}"
+            found = f"{have} with ports {sorted(ports)}, {H.BRIDGE_IN} {inside}"
         time.sleep(1)
     raise Refused(f"host-setup: {BRIDGE_SETTLE_S} s after netplan apply {H.BRIDGE_OUT} holds {found}, "
-                  f"want {addrs} with [{uplink}]")
+                  f"want {sorted(addrs)} with [{uplink}] and {H.BRIDGE_IN} bare")
 
 
 def uplink_state(host: Host, uplink: str) -> tuple:
@@ -549,7 +560,9 @@ def uplink_state(host: Host, uplink: str) -> tuple:
 
 
 def render_netplan(uplink: str, addrs: list, routes: list) -> str:
-    quiet = "      dhcp4: false\n      dhcp6: false\n      link-local: []\n      accept-ra: false\n"
+    # NetworkManager, a desktop's default renderer, gives an address-less
+    # link 169.254/16 and fe80:: despite `link-local: []`.
+    quiet = "      renderer: networkd\n      dhcp4: false\n      dhcp6: false\n      link-local: []\n      accept-ra: false\n"
     bridge = "      parameters:\n        stp: false\n        forward-delay: 0\n"
     out = ("# tools/host-setup install-system (M10 deploy plan D1, RM10-P7).\n"
            "network:\n  version: 2\n  ethernets:\n"
@@ -595,6 +608,8 @@ def install_network(host: Host, uplink: str, cpuset: str, wanted: list):
     addrs = wanted
     record = H.render_kv({"cpuset": H.render_cpus(H.parse_cpus(cpuset)),
                           "outside_host_address": ",".join(addrs) or "none", "uplink": uplink})
+    if host.unit_value("systemd-networkd.service", "UnitFileState") != "enabled":
+        host.change(["systemctl", "enable", "systemd-networkd.service"])
     host.mkdir("/etc/netplan", 0o755)
     host.write(H.NETPLAN, render_netplan(uplink, addrs, routes).encode(), 0o600, new=True)
     # `netplan try` refuses bridge parameters (it cannot revert them), and
@@ -615,6 +630,19 @@ def install_network(host: Host, uplink: str, cpuset: str, wanted: list):
         raise
     host.mkdir(H.ETC, 0o755)
     host.write(H.HOST_CONF, record.encode(), 0o644, new=True)
+
+
+def install_apparmor(host: Host):
+    """kozane's paths in swtpm's AppArmor site include, where the
+    distribution's profile confines swtpm; Ubuntu leaves that file empty."""
+    if not host.p(H.SWTPM_APPARMOR_PROFILE).exists():
+        return
+    local = host.p(H.SWTPM_APPARMOR_LOCAL)
+    if local.exists() and local.read_text().strip() and local.read_text() != H.SWTPM_APPARMOR_TEXT:
+        raise Refused(f"host-setup: {H.SWTPM_APPARMOR_LOCAL} holds other rules; install-system writes "
+                      "kozane's alone there, so move them out first")
+    if host.write(H.SWTPM_APPARMOR_LOCAL, H.SWTPM_APPARMOR_TEXT.encode(), 0o644):
+        host.change(["apparmor_parser", "-r", H.SWTPM_APPARMOR_PROFILE])
 
 
 def mask(host: Host, units: tuple):
@@ -745,6 +773,7 @@ def cmd_install_system(host: Host, a):
     except ValueError as e:
         raise Refused(f"host-setup: --outside-host-address: {e}")
     install_network(host, a.uplink, a.cpuset, wanted)
+    install_apparmor(host)
     install_memory(host)
     reload = install_cpuset(host, a.cpuset)
     log_fs = install_log_fs(host)

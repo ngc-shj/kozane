@@ -239,7 +239,7 @@ CASES_FOR_GATE = {
              # M10 deploy code review round 1 (batch 1): one per new guard.
              "host-setup-teardown-outside", "host-setup-teardown-unit", "host-setup-teardown-owner",
              "host-setup-teardown-mode", "host-setup-teardown-manifest-link", "host-setup-teardown-walk",
-             "host-setup-teardown-prefix-rule", "host-setup-netplan-readback", "host-setup-address-flag", "host-setup-address-restore", "check-pins-p45-import",
+             "host-setup-teardown-prefix-rule", "host-setup-netplan-readback", "host-setup-address-flag", "host-setup-address-restore", "host-setup-networkd", "host-setup-linklocal", "host-setup-apparmor-other", "host-setup-apparmor-write", "host-check-apparmor", "check-pins-p45-import",
              "host-setup-sources-tree", "host-setup-pin-name", "host-setup-seam-root", "host-setup-d8-umount",
              "host-setup-d8-namespace", "host-setup-handoff-swtpm", "host-setup-handoff-delete",
              "host-setup-step-inputs", "host-setup-seq-floor", "host-setup-launcher-after-pin",
@@ -2004,8 +2004,27 @@ CASES = {
         t, "tools/host-setup", '            host.change(["ip", "addr", "replace", a, "dev", uplink], ok_codes=(0, 1, 2))',
         "            pass"),
         "FAIL install-system deny: apply leaves the uplink where it was"),
+    "host-setup-networkd": (["pins"], lambda t: edit(
+        t, "tools/host-setup", '    quiet = "      renderer: networkd\\n      dhcp4: false\\n',
+        '    quiet = "      dhcp4: false\\n'),
+        "FAIL run: the uplink and both bridges rendered by networkd, which is enabled"),
+    "host-setup-linklocal": (["pins"], lambda t: edit(
+        t, "tools/host-setup", '                  for a in link.get("addr_info", []))',
+        '                  for a in link.get("addr_info", []) if a.get("scope") != "link")'),
+        "FAIL install-system deny: a bridge keeps a link-local address"),
+    "host-setup-apparmor-other": (["pins"], lambda t: edit(
+        t, "tools/host-setup", "    if local.exists() and local.read_text().strip() and local.read_text() != H.SWTPM_APPARMOR_TEXT:",
+        "    if False:"),
+        "FAIL install-system deny: swtpm's AppArmor site include holds other rules"),
+    "host-setup-apparmor-write": (["pins"], lambda t: edit(
+        t, "tools/host-setup", "    install_apparmor(host)\n", ""),
+        "FAIL run: kozane's rules in swtpm's AppArmor site include, the profile reloaded"),
+    "host-check-apparmor": (["pins"], lambda t: edit(
+        t, "tools/host-check", "    if ctx.read(H.SWTPM_APPARMOR_LOCAL) != H.SWTPM_APPARMOR_TEXT:",
+        "    if False:"),
+        "FAIL deny: HC-swtpm-apparmor Ubuntu's empty include"),
     "host-setup-netplan-readback": (["pins"], lambda t: edit(
-        t, "tools/host-setup", "            if sorted(have) == sorted(addrs) and ports == {uplink}:",
+        t, "tools/host-setup", "            if have == sorted(addrs) and inside == [] and ports == {uplink}:",
         "            if True:"),
         "FAIL install-system deny: apply leaves the uplink where it was"),
     "host-setup-teardown-prefix-rule": (["pins"], lambda t: edit(

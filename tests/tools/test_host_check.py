@@ -201,6 +201,10 @@ class World:
                                  f"{H.SWTPM_USER}:x:{self.uid}:{self.gid}::/nonexistent:/usr/sbin/nologin\n"
                                  f"{H.QEMU_USER}:x:4243:4243::/nonexistent:/usr/sbin/nologin\n")
         self.file("/etc/group", f"root:x:0:\nkvm:x:994:\n{H.SWTPM_USER}:x:{self.gid}:\n{H.QEMU_USER}:x:4243:\n")
+        self.dir("/etc/apparmor.d")
+        self.dir("/etc/apparmor.d/local")
+        self.file(H.SWTPM_APPARMOR_PROFILE, "profile swtpm /usr/bin/swtpm {\n  #include <local/usr.bin.swtpm>\n}\n")
+        self.file(H.SWTPM_APPARMOR_LOCAL, H.SWTPM_APPARMOR_TEXT)
         self.dir(H.ETC)
         self.file(H.VM_CONF, H.VM_CONF_TEXT)
         self.file(H.SWTPM_KEY, "5a" * 32 + "\n", 0o600)
@@ -344,6 +348,8 @@ CASES = {
                   ("no key fd", respond("swtpm socket --print-capabilities", 0, '{ "type": "swtpm", "features": [ "tpm-2.0" ] }\n'),
                    "lacks cmdarg-key-fd")],
                  (unrespond("swtpm --version"), "swtpm --version exited 99")),
+    "HC-swtpm-apparmor": ([("Ubuntu's empty include", write(H.SWTPM_APPARMOR_LOCAL, ""), "is not kozane's rules")],
+                          (remove(H.SWTPM_APPARMOR_LOCAL), "usr.bin.swtpm: No such file")),
     "HC-systemd": ([("not systemd", respond("systemctl --version", 0, "openrc 0.52\n"), "not systemd")],
                    (unrespond("systemctl --version"), "systemctl --version exited 99")),
     "HC-users": ([("kozane-qemu in /dev/kvm's group", write("/etc/group", f"root:x:0:{H.QEMU_USER}\n"), "member of /dev/kvm's group root"),

@@ -96,7 +96,8 @@ def unit_prop(unit, prop):
     return None
 def addr(dev, addrs):
     return json.dumps([{"ifname": dev, "addr_info": [{"family": "inet", "local": a.split("/")[0],
-                        "prefixlen": int(a.split("/")[1]), "scope": "global"} for a in addrs]}])
+                        "prefixlen": int(a.split("/")[1]), "scope": "link" if a.startswith(("169.254.", "fe80:")) else "global"}
+                       for a in addrs]}])
 moved = state.get("moved", False)
 if name == "dpkg-query":
     print("\n".join(f"{p} ii " for p in argv[2:]))
@@ -170,8 +171,11 @@ elif name == "swtpm":
 elif name == "ip":
     if argv[:3] == ["-j", "addr", "show"]:
         dev = argv[-1]
-        print(addr(dev, [conf["host_addr"]] if (dev == "br-kozane-out" and moved)
-                   or (dev == conf["uplink"] and not moved and not conf.get("bare")) else []))
+        # "linklocal": the bridges as NetworkManager left them on gx10.
+        ll = {"br-kozane-out": ["fe80::508b:9fff:fe18:8e09/64"], "br-kozane-in": ["169.254.21.206/16"]}
+        print(addr(dev, ([conf["host_addr"]] if (dev == "br-kozane-out" and moved)
+                         or (dev == conf["uplink"] and not moved and not conf.get("bare")) else [])
+                   + (ll.get(dev, []) if moved and conf.get("linklocal") else [])))
     elif argv[:4] == ["-j", "link", "show", "master"]:
         print(json.dumps([{"ifname": conf["uplink"]}] if moved else []))
     elif "route" in argv:
@@ -319,7 +323,7 @@ class World:
         (self.bin / "fakehost").chmod(0o755)
         for name in ("dpkg-query", "apt-get", "useradd", "netplan", "swapoff", "systemctl", "findmnt", "fallocate",
                      "chmod", "mkfs.ext4", "curl", "tar", "make", "ip", "openssl", "pgrep", "unshare", "setpriv",
-                     "mount", "umount", "swtpm_setup", "systemd-run", "docker"):
+                     "mount", "umount", "swtpm_setup", "systemd-run", "docker", "apparmor_parser"):
             os.symlink("fakehost", self.bin / name)
         self.make_tree()
         self.make_root()
@@ -384,7 +388,7 @@ class World:
         w = THC.World.__new__(THC.World)
         w.root = self.root
         self.root.mkdir(mode=0o755)
-        for d in ("/etc", "/etc/netplan", "/proc", "/sys", "/dev", "/usr", "/usr/bin", "/usr/local", "/opt", "/var",
+        for d in ("/etc", "/etc/netplan", "/etc/apparmor.d", "/etc/apparmor.d/local", "/proc", "/sys", "/dev", "/usr", "/usr/bin", "/usr/local", "/opt", "/var",
                   "/var/lib", "/var/log", "/run"):
             THC.World.dir(w, d)
         os.symlink("/dev/null", self.root / "dev/kvm")
@@ -395,7 +399,9 @@ class World:
                             ("/sys/kernel/mm/ksm/run", "1\n"),
                             ("/etc/passwd", "root:x:0:0:root:/root:/bin/bash\n"),
                             ("/etc/group", "root:x:0:\nkvm:x:994:\n"),
-                            ("/etc/netplan/50-cloud-init.yaml", "network:\n  version: 2\n  wifis: {}\n")):
+                            ("/etc/netplan/50-cloud-init.yaml", "network:\n  version: 2\n  wifis: {}\n"),
+                            (H.SWTPM_APPARMOR_PROFILE, "profile swtpm /usr/bin/swtpm {\n  #include <local/usr.bin.swtpm>\n}\n"),
+                            (H.SWTPM_APPARMOR_LOCAL, "")):
             THC.World.file(w, fixed, text)
         shutil.copyfile(self.bin / "fakehost", self.root / "usr/bin/swtpm")
         (self.root / "usr/bin/swtpm").chmod(0o755)
@@ -609,6 +615,13 @@ def case_empty_root(base) -> list:
                 f'addresses: ["{HOST_ADDR}"]' in netplan and "netplan generate" in w.calls() and "netplan apply" in w.calls()
                 and w.p(H.HOST_CONF).read_text() == f"cpuset={CPUSET}\noutside_host_address={HOST_ADDR}\nuplink={UPLINK}\n",
                 netplan))
+    out.append(("run: the uplink and both bridges rendered by networkd, which is enabled",
+                netplan.count("      renderer: networkd\n") == 3
+                and "systemctl enable systemd-networkd.service" in w.calls(), netplan))
+    out.append(("run: kozane's rules in swtpm's AppArmor site include, the profile reloaded",
+                w.p(H.SWTPM_APPARMOR_LOCAL).read_text() == H.SWTPM_APPARMOR_TEXT
+                and f"apparmor_parser -r {H.SWTPM_APPARMOR_PROFILE}" in w.calls(),
+                "\n".join(w.calls())))
     backend = w.p("/etc/systemd/system/kozane-backend.service").read_text()
     netns = w.p("/etc/systemd/system/kozane-backend-netns.service").read_text()
     out.append(("run: the backend: netns on br-kozane-in alone, values from gateway.toml, confined server",
@@ -688,6 +701,20 @@ def case_netplan(base) -> list:
     out.append(("install-system allow: a bare uplink; --outside-host-address moves onto the bridge and is recorded",
                 rc == 0 and f'addresses: ["{HOST_ADDR}"]' in w.p(H.NETPLAN).read_text()
                 and f"outside_host_address={HOST_ADDR}" in w.p(H.HOST_CONF).read_text(), text))
+    w = fresh(base, "netplan-linklocal")
+    w.settings["linklocal"] = True
+    w.save()
+    rc, text = w.system()
+    out.append(("install-system deny: a bridge keeps a link-local address; the address put back on the uplink",
+                rc == 1 and "br-kozane-in ['169.254.21.206/16']" in text and not w.p(H.HOST_CONF).exists()
+                and f"ip addr replace {HOST_ADDR} dev {UPLINK}" in w.calls(), text))
+    w = fresh(base, "apparmor-other")
+    w.p(H.SWTPM_APPARMOR_LOCAL).write_text("/srv/libvirt/** rw,\n")
+    rc, text = w.system()
+    out.append(("install-system deny: swtpm's AppArmor site include holds other rules; left as it was",
+                rc == 1 and "holds other rules" in text
+                and w.p(H.SWTPM_APPARMOR_LOCAL).read_text() == "/srv/libvirt/** rw,\n"
+                and not any(c.startswith("apparmor_parser") for c in w.calls()), text))
     w = fresh(base, "netplan-other")
     rc, text = w.setup("install-system", "--uplink", UPLINK, "--cpuset", CPUSET, "--gateway-toml", w.gateway_toml,
                        "--outside-host-address", "192.0.2.99/24")

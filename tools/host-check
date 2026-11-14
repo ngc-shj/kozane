@@ -270,6 +270,14 @@ def swtpm(ctx):
         raise Fail(f"swtpm lacks {H.SWTPM_KEY_FD} (--key fd=)")
 
 
+@check("HC-swtpm-apparmor", INSTALL, H.SWTPM_APPARMOR_LOCAL)
+def swtpm_apparmor(ctx):
+    if not os.path.exists(ctx.p(H.SWTPM_APPARMOR_PROFILE)):
+        return
+    if ctx.read(H.SWTPM_APPARMOR_LOCAL) != H.SWTPM_APPARMOR_TEXT:
+        raise Fail(f"{H.SWTPM_APPARMOR_LOCAL} is not kozane's rules; swtpm cannot reach its state")
+
+
 @check("HC-systemd", INSTALL, "systemd")
 def systemd(ctx):
     _, out = ctx.cmd(["systemctl", "--version"])

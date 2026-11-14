@@ -47,6 +47,7 @@ sealed (H2).
 | [HC-kernel] Host kernel | Linux 6.17 or later | the version P4 (i) passed on (gx10): the supervisor's PSCI `SYSTEM_RESET` from EL1 is an in-guest reset under KVM (C3 row 1) |
 | [HC-qemu] QEMU | 9.0 or later, stock, with the `virt-9.0` machine type, at `/opt/kozane-qemu/bin/qemu-system-aarch64`, root's and writable by no one else | versioned machine types keep the guest ABI fixed across later QEMU releases; no patched device (D2, C14). The distribution's QEMU is older, so `host-setup install-system` builds the dev image's pinned source there |
 | [HC-swtpm] swtpm | 0.7 or later, with `--key fd=` | the TPM and its encrypted state (C4) |
+| [HC-swtpm-apparmor] `/etc/apparmor.d/local/usr.bin.swtpm` | kozane's rules, where the distribution's profile confines swtpm | the state, key, sockets and socketpairs it is denied otherwise |
 | [HC-systemd] systemd | any current version | the unit below |
 
 ## The host
@@ -125,12 +126,14 @@ swtpm=/usr/bin/swtpm
 `kozane-vm` creates two taps, `kozane-out` (the guest's outside NIC) and
 `kozane-in` (its inside NIC), joins them to the bridges `vm.conf` names and
 brings them up. The taps exist only while the VM runs. The operator creates
-the bridges, persistently (`host-setup install-system`, through netplan):
+the bridges, persistently (`host-setup install-system`, through netplan,
+each link rendered by systemd-networkd: NetworkManager gives an address-less
+bridge 169.254/16 and fe80:: despite `link-local: []`):
 
 | Bridge or link | Holds |
 |---|---|
 | [HC-bridge-out] the outside bridge `br-kozane-out` | the uplink toward the clients and the internet, and nothing on the host's own management network; as host addresses exactly those `host.conf` records as `outside_host_address` (`none`, unless the uplink's own address was in use: RM10-P7) |
-| [HC-bridge-in] the inside bridge `br-kozane-in` | the protected LAN, and no host address |
+| [HC-bridge-in] the inside bridge `br-kozane-in` | the protected LAN, and no host address, link-local ones included |
 | [HC-uplink] the uplink itself | no address: install-system moves its addresses and routes onto the outside bridge |
 
 A tap name already in use, or a missing bridge, refuses the start.

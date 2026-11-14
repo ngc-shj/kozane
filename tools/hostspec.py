@@ -37,6 +37,23 @@ SWTPM = "/usr/bin/swtpm"
 UNIT_DIR = "/etc/systemd/system"
 UNIT = "kozane-vm.service"
 NETPLAN = "/etc/netplan/60-kozane.yaml"
+# Ubuntu confines /usr/bin/swtpm to libvirt's paths; its site include
+# gets kozane's: the state, the key descriptor, the provisioning sockets,
+# a rehearsal prefix's copies of each, and the socketpairs to the launcher
+# and QEMU (an unconfined peer). The first owner run hit the state's .lock.
+SWTPM_APPARMOR_PROFILE = "/etc/apparmor.d/usr.bin.swtpm"
+SWTPM_APPARMOR_LOCAL = "/etc/apparmor.d/local/usr.bin.swtpm"
+SWTPM_APPARMOR_TEXT = """# Kozane (tools/host-setup install-system): the gateway's swtpm.
+owner /var/lib/kozane/swtpm/ r,
+owner /var/lib/kozane/swtpm/** rwk,
+owner /**/kozane-rehearsal*/var/lib/kozane/swtpm/ r,
+owner /**/kozane-rehearsal*/var/lib/kozane/swtpm/** rwk,
+/etc/kozane/swtpm.key r,
+/**/kozane-rehearsal*/etc/kozane/swtpm.key r,
+owner /run/kozane-swtpm/tpm.sock{,.ctrl} rw,
+owner /**/kozane-rehearsal*/run/kozane-swtpm/tpm.sock{,.ctrl} rw,
+unix (send, receive) type=stream peer=(label=unconfined),
+"""
 
 BRIDGE_OUT = "br-kozane-out"
 BRIDGE_IN = "br-kozane-in"
