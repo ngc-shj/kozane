@@ -47,8 +47,17 @@ Never `setcap` the binaries. The capability comes from the unit, and only
 
 ## Install
 
-1. Install `kzc` and `kzc-psk` to `/usr/bin` (the path the units name),
-   and the units from `client/dist/` to `/etc/systemd/system/`.
+`tools/client-setup` runs each root step as one command, with sudo from a
+root-owned checkout ([deploy.md](deploy.md) has the whole sequence). It
+never writes over an existing file (an equal one is left alone), never
+writes a key and never sets a capability; `--dry-run` prints each change
+instead.
+
+1. `make client` builds the shipped `kzc` and `kzc-psk`. Then
+   `client-setup install`: the group `kozane-net`, the users `kozane-net`
+   (in it) and `kozane-psk`, both binaries to `/usr/bin` (each must report
+   `SEAMS=0`), the units from `client/dist/` to `/etc/systemd/system/`,
+   and `wireguard` in `/etc/modules-load.d` and loaded.
 2. Generate the keys, once, as root:
 
    ```sh
@@ -64,8 +73,15 @@ Never `setcap` the binaries. The capability comes from the unit, and only
    completes it. It copies `/var/lib/kozane-net/rp.pub` next to
    `peers.toml` (`rp_pub_path = "rp.pub"`), and adds the peer's
    `allowed_ips` and groups.
-3. Write `/etc/kozane/client.conf`, root-owned and not group- or
-   world-writable. Every key is required, and an unknown key is refused:
+3. `client-setup export DIR`, into a new directory it makes (its parent
+   must exist) or an empty one of yours, never a link: `DIR/entry.txt`,
+   the entry as `kzc keygen` printed it, and
+   `DIR/rp.pub`, for `keyhost peers --entry --rp-pub`. DIR passes
+   `tools/handoff.py` against `wg.sk` and `rp.sk` before it is handed on.
+4. `/etc/kozane/client.conf`, root-owned and not group- or world-writable,
+   comes from the gateway's operator (`nodehost client-conf`) and is
+   installed by `client-setup configure` (Enroll, step 5). Every key is
+   required, and an unknown key is refused:
 
    | Key | Value |
    |---|---|
@@ -80,7 +96,7 @@ Never `setcap` the binaries. The capability comes from the unit, and only
 ## Enroll
 
 1. The operator sends the PDP the entry `kzc keygen` printed, and
-   `rp.pub`.
+   `rp.pub` (`client-setup export`'s directory).
 2. An approver confirms the digest **out of band** with the named person:
    by phone, or face to face, never over the channel the entry came by.
    Add this to the approval checklist in the
@@ -90,14 +106,14 @@ Never `setcap` the binaries. The capability comes from the unit, and only
    WireGuard key is `public_key` in its `gateway.toml`, and its Rosenpass
    key is `gateway.rp.pk` (`policy rp-digest gateway.rp.pk` gives its
    digest). The gateway does not print them. The operator publishes the
-   key and the digest. `mksecrets client-conf --gateway <gateway.toml> ...`
-   writes `client.conf` with `gw_wg_pub` filled in. Put `gateway.rp.pk`
-   in `/etc/kozane` as `gw_rp_pub_path` names it.
-5. Start the units:
-
-   ```sh
-   systemctl enable --now kozane-psk.service kozane-net.service
-   ```
+   key and the digest. `nodehost client-conf` (`mksecrets client-conf`
+   underneath) writes `client.conf`, with `gw_wg_pub` filled in and
+   `gw_rp_pub_path` naming `/etc/kozane/gw-rp.pub`, and a copy of
+   `gateway.rp.pk`, into one hand-off directory.
+5. `client-setup configure <hand-off>` installs exactly those two files
+   as `/etc/kozane/client.conf` and `/etc/kozane/gw-rp.pub` (root's,
+   0644) and runs `systemctl enable --now kozane-psk.service
+   kozane-net.service`.
 
    At start, `kzc-psk` prints its own and the gateway's `wg_pub`, and `kzc`
    prints the gateway's Rosenpass digest. Compare them with the published
@@ -113,6 +129,13 @@ Never `setcap` the binaries. The capability comes from the unit, and only
   2. Move the old key directories away.
   3. Run `kzc keygen` again.
   4. Enroll the new digest.
+- **After a rehearsal** (`tools/rehearse-deploy`):
+  `client-setup teardown-rehearsal <manifest> --confirm <prefix>`
+  disables the rehearsal's units and removes the paths its manifest lists;
+  `client-setup clean <manifest>` then checks, read-only, that nothing
+  of it, no client key directory, no `client.conf` or `gw-rp.pub` and no
+  enabled client unit is left (`ok`/`FAIL` per check, exit 0 only when
+  all are ok).
 
 ## What is not covered
 

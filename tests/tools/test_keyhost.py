@@ -29,7 +29,9 @@ import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/tools"))
+sys.path.insert(0, str(ROOT / "tools"))
 import gateway_config  # noqa: E402
+import hostspec  # noqa: E402
 import test_release as TR  # noqa: E402
 
 TOOL = ROOT / "tools/keyhost"
@@ -236,6 +238,7 @@ def world_cases(w: World) -> list:
     leak_release = d / "rel-leak"
     shutil.copytree(w.release, leak_release)
     rc, text = keyhost("log-release", w.kd, "--release", w.release, "--out", d / "r", *w.seams, env=w.env())
+    printed = text
     r = d / "r"
     ok = rc == 0 and sorted(p.name for p in r.iterdir()) == ["ack.allowed-signers", "ack.sig", "release", "release-pub",
                                                              "release.proof"]
@@ -249,6 +252,14 @@ def world_cases(w: World) -> list:
         ok = vrc == 0 and ack.returncode == 0 and (r / "release/manifest.sigsum-proof").is_file()
         text += vout + ack.stdout.decode() + ack.stderr.decode()
     out.append(("allow: a release logged, attached, verifying, and acked", ok, text))
+    # The printed lines are host-setup install-release's anchor (S5).
+    sums = "\n".join(printed.split("apart from the hand-off):\n", 1)[-1].splitlines()[:len(hostspec.RELEASE_KEY_FILES)])
+    try:
+        listed = hostspec.parse_sha256sums(sums, hostspec.RELEASE_KEY_FILES)
+    except ValueError as e:
+        listed = str(e)
+    want = {n: hashlib.sha256((r / "release-pub" / n).read_bytes()).hexdigest() for n in hostspec.RELEASE_KEY_FILES}
+    out.append(("allow: log-release prints release-pub's sha256sum lines", rc == 0 and listed == want, printed))
 
     rc, text = keyhost("log-release", w.kd, "--release", leak_release, "--out", d / "r-leak", *w.seams,
                        env=w.env(KH_PLANT=str(w.kd / "release-keys/ed25519.key")))
@@ -599,6 +610,13 @@ def docker_cases(w: World) -> list:
         i = argv.index("-c")
         ok = argv[i + 2:i + 4] == ["keyhost", ""] and str(d / "kh-new") in argv
     out.append(("allow: keyhost-docker init builds without a pin", ok, text + repr(argv)))
+
+    for name, path in (("an absolute path", d / "elsewhere"), ("a path climbing out", "../elsewhere")):
+        rc, text, argv = docker(here, "log-bundle", w.kd, "--ledger", "l", "--version", "0", "--out", path)
+        out.append((f"deny: keyhost-docker --out outside KEYDIR and the cwd, {name}", rc == 2
+                    and "outside KEYDIR and the current directory" in text and argv is None, text))
+    rc, text, argv = docker(here, "genesis", w.kd, "--work", w.kd / "w")
+    out.append(("allow: keyhost-docker --work inside KEYDIR", rc == 0 and argv is not None, text))
 
     nopin = d / "kh-nopin"
     shutil.copytree(w.kd, nopin)

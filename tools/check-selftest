@@ -244,6 +244,9 @@ CASES_FOR_GATE = {
              "host-setup-step-inputs", "host-setup-seq-floor", "host-setup-launcher-after-pin",
              "host-setup-release-pub-required", "host-setup-release-pub-sha", "host-check-release-keys-sha",
              "rehearse-swtpm-shared",
+             # M10 deploy code review F7: deploy.md against the tools, and the guards it leans on.
+             "deploy-doc-command", "host-setup-node-arg", "host-setup-record-keys-sha-arg",
+             "host-setup-delete-keys-step", "keyhost-docker-outside",
              # M10 deploy plan C7: one per client-setup guard and its handoff call site.
              "client-setup-dry-run", "client-setup-overwrite", "client-setup-seams", "client-setup-handoff",
              "client-setup-gw-path", "client-setup-etc-mode", "client-setup-teardown-confirm",
@@ -318,7 +321,7 @@ CASES_FOR_GATE = {
                      "c1-subgroup-counted", "c1-all-threshold", "submit-release-unchecked", "submit-seams-partial", "submit-release-copy", "c1-unknown-log", "c1-submitter-mismatch", "c1-leaf-signature", "c1-tree-head-signature", "c1-bad-cosignature-counted", "c1-unknown-witness-counted", "c1-quorum", "c1-index-range", "c1-root", "c1-small-order-key", "c1-duplicate-cosignature", "c1-too-many-nodes", "c1-uppercase-hex", "c1-path-length",
                      "transparency-submit-inside-repo",
                      # The key host (D-29): tools/keyhost.
-                     "keyhost-leak", "keyhost-inside-repo", "keyhost-out-in-keydir", "keyhost-attach",
+                     "keyhost-release-pub-sums", "keyhost-leak", "keyhost-inside-repo", "keyhost-out-in-keydir", "keyhost-attach",
                      # M10 deploy plan C4, C5: each handoff call site, each new guard, handoff's forms.
                      "keyhost-handoff-log-release", "keyhost-handoff-record-keys", "keyhost-handoff-peers",
                      "keyhost-handoff-record-sign", "keyhost-handoff-release", "keyhost-ledger-copy",
@@ -2013,8 +2016,30 @@ CASES = {
         "            secrets = [host.p(prefixed(p[\"prefix\"], H.SWTPM_KEY))]"),
         "FAIL D8 deny S9: an output holding a delete key's bytes"),
     "host-setup-step-inputs": (["pins"], lambda t: edit(
-        t, "tools/host-setup", "        if not getattr(a, flag[2:].replace(\"-\", \"_\")):", "        if False:"),
+        t, "tools/host-setup", "            if not getattr(a, flag[2:].replace(\"-\", \"_\")):",
+        "            if False:"),
         "FAIL provision deny F2: record with inputs in NODEDIR but --bundle not given"),
+    "deploy-doc-command": (["pins"], lambda t: edit(
+        t, "docs/operations/deploy.md", "--node gw1 --bundle <hand-off: v0> --expect-commit X", "--node gw1 --expect-commit X"),
+        "FAIL allow: deploy.md:"),
+    "host-setup-node-arg": (["pins"], lambda t: edit(
+        t, "tools/host-setup", '        if a.step != "clear" and not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", a.node or ""):',
+        "        if False:"),
+        "FAIL deny: provision record without --node"),
+    "host-setup-record-keys-sha-arg": (["pins"], lambda t: edit(
+        t, "tools/host-setup", '        if a.record_keys and not re.fullmatch(r"[0-9a-f]{64}", a.record_keys_sha256 or ""):',
+        "        if False:"),
+        "FAIL deny: --record-keys without its sha256"),
+    "host-setup-delete-keys-step": (["pins"], lambda t: edit(
+        t, "tools/host-setup", '        if a.delete_keys_stdin and a.step != "nv":', "        if False:"),
+        "FAIL deny: --delete-keys-stdin on record"),
+    "keyhost-docker-outside": (["pins"], lambda t: edit(
+        t, "tools/keyhost-docker", '\t\t*) echo "keyhost-docker: $prev $arg is outside KEYDIR', '\t\t*) : "keyhost-docker: $prev $arg is outside KEYDIR'),
+        "FAIL deny: a keyhost-docker --out outside KEYDIR and the cwd"),
+    "keyhost-release-pub-sums": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", '        print(f"{hashlib.sha256((pub / f).read_bytes()).hexdigest()}  {f}")',
+        '        print(f"{hashlib.sha256(f.encode()).hexdigest()}  {f}")'),
+        "FAIL allow: log-release prints release-pub's sha256sum lines"),
     "host-setup-seq-floor": (["pins"], lambda t: edit(t, "tools/host-setup", "            if seq < pinned:", "            if False:"),
                              "FAIL install-release deny S4: a release_seq below the pin's"),
     "host-setup-launcher-after-pin": (["pins"], lambda t: edit(
@@ -2023,8 +2048,8 @@ CASES = {
         "        if host.dry:\n            print(f\"dry-run: would run the release's kozane-vm pin-firmware"),
         "FAIL install-release deny S4: pin-firmware failing leaves the installed launcher byte-identical"),
     "host-setup-release-pub-required": (["pins"], lambda t: edit(
-        t, "tools/host-setup", "    if not path:\n        raise Refused(\"host-setup: install-release needs",
-        "    if False:\n        raise Refused(\"host-setup: install-release needs"),
+        t, "tools/host-setup", '    if a.cmd == "install-release" and not a.expect_release_pub_sha256:',
+        "    if False:"),
         "FAIL install-release deny S5: first install without --expect-release-pub-sha256"),
     "host-setup-release-pub-sha": (["pins"], lambda t: edit(t, "tools/host-setup", "            if got != expected[n]:",
                                                            "            if False:"),

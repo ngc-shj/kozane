@@ -988,6 +988,25 @@ def publish(host: Host, prefix: str, work: pathlib.Path, name: str):
 STEP_INPUTS = {"clear": (), "record": ("--bundle",), "nv": ("--bundle", "--record-sigs", "--record-keys")}
 
 
+def check_args(a):
+    """What the arguments alone decide, before the tree, the host or a
+    build is looked at; tests/tools/test_deploy_doc.py holds deploy.md's
+    commands to it."""
+    if a.cmd == "provision":
+        if a.step != "clear" and not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", a.node or ""):
+            raise Refused(f"host-setup: provision {a.step} needs --node NAME ([a-z0-9_-])")
+        for flag in STEP_INPUTS[a.step]:
+            if not getattr(a, flag[2:].replace("-", "_")):
+                raise Refused(f"host-setup: provision {a.step} needs {flag}; no input is read from NODEDIR by itself")
+        if a.record_keys and not re.fullmatch(r"[0-9a-f]{64}", a.record_keys_sha256 or ""):
+            raise Refused("host-setup: --record-keys needs --record-keys-sha256 H (64 hex digits)")
+        if a.delete_keys_stdin and a.step != "nv":
+            raise Refused("host-setup: --delete-keys-stdin belongs to provision nv")
+    if a.cmd == "install-release" and not a.expect_release_pub_sha256:
+        raise Refused("host-setup: install-release needs --expect-release-pub-sha256 FILE (`sha256sum` of "
+                      f"{', '.join(H.RELEASE_KEY_FILES)}, from the key host apart from the hand-off)")
+
+
 def cmd_provision(host: Host, a, commit: str):
     check_prefix(a.prefix)
     check_build(commit)
@@ -995,20 +1014,11 @@ def cmd_provision(host: Host, a, commit: str):
     nodedir = pathlib.Path(a.nodedir)
     if not nodedir.is_absolute() or nodedir.is_symlink() or not nodedir.is_dir():
         raise Refused(f"host-setup: NODEDIR {a.nodedir} is not an absolute directory path")
-    if a.step != "clear" and not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", a.node or ""):
-        raise Refused(f"host-setup: provision {a.step} needs --node NAME ([a-z0-9_-])")
-    for flag in STEP_INPUTS[a.step]:
-        if not getattr(a, flag[2:].replace("-", "_")):
-            raise Refused(f"host-setup: provision {a.step} needs {flag}; no input is read from NODEDIR by itself")
     if a.record_keys:
         rk = pathlib.Path(a.record_keys).resolve()
         if inside(rk, nodedir.resolve()) or inside(rk, ROOT):
             raise Refused(f"host-setup: --record-keys {rk} is inside the node directory or the checkout")
-        if not re.fullmatch(r"[0-9a-f]{64}", a.record_keys_sha256 or ""):
-            raise Refused("host-setup: --record-keys needs --record-keys-sha256 H (64 hex digits)")
     if a.delete_keys_stdin:
-        if a.step != "nv":
-            raise Refused("host-setup: --delete-keys-stdin belongs to provision nv")
         host.refuse_swap("provision nv --delete-keys-stdin")
     out = prefixed(a.prefix, H.PROVISIONED)
     if not host.p(out).is_dir():
@@ -1135,10 +1145,8 @@ def release_seq(text: str, what: str) -> int:
 
 def expected_release_pub(path: str) -> dict:
     """--expect-release-pub-sha256: sha256sum's lines for the three release
-    public keys, carried from the key host apart from the hand-off (S5)."""
-    if not path:
-        raise Refused("host-setup: install-release needs --expect-release-pub-sha256 FILE (`sha256sum` of "
-                      f"{', '.join(H.RELEASE_KEY_FILES)}, from the key host apart from the hand-off)")
+    public keys, carried from the key host apart from the hand-off (S5);
+    check_args has refused its absence."""
     try:
         return H.parse_sha256sums(pathlib.Path(path).read_text(), H.RELEASE_KEY_FILES)
     except (OSError, UnicodeDecodeError, ValueError) as e:
@@ -1154,9 +1162,8 @@ def cmd_install_release(host: Host, a, commit: str):
         copy_in(src / "release-pub", work / "release-pub")
         for name in H.ENVELOPES:
             copy_in(pkg / name, work / name)
-        if a.expect_release_pub_sha256:
-            copy_in(pathlib.Path(a.expect_release_pub_sha256), work / "release-pub.sha256")
-        expected = expected_release_pub(a.expect_release_pub_sha256 and str(work / "release-pub.sha256"))
+        copy_in(pathlib.Path(a.expect_release_pub_sha256), work / "release-pub.sha256")
+        expected = expected_release_pub(str(work / "release-pub.sha256"))
         rel, pub = work / "release", work / "release-pub"
         release_py(host, "verify", "--pub", pub, "--release", rel)
         manifest = (rel / "manifest").read_text()
@@ -1389,6 +1396,7 @@ def main(argv=None) -> int:
     try:
         if os.geteuid() == 0 and H.Seam(a.root, a.trusted_uid).seamed:
             raise Refused("host-setup: --root and --trusted-uid are the test seam; refused as root")
+        check_args(a)
         if a.cmd in ("_manufacture", "_nv-delete-keys"):
             a.dry_run = False
             (manufacture_inner if a.cmd == "_manufacture" else nv_delete_keys_inner)(Host(a), a)

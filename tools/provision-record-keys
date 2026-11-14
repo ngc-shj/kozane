@@ -1,6 +1,8 @@
 # Provisioning-record keys, pinned per fleet (M8 plan C3): one line per key,
 # `<fleet_id, 32 hex digits> <Ed25519 public key, 64 hex digits>`. Every
 # provisioning record needs signatures by two distinct keys listed for the
-# ledger's fleet. A fleet's genesis ceremony (C12) adds its lines; with none,
-# tools/provision refuses every record. Record keys are used for nothing
-# else, and none may be an NV delete key.
+# ledger's fleet. This tracked file names no fleet, so tools/provision
+# refuses every record with it: a fleet's file lives outside the checkout
+# (`keyhost record-keys`) and is passed as --record-keys with its
+# --record-keys-sha256 (M10 deploy plan C3). Never edit this one. Record keys
+# are used for nothing else, and none may be an NV delete key.

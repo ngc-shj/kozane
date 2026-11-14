@@ -12,12 +12,31 @@ on three hosts:
 
 Each step is one command. The tools behind them:
 
-- `tools/keyhost` on the key host;
-- `tools/host-setup` (as root) and `tools/nodehost` on the gateway host;
+- `tools/keyhost` on the key host, through `tools/keyhost-docker`;
+- `tools/host-setup` and `tools/host-check` (as root) and `tools/nodehost`
+  (through `tools/nodehost-docker`) on the gateway host;
 - `tools/client-setup` (as root) on the client.
 
 The background and the reasons are in the
 [peer-policy runbook](peer-policy-runbook.md) and host.md.
+
+## Before you start
+
+Every host runs the same commit, X, the one you deploy:
+
+- **The key host:** a checkout at X, clean. `keyhost release` refuses a
+  package built at another commit.
+- **The gateway host:** two checkouts at X.
+  - A root-owned copy, writable by root alone down to `/`, for every
+    `host-setup` and `host-check` step. `host-setup` refuses any other
+    tree and any HEAD but `--expect-commit X`.
+  - The session's own checkout, for `tools/nodehost-docker`. Its `package`
+    records HEAD, so this one must be clean at X too.
+- **The client:** a root-owned checkout at X, with `make client` built in
+  it. `client-setup install` installs that build.
+
+`keyhost-docker` and `nodehost-docker` need the dev image (`make -C
+docker image`) on their host.
 
 ## What is yours to do by hand
 
@@ -32,8 +51,8 @@ Everything else is a tool run. These steps are not:
   |---|---|---|
   | The roster pin | the key host, by `keyhost init` | each host, as `policy --genesis-pin` |
   | The record-keys sha256 | the key host, by `keyhost record-keys` | the gateway host, as `--record-keys-sha256` |
-  | The release-pub digests | the key host | the gateway host, before `install-release` |
-  | The commit X | the key host | the gateway host's `host-setup` |
+  | The release-pub sha256 lines | the key host, by `keyhost log-release` | the gateway host, as `--expect-release-pub-sha256` |
+  | The commit X | the key host | the gateway host's `--expect-commit` |
   | The client's Rosenpass digest | the client, by `kzc keygen` | the key host, by `keyhost peers` |
 
 - **Reading each policy diff** before approving it (`keyhost genesis`
@@ -41,12 +60,14 @@ Everything else is a tool run. These steps are not:
 - **Moving the second key of each two-person pair** to another device
   between uses, when one person holds both (residual RM10-P1).
 
-Only the handed-on directories cross hosts. `nodehost-docker` and
-`keyhost-docker` see only their node or key directory and the directory
-they are run from, so copy each handed-on input into that directory
-first. Each one passes `tools/handoff.py`,
-which refuses any secret in it. A key directory, a node directory and a
-client's key directories never leave their hosts.
+Only the handed-on directories cross hosts. Each one passes
+`tools/handoff.py`, which refuses any secret in it. A key directory, a
+node directory and a client's key directories never leave their hosts.
+
+`nodehost-docker` and `keyhost-docker` see only their node or key
+directory and the directory they are run from. Run them from a working
+directory outside the checkout, and copy each handed-on input into it
+first; the commands below name those copies.
 
 ## 0. Once per gateway host: the addresses, then the system
 
@@ -57,11 +78,12 @@ system. Choose them once: the rehearsal and production share the system.
 tools/nodehost-docker template <NODEDIR> --outside-ip <IP> --router-mac <client host's MAC> --inside-prefix <CIDR> --inside-ip <IP> --backend <IP:PORT> --backend-mac <MAC>
 ```
 
-Then, on the gateway host as root, run every `host-setup` step from a
-root-owned copy of the tree at the commit you deploy (X):
+Then, on the gateway host as root, from the root-owned copy:
 
 ```
 host-setup install-system --uplink <wired NIC> --cpuset <VM cores> --gateway-toml <NODEDIR>/gateway-template.toml --expect-commit X
+host-setup install-node --expect-commit X
+host-setup manufacture-tpm --expect-commit X
 host-check install
 ```
 
@@ -70,15 +92,39 @@ host-check install
   it reverts.
 - If another netplan file names the uplink, remove it from that file
   first. Netplan merges files.
+- `manufacture-tpm` refuses with swap on: `install-system` turns it off.
+- `host-check install` must print no `FAIL`.
+
+## The rehearsal (before production)
+
+Rehearse the whole sequence at X before step 1: throwaway keys, the
+Sigsum test log, and a prefix of its own on the gateway host and the
+client. `tools/rehearse-deploy` prints each next command, which host runs
+it and what to copy between them. Production stays stopped throughout.
+
+```
+rehearse-deploy prepare --log <rehearsal log> --expect-commit X --template <NODEDIR>/gateway-template.toml
+```
+
+- Give `--log` a path that does not exist, under parents only root can
+  write (for example `/root/<name>`). The client's `client-keys --log`
+  takes the same.
+- It ends with `finish`, which prints `REHEARSAL-OK <commit>`; that
+  commit must be X. Keep the log.
+- After `teardown`, `host-check clean --manifest <its manifest>` on the
+  gateway host and `client-setup clean <its manifest>` on the client must
+  print no `FAIL`.
 
 ## 1. Keys (key host)
 
 ```
-tools/keyhost-docker init <KEYDIR> --domain <domain> --approver <id1> --approver <id2> [--submitter-key <existing key>]
+tools/keyhost-docker init <KEYDIR> --domain <domain> --approver <id1> --approver <id2> --submitter-key <existing key>
 tools/keyhost-docker add-operators <KEYDIR>
 tools/keyhost-docker record-keys <KEYDIR> --out <hand-off: record keys>
 ```
 
+- Without `--submitter-key`, `init` makes a new submitter key in
+  `<KEYDIR>`.
 - Publish the TXT value that `init` prints.
 - Keep the roster pin it prints for the comparisons.
 - Hand `<KEYDIR>/public/roster.sha256` and `<KEYDIR>/public/fleet-id` to the
@@ -86,9 +132,11 @@ tools/keyhost-docker record-keys <KEYDIR> --out <hand-off: record keys>
 
 ## 2. The node (gateway host)
 
+As root, from the root-owned copy, then as the session:
+
 ```
 host-setup build --pin-file <roster.sha256> --expect-commit X
-tools/nodehost-docker config <NODEDIR> --fleet-id-file <fleet-id> --roster <roster.sha256> [--node <name>]
+tools/nodehost-docker config <NODEDIR> --fleet-id-file <fleet-id> --roster <roster.sha256>
 ```
 
 Hand `<NODEDIR>/fleet/fleet.toml` to the key host.
@@ -101,43 +149,56 @@ kzc keygen
 client-setup export <hand-off: client entry>
 ```
 
-Hand the entry and `rp.pub` to the key host. Read the Rosenpass digest
-that `kzc keygen` prints to the person who approves.
+- Run each as root (`sudo`).
+- `export` makes its directory; the parent must exist.
+- Hand the entry and `rp.pub` to the key host. Read the Rosenpass digest
+  that `kzc keygen` prints to the person who approves.
 
 ## 4. Policy version 0 (key host)
 
 ```
-tools/keyhost-docker peers <KEYDIR> --entry <entry> --rp-pub <rp.pub> --allowed-ip <client tunnel IP>/32 --rule <proto:dst/len:ports> --fleet <fleet.toml> --out <work: peers>
-tools/keyhost-docker genesis <KEYDIR> --work <work> --fleet <fleet.toml> --peers <peers.toml>
+tools/keyhost-docker peers <KEYDIR> --entry <entry.txt> --rp-pub <rp.pub> --allowed-ip <client tunnel IP>/32 --rule <proto:dst/len:ports> --fleet <fleet.toml> --out <hand-off: peers>
+tools/keyhost-docker genesis <KEYDIR> --work <work> --fleet <fleet.toml> --peers <hand-off: peers>/peers.toml
 tools/keyhost-docker genesis <KEYDIR> --work <work> --diff-sha256 <digest it printed>
 tools/keyhost-docker log-bundle <KEYDIR> --ledger <work>/ledger --version 0 --out <hand-off: v0>
 ```
 
 - Read the diff that the first `genesis` prints before you run the second.
-- `log-bundle` logs version 0 on the public log. Hand its `--out` to the
-  gateway host.
+- `log-bundle` logs version 0 on the public log.
+- Hand `log-bundle`'s `--out` and `peers`' `--out` to the gateway host.
 
 ## 5–7. Provisioning (gateway host, then key host, then gateway host)
 
-```
-host-setup manufacture-tpm --expect-commit X
-host-setup provision clear  <NODEDIR> --expect-pin <roster.sha256> --expect-commit X
-host-setup provision record <NODEDIR> --expect-pin <roster.sha256> --node <node> --expect-commit X
-```
-
-Then on the key host, sign the record that was handed over:
+As root, from the root-owned copy:
 
 ```
-tools/keyhost-docker record-sign <KEYDIR> --work <work> --record <node>.record --out <hand-off: signatures>
+host-setup provision clear <NODEDIR> --expect-pin <roster.sha256> --expect-commit X
+host-setup provision record <NODEDIR> --expect-pin <roster.sha256> --node gw1 --bundle <hand-off: v0> --expect-commit X
 ```
 
-Then on the gateway host:
+`<NODEDIR>` is an absolute path. Hand `/var/lib/kozane/provisioned/gw1.record`
+to the key host, and sign it there:
 
 ```
-host-setup provision nv <NODEDIR> --expect-pin <roster.sha256> --node <node> --record-keys <record-keys> --record-keys-sha256 <its sha256> --expect-commit X
-tools/nodehost-docker package <NODEDIR> --keys-pub <keys-pub> --pin-file <roster.sha256> --provisioned /var/lib/kozane/provisioned
+tools/keyhost-docker record-sign <KEYDIR> --work <work> --record <gw1.record> --out <hand-off: signatures>
 ```
 
+Then on the gateway host, as root:
+
+```
+host-setup provision nv <NODEDIR> --expect-pin <roster.sha256> --node gw1 --bundle <hand-off: v0> --record-sigs <hand-off: signatures> --record-keys <hand-off: record keys>/record-keys --record-keys-sha256 <its sha256> --expect-commit X
+```
+
+Then as the session, from the working directory, with the provisioned
+outputs copied into it (`cp -r /var/lib/kozane/provisioned provisioned`):
+
+```
+tools/nodehost-docker package <NODEDIR> --keys-pub <hand-off: v0>/keys-pub --pin-file <roster.sha256> --provisioned <provisioned>
+```
+
+- `gw1` is the node name `config` defaulted to.
+- `--record-keys` must lie outside `<NODEDIR>` and the checkout.
+  `delete-1.pub.pem` and `delete-2.pub.pem` are read beside it.
 - Keep one swtpm from `clear` to `nv`: `record` and `nv` refuse another.
   A reboot in between means starting again at `clear`.
 - `package` writes the envelopes into `<NODEDIR>/pkg`, where they stay.
@@ -148,28 +209,38 @@ tools/nodehost-docker package <NODEDIR> --keys-pub <keys-pub> --pin-file <roster
 
 ```
 tools/keyhost-docker release <KEYDIR> --pkg <pkg-public> --out <release>
-tools/keyhost-docker log-release <KEYDIR> --release <release> --out <hand-off: release>
+tools/keyhost-docker log-release <KEYDIR> --release <release>/release --out <hand-off: release>
 ```
 
-`release` refuses unless the package was built at the key host's HEAD,
-with both trees clean.
+- `release` refuses unless the package was built at the key host's HEAD,
+  with both trees clean.
+- `log-release` prints the `sha256sum` lines of the three release public
+  keys. Carry them to the gateway host apart from the hand-off, as a file
+  (`<release-pub.sha256>`), and compare them there.
 
 ## 9. Install and start (gateway host)
 
+As root, from the root-owned copy:
+
 ```
-host-setup install-release <hand-off: release> --package <NODEDIR>/pkg --expect-commit X
-host-check start --release <hand-off: release>/release --expect-release-keys <hand-off: release>/release-pub
+host-setup install-release <hand-off: release> --package <NODEDIR>/pkg --expect-release-pub-sha256 <release-pub.sha256> --expect-commit X
 systemctl enable --now kozane-vm
 ```
 
-The journal shows `kozane-vm: guest heartbeat`. The root-only console log
-shows `policy: accepted version=0 slot=A`.
+- `install-release` ends with `host-check start` against the same lines.
+- The journal shows `kozane-vm: guest heartbeat`. The root-only console
+  log shows `policy: accepted version=0 slot=A`.
 
 ## 10. Connect (gateway host, then client)
+
+As the session, with `peers.toml` from step 4 copied into the working
+directory:
 
 ```
 tools/nodehost-docker client-conf <NODEDIR> --peers <peers.toml> --wg-endpoint <outside IP>:51820 --rp-endpoint <outside IP>:51819 --wg-listen-port <n> --rp-listen-port <n> --out <hand-off: client>
 ```
+
+On the client, as root:
 
 ```
 client-setup configure <hand-off: client>
@@ -178,16 +249,24 @@ client-setup configure <hand-off: client>
 Reach the backend through the tunnel. Compare the gateway keys that `kzc`
 prints with the published ones (client.md).
 
-## 11. The monitor (a host the signers cannot write)
+## 11. The monitor
 
-Run `tools/sigsum-monitor init` with `--roster-sha256`, then `enrol`,
-`ack` and `run`, as the runbook's monitor section describes. The first
-`run` must exit 0.
+On a host the signers cannot write, run `tools/sigsum-monitor init` with
+`--roster-sha256`, then `enrol`, `ack` and `run`, as the runbook's monitor
+section describes. The first `run` must exit 0.
 
 ## Re-provisioning
 
-- **The TPM state is present:** `provision nv` with `--delete-keys-stdin`.
-  Pipe the two delete keys in from the key host. Then run `package` again,
-  and if the NV Names changed, a new image and release.
+Stop the gateway first (`systemctl stop kozane-vm`).
+
+- **The TPM state is present:** steps 5–7 again, with
+  `--delete-keys-stdin` on `provision nv`. Pipe the two delete keys in
+  from the key host (`<KEYDIR>/operators/delete-1.pem`, then
+  `delete-2.pem`). Without them `nv` refuses, because the NV indices
+  exist.
 - **The TPM state is lost:** `manufacture-tpm` again (a new CA and a new
-  `ek-root.pem`), then provision without the delete keys.
+  `ek-root.pem`), then steps 5–7 without the delete keys.
+
+Either way, `package` writes nothing over an earlier package: move
+`<NODEDIR>/pkg` and `<NODEDIR>/pkg-public` aside first. Then steps 8 and
+9 again, with the new package; an equal `release_seq` re-pins.

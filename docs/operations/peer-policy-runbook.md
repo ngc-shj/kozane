@@ -27,7 +27,7 @@ SIEM.
 |---|---|---|---|
 | Signing operator | the bundle signing key pair, Ed25519 and ML-DSA-65 (`policy keygen`) | target: an HSM with M-of-N custody. Today: dev key files outside the repository (RM8-1) | `policy sign`; its public halves are compiled into every node's image (`[policy]` in `gateway.toml`) |
 | Approver 1, approver 2 (and any further roster members) | one Ed25519 approval key each (`policy approver-keygen`), a full ledger replica, and a head file | each on their own device; never on the signing host | `policy approve`, `policy ledger approve-restore` |
-| Record operator 1, record operator 2 | one Ed25519 provisioning-record key each (PEM) | each on their own device; public halves pinned per fleet in `tools/provision-record-keys` | `tools/provision record-sign` |
+| Record operator 1, record operator 2 | one Ed25519 provisioning-record key each (PEM) | each on their own device; public halves pinned per fleet in a record-keys file passed with its sha256 (Genesis 8) | `tools/provision record-sign` |
 | Delete operator 1, delete operator 2 | one ECC P-256 NV delete key each (PEM) | each on their own device; never a record key, never used for anything else | the indices' delete policy; `tools/provision nv --delete-keys` at re-provisioning |
 | Release operator | the release signing keys (`make release-keys`), separate from the bundle keys (D1) | as today (RM5-1) | `make release` |
 | Submitter custodian | the Sigsum submitter key (`sigsum-key`), and with it the DNS rate-limit token | its own host: never the signing or approval hosts, never the repository (M10 D4) | `tools/sigsum-submit`, for every bundle and every release |
@@ -54,17 +54,24 @@ on distinct devices: every collusion of a pair is residual RM8-7.
    ```
 
 3. `policy roster-digest roster.toml` prints the digest. Each approver
-   recomputes it on their own copy and confirms it aloud. The digest goes
-   into `tools/policy/genesis-roster.sha256` in the fleet's build, and
-   `make policy-tool` rebuilds the tool. The pin is compiled in (D-4): the
-   shipped all-zero file makes every command fail closed, and no flag
-   replaces it. Commit the pin in the fleet's build: `make release`
-   refuses a checkout with uncommitted changes.
+   recomputes it on their own copy and confirms it aloud. Write it, 64
+   lowercase hex digits and a newline, to a file outside the checkout
+   (`roster.sha256`), and build with `make policy-tool
+   GENESIS_PIN_FILE=<roster.sha256>`. The pin is compiled in (D-4; M10
+   deploy plan D5): a build without the file carries the tracked all-zero
+   pin, which makes every command fail closed, and no runtime flag
+   replaces it. `policy --genesis-pin` prints the compiled pin; every tool
+   that uses the shipped build for a fleet compares it with the fleet's
+   `roster.sha256` first (D6), and each operator compares the printed pin
+   with the digest confirmed here. The tree is never edited, so the
+   checkout stays clean for `make release`.
 4. The signing operator: `policy keygen --dir <new dir> --forbid
    <repository>` (dev keys; on an HSM, the HSM's ceremony instead). Then
-   make the public-key directory: a new directory holding `ed25519.pub` and
-   `ml-dsa-65.pub` from the key directory, and the submitter's public key
-   as `sigsum-submitter.pub` (keygen never writes it). It is every
+   make the public-key directory, outside the checkout: a new directory
+   holding `ed25519.pub` and `ml-dsa-65.pub` from the key directory, and
+   the submitter's public key as `sigsum-submitter.pub` (keygen never
+   writes it; `keyhost init` writes the whole directory as
+   `public/keys-pub/`). It is every
    `--keys-pub` below, and the copy handed to the approvers, the submitter
    custodian and the monitor. Every command that checks a proof refuses a
    directory without `sigsum-submitter.pub`, or with the all-zero
@@ -83,9 +90,16 @@ on distinct devices: every collusion of a pair is residual RM8-7.
    (`openssl genpkey -algorithm ed25519 -out record.pem`) and hands over
    its raw public key, the last 32 bytes of
    `openssl pkey -in record.pem -pubout -outform DER`, in hex. One line per
-   key goes into `tools/provision-record-keys`:
-   `<fleet_id> <ed25519 public key>`. With no line for a fleet,
-   `tools/provision` refuses every record.
+   key, `<fleet_id> <ed25519 public key>`, goes into a record-keys file
+   outside the checkout (`keyhost record-keys` writes it, with
+   `record-keys.sha256` and the delete keys' public halves beside it).
+   `tools/provision record` and `nv` take it as `--record-keys <file>
+   --record-keys-sha256 <its sha256>`, refusing a file inside the node
+   directory or the checkout, or one whose sha256 differs; compare the
+   sha256 on the provisioning host with the one the key host printed. With
+   no line for the fleet, `tools/provision` refuses every record. (Without
+   `--record-keys` it reads the tracked `tools/provision-record-keys`,
+   which names no fleet: do not edit it.)
 9. Delete keys: each delete operator creates a P-256 key
    (`openssl ecparam -name prime256v1 -genkey -noout -out delete.pem`) and
    hands over `openssl ec -in delete.pem -pubout -out delete.pub.pem`.
@@ -100,6 +114,17 @@ skipped: steps 2 and 4 refuse a TPM whose resetCount or restartCount is
 not 0, which only that Clear leaves, so steps 1 to 4 run in one TPM
 session with no reboot in between. It also means the node's package must
 be re-made after every provisioning.
+
+On a KVM host these steps are tool runs ([deploy.md](deploy.md) has the
+sequence): `host-setup provision clear`, `record` and `nv` run steps 1, 2
+and 4 as root on one swtpm, each input named by its own flag (`--bundle`,
+`keyhost log-bundle`'s output; `--record-sigs`, `keyhost record-sign`'s;
+`--record-keys` with `--record-keys-sha256`, `keyhost record-keys`'s, the
+delete keys' public halves read beside it); `keyhost record-sign` is
+step 3 and `nodehost package` step 5. `--expect-pin` names the fleet's
+`roster.sha256`. A re-provisioning whose NV indices exist passes the two
+delete keys to `provision nv --delete-keys-stdin` on stdin; they are kept
+on a `noswap` tmpfs for that step only.
 
 1. Clear, EK certificate check, SRK:
    `tools/provision --tcti TCTI --ek-root CERT --ek-intermediates CERTS --out srk.pub`.
@@ -132,7 +157,8 @@ be re-made after every provisioning.
    `config/gateway.toml`, `policy` naming the vendored
    `crates/sigsum-wire/policy/sigsum-generic-2025-1.policy` (relative to
    the file, or absolute) and `submitter = "sigsum-submitter.pub"`, with a
-   copy of the submitter's public key beside the file. Without it the
+   copy of the submitter's public key beside the file (`nodehost package`
+   writes both by absolute path, from the fleet's `keys-pub/`). Without it the
    image carries no submitter key and `make release` refuses it
    (`release check-image`). Then `make image` with
    `KOZANE_CONFIG` naming that file and `MICROKIT_CONFIG=release`, and
@@ -241,19 +267,36 @@ that holds the ledger or the release and receives `--out`:
 
 ```
 tools/keyhost-docker init <keys> --domain <domain> [--approver <id>]... [--submitter-key <file>]
+tools/keyhost-docker add-operators <keys>
+tools/keyhost-docker record-keys <keys> --out <dir>
 tools/keyhost-docker log-bundle <keys> --ledger <ledger> --version <n> --out <dir>
 tools/keyhost-docker log-release <keys> --release <release dir> --out <dir>
 ```
+
+The full first deployment, `peers`, `genesis`, `record-sign` and
+`release` included, is [deploy.md](deploy.md).
 
 - `init` makes the key directory once (new or empty, outside the
   checkout, 0700): the submitter key (or `--submitter-key`, an existing
   one), the approver keys `--approver` names, the policy and release
   signing keys, the ack key, `sigsum-submit.toml`, and `public/` with
   every public half under the names the steps below use (`keys-pub/`,
-  `release-pub/`, `ack.allowed-signers`, `roster.toml`). It prints the TXT
-  value for "The submitter key and the DNS token" and the roster digest
-  for Genesis 3. Approvers generated here are one person's; a fleet with
-  real approvers has them run `approver-keygen` on their own devices.
+  `release-pub/`, `ack.allowed-signers`, `roster.toml`,
+  `roster.sha256`). It prints the TXT value for "The submitter key and the
+  DNS token" and the roster digest for Genesis 3. Approvers generated here
+  are one person's; a fleet with real approvers has them run
+  `approver-keygen` on their own devices.
+- A `--submitter-key` kept outside the key directory stays where it is:
+  `sigsum-submit.toml` names it, and `keyhost-docker` mounts its directory
+  read-only into the container. It must not lie inside a checkout.
+- `add-operators` adds the two record and two delete keys, the fleet ID
+  (`public/fleet-id`) and `genesis_pin` in `sigsum-submit.toml`, writing
+  no file the key directory already holds. `record-keys` writes the
+  record-keys file, its `record-keys.sha256` and `delete-1.pub.pem`,
+  `delete-2.pub.pem` (Genesis 8, 9).
+- Every subcommand but `init` builds the shipped policy tool pinned to
+  `public/roster.sha256` and refuses unless its `--genesis-pin` prints
+  that digest.
 - `log-bundle` is "Logging a bundle" 2–4 after `policy sign`;
   `log-release` is "Logging a release" 1–3 after `make release`.
 - Only `--out` is handed on. Each run refuses an `--out` inside the key
@@ -270,12 +313,17 @@ tools/keyhost-docker log-release <keys> --release <release dir> --out <dir>
   submitter's public key in hex (`sigsum-key to-hex -k <file>.pub`), and
   `sigsum-submit` signs a token with the same key. seasalp accepts 288
   entries per 24 h per domain (RM10-5).
-- `/etc/kozane/sigsum-submit.toml` on the submitter host:
-  `key = "<file>"` and `domain = "<domain>"` (default `jpng.jp`).
+- `/etc/kozane/sigsum-submit.toml` on the submitter host (or the file
+  `--config` names; `keyhost` passes `<keys>/sigsum-submit.toml`):
+  `key = "<file>"`, `domain = "<domain>"` (default `jpng.jp`) and
+  `genesis_pin = "<the fleet's roster.sha256>"`. Logging a bundle with
+  the shipped `tools/policy` refuses without `genesis_pin`, and refuses a
+  build whose `--genesis-pin` prints another digest.
 - The public half, `<file>.pub`, goes to four places, each named
-  `sigsum-submitter.pub`:
-  - `config/sigsum-submitter.pub`, named by `[transparency]` in each
-    node's `gateway.toml`, so the image carries it;
+  `sigsum-submitter.pub`, none of them in the checkout:
+  - beside the `gateway.toml` each node's image is built from, named by
+    its `[transparency]`, so the image carries it (`nodehost package`
+    names the fleet's `keys-pub/` copy);
   - each fleet's `policy` public-key directory (`--keys-pub`);
   - the release keys' directory (`KEYS`; `make release-keys` writes only
     the release keys), and every copy of its public halves used as `PUB`;
@@ -335,7 +383,11 @@ submitter custodians can write, run on demand or from cron, at least
 daily. It is a report, not a gate: nothing waits for it.
 
 - **Set up, once:**
-  `tools/sigsum-monitor init --state <dir> --release-keys <release keys> --ack-signers <allowed signers> --record-keys tools/provision-record-keys --fleet <name> <keys> <ledger copy> [--fleet ...]`.
+  `tools/sigsum-monitor init --state <dir> --release-keys <release keys> --ack-signers <allowed signers> --record-keys <record-keys> --roster-sha256 <roster.sha256> --fleet <name> <keys> <ledger copy> [--fleet ...]`.
+  Every input is a copy from the key host's `public/` (and `keyhost
+  record-keys`' output), carried to the monitor's host by its custodian.
+  `--roster-sha256` is kept in the monitor's state; the shipped policy
+  build must print it as its `--genesis-pin`.
   `--release-keys` and each fleet's `<keys>` hold `sigsum-submitter.pub`
   (and `sigsum-submitter.retired-<n>.pub` while one is watched);
   the allowed-signers file is one line naming the owner's ack key. Each
@@ -812,3 +864,34 @@ Who connected, from where, and when (C12):
 - **RM10-7** A host administrator with the signing keys and the old
   package can boot a pre-M10 image, which accepts unlogged bundles;
   M10 neither prevents nor reliably detects it.
+
+The first production deployment ([M10 deploy plan](../archive/review/kozane-m10-deploy-plan.md),
+[deploy.md](deploy.md)) adds its own:
+
+- **RM10-P1** One person holds every separated role: both approvers and
+  both record operators (RM8-7), both delete operators, the signing and
+  submitter hosts in one place, and the monitor near them. No control,
+  only hygiene: move the second key of each pair to another device
+  between uses.
+- **RM10-P2** A router-less outside segment frames every outside packet
+  to one client host's MAC: one client host only; a second needs a
+  router.
+- **RM10-P3** The swtpm's EK CA (`host-setup manufacture-tpm`) stops a
+  substituted TPM endpoint for anyone without root; it is no control
+  against root (H1), and does not tell a clone made from the decrypted
+  state from the original.
+- **RM10-P4** The gateway host is shared (it stays a development host):
+  A19 is not met; KSM, swap and sleep off and a reserved cpuset are the
+  mitigations.
+- **RM10-P5** The key host shares the gateway's outside L2 segment.
+  Accepted for a home LAN whose outside reaches no internet; revisit if
+  it ever does.
+- **RM10-P6** An automated session on the gateway host in `sudo` and
+  `docker` is root-equivalent: it can read the node's secrets and
+  substitute any artifact or check output there. The checks that hold
+  against it are adjudicated elsewhere: the record signing on the key
+  host, log inclusion, and the monitor. A rule and a local hook are a
+  tripwire, not a boundary.
+- **RM10-P7** The gateway host's management address sits on the outside
+  bridge (the uplink's own address was in use), so host.md's "nothing of
+  the host's management network" is not met. Accepted as RM10-P5.

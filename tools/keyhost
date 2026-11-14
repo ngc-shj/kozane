@@ -70,7 +70,9 @@ v<N>.message, v<N>.proof, v<N>.slot, keys-pub/ and a copy of the ledger
 (ledger/) to --out.
 `log-release` runs after `make release`: it logs the release, attaches the
 proof (`release.py attach-proof`), signs the ack, and writes release/,
-release-pub/, release.proof, ack.sig and ack.allowed-signers to --out.
+release-pub/, release.proof, ack.sig and ack.allowed-signers to --out. It
+prints release-pub's `sha256sum` lines, host-setup install-release's
+--expect-release-pub-sha256.
 
 Every --out passes tools/handoff.py with its own list of names. The
 secrets are every file under KEYDIR outside public/ that is not a .pub,
@@ -590,6 +592,11 @@ def log_release(a) -> None:
     shutil.copyfile(kd / "public/ack.allowed-signers", out / "ack.allowed-signers")
     handed_on(out, kd, config, ["release/", "release-pub/", "release.proof", "ack.sig", "ack.allowed-signers"])
     print(f"keyhost: release logged, attached and acked; hand on {out}")
+    # host-setup install-release --expect-release-pub-sha256's anchor, carried
+    # apart from the hand-off (deploy plan S5).
+    print("keyhost: release-pub sha256 (carry these lines to the gateway host apart from the hand-off):")
+    for f in sorted(os.listdir(pub)):
+        print(f"{hashlib.sha256((pub / f).read_bytes()).hexdigest()}  {f}")
 
 
 COMMANDS = {"init": init, "add-operators": add_operators, "record-keys": record_keys, "peers": peers,

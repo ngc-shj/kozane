@@ -105,3 +105,10 @@ drops records and counts them in `lost`.
 | RM10-3 | Both logs and all three witnesses of the pinned policy share one parent company |
 | RM10-6 | A log or witness outage stops new bundles, revocations included; eviction is the fallback |
 | RM10-7 | A host administrator with the signing keys and the old package can boot a pre-M10 image, undetected if it also edits captures and rolls back swtpm state |
+| RM10-P1 | First deployment: one person holds every separated role (both approvers, record and delete operators; signing, submitter and monitor hosts together); hygiene only |
+| RM10-P2 | First deployment: a router-less outside segment serves one client host only |
+| RM10-P3 | The swtpm EK CA stops a substituted TPM endpoint only for non-root; no control against root, and a clone of the decrypted state is indistinguishable |
+| RM10-P4 | First deployment: the gateway host is shared with development; A19 not met |
+| RM10-P5 | First deployment: the key host shares the gateway's outside L2 segment |
+| RM10-P6 | First deployment: the automated session on the gateway host is root-equivalent; only off-host checks (record signing, log inclusion, the monitor) hold against it |
+| RM10-P7 | First deployment: the gateway host's management address is on the outside bridge |

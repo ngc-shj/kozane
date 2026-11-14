@@ -27,6 +27,20 @@ here=$(pwd -P)
 case "$here/" in
 "$repo"/*) echo "keyhost-docker: run it from outside the repository" >&2; exit 2 ;;
 esac
+# Only KEYDIR and the current directory are mounted: a path outside them
+# would name nothing inside the container (deploy code review F3, F7).
+prev=
+for arg; do
+	case "$prev" in
+	--entry | --rp-pub | --fleet | --work | --peers | --draft | --record | --pkg | --ledger | --release | --out)
+		p=$(realpath -m -- "$arg")
+		case "$p/" in
+		"$keydir"/* | "$here"/*) ;;
+		*) echo "keyhost-docker: $prev $arg is outside KEYDIR and the current directory; copy it here" >&2; exit 2 ;;
+		esac ;;
+	esac
+	prev=$arg
+done
 pin=
 if [ "$cmd" != init ]; then
 	pin=$keydir/public/roster.sha256

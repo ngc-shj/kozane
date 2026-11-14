@@ -13,6 +13,25 @@ Each requirement carries a tag `[HC-<name>]`: `tools/host-check` checks
 it under that name (`ok HC-<name>` or `FAIL HC-<name>: …`), and its
 suite fails when a tag and a check drift apart (M10 deploy plan C1).
 
+`tools/host-setup` makes this configuration, one root command per step,
+and [deploy.md](deploy.md) runs them in order. Every step runs as root
+from a root-owned copy of the tree at the commit being deployed, X, and
+takes `--expect-commit X`: it refuses another HEAD, a dirty tree, a path
+a non-root user can write, or a build recorded at another commit, and
+`--dry-run` prints each change instead of making it:
+
+| Step | What it does |
+|---|---|
+| `install-system --uplink IF --cpuset CPUS --gateway-toml F` | once per host, a re-run changes nothing: packages, the pinned QEMU, the users, the bridges (through `netplan try`), swap, KSM and sleep off, the cpuset, the console log's filesystem, the backend |
+| `install-node` | the node's directories, `vm.conf`, `swtpm.key` and the unit (not enabled); refuses a re-run |
+| `build --pin-file <roster.sha256>` | the shipped policy, release and mksecrets builds, the policy build pinned to the fleet's roster digest |
+| `manufacture-tpm` | the TPM state with its EK certificate (below) |
+| `provision clear`, `record`, `nv` | the runbook's provisioning on that state (below) |
+| `install-release HANDOFF --package PKG --expect-release-pub-sha256 F` | the launcher, the release keys, the pin, the media and the node's files (below) |
+
+`tools/host-check install` runs after `install-system`, `install-node`
+and `manufacture-tpm`; `install-release` ends with `host-check start`.
+
 **The host is trusted (H1).** The hypervisor, QEMU, swtpm and its state,
 `kozane-vm` and its pin, and the host's administrators can read guest memory
 and unseal. Nothing below defends against them. What it does is keep the
@@ -83,7 +102,7 @@ mode 0600. `kozane-vm` refuses to start otherwise.
 | [HC-swtpm-key] `/etc/kozane/swtpm.key` | root, 0600 | the swtpm state key: 64 hex digits (D-6) |
 | [HC-ek-certs] `/etc/kozane/ek-root.pem`, `/etc/kozane/ek-intermediates.pem` | root, 0644 | the EK CA's root and intermediate certificates, which provisioning chains the TPM's EK to (`host-setup manufacture-tpm`) |
 | [HC-host-conf] `/etc/kozane/host.conf` | root, 0644 or tighter | `host-setup install-system`'s record: `cpuset`, `outside_host_address`, `uplink` (below) |
-| [HC-release-keys] `/etc/kozane/release-keys/` | root, 0755 or tighter | the release keys' public halves, `ed25519.pub` and `ml-dsa-65.pub`, as `make release-keys` writes them, and the Sigsum submitter's public key `sigsum-submitter.pub` (the owner's `config/sigsum-submitter.pub`, which `make release-keys` does not write) |
+| [HC-release-keys] `/etc/kozane/release-keys/` | root, 0755 or tighter | the release keys' public halves, `ed25519.pub` and `ml-dsa-65.pub`, and the Sigsum submitter's public key `sigsum-submitter.pub`: the key host's `public/release-pub/`, which `host-setup install-release` writes (below) |
 | [HC-node-dir] `/var/lib/kozane/node/` | root, 0755 or tighter | the node's files (next row) |
 | [HC-node-files] the files in it | root, 0644 or tighter | `u-boot.bin`, `published.img`, `boot.desc` (from the release, each the pinned digest); `secrets.env`, `pq_secrets.env`, `tls_secrets.env`, `audit_secrets.env` (from the node's package); `slot-a.bin`, `slot-b.bin` (the policy slots, runbook) |
 | [HC-swtpm-state] `/var/lib/kozane/swtpm/` | `kozane-swtpm`, 0700 | the encrypted TPM state, `tpm2-00.permall` alone |
@@ -123,17 +142,25 @@ update path (C4). The bootstrap is ASSUMED (C5): it trusts the owner's
 signed git tag.
 
 1. Check out the owner-signed tag of the release (`git verify-tag`), at the
-   commit the release's manifest names.
-2. Build the verifier and verify the release with the release keys' public
-   halves:
-   `make release-tool` and `make release-verify PUB=<keys> REL=<release>`.
-   This also checks that the shipped `kozane-vm` has the signed
-   `kozane_vm_sha256` and reports `SEAMS=0`.
-3. Install the release's `kozane-vm` as `/usr/local/sbin/kozane-vm`,
-   root-owned, mode 0755. `kozane-vm --build-info` must print `SEAMS=0`
-   (no test seams) and `sha256sum` must equal `kozane_vm_sha256`.
-4. Copy the release keys' public halves and `config/sigsum-submitter.pub`
-   to `/etc/kozane/release-keys/`.
+   commit the release's manifest names, as a root-owned copy.
+2. Carry the `sha256sum` lines of the release keys' public halves
+   (`ed25519.pub`, `ml-dsa-65.pub`, `sigsum-submitter.pub`) from the key
+   host apart from the release's hand-off, and compare them out of band.
+3. As root:
+   `host-setup install-release <hand-off> --package <node dir>/pkg --expect-release-pub-sha256 <sums> --expect-commit X`.
+   - It verifies the handed-on release with its `release-pub/`, and
+     checks the shipped `kozane-vm` against the signed `kozane_vm_sha256`
+     before it ever runs.
+   - It writes `/etc/kozane/release-keys/` only when absent, and then only
+     when each file's sha256 is the one the sums list; an existing
+     directory must hold byte-equal files.
+   - It refuses a `release_seq` below the pin's before writing anything,
+     pins with the verified copy's `kozane-vm pin-firmware` (below), and
+     only then renames the launcher into `/usr/local/sbin/kozane-vm`,
+     root-owned, mode 0755 (`--build-info` prints `SEAMS=0`).
+   - It copies the media, the package's four envelopes (each verified for
+     its kind), `slot-a.bin` and a zeroed `slot-b.bin` into
+     `/var/lib/kozane/node/`, and ends with `host-check start`.
 
 To rebuild it instead of installing the shipped binary: `make host` builds
 it with `cargo build --release -p kozane-vm --locked` in `host/`, without
@@ -172,30 +199,47 @@ is in [the peer-policy runbook](peer-policy-runbook.md).
 
 ## The swtpm key and provisioning
 
-Create the key once, before provisioning:
+`host-setup install-node` creates the key once: 32 random bytes as 64 hex
+digits and a newline, root's, 0600, and never over an existing one.
 
-```
-umask 077
-head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > /etc/kozane/swtpm.key
-echo >> /etc/kozane/swtpm.key
-```
+`host-setup manufacture-tpm` creates the TPM state with that key, as
+`kozane-swtpm`, with the key handed over as a descriptor (the key stays
+root's 0600: never relax its owner or mode to let `kozane-swtpm` read it;
+the launcher refuses any other key). A software TPM has no manufacturer,
+so it makes one (M10 deploy plan D3):
 
-Create the TPM state with that key, as `kozane-swtpm`. The key stays
-root-owned and 0600, so a root shell opens it and hands the descriptor
-over. Use `setpriv`, which keeps it open; `sudo` closes every descriptor
-above stderr:
+- It refuses with swap on or a state present.
+- In a private mount namespace, an EK CA on a `noswap` tmpfs signs the
+  state's EK certificate (`swtpm_setup --create-ek-cert`, never
+  `--overwrite`).
+- The CA's root and intermediate certificates are installed as
+  `/etc/kozane/ek-root.pem` and `/etc/kozane/ek-intermediates.pem`; the
+  CA's keys go with the tmpfs.
 
-```
-setpriv --reuid=kozane-swtpm --regid=kozane-swtpm --init-groups \
-    swtpm_setup --tpm2 --tpmstate /var/lib/kozane/swtpm \
-    --keyfile-fd 3 --cipher aes-256-cbc 3< /etc/kozane/swtpm.key
-```
+`host-setup provision clear`, `record` and `nv` then run the runbook's
+"Provisioning a node" as root, on one swtpm run as `kozane-swtpm` in a
+transient unit, its sockets in a 0700 directory of its own (the control
+socket returns the decrypted state to whoever connects, so no group or
+container gets either). `clear` starts it; `record` and `nv` refuse
+another, and `nv`, or any failure, stops it, so a reboot in between means
+starting again at `clear`. Each takes `--expect-pin <roster.sha256>`;
+`record` and `nv` also `--node <name>` and `--bundle <keyhost log-bundle's
+output>`, and `nv` `--record-sigs <keyhost record-sign's output>`,
+`--record-keys <keyhost record-keys' file>` and `--record-keys-sha256
+<its sha256, compared out of band>`, reading `delete-1.pub.pem` and
+`delete-2.pub.pem` beside it. Nothing is read from the node directory
+implicitly. Inputs are copied without following links into a root-only
+work directory; the outputs pass `tools/handoff.py` and are published as
+new 0644 files in `/var/lib/kozane/provisioned`.
 
-Never relax the key's owner or mode to let `kozane-swtpm` read it: the
-launcher refuses a key other than root's 0600. Then provision the node as
-the runbook says. The state
-and the pin belong together: a new state needs a new provisioning, and a new
-pin needs envelopes sealed under that release.
+Re-provisioning a state whose NV indices exist needs the two delete keys
+(D8): `provision nv --delete-keys-stdin` reads them from stdin onto a
+`noswap` tmpfs of its own, wiped and unmounted on every path, and refuses
+with swap on. A lost state needs `manufacture-tpm` again, with a new CA
+and a new `ek-root.pem`, not the delete keys.
+
+The state and the pin belong together: a new state needs a new
+provisioning, and a new pin needs envelopes sealed under that release.
 
 ## Running it
 
