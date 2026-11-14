@@ -133,3 +133,17 @@ and S6 (continuing as R2-S1, R2-S4).
 | R2-T15 | Minor | check_args' form clauses (`--node`, the sha256's form) untested | denies and self-test cases |
 | R2-T16 | Minor | inline commands in deploy.md unchecked | moved into fenced blocks; pipes and redirects handled |
 | R2-T17 | Minor | sums case read only three lines | moot: release-pub-sums' whole stdout is parsed |
+
+# Round 3
+
+Base: 039266f..ad11e97. One reviewer, all three perspectives, on the
+round-2 fixes. R2-S1, R2-S2 and R2-F1 are confirmed fixed (the anchor
+before anything of the release is verified or run; one manifest reader
+and descriptor walk for both hosts, no bypass; the srk.pub Name is the
+one tools/provision binds, read only after the regular-files check).
+
+| ID | Sev | Finding | Disposition |
+|---|---|---|---|
+| R3-1 | Minor | host-setup teardown-rehearsal does not apply rehearse-deploy's prefix rule, though client-setup does and the round-2 note says all three do | applied after the production-path check; deny `/home/alice`; self-test `host-setup-teardown-prefix-rule` |
+
+No Critical or Major finding is open: the review ends here.

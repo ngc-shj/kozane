@@ -732,7 +732,10 @@ def case_teardown(base) -> list:
             ("prefix /", "prefix /\n", "/", "touches the production path /"),
             ("a production prefix", "prefix /etc/kozane\n", "/etc/kozane", "touches the production path /etc/kozane"),
             ("a production path listed", "prefix /srv/kozane-rehearsal\npath /var/lib/kozane/node/slot-a.bin\n",
-             "/srv/kozane-rehearsal", "touches the production path /var/lib/kozane")):
+             "/srv/kozane-rehearsal", "touches the production path /var/lib/kozane"),
+            # R2-N1: rehearse-deploy's prefix rule, as client-setup applies it.
+            ("a prefix no rehearsal makes", "prefix /home/alice\n", "/home/alice",
+             "its last component must start with kozane-rehearsal")):
         m.write_text(text)
         m.chmod(0o644)
         (w.root / "srv/kozane-rehearsal").mkdir(parents=True, exist_ok=True)

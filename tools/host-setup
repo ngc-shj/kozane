@@ -1286,6 +1286,10 @@ def cmd_teardown(host: Host, a):
         hit = H.touches_production(path)
         if hit:
             raise Refused(f"host-setup: the manifest names {path}, which touches the production path {hit}")
+    # rehearse-deploy's own rule: teardown removes the prefix whole.
+    why = H.rehearsal_prefix_problem(m["prefix"])
+    if why:
+        raise Refused(f"host-setup: the manifest's prefix {why}")
     # Membership, every item before anything is stopped or removed.
     for path in m["paths"]:
         p = pathlib.PurePosixPath(path)

@@ -205,3 +205,9 @@ Findings at 039266f (code-review.md "Round 2"); each fixed with paired allow/den
 | R2-T16 | The rehearsal's commands and the clean checks are fenced in deploy.md; test_deploy_doc checks a pipeline segment by segment, drops a redirect's target, treats `ssh` as external | — |
 
 Counts: HOST-SETUP-CASES 79 → 88, CLIENT-SETUP-CASES 43 → 53, REHEARSE-CASES 150 → 153, DEPLOY-DOC-CASES 40 → 55, KEYHOST-CASES 51 → 54, NODEHOST-CASES 38 → 43, PROVISION-FIXTURES 46 → 48. 19 new check-selftest cases, 10 re-anchored; 31 red-proved on scratch copies.
+
+## Code review round 3
+
+| ID | Fix | Tests |
+|---|---|---|
+| R3-1 | host-setup teardown-rehearsal refuses a manifest prefix that `hostspec.rehearsal_prefix_problem` refuses (two levels deep, `kozane-rehearsal*`, no system or production path), after the production-path check so that check's messages stand | deny: prefix `/home/alice` with a matching `--confirm`. HOST-SETUP-CASES 88 → 89. Self-test `host-setup-teardown-prefix-rule`, red-proved on a scratch copy |
