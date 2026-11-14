@@ -29,6 +29,13 @@ case "$here/" in
 esac
 # Only KEYDIR and the current directory are mounted: a path outside them
 # would name nothing inside the container (deploy code review F3, F7).
+# `--flag=value` would slip the guard below, which reads a flag's value
+# as the next argument; the tools take no abbreviated flags (round 2 N6).
+for arg; do
+	case "$arg" in
+	--*=*) echo "keyhost-docker: $arg: write --flag value, not --flag=value" >&2; exit 2 ;;
+	esac
+done
 prev=
 for arg; do
 	case "$prev" in

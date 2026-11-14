@@ -164,6 +164,8 @@ class World:
         self.prov.mkdir()
         (self.prov / "srk.pub").write_bytes(b"\x00\x04srk!")
         (self.prov / "nv-names").write_text(NV_NAMES)
+        # The record the operators signed: its srk_name is srk.pub's Name.
+        (self.prov / "gw1.record").write_text(record(SRK_NAME))
 
     def nodehost(self, *args, **env) -> tuple:
         self.make_log.write_text("")
@@ -191,6 +193,14 @@ class World:
     def package(self, nd: pathlib.Path, pin=None, prov=None, **env) -> tuple:
         return self.nodehost("package", nd, "--keys-pub", self.keys_pub, "--pin-file",
                              pin or self.inputs / "roster.sha256", "--provisioned", prov or self.prov, **env)
+
+
+SRK_NAME = "000b" + hashlib.sha256(b"srk!").hexdigest()
+
+
+def record(srk_name: str) -> str:
+    return (f"body_sha256={'22' * 32}\nfleet_id={FLEET_ID}\nnode=gw1\nreset_at_provision=0\nsrk_name={srk_name}\n"
+            f"v0={'33' * 32}\n")
 
 
 def template_cases(w: World) -> list:
@@ -294,6 +304,29 @@ def package_cases(w: World) -> list:
     rc, text, calls = w.package(nd, prov=bad)
     out.append(("deny: package with malformed NV Names", rc == 1 and "nv-names" in text and calls == []
                 and not (nd / "pkg").exists(), text))
+    # Round 2 N6: an abbreviated flag is not the flag nodehost-docker guards.
+    rc, text, calls = w.nodehost("package", nd, "--keys-pub", w.keys_pub, "--pin-file", w.inputs / "roster.sha256",
+                                 "--prov", w.prov)
+    out.append(("deny: package with an abbreviated --prov", rc == 2 and "--provisioned" in text and calls == []
+                and not (nd / "pkg").exists(), text))
+    # Round 2 N1: a copy over an earlier copy nests (`cp -r`), leaving the
+    # earlier run's files on top; and srk.pub must be the record's SRK.
+    nested = w.inputs / "prov-nested"
+    shutil.copytree(w.prov, nested)
+    shutil.copytree(w.prov, nested / "provisioned")
+    other = w.inputs / "prov-other"
+    shutil.copytree(w.prov, other)
+    (other / "gw1.record").write_text(record("000b" + "44" * 32))
+    gone = w.inputs / "prov-norecord"
+    shutil.copytree(w.prov, gone)
+    (gone / "gw1.record").unlink()
+    for name, prov, needle in (("a directory inside --provisioned (a nested copy)", nested,
+                                "holds provisioned, not a regular file"),
+                               ("srk.pub another SRK than the record's", other, "they are not one provisioning's"),
+                               ("no record beside srk.pub", gone, "gw1.record")):
+        rc, text, calls = w.package(nd, prov=prov)
+        out.append((f"deny: package with {name}", rc == 1 and needle in text and calls == []
+                    and not (nd / "pkg").exists(), text))
     readme = w.tree / "config/gateway.toml"
     keep = readme.read_bytes()
     readme.write_bytes(keep + b"# changed\n")
@@ -459,6 +492,10 @@ def docker_cases(w: World) -> list:
                             "/var/lib/kozane/provisioned")
     out.append(("deny: nodehost-docker with an input outside NODEDIR and the cwd", rc == 2
                 and "outside NODEDIR and the current directory" in text and argv is None, text))
+    rc, text, argv = docker(here, "package", nd, "--keys-pub", "k", "--pin-file", "roster.sha256",
+                            "--provisioned=/var/lib/kozane/provisioned")
+    out.append(("deny: nodehost-docker --provisioned=VALUE (round 2 N6)", rc == 2
+                and "write --flag value, not --flag=value" in text and argv is None, text))
     rc, text, argv = docker(here, "template", "/etc/kozane/node", *TEMPLATE_ARGS)
     out.append(("deny: nodehost-docker with NODEDIR in root's node state", rc == 2 and "root's node state" in text
                 and argv is None, text))

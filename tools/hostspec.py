@@ -12,6 +12,7 @@ import ipaddress
 import os
 import pathlib
 import re
+import shutil
 import stat
 
 ETC = "/etc/kozane"
@@ -204,6 +205,109 @@ def parse_sha256sums(text: str, names: tuple) -> dict:
     if missing:
         raise ValueError(f"no sha256 for {', '.join(missing)}")
     return out
+
+
+# ---------------------------------------------------------------- the rehearsal's teardown
+#
+# host-setup and client-setup remove, as root, what rehearse-deploy's
+# manifest names (deploy plan D10, code review S1): one reader and one
+# removal walk for both.
+
+REHEARSAL_PREFIX_NAME = "kozane-rehearsal"
+REHEARSAL_UNIT = re.compile(r"kozane-rehearsal-[A-Za-z0-9_.@-]+\.service")
+SYSTEM_DIRS = ("/etc", "/usr", "/var/lib", "/run", "/proc", "/sys", "/dev", "/boot")
+MANIFEST_MAX = 1 << 20
+
+
+class TeardownError(ValueError):
+    pass
+
+
+def rehearsal_prefix_problem(prefix: str, also=()) -> str | None:
+    """Why `prefix` is no rehearsal prefix (a plain absolute path two levels
+    deep, its own `kozane-rehearsal*` directory, no production, system or
+    `also` path: teardown removes it whole); None when it is one."""
+    p = pathlib.PurePosixPath(prefix)
+    if not p.is_absolute() or ".." in p.parts or str(p) != prefix or len(p.parts) < 3:
+        return f"{prefix!r} is not a plain absolute path two levels deep"
+    if not p.name.startswith(REHEARSAL_PREFIX_NAME):
+        return f"{prefix}: its last component must start with {REHEARSAL_PREFIX_NAME}"
+    hit = touches_production(prefix)
+    if hit:
+        return f"{prefix} touches the production path {hit}"
+    for system in (*SYSTEM_DIRS, *also):
+        s = pathlib.PurePosixPath(system)
+        if p == s or s in p.parents or p in s.parents:
+            return f"{prefix} touches the system path {system}"
+    return None
+
+
+def read_manifest(path: str, seam: Seam, tool: str) -> dict:
+    """The manifest, read only when it is a regular file of root's (the
+    trusted uid under the seam) that no one else can write, opened without
+    following a link, at most MANIFEST_MAX bytes (S1)."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as e:
+        raise TeardownError(f"{tool}: {path}: {e.strerror}")
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise TeardownError(f"{tool}: {path} is not a regular file")
+        if st.st_uid != seam.trusted_uid:
+            raise TeardownError(f"{tool}: {path} is owned by uid {st.st_uid}, not root's; teardown reads only "
+                                "the manifest rehearse-deploy wrote as root")
+        if stat.S_IMODE(st.st_mode) & 0o022:
+            raise TeardownError(f"{tool}: {path} has mode {stat.S_IMODE(st.st_mode):04o}; another user could "
+                                "write it")
+        data = f.read(MANIFEST_MAX + 1)
+    try:
+        if len(data) > MANIFEST_MAX:
+            raise ValueError(f"larger than {MANIFEST_MAX} bytes")
+        return parse_manifest(data.decode())
+    except (UnicodeDecodeError, ValueError) as e:
+        raise TeardownError(f"{tool}: {path}: {e}")
+
+
+def open_dir(top: pathlib.Path, parts: tuple, tool: str):
+    """A descriptor of `top`/`parts`, each component opened through its
+    parent's descriptor with O_NOFOLLOW; None when one is absent. A link
+    or a non-directory on the way is refused, never followed."""
+    fd = os.open(top, os.O_RDONLY | os.O_DIRECTORY)
+    for i, part in enumerate(parts):
+        try:
+            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+        except FileNotFoundError:
+            os.close(fd)
+            return None
+        except OSError as e:
+            os.close(fd)
+            raise TeardownError(f"{tool}: {top / pathlib.PurePosixPath(*parts[:i + 1])} is a link or not a "
+                                f"directory ({e.strerror}); teardown never follows one")
+        os.close(fd)
+        fd = nxt
+    return fd
+
+
+def remove_at(top: pathlib.Path, parts: tuple, shown: str, tool: str):
+    """`top`/`parts` removed: its parent reached by open_dir, the entry
+    itself unlinked or removed as a tree through that descriptor."""
+    fd = open_dir(top, parts[:-1], tool)
+    if fd is None:
+        return
+    try:
+        try:
+            st = os.stat(parts[-1], dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        if stat.S_ISDIR(st.st_mode):
+            shutil.rmtree(parts[-1], dir_fd=fd)
+        else:
+            os.unlink(parts[-1], dir_fd=fd)
+    except OSError as e:
+        raise TeardownError(f"{tool}: removing {shown}: {e}")
+    finally:
+        os.close(fd)
 
 
 def touches_production(path: str) -> str | None:

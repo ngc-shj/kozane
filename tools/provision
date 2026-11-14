@@ -311,7 +311,10 @@ def policy_binary(a, scratch: pathlib.Path) -> str:
     plan C4): the default path must be the shipped build (SEAMS=0, the
     production trust policy); `--policy-bin` is the fixtures' test-seams
     build (SEAMS=1). Anything else, build info missing included, is
-    refused. Then its genesis pin (check_pin)."""
+    refused. Then its genesis pin (check_pin). As root (host-setup's
+    provisioning) the test seam is refused outright."""
+    if a.policy_bin and os.geteuid() == 0:
+        raise Refused("provision: --policy-bin is the fixtures' test seam; refused as root")
     path, want = (str(a.policy_bin), "SEAMS=1") if a.policy_bin else (str(POLICY_BIN), "SEAMS=0")
     try:
         r = subprocess.run([path, "--build-info"], capture_output=True, text=True, cwd=ROOT)

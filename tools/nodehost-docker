@@ -51,6 +51,13 @@ inside() {
 	return 1
 }
 pin=
+# `--flag=value` would slip the guard below, which reads a flag's value
+# as the next argument; the tools take no abbreviated flags (round 2 N6).
+for arg; do
+	case "$arg" in
+	--*=*) echo "nodehost-docker: $arg: write --flag value, not --flag=value" >&2; exit 2 ;;
+	esac
+done
 prev=
 for arg; do
 	case "$prev" in

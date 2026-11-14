@@ -61,7 +61,7 @@ LAUNCH = ("import pathlib, sys; src = sys.argv[1]; g = {'__file__': src, '__name
           "exec(compile(open(src).read(), src, 'exec'), g); g['RECORD_KEYS'] = pathlib.Path(sys.argv[2]); "
           "sys.argv = [src] + sys.argv[3:]; sys.exit(g['main']())")
 RECORD_DOMAIN = b"kozane-reprovision-v1\0"
-FIXTURES = 46
+FIXTURES = 48
 
 
 def make_ca(run_dir: pathlib.Path, name: str) -> pathlib.Path:
@@ -232,6 +232,18 @@ def seams_fixtures(run_dir: pathlib.Path, ledger: "Ledger", results: list):
                     "--node", "n1", "--out", out, "--policy-bin", shipped)
     results.append(("deny: --policy-bin with the shipped build (SEAMS=0)",
                     rc != 0 and "reports 'SEAMS=0', want SEAMS=1" in text and not out.exists(), text))
+    # Round 2 N5: the seam as root (euid 0 simulated in the interpreter;
+    # nothing runs as root). The same call as an ordinary user passes on
+    # to the build-info check (the allow beside it).
+    for name, euid in (("deny: --policy-bin as root", "0"), ("allow: --policy-bin as an ordinary user", None)):
+        launch = (f"import os; os.geteuid = lambda: {euid}; " if euid else "") + LAUNCH
+        r = subprocess.run([sys.executable, "-c", launch, str(TOOL), str(run_dir / "none"), "record", "--tcti", "none",
+                            "--ledger", ledger.dir, "--keys-pub", ledger.keys, "--node", "n1", "--out", out,
+                            "--policy-bin", shipped], capture_output=True, text=True, cwd=ROOT)
+        text = r.stdout + r.stderr
+        refused_root = "test seam; refused as root" in text
+        results.append((name, r.returncode != 0 and not out.exists()
+                        and (refused_root if euid else not refused_root and "want SEAMS=1" in text), text))
     zero, pin, upper = run_dir / "zero.sha256", run_dir / "roster.sha256", run_dir / "upper.sha256"
     zero.write_text("0" * 64 + "\n")
     pin.write_text(ledger.pin + "\n")

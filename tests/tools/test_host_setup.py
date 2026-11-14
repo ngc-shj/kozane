@@ -340,7 +340,7 @@ class World:
         # Stand-ins for the other sources host-setup checks (S6), as a
         # fresh clone has them.
         for rel in ("third_party/README", "host/Cargo.toml", "client/Cargo.toml", "Makefile", "Cargo.toml", "Cargo.lock",
-                    "rust-toolchain.toml"):
+                    "rust-toolchain.toml", ".cargo/config.toml"):
             (t / rel).parent.mkdir(parents=True, exist_ok=True)
             (t / rel).write_text(f"SYNTHETIC {rel}\n")
         conf = repr(str(self.conf))
@@ -365,6 +365,9 @@ class World:
         policy.parent.mkdir(parents=True)
         policy.write_text(POLICY)
         policy.chmod(0o755)
+        # What a later build reuses from the target tree (round 2 N4).
+        (policy.parent / "deps").mkdir()
+        (policy.parent / "deps/libpolicy-SYNTHETIC.rlib").write_text("SYNTHETIC\n")
         (t / "build/host-setup").mkdir()
         (t / "build/host-setup/commit").write_text(self.commit + "\n")
         for p in [t, *t.rglob("*")]:
@@ -690,7 +693,10 @@ def case_tree_guards(base) -> list:
                              (".git/config group-writable", w.tree / ".git/config", 0o664),
                              ("a built binary writable", w.tree / "build/policy/target/release/policy", 0o777),
                              ("a crate source group-writable (S6)", w.tree / "crates/limits/src/lib.rs", 0o664),
-                             ("Cargo.lock group-writable (S6)", w.tree / "Cargo.lock", 0o664)):
+                             ("Cargo.lock group-writable (S6)", w.tree / "Cargo.lock", 0o664),
+                             (".cargo/config.toml group-writable (round 2 N4)", w.tree / ".cargo/config.toml", 0o664),
+                             ("a cargo dep in a target tree group-writable (round 2 N4)",
+                              w.tree / "build/policy/target/release/deps/libpolicy-SYNTHETIC.rlib", 0o664)):
         old = path.stat().st_mode & 0o7777
         path.chmod(mode)
         rc, text = w.setup(*args)
@@ -827,6 +833,24 @@ def case_provision(base) -> list:
     w.save()
     out.append(("provision: a swtpm that never comes up stops the run, cleaned up",
                 rc == 1 and "swtpm did not come up" in text and clean(), text))
+    # Round 2 N3: kozane-vm's swtpm holds the same state; every step refuses
+    # beside it and starts nothing.
+    for state in ("active", "activating"):
+        st = json.loads((w.base / "state.json").read_text())
+        st.setdefault("units", {})[H.UNIT] = {"ActiveState": state, "InvocationID": "d" * 32}
+        (w.base / "state.json").write_text(json.dumps(st))
+        for step in ("clear", "record", "nv"):
+            w.log.unlink(missing_ok=True)
+            rc, text = w.provision(step)
+            out.append((f"provision deny: {step} while {H.UNIT} is {state}", rc == 1
+                        and f"{H.UNIT} is active; provisioning shares its TPM state" in text
+                        and not any(c.startswith(("systemd-run", "systemctl stop")) for c in w.calls()), text))
+    st = json.loads((w.base / "state.json").read_text())
+    st["units"][H.UNIT]["ActiveState"] = "inactive"
+    (w.base / "state.json").write_text(json.dumps(st))
+    rc, text = w.provision("clear")
+    out.append(("provision allow: clear with kozane-vm.service inactive", rc == 0, text))
+    w.provision("record", HS_PROVISION_FAIL="record")  # stops the swtpm again
     rc, text = w.provision("clear")
     st = json.loads((w.base / "state.json").read_text())
     st["units"]["kozane-provision-swtpm.service"]["InvocationID"] = "f" * 32
@@ -939,6 +963,12 @@ def case_delete_keys(base) -> list:
     return out
 
 
+def untrusted_use(calls: list) -> list:
+    """What install-release did with the hand-off before its keys were
+    anchored: release.py verify with them, or the release's kozane-vm run."""
+    return [c for c in calls if c.startswith(("release.py verify", "kozane-vm"))]
+
+
 def case_install_release(base) -> list:
     out = []
     for name, mutate, env, needle in (
@@ -966,10 +996,12 @@ def case_install_release(base) -> list:
     w.pub_sums.write_text("".join(f"{hashlib.sha256((pub.parent / n).read_bytes()).hexdigest()}  {n}\n"
                                   for n in H.RELEASE_KEY_FILES))
     pin = w.p(H.PIN).read_bytes()
+    w.log.unlink(missing_ok=True)
     rc, text = w.install_release()
-    out.append(("install-release: release-keys that differ refuse (a rotation is its own step)",
+    out.append(("install-release: release-keys that differ refuse (a rotation is its own step) before the release "
+                "is verified with them or run",
                 all(r == 0 for _, r, _ in steps) and rc == 1 and "a key rotation is its own step" in text
-                and w.p(H.PIN).read_bytes() == pin, text))
+                and w.p(H.PIN).read_bytes() == pin and not untrusted_use(w.calls()), text + "\n".join(w.calls())))
 
     # S5: the first install takes the key host's sha256 list, apart from
     # the hand-off; without it, or off it, nothing is installed.
@@ -982,9 +1014,10 @@ def case_install_release(base) -> list:
         w.log.unlink(missing_ok=True)
         rc, text = w.install_release(sums=sums is not None)
         nothing = not any(w.p(f).exists() for f in (H.LAUNCHER, H.PIN, H.RELEASE_KEYS))
-        out.append((f"install-release deny S5: first install {name}: refused, nothing installed",
+        out.append((f"install-release deny S5: first install {name}: refused, nothing installed, the release "
+                    "neither verified with the hand-off's keys nor run",
                     all(r == 0 for _, r, _ in steps) and rc == 1 and needle in text and nothing
-                    and not any(c.startswith("kozane-vm pin-firmware") for c in w.calls()), text))
+                    and not untrusted_use(w.calls()), text + "\n".join(w.calls())))
 
     # S4: the pin's floor before anything is written; pin-firmware run from
     # the verified copy, the launcher renamed in only after it succeeded.

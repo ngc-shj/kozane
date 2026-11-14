@@ -470,11 +470,45 @@ def clean_teardown_cases(w: World) -> list:
             ("a path outside the prefix that is no client state",
              w.manifest("m2", "/tmp/kozane-rehearsal", ["/etc/passwd"]), "neither under"),
             ("a system prefix", w.manifest("m3", "/etc/kozane-rehearsal"), "touches the system path"),
-            ("the root prefix", w.manifest("m4", "/"), "touches the system path")):
+            ("the root prefix", w.manifest("m4", "/"), "two levels deep"),
+            ("a prefix not a rehearsal directory", w.manifest("m5", "/home/kozane"), "must start with kozane-rehearsal"),
+            ("a unit neither the client's nor the rehearsal's",
+             w.manifest("m6", "/tmp/kozane-rehearsal", units=["sshd.service"]), "names the unit sshd.service")):
         prefix = mm.read_text().split("\n", 1)[0].split(" ", 1)[1]
-        rc, text, _ = w.run("teardown-rehearsal", mm, "--confirm", prefix)
+        rc, text, calls = w.run("teardown-rehearsal", mm, "--confirm", prefix)
         out.append((f"deny: teardown of a manifest with {name}", rc == 1 and needle in text
-                    and snapshot(w.root) == before, text))
+                    and snapshot(w.root) == before and not any(c.startswith("systemctl disable") for c in calls),
+                    text))
+
+    # S1: the manifest is root's alone, never a link (the trusted uid is the
+    # test's, so root's own /etc/passwd is "another user's").
+    loose = w.manifest("m7", "/tmp/kozane-rehearsal")
+    loose.chmod(0o664)
+    link = w.base / "m8"
+    link.symlink_to(m)
+    for name, mm, needle in (("another user owns", pathlib.Path("/etc/passwd"), "is owned by uid 0, not root's"),
+                             ("group-writable", loose, "has mode 0664"),
+                             ("that is a link", link, "Too many levels of symbolic links")):
+        for cmd in (["clean", mm], ["teardown-rehearsal", mm, "--confirm", "/tmp/kozane-rehearsal"]):
+            rc, text, calls = w.run(*cmd)
+            out.append((f"deny: {cmd[0]} of a manifest {name}", rc == 1 and needle in text
+                        and snapshot(w.root) == before and calls == [], text))
+
+    # A link on the way to an item is refused, never followed.
+    outside = w.base / "outside"
+    outside.mkdir(exist_ok=True)
+    (outside / "keep").write_text("kept\n")
+    # Present again even when a broken teardown above removed it, so this
+    # case still reports by name.
+    (w.root / "tmp/kozane-rehearsal").mkdir(exist_ok=True)
+    (w.root / "tmp/kozane-rehearsal/sub").symlink_to(outside)
+    mm = w.manifest("m9", "/tmp/kozane-rehearsal", ["/tmp/kozane-rehearsal/sub/keep"])
+    rc, text, _ = w.run("teardown-rehearsal", mm, "--confirm", "/tmp/kozane-rehearsal")
+    out.append(("deny: teardown through a link on the way to an item", rc == 1 and "never follows one" in text
+                and (outside / "keep").exists(), text))
+    (w.root / "tmp/kozane-rehearsal/sub").unlink(missing_ok=True)
+    (w.root / "tmp/kozane-rehearsal").mkdir(exist_ok=True)
+    before = snapshot(w.root)
 
     rc, text, calls = w.run("teardown-rehearsal", m, "--confirm", "/tmp/kozane-rehearsal")
     gone = not any(os.path.lexists(w.root / p) for p in ("tmp/kozane-rehearsal", "var/lib/kozane-psk",
@@ -483,6 +517,13 @@ def clean_teardown_cases(w: World) -> list:
     rc2, text2, _ = w.run("clean", m)
     out.append(("allow: teardown removes the rehearsal and clean then passes", rc == 0 and gone and w.enabled() == []
                 and (w.root / "usr/bin/kzc").exists() and rc2 == 0, text + text2))
+
+    (w.root / "opt/kozane-rehearsal-c").mkdir(parents=True)
+    mm = w.manifest("m10", "/opt/kozane-rehearsal-c", units=["kozane-rehearsal-swtpm.service"])
+    rc, text, calls = w.run("teardown-rehearsal", mm, "--confirm", "/opt/kozane-rehearsal-c")
+    out.append(("allow: teardown of a kozane-rehearsal-*.service unit", rc == 0
+                and "systemctl disable --now kozane-rehearsal-swtpm.service" in calls
+                and not (w.root / "opt/kozane-rehearsal-c").exists(), text + repr(calls)))
     return out
 
 

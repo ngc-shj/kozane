@@ -129,10 +129,11 @@ instead.
   2. Move the old key directories away.
   3. Run `kzc keygen` again.
   4. Enroll the new digest.
-- **After a rehearsal** (`tools/rehearse-deploy`):
-  `client-setup teardown-rehearsal <manifest> --confirm <prefix>`
-  disables the rehearsal's units and removes the paths its manifest lists;
-  `client-setup clean <manifest>` then checks, read-only, that nothing
+- **After a rehearsal** (`tools/rehearse-deploy`): its
+  `client-teardown --log <client log>` runs `client-setup
+  teardown-rehearsal` on the log's root-owned manifest, which disables
+  the rehearsal's units and removes the paths it lists;
+  `client-setup clean <client log>/manifest` then checks, read-only, that nothing
   of it, no client key directory, no `client.conf` or `gw-rp.pub` and no
   enabled client unit is left (`ok`/`FAIL` per check, exit 0 only when
   all are ok).

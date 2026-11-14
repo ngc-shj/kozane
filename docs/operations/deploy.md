@@ -51,7 +51,7 @@ Everything else is a tool run. These steps are not:
   |---|---|---|
   | The roster pin | the key host, by `keyhost init` | each host, as `policy --genesis-pin` |
   | The record-keys sha256 | the key host, by `keyhost record-keys` | the gateway host, as `--record-keys-sha256` |
-  | The release-pub sha256 lines | the key host, by `keyhost log-release` | the gateway host, as `--expect-release-pub-sha256` |
+  | The release-pub sha256 lines | the key host, by `keyhost release-pub-sums` | the gateway host, as `--expect-release-pub-sha256` |
   | The commit X | the key host | the gateway host's `--expect-commit` |
   | The client's Rosenpass digest | the client, by `kzc keygen` | the key host, by `keyhost peers` |
 
@@ -59,10 +59,15 @@ Everything else is a tool run. These steps are not:
   without `--diff-sha256` prints it).
 - **Moving the second key of each two-person pair** to another device
   between uses, when one person holds both (residual RM10-P1).
+- **Piping the two delete keys** to `provision nv`, only when
+  re-provisioning a TPM state that is present (below).
 
 Only the handed-on directories cross hosts. Each one passes
 `tools/handoff.py`, which refuses any secret in it. A key directory, a
 node directory and a client's key directories never leave their hosts.
+The one exception is the two NV delete keys on a re-provisioning (M10
+deploy plan D8): they travel over a pipe into `provision nv`, which holds
+them on a tmpfs of its own, and never land on the gateway host's disk.
 
 `nodehost-docker` and `keyhost-docker` see only their node or key
 directory and the directory they are run from. Run them from a working
@@ -102,18 +107,26 @@ Sigsum test log, and a prefix of its own on the gateway host and the
 client. `tools/rehearse-deploy` prints each next command, which host runs
 it and what to copy between them. Production stays stopped throughout.
 
+On the gateway host and on the client, as root, from their root-owned
+checkouts:
+
 ```
 rehearse-deploy prepare --log <rehearsal log> --expect-commit X --template <NODEDIR>/gateway-template.toml
+rehearse-deploy client-keys --log <client log>
 ```
 
-- Give `--log` a path that does not exist, under parents only root can
-  write (for example `/root/<name>`). The client's `client-keys --log`
-  takes the same.
-- It ends with `finish`, which prints `REHEARSAL-OK <commit>`; that
-  commit must be X. Keep the log.
-- After `teardown`, `host-check clean --manifest <its manifest>` on the
-  gateway host and `client-setup clean <its manifest>` on the client must
-  print no `FAIL`.
+- Give each `--log` a path that does not exist, under parents only root
+  can write (for example `/root/<name>`).
+- Follow what each phase prints. It ends with `finish`, which prints
+  `REHEARSAL-OK <commit>`; that commit must be X. Keep both logs.
+- The rehearsal removes itself (`client-teardown`, then `teardown`), and
+  checks that nothing of it is left. To check again, each must print no
+  `FAIL`:
+
+```
+host-check clean --manifest <rehearsal log>/manifest
+client-setup clean <client log>/manifest
+```
 
 ## 1. Keys (key host)
 
@@ -127,8 +140,10 @@ tools/keyhost-docker record-keys <KEYDIR> --out <hand-off: record keys>
   `<KEYDIR>`.
 - Publish the TXT value that `init` prints.
 - Keep the roster pin it prints for the comparisons.
-- Hand `<KEYDIR>/public/roster.sha256` and `<KEYDIR>/public/fleet-id` to the
-  gateway host.
+- Keep the record-keys sha256 that `record-keys` prints for the
+  comparisons.
+- Hand `<KEYDIR>/public/roster.sha256`, `<KEYDIR>/public/fleet-id` and
+  `record-keys`' `--out` to the gateway host.
 
 ## 2. The node (gateway host)
 
@@ -190,7 +205,8 @@ host-setup provision nv <NODEDIR> --expect-pin <roster.sha256> --node gw1 --bund
 ```
 
 Then as the session, from the working directory, with the provisioned
-outputs copied into it (`cp -r /var/lib/kozane/provisioned provisioned`):
+outputs copied into it, replacing any earlier copy (`rm -rf provisioned`,
+then `cp -r /var/lib/kozane/provisioned provisioned`):
 
 ```
 tools/nodehost-docker package <NODEDIR> --keys-pub <hand-off: v0>/keys-pub --pin-file <roster.sha256> --provisioned <provisioned>
@@ -199,6 +215,8 @@ tools/nodehost-docker package <NODEDIR> --keys-pub <hand-off: v0>/keys-pub --pin
 - `gw1` is the node name `config` defaulted to.
 - `--record-keys` must lie outside `<NODEDIR>` and the checkout.
   `delete-1.pub.pem` and `delete-2.pub.pem` are read beside it.
+- `--record-keys-sha256` is the value `record-keys` printed on the key
+  host, read across, never a value taken from the hand-off.
 - Keep one swtpm from `clear` to `nv`: `record` and `nv` refuse another.
   A reboot in between means starting again at `clear`.
 - `package` writes the envelopes into `<NODEDIR>/pkg`, where they stay.
@@ -210,13 +228,14 @@ tools/nodehost-docker package <NODEDIR> --keys-pub <hand-off: v0>/keys-pub --pin
 ```
 tools/keyhost-docker release <KEYDIR> --pkg <pkg-public> --out <release>
 tools/keyhost-docker log-release <KEYDIR> --release <release>/release --out <hand-off: release>
+tools/keyhost-docker release-pub-sums <KEYDIR> > <release-pub.sha256>
 ```
 
 - `release` refuses unless the package was built at the key host's HEAD,
   with both trees clean.
-- `log-release` prints the `sha256sum` lines of the three release public
-  keys. Carry them to the gateway host apart from the hand-off, as a file
-  (`<release-pub.sha256>`), and compare them there.
+- `release-pub-sums` prints the `sha256sum` lines of the three release
+  public keys. Carry that file to the gateway host apart from the
+  hand-off, and compare it there with what was printed here.
 
 ## 9. Install and start (gateway host)
 
@@ -257,16 +276,27 @@ section describes. The first `run` must exit 0.
 
 ## Re-provisioning
 
-Stop the gateway first (`systemctl stop kozane-vm`).
+Stop the gateway first (`systemctl stop kozane-vm`): `provision` refuses
+while it runs, since both use the one TPM state. Give every step a new
+`--out`: no tool writes over an earlier one.
 
-- **The TPM state is present:** steps 5–7 again, with
-  `--delete-keys-stdin` on `provision nv`. Pipe the two delete keys in
-  from the key host (`<KEYDIR>/operators/delete-1.pem`, then
-  `delete-2.pem`). Without them `nv` refuses, because the NV indices
-  exist.
+- **The TPM state is present:** steps 5–7 again. `--bundle` is the
+  hand-off of the ledger head's `log-bundle` (step 4's for version 0, or
+  the latest policy change's): `record-sign` refuses a record of another
+  version. `provision nv` needs the two delete keys, because the NV
+  indices exist. Pipe them in from the key host, with `host-setup` run as
+  root:
+
+```
+ssh <key host> cat <KEYDIR>/operators/delete-1.pem <KEYDIR>/operators/delete-2.pem | host-setup provision nv <NODEDIR> --expect-pin <roster.sha256> --node gw1 --bundle <hand-off: head> --record-sigs <hand-off: signatures> --record-keys <hand-off: record keys>/record-keys --record-keys-sha256 <its sha256> --delete-keys-stdin --expect-commit X
+```
+
 - **The TPM state is lost:** `manufacture-tpm` again (a new CA and a new
   `ek-root.pem`), then steps 5–7 without the delete keys.
 
-Either way, `package` writes nothing over an earlier package: move
-`<NODEDIR>/pkg` and `<NODEDIR>/pkg-public` aside first. Then steps 8 and
-9 again, with the new package; an equal `release_seq` re-pins.
+Either way, `clear` makes a new SRK, so the package must be made again:
+move `<NODEDIR>/pkg` and `<NODEDIR>/pkg-public` aside, replace the
+working directory's `provisioned` copy, and run `package`. Then steps 8
+and 9 again, with the new package; an equal `release_seq` re-pins.
+`install-release` keeps the installed `slot-a.bin` and `slot-b.bin`; it
+installs `provision nv`'s new `slot-a.bin` only where none is installed.

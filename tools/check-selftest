@@ -247,6 +247,11 @@ CASES_FOR_GATE = {
              # M10 deploy code review F7: deploy.md against the tools, and the guards it leans on.
              "deploy-doc-command", "host-setup-node-arg", "host-setup-record-keys-sha-arg",
              "host-setup-delete-keys-step", "keyhost-docker-outside",
+             # Code review round 2: one per new guard.
+             "host-setup-anchor-first", "host-setup-vm-active", "host-setup-cargo-tree", "host-setup-target-tree",
+             "host-setup-node-form", "host-setup-record-keys-sha-form", "client-setup-teardown-manifest",
+             "client-setup-teardown-unit", "client-setup-teardown-walk", "rehearse-prefix-parents",
+             "provision-seam-root",
              # M10 deploy plan C7: one per client-setup guard and its handoff call site.
              "client-setup-dry-run", "client-setup-overwrite", "client-setup-seams", "client-setup-handoff",
              "client-setup-gw-path", "client-setup-etc-mode", "client-setup-teardown-confirm",
@@ -321,7 +326,10 @@ CASES_FOR_GATE = {
                      "c1-subgroup-counted", "c1-all-threshold", "submit-release-unchecked", "submit-seams-partial", "submit-release-copy", "c1-unknown-log", "c1-submitter-mismatch", "c1-leaf-signature", "c1-tree-head-signature", "c1-bad-cosignature-counted", "c1-unknown-witness-counted", "c1-quorum", "c1-index-range", "c1-root", "c1-small-order-key", "c1-duplicate-cosignature", "c1-too-many-nodes", "c1-uppercase-hex", "c1-path-length",
                      "transparency-submit-inside-repo",
                      # The key host (D-29): tools/keyhost.
-                     "keyhost-release-pub-sums", "keyhost-leak", "keyhost-inside-repo", "keyhost-out-in-keydir", "keyhost-attach",
+                     "keyhost-release-pub-sums", "keyhost-release-pub-names", "keyhost-record-keys-sha-kept",
+                     "keyhost-docker-eq", "keyhost-abbrev", "nodehost-docker-eq", "nodehost-abbrev",
+                     "nodehost-provisioned-regular", "nodehost-srk-record",
+                     "keyhost-leak", "keyhost-inside-repo", "keyhost-out-in-keydir", "keyhost-attach",
                      # M10 deploy plan C4, C5: each handoff call site, each new guard, handoff's forms.
                      "keyhost-handoff-log-release", "keyhost-handoff-record-keys", "keyhost-handoff-peers",
                      "keyhost-handoff-record-sign", "keyhost-handoff-release", "keyhost-ledger-copy",
@@ -1972,26 +1980,26 @@ CASES = {
         t, "tools/host-setup", "        if not (p == prefix or prefix in p.parents or p == build):", "        if False:"),
         "FAIL teardown deny: a path outside the prefix (/var/lib/kozane-node)"),
     "host-setup-teardown-unit": (["pins"], lambda t: edit(
-        t, "tools/host-setup", "        if not REHEARSAL_UNIT.fullmatch(unit):", "        if False:"),
+        t, "tools/host-setup", "        if not H.REHEARSAL_UNIT.fullmatch(unit):", "        if False:"),
         "FAIL teardown deny: a unit that is not the rehearsal's (kozane-vm.service)"),
     "host-setup-teardown-owner": (["pins"], lambda t: edit(
-        t, "tools/host-setup", "        if st.st_uid != host.seam.trusted_uid:", "        if False:"),
+        t, "tools/hostspec.py", "        if st.st_uid != seam.trusted_uid:", "        if False:"),
         "FAIL teardown deny: a manifest another user owns"),
     "host-setup-teardown-mode": (["pins"], lambda t: edit(
-        t, "tools/host-setup", "        if stat.S_IMODE(st.st_mode) & 0o022:\n            raise Refused(f\"host-setup: {path} has mode",
-        "        if False:\n            raise Refused(f\"host-setup: {path} has mode"),
+        t, "tools/hostspec.py", "        if stat.S_IMODE(st.st_mode) & 0o022:\n            raise TeardownError(f\"{tool}: {path} has mode",
+        "        if False:\n            raise TeardownError(f\"{tool}: {path} has mode"),
         "FAIL teardown deny: a group-writable manifest"),
     "host-setup-teardown-manifest-link": (["pins"], lambda t: edit(
-        t, "tools/host-setup", "        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)",
+        t, "tools/hostspec.py", "        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)",
         "        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)"),
         "FAIL teardown deny: a manifest that is a link"),
     "host-setup-teardown-walk": (["pins"], lambda t: edit(
-        t, "tools/host-setup", "nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)",
+        t, "tools/hostspec.py", "nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)",
         "nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)"),
         "FAIL teardown deny: a link on the way to an item is never followed"),
     "host-setup-sources-tree": (["pins"], lambda t: edit(
-        t, "tools/host-setup", "\"build/host-setup\",\n                            *(ROOT / s for s in CHECKED_SOURCES)],",
-        "\"build/host-setup\"],"),
+        t, "tools/host-setup", "\"build/host-setup\",\n                            *(ROOT / s for s in CHECKED_SOURCES),",
+        "\"build/host-setup\","),
         "FAIL guard deny: a crate source group-writable (S6)"),
     "host-setup-pin-name": (["pins"], lambda t: edit(
         t, "tools/host-setup", "    if not PIN_NAME.fullmatch(pin.name) or pin.name in (\".\", \"..\"):", "    if False:"),
@@ -2034,12 +2042,84 @@ CASES = {
         t, "tools/host-setup", '        if a.delete_keys_stdin and a.step != "nv":', "        if False:"),
         "FAIL deny: --delete-keys-stdin on record"),
     "keyhost-docker-outside": (["pins"], lambda t: edit(
-        t, "tools/keyhost-docker", '\t\t*) echo "keyhost-docker: $prev $arg is outside KEYDIR', '\t\t*) : "keyhost-docker: $prev $arg is outside KEYDIR'),
+        t, "tools/keyhost-docker", '\t\t"$keydir"/* | "$here"/*) ;;', '\t\t*) ;;'),
         "FAIL deny: a keyhost-docker --out outside KEYDIR and the cwd"),
     "keyhost-release-pub-sums": (["transparency"], lambda t: edit(
         t, "tools/keyhost", '        print(f"{hashlib.sha256((pub / f).read_bytes()).hexdigest()}  {f}")',
         '        print(f"{hashlib.sha256(f.encode()).hexdigest()}  {f}")'),
-        "FAIL allow: log-release prints release-pub's sha256sum lines"),
+        "FAIL allow: release-pub-sums prints exactly release-pub's sha256sum lines"),
+    # Code review round 2: one case per new guard.
+    "host-setup-anchor-first": (["pins"], lambda t: edit(
+        t, "tools/host-setup", "        # The anchor first (S5): nothing the hand-off signed is verified with,",
+        "        release_py(host, \"verify\", \"--pub\", pub, \"--release\", rel)\n"
+        "        # The anchor first (S5): nothing the hand-off signed is verified with,"),
+        "FAIL install-release deny S5: first install a release-pub off the sha256 list"),
+    "host-setup-vm-active": (["pins"], lambda t: edit(
+        t, "tools/host-setup", "    if unit_active(host, H.UNIT):", "    if False:"),
+        "FAIL provision deny: clear while kozane-vm.service is active"),
+    "host-setup-cargo-tree": (["pins"], lambda t: edit(
+        t, "tools/host-setup", '"rust-toolchain.toml", ".cargo")', '"rust-toolchain.toml")'),
+        "FAIL guard deny: .cargo/config.toml group-writable (round 2 N4)"),
+    "host-setup-target-tree": (["pins"], lambda t: edit(
+        t, "tools/host-setup", "*(ROOT / s for s in CHECKED_SOURCES),\n"
+        "                            *(b.parents[1] for b in (POLICY_BIN, RELEASE_BIN, MKSECRETS_BIN))],",
+        "*(ROOT / s for s in CHECKED_SOURCES)],"),
+        "FAIL guard deny: a cargo dep in a target tree group-writable (round 2 N4)"),
+    "host-setup-node-form": (["pins"], lambda t: edit(
+        t, "tools/host-setup", 'not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", a.node or "")',
+        'not re.fullmatch(r"[a-zA-Z0-9./][a-zA-Z0-9_./-]*", a.node or "")'),
+        "FAIL deny: --node climbing out"),
+    "host-setup-record-keys-sha-form": (["pins"], lambda t: edit(
+        t, "tools/host-setup", 'a.record_keys and not re.fullmatch(r"[0-9a-f]{64}", a.record_keys_sha256 or "")',
+        'a.record_keys and not re.fullmatch(r"[0-9a-fA-F]{1,64}", a.record_keys_sha256 or "")'),
+        "FAIL deny: --record-keys-sha256 of 63 digits"),
+    "client-setup-teardown-manifest": (["pins"], lambda t: edit(
+        t, "tools/client-setup", '        return H.read_manifest(path, host.seam, "client-setup")',
+        "        return H.parse_manifest(pathlib.Path(path).read_text())"),
+        "FAIL deny: clean of a manifest group-writable"),
+    "client-setup-teardown-unit": (["pins"], lambda t: edit(
+        t, "tools/client-setup", "        if unit not in UNITS and not H.REHEARSAL_UNIT.fullmatch(unit):",
+        "        if False:"),
+        "FAIL deny: teardown of a manifest with a unit neither the client's nor the rehearsal's"),
+    "client-setup-teardown-walk": (["pins"], lambda t: edit(
+        t, "tools/client-setup", '            H.remove_at(host.seam.root, p.parts[1:], str(p), "client-setup")',
+        '            shutil.rmtree(host.seam.root / str(p).lstrip("/"), ignore_errors=True)'),
+        "FAIL deny: teardown through a link on the way to an item"),
+    "rehearse-prefix-parents": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '    if problems:\n        raise Refused(f"rehearse-deploy: --prefix {prefix} lies under',
+        '    if False:\n        raise Refused(f"rehearse-deploy: --prefix {prefix} lies under'),
+        "FAIL deny: prepare with a prefix under a directory others can write"),
+    "provision-seam-root": (["pins"], lambda t: edit(
+        t, "tools/provision", "    if a.policy_bin and os.geteuid() == 0:", "    if False:"),
+        "FAIL deny: --policy-bin as root"),
+    "keyhost-release-pub-names": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", "    if names != sorted(RELEASE_PUB_FILES):", "    if False:"),
+        "FAIL deny: release-pub-sums over a release-pub with another file"),
+    "keyhost-record-keys-sha-kept": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", '    handed_on(out, kd, config, ["record-keys", "delete-1.pub.pem", "delete-2.pub.pem"])',
+        '    (out / "record-keys.sha256").write_text(digest + "\\n")\n'
+        '    handed_on(out, kd, config, ["record-keys", "record-keys.sha256", "delete-1.pub.pem", "delete-2.pub.pem"])'),
+        "FAIL allow: record-keys writes both record keys for the fleet and the delete keys, and prints the digest"),
+    "keyhost-docker-eq": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '\t--*=*) echo "keyhost-docker:', '\t--never-*=*) echo "keyhost-docker:'),
+        "FAIL deny: keyhost-docker --out=VALUE"),
+    "nodehost-docker-eq": (["transparency"], lambda t: edit(
+        t, "tools/nodehost-docker", '\t--*=*) echo "nodehost-docker:', '\t--never-*=*) echo "nodehost-docker:'),
+        "FAIL deny: nodehost-docker --provisioned=VALUE (round 2 N6)"),
+    "keyhost-abbrev": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", "    p = {name: sub.add_parser(name, allow_abbrev=False) for name in COMMANDS}",
+        "    p = {name: sub.add_parser(name) for name in COMMANDS}"),
+        "FAIL deny: record-keys with an abbreviated --ou"),
+    "nodehost-abbrev": (["transparency"], lambda t: edit(
+        t, "tools/nodehost", "    p = {name: sub.add_parser(name, allow_abbrev=False) for name in COMMANDS}",
+        "    p = {name: sub.add_parser(name) for name in COMMANDS}"),
+        "FAIL deny: package with an abbreviated --prov"),
+    "nodehost-provisioned-regular": (["transparency"], lambda t: edit(
+        t, "tools/nodehost", "        if not (prov / e).is_file() or (prov / e).is_symlink():", "        if False:"),
+        "FAIL deny: package with a directory inside --provisioned (a nested copy)"),
+    "nodehost-srk-record": (["transparency"], lambda t: edit(
+        t, "tools/nodehost", "    if recorded != [srk_name]:", "    if False:"),
+        "FAIL deny: package with srk.pub another SRK than the record's"),
     "host-setup-seq-floor": (["pins"], lambda t: edit(t, "tools/host-setup", "            if seq < pinned:", "            if False:"),
                              "FAIL install-release deny S4: a release_seq below the pin's"),
     "host-setup-launcher-after-pin": (["pins"], lambda t: edit(
@@ -2091,7 +2171,8 @@ CASES = {
         "        if False:"),
         "FAIL deny: teardown of a manifest with a path outside the prefix that is no client state"),
     "client-setup-teardown-system": (["pins"], lambda t: edit(
-        t, "tools/client-setup", '    if m["prefix"] == "/" or hit:', "    if False:"),
+        t, "tools/client-setup", "    if why:\n        raise Refused(f\"client-setup: the manifest's prefix {why}\")",
+        "    if False:\n        raise Refused(f\"client-setup: the manifest's prefix {why}\")"),
         "FAIL deny: teardown of a manifest with a system prefix"),
     "client-setup-clean": (["pins"], lambda t: edit(
         t, "tools/client-setup", "    if any(found is not None for _, found in results):", "    if False:"),
@@ -2149,7 +2230,7 @@ CASES = {
         '    if False:\n'),
         'FAIL deny: client-keys over an existing client.conf'),
     "rehearse-prefix": (["pins"], lambda t: edit(
-        t, "tools/rehearse-deploy", '    if not p.name.startswith(PREFIX_NAME):',
+        t, "tools/hostspec.py", '    if not p.name.startswith(REHEARSAL_PREFIX_NAME):',
         '    if False:'),
         'FAIL deny: prefix not a rehearsal directory'),
     "rehearse-manifest-production": (["pins"], lambda t: edit(
@@ -2611,7 +2692,7 @@ CASES = {
         "FAIL deny: log-release's --out holding a planted file"),
     "keyhost-handoff-record-keys": (["transparency"], lambda t: edit(
         t, "tools/keyhost",
-        '    handed_on(out, kd, config, ["record-keys", "record-keys.sha256", "delete-1.pub.pem", "delete-2.pub.pem"])\n',
+        '    handed_on(out, kd, config, ["record-keys", "delete-1.pub.pem", "delete-2.pub.pem"])\n',
         ""),
         "FAIL deny: record-keys' --out holding a planted file"),
     "keyhost-handoff-peers": (["transparency"], lambda t: edit(

@@ -91,12 +91,12 @@ on distinct devices: every collusion of a pair is residual RM8-7.
    its raw public key, the last 32 bytes of
    `openssl pkey -in record.pem -pubout -outform DER`, in hex. One line per
    key, `<fleet_id> <ed25519 public key>`, goes into a record-keys file
-   outside the checkout (`keyhost record-keys` writes it, with
-   `record-keys.sha256` and the delete keys' public halves beside it).
+   outside the checkout (`keyhost record-keys` writes it, with the
+   delete keys' public halves beside it, and prints its sha256).
    `tools/provision record` and `nv` take it as `--record-keys <file>
    --record-keys-sha256 <its sha256>`, refusing a file inside the node
-   directory or the checkout, or one whose sha256 differs; compare the
-   sha256 on the provisioning host with the one the key host printed. With
+   directory or the checkout, or one whose sha256 differs; the sha256 is
+   the one the key host printed, carried across apart from the file. With
    no line for the fleet, `tools/provision` refuses every record. (Without
    `--record-keys` it reads the tracked `tools/provision-record-keys`,
    which names no fleet: do not edit it.)
@@ -292,8 +292,10 @@ The full first deployment, `peers`, `genesis`, `record-sign` and
 - `add-operators` adds the two record and two delete keys, the fleet ID
   (`public/fleet-id`) and `genesis_pin` in `sigsum-submit.toml`, writing
   no file the key directory already holds. `record-keys` writes the
-  record-keys file, its `record-keys.sha256` and `delete-1.pub.pem`,
-  `delete-2.pub.pem` (Genesis 8, 9).
+  record-keys file, `delete-1.pub.pem` and `delete-2.pub.pem`, and prints
+  the record-keys file's sha256 (Genesis 8, 9). `release-pub-sums` prints
+  the release public keys' `sha256sum` lines, `host-setup install-release
+  --expect-release-pub-sha256`'s anchor.
 - Every subcommand but `init` builds the shipped policy tool pinned to
   `public/roster.sha256` and refuses unless its `--genesis-pin` prints
   that digest.

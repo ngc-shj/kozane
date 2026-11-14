@@ -41,8 +41,9 @@ sigsum-submit.toml:
   public/fleet-id              16 bytes from the OS, 32 hex digits
   sigsum-submit.toml           genesis_pin = "<public/roster.sha256>"
 `record-keys` writes record-keys (`<fleet_id> <Ed25519 public, hex>` per
-record key, tools/provision-record-keys' format), record-keys.sha256 and
-delete-{1,2}.pub.pem, the fleet ID read from public/fleet-id.
+record key, tools/provision-record-keys' format) and delete-{1,2}.pub.pem,
+the fleet ID read from public/fleet-id; it prints record-keys' sha256,
+which is compared apart from the hand-off and never written into it.
 `peers` composes peers.toml: one peer from a `kzc keygen` entry, whose
 rp_digest must be --rp-pub's; its allowed IP; one group of the --rule
 `tcp|udp|icmp:DST/LEN:PORT[-PORT]` rules. It copies rp.pub beside it. Its
@@ -70,9 +71,10 @@ v<N>.message, v<N>.proof, v<N>.slot, keys-pub/ and a copy of the ledger
 (ledger/) to --out.
 `log-release` runs after `make release`: it logs the release, attaches the
 proof (`release.py attach-proof`), signs the ack, and writes release/,
-release-pub/, release.proof, ack.sig and ack.allowed-signers to --out. It
-prints release-pub's `sha256sum` lines, host-setup install-release's
---expect-release-pub-sha256.
+release-pub/, release.proof, ack.sig and ack.allowed-signers to --out.
+`release-pub-sums` prints public/release-pub's `sha256sum` lines and
+nothing else (`> release-pub.sha256`): host-setup install-release's
+--expect-release-pub-sha256, carried apart from the hand-off.
 
 Every --out passes tools/handoff.py with its own list of names. The
 secrets are every file under KEYDIR outside public/ that is not a .pub,
@@ -111,6 +113,7 @@ SUBMIT = ROOT / "tools/sigsum-submit"
 RELEASE_PY = ROOT / "tools/release.py"
 PROVISION = ROOT / "tools/provision"
 SUBMITTER = "sigsum-submitter.pub"
+RELEASE_PUB_FILES = ("ed25519.pub", "ml-dsa-65.pub", SUBMITTER)
 ACK_NAMESPACE = "kozane-release-ack"
 RECORD_KEYS = ("record-1", "record-2")
 DELETE_KEYS = ("delete-1", "delete-2")
@@ -192,7 +195,7 @@ def make_keys(a, kd: pathlib.Path, ids: list) -> None:
     for name, keys in (("keys-pub", kd / "policy-keys"), ("release-pub", kd / "release-keys")):
         shutil.copyfile(pub, keys / SUBMITTER)
         (public / name).mkdir(parents=True)
-        for f in ("ed25519.pub", "ml-dsa-65.pub", SUBMITTER):
+        for f in RELEASE_PUB_FILES:
             shutil.copyfile(keys / f, public / name / f)
     (public / "ack.allowed-signers").write_text(f"owner {(kd / 'ack.pub').read_text().strip()}\n")
     (public / "dns-txt").write_text(txt + "\n")
@@ -318,11 +321,12 @@ def record_keys(a) -> None:
     text = "".join(lines).encode()
     (out / "record-keys").write_bytes(text)
     digest = hashlib.sha256(text).hexdigest()
-    (out / "record-keys.sha256").write_text(digest + "\n")
     for n in DELETE_KEYS:
         shutil.copyfile(kd / "public" / f"{n}.pub.pem", out / f"{n}.pub.pem")
-    handed_on(out, kd, config, ["record-keys", "record-keys.sha256", "delete-1.pub.pem", "delete-2.pub.pem"])
+    handed_on(out, kd, config, ["record-keys", "delete-1.pub.pem", "delete-2.pub.pem"])
     print(f"keyhost: record keys of fleet {fid}; hand on {out}")
+    # Printed, never handed on: --record-keys-sha256 is compared apart from
+    # the file it vouches for (round 2 N7).
     print(f"record-keys sha256 = {digest}")
 
 
@@ -592,22 +596,33 @@ def log_release(a) -> None:
     shutil.copyfile(kd / "public/ack.allowed-signers", out / "ack.allowed-signers")
     handed_on(out, kd, config, ["release/", "release-pub/", "release.proof", "ack.sig", "ack.allowed-signers"])
     print(f"keyhost: release logged, attached and acked; hand on {out}")
-    # host-setup install-release --expect-release-pub-sha256's anchor, carried
-    # apart from the hand-off (deploy plan S5).
-    print("keyhost: release-pub sha256 (carry these lines to the gateway host apart from the hand-off):")
-    for f in sorted(os.listdir(pub)):
+
+
+def release_pub_sums(a) -> None:
+    """`sha256sum`'s lines for public/release-pub, and nothing else on
+    stdout: host-setup install-release's --expect-release-pub-sha256 and
+    host-check start's --expect-release-keys-sha256, carried to the gateway
+    host apart from the hand-off (deploy plan S5)."""
+    kd = known_keydir(a)[0]
+    pub = kd / "public/release-pub"
+    names = sorted(os.listdir(pub))
+    if names != sorted(RELEASE_PUB_FILES):
+        raise Refused(f"keyhost: {pub} holds {names}, not {', '.join(RELEASE_PUB_FILES)}")
+    for f in names:
         print(f"{hashlib.sha256((pub / f).read_bytes()).hexdigest()}  {f}")
 
 
 COMMANDS = {"init": init, "add-operators": add_operators, "record-keys": record_keys, "peers": peers,
             "genesis": genesis, "sign": sign, "record-sign": record_sign, "release": release,
-            "log-bundle": log_bundle, "log-release": log_release}
+            "log-bundle": log_bundle, "log-release": log_release, "release-pub-sums": release_pub_sums}
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(prog="keyhost", description=__doc__.split("\n\n")[0])
+    # No abbreviated flags: keyhost-docker's guard reads each flag by its
+    # full name (round 2 N6).
+    ap = argparse.ArgumentParser(prog="keyhost", description=__doc__.split("\n\n")[0], allow_abbrev=False)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    p = {name: sub.add_parser(name) for name in COMMANDS}
+    p = {name: sub.add_parser(name, allow_abbrev=False) for name in COMMANDS}
     p["init"].add_argument("--approver", action="append")
     p["init"].add_argument("--submitter-key")
     p["init"].add_argument("--domain", required=True)

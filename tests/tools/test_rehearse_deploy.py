@@ -703,6 +703,20 @@ def guard_cases(base: pathlib.Path) -> list:
                           w.gateway_toml, "--prefix", "/opt")
     out.append(("deny: prepare with the prefix /opt", rc == 1 and "two levels deep" in text
                 and not (base / "log-prefix").exists(), text))
+    # Round 2 N3: root writes by path under the prefix; a parent another
+    # user can write could swap it for a link.
+    (w.root / "srv").mkdir(mode=0o755, exist_ok=True)
+    (w.root / "srv").chmod(0o777)
+    for phase, extra in (("prepare", ["--expect-commit", w.commit, "--template", w.gateway_toml]), ("client-keys", [])):
+        log = base / f"log-srv-{phase}"
+        rc, text = w.rehearse(phase, "--log", log, *extra, "--prefix", "/srv/kozane-rehearsal")
+        out.append((f"deny: {phase} with a prefix under a directory others can write", rc == 1
+                    and "--prefix /srv/kozane-rehearsal lies under a directory a non-root user can write" in text
+                    and f"{w.root / 'srv'} has mode 0777" in text and not log.exists()
+                    and not (w.root / "srv/kozane-rehearsal").exists(), text))
+    (w.root / "srv").chmod(0o755)
+    got = refusal(RD.check_prefix_parents, "/srv/kozane-rehearsal", H.Seam(str(w.root), os.getuid()))
+    out.append(("allow: a prefix under directories only root can write", got == "", got))
     rc, text = w.rehearse("prepare", "--log", base / "log-commit", "--expect-commit", "0" * 40, "--template",
                           w.gateway_toml)
     out.append(("deny: prepare at another commit", rc == 1 and "not --expect-commit" in text, text))

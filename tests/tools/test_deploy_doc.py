@@ -9,7 +9,8 @@ Placeholders are filled in: `<NODEDIR>` and `<KEYDIR>` with directories,
 `<n>` with a port, `X` with a commit, `<its sha256>` and `<digest it
 printed>` with a digest, any other `<...>` with a relative
 name in the directory the wrapper runs from; `[...]` keeps its contents,
-so optional flags are checked too.
+so optional flags are checked too. A `|` pipeline is checked command by
+command, and a `>` redirect's target is dropped.
 
 Usage: python3 -B tests/tools/test_deploy_doc.py
 Prints "DEPLOY-DOC-CASES <n>" and exits non-zero on any mismatch.
@@ -33,7 +34,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 DOC = ROOT / "docs/operations/deploy.md"
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
 # Run by hand or by another program; nothing to parse.
-EXTERNAL = {"kzc", "systemctl"}
+EXTERNAL = {"kzc", "systemctl", "ssh"}
 TOOLS = {"host-setup": "host-setup", "host-check": "host-check", "client-setup": "client-setup",
          "rehearse-deploy": "rehearse-deploy",
          "tools/keyhost-docker": "keyhost", "tools/nodehost-docker": "nodehost"}
@@ -84,12 +85,27 @@ def commands(text: str) -> list:
 
 
 def fill(line: str, nodedir: pathlib.Path, keydir: pathlib.Path) -> list:
+    """The line's commands, placeholders filled in: one word list per
+    segment of a `|` pipeline, a `>` redirect and its target dropped."""
     line = line.replace("<NODEDIR>", str(nodedir)).replace("<KEYDIR>", str(keydir))
     line = re.sub(r"\[([^\]]*)\]", r"\1", line)
     line = re.sub(r"<n>", "51820", line)
     line = re.sub(r"<(its sha256|digest it printed)>", "ab" * 32, line)
     line = re.sub(r"<([^>]*)>", lambda m: "ph-" + re.sub(r"[^a-z0-9.]+", "-", m.group(1).lower()).strip("-"), line)
-    return [COMMIT if w == "X" else w for w in shlex.split(line)]
+    lexer = shlex.shlex(line, posix=True, punctuation_chars="|>")
+    lexer.whitespace_split = True
+    segments, words, redirect = [], [], False
+    for w in lexer:
+        if w == "|":
+            segments.append(words)
+            words = []
+        elif w == ">":
+            redirect = True
+        elif redirect:
+            redirect = False
+        else:
+            words.append(COMMIT if w == "X" else w)
+    return [*segments, words]
 
 
 class World:
@@ -126,8 +142,16 @@ class World:
         return (r.stdout + r.stderr).strip() or f"exited {r.returncode}"
 
     def check(self, line: str) -> str | None:
-        """None when `line` conforms, else why not."""
-        words = fill(line, self.nodedir, self.keydir)
+        """None when every command of `line` conforms, else why not."""
+        for words in fill(line, self.nodedir, self.keydir):
+            if not words:
+                return "an empty command"
+            why = self.check_command(words)
+            if why:
+                return why
+        return None
+
+    def check_command(self, words: list) -> str | None:
         if words[0] in EXTERNAL:
             return None
         if words[0] not in TOOLS:
@@ -176,10 +200,47 @@ def cases(w: World) -> list:
             "tools/keyhost-docker record-keys <KEYDIR> --out /srv/record-keys", "outside KEYDIR and the current directory"),
         "a wrong subcommand": ("tools/keyhost-docker sign-record <KEYDIR> --out <o>", "invalid choice"),
         "a command no tool names": ("make deploy", "no tool this check knows"),
+        # Round 2 N6: forms that would slip the wrappers' guards.
+        "--provisioned=VALUE": (
+            "tools/nodehost-docker package <NODEDIR> --keys-pub <keys-pub> --pin-file <roster.sha256> "
+            "--provisioned=/var/lib/kozane/provisioned", "not --flag=value"),
+        "an abbreviated --prov": (
+            "tools/nodehost-docker package <NODEDIR> --keys-pub <keys-pub> --pin-file <roster.sha256> "
+            "--prov /var/lib/kozane/provisioned", "--provisioned"),
+        # Round 2 T15: the forms check_args holds --node and the sha256 to.
+        "--node climbing out": (
+            "host-setup provision record <NODEDIR> --expect-pin <p> --node ../gw1 --bundle <b> --expect-commit X",
+            "needs --node NAME"),
+        "--node in capitals": (
+            "host-setup provision record <NODEDIR> --expect-pin <p> --node GW1 --bundle <b> --expect-commit X",
+            "needs --node NAME"),
+        "--record-keys-sha256 of 63 digits": (
+            "host-setup provision nv <NODEDIR> --expect-pin <p> --node gw1 --bundle <b> --record-sigs <s> "
+            "--record-keys <k> --record-keys-sha256 " + "a" * 63 + " --expect-commit X", "needs --record-keys-sha256"),
+        "--record-keys-sha256 in capitals": (
+            "host-setup provision nv <NODEDIR> --expect-pin <p> --node gw1 --bundle <b> --record-sigs <s> "
+            "--record-keys <k> --record-keys-sha256 " + "AB" * 32 + " --expect-commit X", "needs --record-keys-sha256"),
+        # A pipeline is checked segment by segment.
+        "a bad command after a pipe": ("ssh <key host> cat <x> | host-setup provision nv <NODEDIR> --expect-commit X",
+                                       "--expect-pin"),
     }
     for name, (line, needle) in denials.items():
         why = w.check(line)
         out.append((f"deny: {name}", why is not None and needle in why, why))
+    allowed = {
+        "--node gw-1_a": "host-setup provision record <NODEDIR> --expect-pin <p> --node gw-1_a --bundle <b> "
+                         "--expect-commit X",
+        "a lowercase 64-digit --record-keys-sha256": (
+            "host-setup provision nv <NODEDIR> --expect-pin <p> --node gw1 --bundle <b> --record-sigs <s> "
+            "--record-keys <k> --record-keys-sha256 " + "ab" * 32 + " --expect-commit X"),
+        "a pipeline into --delete-keys-stdin and a redirect": (
+            "ssh <key host> cat <a> <b> | host-setup provision nv <NODEDIR> --expect-pin <p> --node gw1 --bundle <b> "
+            "--record-sigs <s> --record-keys <k> --record-keys-sha256 <its sha256> --delete-keys-stdin "
+            "--expect-commit X > <log>"),
+    }
+    for name, line in allowed.items():
+        why = w.check(line)
+        out.append((f"allow: {name}", why is None, why))
     return out
 
 

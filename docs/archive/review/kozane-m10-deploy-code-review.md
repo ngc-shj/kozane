@@ -107,4 +107,29 @@ log's "Code review round 1" batches.
 |---|---|---|
 | 1 | 79064b9 | S1, S4–S9, S10 (host-setup), S11, S12 (plan text), F2, F8, T8 |
 | 2 | 9080022 | S2, S3, S10 (client-setup, rehearse-deploy), F9, T1–T7, T9–T12 |
-| 3 | m10(37) | F1, F3–F7, F10–F12, and S5's key-host side (`keyhost log-release` prints the list) |
+| 3 | 039266f | F1, F3–F7, F10–F12, and S5's key-host side (`keyhost log-release` prints the list) |
+
+# Round 2
+
+Base: f65ba85..039266f (the three batches of round 1). Round 1's findings
+are resolved except F5 (re-provisioning, continuing as R2-F1/F2) and S5
+and S6 (continuing as R2-S1, R2-S4).
+
+| ID | Sev | Finding | Disposition |
+|---|---|---|---|
+| R2-F1 | Major | Re-provisioning: `cp -r` into an existing `provisioned` nests the new outputs; package reads the old SRK and seals to a cleared one, refused nowhere | deploy.md replaces the copy; nodehost package checks srk.pub against the record (if the record binds it) |
+| R2-S1 | Major | install-release runs the hand-off's kozane-vm `--build-info` as root before release-pub is compared with the out-of-band sums | compare release-pub first, before verify and before anything of the release runs |
+| R2-S2 | Major | client-setup teardown-rehearsal lacks S1's guards; client.md told operators to run it directly | S1's guards shared through hostspec; client.md points at rehearse-deploy client-teardown |
+| R2-F2 | Minor | Re-provisioning omits the head's bundle, fresh `--out`s, the kept slots | deploy.md |
+| R2-F3 | Minor | provision does not refuse while kozane-vm (same TPM state) runs | refused |
+| R2-F4 | Minor | record-keys' hand-off never sent to the gateway host | deploy.md step 1 |
+| R2-F5 | Minor | log-release's sums mixed into its output, no way to make the file | `keyhost release-pub-sums` prints only the lines |
+| R2-S6 | Minor | wrapper guards miss `--flag=value` and abbreviations (also R2-F6, R2-T14) | wrappers refuse `--*=*`; keyhost and nodehost `allow_abbrev=False` |
+| R2-S3 | Minor | rehearsal `--prefix` parents unchecked | the log-parents rule applied |
+| R2-S4 | Minor | check_tree omits `.cargo/` and the cargo target trees | added |
+| R2-S5 | Minor | tools/provision takes its `--policy-bin` seam as root | refused as root |
+| R2-S7 | Minor | D8 pipe unstated and against "never leave their hosts"; record-keys.sha256 inside its own hand-off | deploy.md names the exception and the pipe; record-keys prints the sha256 and stops writing the file |
+| R2-T13 | Minor | keyhost-docker-outside mutation keeps the refusal | re-anchored to admit the path |
+| R2-T15 | Minor | check_args' form clauses (`--node`, the sha256's form) untested | denies and self-test cases |
+| R2-T16 | Minor | inline commands in deploy.md unchecked | moved into fenced blocks; pipes and redirects handled |
+| R2-T17 | Minor | sums case read only three lines | moot: release-pub-sums' whole stdout is parsed |

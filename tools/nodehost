@@ -51,6 +51,7 @@ D6). mksecrets is `make mksecrets-tool`'s release build.
 """
 
 import argparse
+import hashlib
 import ipaddress
 import os
 import pathlib
@@ -317,6 +318,39 @@ def nv_names(path: pathlib.Path) -> dict:
     return names
 
 
+def provisioned(prov: pathlib.Path, name: str) -> tuple:
+    """--provisioned: host-setup provision's outputs as one run left them.
+    A directory inside it is a copy made over an earlier one (`cp -r` into
+    an existing directory nests): refused, or package would seal to an SRK
+    a later Clear replaced. srk.pub's Name must be the srk_name of the
+    <name>.record beside it, the record the operators signed for this TPM."""
+    try:
+        entries = sorted(os.listdir(prov))
+    except OSError as e:
+        raise Refused(f"nodehost: --provisioned {prov}: {e.strerror}")
+    for e in entries:
+        if not (prov / e).is_file() or (prov / e).is_symlink():
+            raise Refused(f"nodehost: --provisioned {prov} holds {e}, not a regular file; copy "
+                          f"{hostspec.PROVISIONED} into a new directory")
+    names = nv_names(prov / "nv-names")
+    srk, record = prov / "srk.pub", prov / f"{name}.record"
+    if not srk.is_file():
+        raise Refused(f"nodehost: --provisioned {prov} holds no srk.pub")
+    data = srk.read_bytes()
+    if len(data) < 2 or int.from_bytes(data[:2], "big") != len(data) - 2:
+        raise Refused(f"nodehost: {srk} is not one TPM2B_PUBLIC")
+    srk_name = "000b" + hashlib.sha256(data[2:]).hexdigest()
+    try:
+        fields = [line.partition("=")[::2] for line in record.read_text().splitlines()]
+    except (OSError, UnicodeDecodeError) as e:
+        raise Refused(f"nodehost: --provisioned {record}: {e}")
+    recorded = [v for k, v in fields if k == "srk_name"]
+    if recorded != [srk_name]:
+        raise Refused(f"nodehost: {srk} has the Name {srk_name}; {record} records {recorded}: they are not "
+                      "one provisioning's")
+    return names, srk
+
+
 def ct_recorded() -> bool:
     r = subprocess.run([sys.executable, "-B", str(CT_RECORD), "check", "--harness", str(CT_HARNESS), "--root", str(ROOT)],
                        capture_output=True, text=True)
@@ -334,11 +368,7 @@ def package(a) -> None:
         if d.exists() or d.is_symlink():
             raise Refused(f"nodehost: {d} exists; nothing is overwritten (remove {pkg} and {public} to repackage)")
     ed, ml, sub = keys_pub(a.keys_pub)
-    prov = pathlib.Path(a.provisioned).resolve()
-    names = nv_names(prov / "nv-names")
-    srk = prov / "srk.pub"
-    if not srk.is_file():
-        raise Refused(f"nodehost: --provisioned {prov} holds no srk.pub")
+    names, srk = provisioned(pathlib.Path(a.provisioned).resolve(), name)
 
     (node / MLDSA65_PUB).unlink(missing_ok=True)
     (node / MLDSA65_PUB).write_bytes(ml)
@@ -407,9 +437,11 @@ COMMANDS = {"template": template, "config": config, "package": package, "client-
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(prog="nodehost", description=__doc__.split("\n\n")[0])
+    # No abbreviated flags: nodehost-docker's guard reads each flag by its
+    # full name (round 2 N6).
+    ap = argparse.ArgumentParser(prog="nodehost", description=__doc__.split("\n\n")[0], allow_abbrev=False)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    p = {name: sub.add_parser(name) for name in COMMANDS}
+    p = {name: sub.add_parser(name, allow_abbrev=False) for name in COMMANDS}
     for flag in ("--outside-ip", "--router-mac", "--inside-prefix", "--inside-ip", "--backend", "--backend-mac"):
         p["template"].add_argument(flag, required=True)
     p["config"].add_argument("--fleet-id-file", required=True)

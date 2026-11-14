@@ -119,16 +119,14 @@ EK_CA = "/run/kozane-ek-ca"
 DELETE_KEYS = "/run/kozane-delete-keys"
 # What teardown-rehearsal may stop, and the one item outside the prefix it
 # may remove: rehearse-deploy's build in this tree (its REHEARSAL_BUILD).
-REHEARSAL_UNIT = re.compile(r"kozane-rehearsal-[A-Za-z0-9_.@-]+\.service")
 REHEARSAL_BUILD = ROOT / "build/rehearsal"
-MANIFEST_MAX = 1 << 20
 # A pin-file name rides in the build container's environment, never in a
 # command line (S7).
 PIN_NAME = re.compile(r"[A-Za-z0-9._-]+")
 # The sources compiled into the binaries root runs (`host-setup build`'s
 # make targets read them all), checked like tools/ (S6).
 CHECKED_SOURCES = ("crates", "third_party", "host", "client", "Makefile", "Cargo.toml", "Cargo.lock",
-                   "rust-toolchain.toml")
+                   "rust-toolchain.toml", ".cargo")
 NETNS = "kozane-backend"
 LOG_IMAGE = "/var/lib/kozane-log.img"
 LOG_IMAGE_SIZE = "4G"
@@ -346,11 +344,15 @@ def check_tree(seam: H.Seam):
     """Refuses a tree a non-root user could change under root's feet: what
     this tool reads or runs from it (tools/, docker/, .git, build/host-setup
     and the built binaries) and the sources `build` compiles into them as
-    root (CHECKED_SOURCES), through hostspec.check_tree. A top that is
-    absent is skipped: ROOT itself is checked, so none can appear."""
+    root (CHECKED_SOURCES, .cargo's config included), and the whole cargo
+    target tree of each built binary, whose deps and fingerprints a later
+    build reuses (about 7000 entries, an lstat each), through
+    hostspec.check_tree. A top that is absent is skipped: ROOT itself is
+    checked, so none can appear."""
     try:
         H.check_tree(ROOT, [ROOT / "tools", ROOT / "docker", ROOT / ".git", ROOT / "build/host-setup",
-                            *(ROOT / s for s in CHECKED_SOURCES)],
+                            *(ROOT / s for s in CHECKED_SOURCES),
+                            *(b.parents[1] for b in (POLICY_BIN, RELEASE_BIN, MKSECRETS_BIN))],
                      [POLICY_BIN, RELEASE_BIN, MKSECRETS_BIN], seam, "host-setup")
     except H.TreeError as e:
         raise Refused(str(e))
@@ -858,8 +860,12 @@ def inside(path: pathlib.Path, top: pathlib.Path) -> bool:
     return path == top or top in path.parents
 
 
-def swtpm_active(host: Host, unit: str = PROVISION_UNIT) -> bool:
+def unit_active(host: Host, unit: str) -> bool:
     return host.unit_value(unit, "ActiveState") in ("active", "activating", "reloading", "deactivating")
+
+
+def swtpm_active(host: Host, unit: str = PROVISION_UNIT) -> bool:
+    return unit_active(host, unit)
 
 
 def stop_swtpm(host: Host, prefix: str, unit: str = PROVISION_UNIT, sockets: str = SOCKETS,
@@ -1020,6 +1026,11 @@ def cmd_provision(host: Host, a, commit: str):
             raise Refused(f"host-setup: --record-keys {rk} is inside the node directory or the checkout")
     if a.delete_keys_stdin:
         host.refuse_swap("provision nv --delete-keys-stdin")
+    # kozane-vm's own swtpm holds the same state: a second one beside it
+    # fails, and its cleanup would take the running one's lock.
+    if unit_active(host, H.UNIT):
+        raise Refused(f"host-setup: {H.UNIT} is active; provisioning shares its TPM state: "
+                      f"systemctl stop {H.UNIT} first")
     out = prefixed(a.prefix, H.PROVISIONED)
     if not host.p(out).is_dir():
         raise Refused(f"host-setup: {out} is missing; run install-node first")
@@ -1165,6 +1176,23 @@ def cmd_install_release(host: Host, a, commit: str):
         copy_in(pathlib.Path(a.expect_release_pub_sha256), work / "release-pub.sha256")
         expected = expected_release_pub(str(work / "release-pub.sha256"))
         rel, pub = work / "release", work / "release-pub"
+        # The anchor first (S5): nothing the hand-off signed is verified with,
+        # or run from, keys the key host did not list apart from it.
+        names = sorted(os.listdir(pub))
+        if names != sorted(H.RELEASE_KEY_FILES):
+            raise Refused(f"host-setup: release-pub holds {names}, want {sorted(H.RELEASE_KEY_FILES)}")
+        for n in names:
+            got = hashlib.sha256((pub / n).read_bytes()).hexdigest()
+            print(f"host-setup: release-pub {n} sha256 {got}")
+            if got != expected[n]:
+                raise Refused(f"host-setup: the hand-off's release-pub/{n} has sha256 {got}, "
+                              f"--expect-release-pub-sha256 says {expected[n]}")
+        keys = host.p(H.RELEASE_KEYS)
+        if os.path.lexists(keys):
+            have = sorted(os.listdir(keys)) if keys.is_dir() and not keys.is_symlink() else None
+            if have != names or any((keys / n).read_bytes() != (pub / n).read_bytes() for n in names):
+                raise Refused(f"host-setup: {H.RELEASE_KEYS} differs from the release's release-pub; a key "
+                              "rotation is its own step, never an install")
         release_py(host, "verify", "--pub", pub, "--release", rel)
         manifest = (rel / "manifest").read_text()
         fields = dict(line.split("=", 1) for line in manifest.splitlines() if "=" in line)
@@ -1191,21 +1219,6 @@ def cmd_install_release(host: Host, a, commit: str):
             raise Refused(f"host-setup: the release's kozane-vm reports {info.splitlines()[:1]}, not SEAMS=0")
         for name, kind in H.ENVELOPES.items():
             release_py(host, "verify", "--pub", pub, "--release", rel, "--envelope", work / name, "--kind", kind)
-        names = sorted(os.listdir(pub))
-        if names != sorted(H.RELEASE_KEY_FILES):
-            raise Refused(f"host-setup: release-pub holds {names}, want {sorted(H.RELEASE_KEY_FILES)}")
-        for n in names:
-            got = hashlib.sha256((pub / n).read_bytes()).hexdigest()
-            print(f"host-setup: release-pub {n} sha256 {got}")
-            if got != expected[n]:
-                raise Refused(f"host-setup: the hand-off's release-pub/{n} has sha256 {got}, "
-                              f"--expect-release-pub-sha256 says {expected[n]}")
-        keys = host.p(H.RELEASE_KEYS)
-        if os.path.lexists(keys):
-            have = sorted(os.listdir(keys)) if keys.is_dir() and not keys.is_symlink() else None
-            if have != names or any((keys / n).read_bytes() != (pub / n).read_bytes() for n in names):
-                raise Refused(f"host-setup: {H.RELEASE_KEYS} differs from the release's release-pub; a key "
-                              "rotation is its own step, never an install")
         slot_a = host.p(f"{H.PROVISIONED}/slot-a.bin")
         if not slot_a.is_file():
             raise Refused(f"host-setup: {H.PROVISIONED}/slot-a.bin is missing; run provision nv first")
@@ -1251,70 +1264,17 @@ def cmd_install_release(host: Host, a, commit: str):
 
 
 def read_manifest(host: Host, path: str) -> dict:
-    """The manifest, read only when it is a regular file of root's (the
-    trusted uid under the seam) that no one else can write, opened without
-    following a link (S1)."""
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError as e:
-        raise Refused(f"host-setup: {path}: {e.strerror}")
-    with os.fdopen(fd, "rb") as f:
-        st = os.fstat(f.fileno())
-        if not stat.S_ISREG(st.st_mode):
-            raise Refused(f"host-setup: {path} is not a regular file")
-        if st.st_uid != host.seam.trusted_uid:
-            raise Refused(f"host-setup: {path} is owned by uid {st.st_uid}, not root's; teardown reads only "
-                          "the manifest rehearse-deploy wrote as root")
-        if stat.S_IMODE(st.st_mode) & 0o022:
-            raise Refused(f"host-setup: {path} has mode {stat.S_IMODE(st.st_mode):04o}; another user could write it")
-        data = f.read(MANIFEST_MAX + 1)
-    try:
-        if len(data) > MANIFEST_MAX:
-            raise ValueError(f"larger than {MANIFEST_MAX} bytes")
-        return H.parse_manifest(data.decode())
-    except (UnicodeDecodeError, ValueError) as e:
-        raise Refused(f"host-setup: {path}: {e}")
-
-
-def open_dir(top: pathlib.Path, parts: tuple):
-    """A descriptor of `top`/`parts`, each component opened through its
-    parent's descriptor with O_NOFOLLOW; None when one is absent. A link
-    or a non-directory on the way is refused, never followed."""
-    fd = os.open(top, os.O_RDONLY | os.O_DIRECTORY)
-    for i, part in enumerate(parts):
-        try:
-            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-        except FileNotFoundError:
-            os.close(fd)
-            return None
-        except OSError as e:
-            os.close(fd)
-            raise Refused(f"host-setup: {top / pathlib.PurePosixPath(*parts[:i + 1])} is a link or not a "
-                          f"directory ({e.strerror}); teardown never follows one")
-        os.close(fd)
-        fd = nxt
-    return fd
+        return H.read_manifest(path, host.seam, "host-setup")
+    except H.TeardownError as e:
+        raise Refused(str(e))
 
 
 def remove_at(top: pathlib.Path, parts: tuple, shown: str):
-    """`top`/`parts` removed: its parent reached by open_dir, the entry
-    itself unlinked or removed as a tree through that descriptor."""
-    fd = open_dir(top, parts[:-1])
-    if fd is None:
-        return
     try:
-        try:
-            st = os.stat(parts[-1], dir_fd=fd, follow_symlinks=False)
-        except FileNotFoundError:
-            return
-        if stat.S_ISDIR(st.st_mode):
-            shutil.rmtree(parts[-1], dir_fd=fd)
-        else:
-            os.unlink(parts[-1], dir_fd=fd)
-    except OSError as e:
-        raise Refused(f"host-setup: removing {shown}: {e}")
-    finally:
-        os.close(fd)
+        H.remove_at(top, parts, shown, "host-setup")
+    except H.TeardownError as e:
+        raise Refused(str(e))
 
 
 def cmd_teardown(host: Host, a):
@@ -1332,7 +1292,7 @@ def cmd_teardown(host: Host, a):
         if not (p == prefix or prefix in p.parents or p == build):
             raise Refused(f"host-setup: the manifest names {path}, outside the prefix {prefix} and not {build}")
     for unit in m["units"]:
-        if not REHEARSAL_UNIT.fullmatch(unit):
+        if not H.REHEARSAL_UNIT.fullmatch(unit):
             raise Refused(f"host-setup: the manifest names the unit {unit}, not a kozane-rehearsal-*.service")
     for unit in m["units"]:
         host.change(["systemctl", "stop", unit], ok_codes=(0, 5))

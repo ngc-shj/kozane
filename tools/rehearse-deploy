@@ -117,7 +117,6 @@ RELEASE_BIN = ROOT / "build/release/target/release/release"
 IMAGE = "kozane-dev:latest"
 
 PREFIX = "/opt/kozane-rehearsal"
-PREFIX_NAME = "kozane-rehearsal"
 PROD_UNIT = H.UNIT
 PROVISION_UNIT = HS.PROVISION_UNIT
 SWTPM_UNIT = "kozane-rehearsal-swtpm.service"
@@ -692,18 +691,9 @@ class Manifest:
 def check_prefix(prefix: str):
     """A plain absolute path, its own `kozane-rehearsal*` directory, and no
     production or system path: teardown removes it whole."""
-    p = pathlib.PurePosixPath(prefix)
-    if not p.is_absolute() or ".." in p.parts or str(p) != prefix or len(p.parts) < 3:
-        raise Refused(f"rehearse-deploy: --prefix {prefix!r} is not a plain absolute path two levels deep")
-    if not p.name.startswith(PREFIX_NAME):
-        raise Refused(f"rehearse-deploy: --prefix {prefix}: its last component must start with {PREFIX_NAME}")
-    hit = H.touches_production(prefix)
-    if hit:
-        raise Refused(f"rehearse-deploy: --prefix {prefix} touches the production path {hit}")
-    for system in ("/etc", "/usr", "/var/lib", "/run", "/proc", "/sys", "/dev", "/boot", *CLIENT_STATE):
-        s = pathlib.PurePosixPath(system)
-        if p == s or s in p.parents or p in s.parents:
-            raise Refused(f"rehearse-deploy: --prefix {prefix} touches the system path {system}")
+    why = H.rehearsal_prefix_problem(prefix, also=CLIENT_STATE)
+    if why:
+        raise Refused(f"rehearse-deploy: --prefix {why}")
 
 
 # ---------------------------------------------------------------- the log, root's (S2)
@@ -717,13 +707,26 @@ def check_prefix(prefix: str):
 # state.json are checked again on every load.
 
 
+def parent_problems(path: pathlib.Path, seam: H.Seam) -> list:
+    """hostspec.check_tree's rule for the directories above `path`: root's
+    (the trusted uid), writable by nobody else; the seam alone admits a
+    sticky directory (its /tmp)."""
+    return [why for d in [*reversed(path.parents)] if (why := H.writable_by_others(d, seam, sticky_ok=seam.seamed))]
+
+
 def check_log_parents(log: pathlib.Path, seam: H.Seam):
-    """hostspec.check_tree's rule for the directories above LOG: root's (the
-    trusted uid), writable by nobody else; the seam alone admits a sticky
-    directory (its /tmp)."""
-    problems = [why for d in [*reversed(log.parents)] if (why := H.writable_by_others(d, seam, sticky_ok=seam.seamed))]
+    problems = parent_problems(log, seam)
     if problems:
         raise Refused(f"rehearse-deploy: --log {log} lies under a directory a non-root user can write: "
+                      + "; ".join(problems))
+
+
+def check_prefix_parents(prefix: str, seam: H.Seam):
+    """Root makes, writes and chowns by path under the prefix: a parent
+    another user can write could swap the prefix for a link (round 2 N3)."""
+    problems = parent_problems(seam.p(prefix), seam)
+    if problems:
+        raise Refused(f"rehearse-deploy: --prefix {prefix} lies under a directory a non-root user can write: "
                       + "; ".join(problems))
 
 
@@ -878,6 +881,7 @@ def manifest_fields(release: pathlib.Path) -> dict:
 def cmd_prepare(a):
     run = Run(a, a.cmd)
     check_prefix(a.prefix)
+    check_prefix_parents(a.prefix, run.seam)
     try:
         ipaddress.IPv4Address(a.client_ip)
     except ValueError:
@@ -980,7 +984,7 @@ def provision(run: Run, round_: int, delete_keys: bool) -> str:
               "--record-sigs", sigs / f"{NODE}.record.sig1", sigs / f"{NODE}.record.sig2",
               "--delete-pub", rk / "delete-1.pub.pem", rk / "delete-2.pub.pem", "--slot-a", out / "slot-a.bin",
               "--record-keys", rk / "record-keys",
-              "--record-keys-sha256", (rk / "record-keys.sha256").read_text().strip()]
+              "--record-keys-sha256", hashlib.sha256((rk / "record-keys").read_bytes()).hexdigest()]
         if delete_keys:
             r = tool(PROVISION, *nv, capture=True, check=False)
             transcript.append(f"nv_without_delete_keys_exit={r.returncode}")
@@ -999,7 +1003,7 @@ def provision(run: Run, round_: int, delete_keys: bool) -> str:
             dst = h / "provisioned"
             shutil.rmtree(dst, ignore_errors=True)
             dst.mkdir(mode=0o755)
-            for f in ("srk.pub", "nv-names"):
+            for f in ("srk.pub", "nv-names", f"{NODE}.record"):
                 shutil.copyfile(out / f, dst / f)
     finally:
         swtpm_stop(run)
@@ -1179,6 +1183,7 @@ def curl_until(url: str) -> str:
 def cmd_client_keys(a):
     run = Run(a, a.cmd)
     check_prefix(a.prefix)
+    check_prefix_parents(a.prefix, run.seam)
     refuse_client_state(run)
     if os.path.lexists(run.seam.p(a.prefix)):
         raise Refused(f"rehearse-deploy: {a.prefix} exists; tear the last rehearsal down first")

@@ -183,3 +183,25 @@ Merged onto batch 1 (9080022): both batches had S10 in client-setup and rehearse
 | F12 | deploy.md: "Before you start" (the checkouts, the dev image) and "The rehearsal" (rehearse-deploy prepare at X, the root-only `--log`, REHEARSAL-OK at X, `host-check clean` and `client-setup clean` after teardown) before step 1 | — |
 
 Counts: DEPLOY-DOC-CASES new (40), KEYHOST-CASES 47 → 51. Six new check-selftest cases and two re-anchored, each red-proved on a scratch copy against its suite.
+
+## Code review round 2
+
+Findings at 039266f (code-review.md "Round 2"); each fixed with paired allow/deny cases and a check-selftest case per new guard, red-proved on a scratch copy against its suite.
+
+| ID | Fix | Boundary |
+|---|---|---|
+| R2-S1 | install-release compares release-pub's names, the `--expect-release-pub-sha256` list and, on a re-install, the installed release-keys' bytes right after the copies, before `release.py verify` and before the release's kozane-vm runs (`--build-info`, pin-firmware). The S5 and rotation denies assert that neither verify nor kozane-vm ran | — |
+| R2-S2 | hostspec now holds the manifest reader (root's, not group/other-writable, O_NOFOLLOW, 1 MiB), the descriptor removal walk (TeardownError), the rehearsal prefix rule and REHEARSAL_UNIT; host-setup, client-setup and rehearse-deploy use them. client-setup `clean` and `teardown-rehearsal` take only such a manifest, client units or `kozane-rehearsal-*.service`, and remove by the walk; the path-based `Host.remove` is gone. client.md sends operators to `rehearse-deploy client-teardown` | Six host-setup self-test anchors followed the code into hostspec |
+| R2-F1 | nodehost package refuses a `--provisioned` holding anything but regular files (a nested copy's shape) and an srk.pub whose Name (`000b` and the sha256 of its TPMT_PUBLIC) is not `<node>.record`'s srk_name, or no record; deploy.md replaces the copy (`rm -rf`, then `cp -r`); rehearse-deploy copies the record for its package | An SRK check alone would pass a nested copy: the old files agree with each other |
+| R2-F2, F4, S7 | deploy.md: record-keys' `--out` goes to the gateway host; `--record-keys-sha256` is the printed value; the D8 pipe (`ssh <key host> cat … | host-setup provision nv … --delete-keys-stdin`) is the named exception to "keys never leave their hosts" and an owner act; re-provisioning takes the ledger head's bundle, fresh `--out` directories, and keeps the installed slots. keyhost record-keys prints the sha256 and no longer writes record-keys.sha256 into the hand-off; rehearse-deploy hashes the file | — |
+| R2-F3 | provision (every step) refuses while kozane-vm.service is active or activating | — |
+| R2-F5, T17 | `keyhost release-pub-sums KEYDIR` prints release-pub's `sha256sum` lines alone and refuses a release-pub holding other files; log-release no longer prints them | — |
+| R2-S6 (F6, T14) | keyhost-docker and nodehost-docker refuse any `--*=*` argument; keyhost and nodehost parsers and subparsers take `allow_abbrev=False` | — |
+| R2-S3 | `prepare` and `client-keys` apply the log-parents rule to `--prefix`'s parents | — |
+| R2-S4 | check_tree adds `.cargo` and the three cargo target trees whole (about 7000 lstat calls) | — |
+| R2-S5 | tools/provision refuses `--policy-bin` as root | euid 0 simulated in-process |
+| R2-T13 | keyhost-docker-outside mutates the admitting pattern | — |
+| R2-T15 | test_deploy_doc: `--node ../gw1` and `GW1` denied beside `gw-1_a`; a 63-digit and an uppercase sha256 denied beside a valid one | — |
+| R2-T16 | The rehearsal's commands and the clean checks are fenced in deploy.md; test_deploy_doc checks a pipeline segment by segment, drops a redirect's target, treats `ssh` as external | — |
+
+Counts: HOST-SETUP-CASES 79 → 88, CLIENT-SETUP-CASES 43 → 53, REHEARSE-CASES 150 → 153, DEPLOY-DOC-CASES 40 → 55, KEYHOST-CASES 51 → 54, NODEHOST-CASES 38 → 43, PROVISION-FIXTURES 46 → 48. 19 new check-selftest cases, 10 re-anchored; 31 red-proved on scratch copies.

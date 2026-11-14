@@ -238,7 +238,6 @@ def world_cases(w: World) -> list:
     leak_release = d / "rel-leak"
     shutil.copytree(w.release, leak_release)
     rc, text = keyhost("log-release", w.kd, "--release", w.release, "--out", d / "r", *w.seams, env=w.env())
-    printed = text
     r = d / "r"
     ok = rc == 0 and sorted(p.name for p in r.iterdir()) == ["ack.allowed-signers", "ack.sig", "release", "release-pub",
                                                              "release.proof"]
@@ -252,14 +251,23 @@ def world_cases(w: World) -> list:
         ok = vrc == 0 and ack.returncode == 0 and (r / "release/manifest.sigsum-proof").is_file()
         text += vout + ack.stdout.decode() + ack.stderr.decode()
     out.append(("allow: a release logged, attached, verifying, and acked", ok, text))
-    # The printed lines are host-setup install-release's anchor (S5).
-    sums = "\n".join(printed.split("apart from the hand-off):\n", 1)[-1].splitlines()[:len(hostspec.RELEASE_KEY_FILES)])
+    # release-pub-sums' whole stdout is host-setup install-release's anchor
+    # (S5), the release-pub log-release handed on (round 2 N5, T17).
+    sums = subprocess.run([sys.executable, "-B", str(TOOL), "release-pub-sums", str(w.kd)], capture_output=True,
+                          text=True, cwd=ROOT)
     try:
-        listed = hostspec.parse_sha256sums(sums, hostspec.RELEASE_KEY_FILES)
+        listed = hostspec.parse_sha256sums(sums.stdout, hostspec.RELEASE_KEY_FILES)
     except ValueError as e:
         listed = str(e)
     want = {n: hashlib.sha256((r / "release-pub" / n).read_bytes()).hexdigest() for n in hostspec.RELEASE_KEY_FILES}
-    out.append(("allow: log-release prints release-pub's sha256sum lines", rc == 0 and listed == want, printed))
+    out.append(("allow: release-pub-sums prints exactly release-pub's sha256sum lines",
+                sums.returncode == 0 and listed == want and sums.stderr == "", sums.stdout + sums.stderr))
+    stray = d / "kd-stray"
+    shutil.copytree(w.kd, stray)
+    (stray / "public/release-pub/stray.pub").write_text("SYNTHETIC\n")
+    rc2, text2 = keyhost("release-pub-sums", stray)
+    out.append(("deny: release-pub-sums over a release-pub with another file", rc2 == 1
+                and "holds ['ed25519.pub', 'ml-dsa-65.pub', 'sigsum-submitter.pub', 'stray.pub']" in text2, text2))
 
     rc, text = keyhost("log-release", w.kd, "--release", leak_release, "--out", d / "r-leak", *w.seams,
                        env=w.env(KH_PLANT=str(w.kd / "release-keys/ed25519.key")))
@@ -334,20 +342,25 @@ def operator_cases(w: World) -> list:
     out.append(("deny: add-operators without a roster", rc == 1 and "roster.sha256: No such file or directory" in text
                 and not (bare / "operators").exists(), text))
 
+    # Round 2 N6: an abbreviated flag is not the flag keyhost-docker guards.
+    rc, text = keyhost("record-keys", kd, "--ou", d / "rk-abbrev")
+    out.append(("deny: record-keys with an abbreviated --ou", rc == 2 and "--out" in text
+                and not (d / "rk-abbrev").exists(), text))
     rc, text = keyhost("record-keys", kd, "--out", d / "rk")
     rk = d / "rk"
-    ok = rc == 0 and sorted(p.name for p in rk.iterdir()) == ["delete-1.pub.pem", "delete-2.pub.pem", "record-keys",
-                                                              "record-keys.sha256"]
+    # The sha256 is printed, never handed on beside the file it vouches for.
+    ok = rc == 0 and sorted(p.name for p in rk.iterdir()) == ["delete-1.pub.pem", "delete-2.pub.pem", "record-keys"]
     if ok:
         der = [subprocess.run(["openssl", "pkey", "-pubin", "-in", str(kd / f"public/{n}.pub.pem"), "-outform", "DER"],
                               capture_output=True).stdout for n in ("record-1", "record-2")]
         lines = "".join(f"{fid} {x[12:].hex()}\n" for x in der)
         digest = hashlib.sha256(lines.encode()).hexdigest()
         ok = ((rk / "record-keys").read_text() == lines and all(len(x) == 44 for x in der)
-              and (rk / "record-keys.sha256").read_text() == digest + "\n" and digest in text
+              and f"record-keys sha256 = {digest}" in text
               and all((rk / f"delete-{i}.pub.pem").read_bytes() == (kd / f"public/delete-{i}.pub.pem").read_bytes()
                       for i in (1, 2)))
-    out.append(("allow: record-keys writes both record keys for the fleet, the digest and the delete keys", ok, text))
+    out.append(("allow: record-keys writes both record keys for the fleet and the delete keys, and prints the digest",
+                ok, text))
 
     rc, text = keyhost("record-keys", w.kd, "--out", d / "rk-nofleet")
     out.append(("deny: record-keys without a fleet ID", rc == 1 and "add-operators first" in text
@@ -617,6 +630,10 @@ def docker_cases(w: World) -> list:
                     and "outside KEYDIR and the current directory" in text and argv is None, text))
     rc, text, argv = docker(here, "genesis", w.kd, "--work", w.kd / "w")
     out.append(("allow: keyhost-docker --work inside KEYDIR", rc == 0 and argv is not None, text))
+    # Round 2 N6: `--flag=value` would slip the guard; refused outright.
+    rc, text, argv = docker(here, "record-keys", w.kd, f"--out={d / 'elsewhere'}")
+    out.append(("deny: keyhost-docker --out=VALUE", rc == 2 and "write --flag value, not --flag=value" in text
+                and argv is None, text))
 
     nopin = d / "kh-nopin"
     shutil.copytree(w.kd, nopin)

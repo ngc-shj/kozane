@@ -25,14 +25,20 @@ configure: HANDOFF_DIR is `nodehost client-conf`'s --out, exactly
 client.conf and gateway.rp.pk. They go to /etc/kozane/client.conf and
 /etc/kozane/gw-rp.pub (the path client.conf names), root's, 0644; then
 `systemctl enable --now` both units.
+clean and teardown-rehearsal read MANIFEST only as host-setup does (code
+review S1): a regular file of root's that no one else can write, never a
+link, at most 1 MiB.
 clean: read-only; every check prints `ok <check>` or `FAIL <check>: ...`,
 then `checks=<n>`: nothing the manifest lists is left, no client key
 directory, no client.conf or gw-rp.pub, no client unit enabled or active
 (deploy plan D10, N8f). Exit 0 only when all are ok.
 teardown-rehearsal: disables and stops the manifest's units and removes its
-paths and its prefix. The prefix must equal --confirm and be no system
-directory; a path must lie under the prefix or be one of the client's
-state paths.
+paths and its prefix. The prefix must equal --confirm and be a rehearsal
+prefix as rehearse-deploy's (two levels deep, `kozane-rehearsal*`, no
+system directory); a path must lie under the prefix or be one of the
+client's state paths; a unit must be the client's or a
+`kozane-rehearsal-*.service`; all are checked before anything is stopped.
+Each item is removed by a walk from / that never follows a link.
 
 Never: an existing file written over (an equal one is left alone, another
 refuses by name), a key written, a capability set on a binary.
@@ -174,18 +180,6 @@ class Host:
         finally:
             staged.unlink()
         return True
-
-    def remove(self, fixed: str):
-        path = self.p(fixed)
-        if not os.path.lexists(path):
-            return
-        if self.dry:
-            print(f"dry-run: would remove {fixed}")
-            return
-        if path.is_dir() and not path.is_symlink():
-            shutil.rmtree(path)
-        else:
-            path.unlink()
 
     def workdir(self) -> pathlib.Path:
         """A private directory on /run (a tmpfs on the client host), for
@@ -421,11 +415,13 @@ def cmd_configure(host: Host, a):
 # ---------------------------------------------------------------- clean, teardown
 
 
-def manifest(path: str) -> dict:
+def manifest(host: Host, path: str) -> dict:
+    """rehearse-deploy's manifest, read as host-setup reads it (S1): root's,
+    no one else's to write, never through a link."""
     try:
-        return H.parse_manifest(pathlib.Path(path).read_text())
-    except (OSError, ValueError) as e:
-        raise Refused(f"client-setup: {path}: {e}")
+        return H.read_manifest(path, host.seam, "client-setup")
+    except H.TeardownError as e:
+        raise Refused(str(e))
 
 
 def unit_state(host: Host, verb: str, unit: str) -> str:
@@ -434,7 +430,7 @@ def unit_state(host: Host, verb: str, unit: str) -> str:
 
 
 def cmd_clean(host: Host, a):
-    m = manifest(a.manifest)
+    m = manifest(host, a.manifest)
     results = []
     for fixed in dict.fromkeys([m["prefix"], *m["paths"], *CLIENT_STATE]):
         results.append((f"absent {fixed}", None if not os.path.lexists(host.p(fixed)) else "present"))
@@ -450,30 +446,33 @@ def cmd_clean(host: Host, a):
         raise Refused("client-setup: the rehearsal left the items above")
 
 
-def touches(path: str, roots) -> str | None:
-    p = pathlib.PurePosixPath(path)
-    for r in map(pathlib.PurePosixPath, roots):
-        if p == r or r in p.parents or p in r.parents:
-            return str(r)
-    return None
-
-
 def cmd_teardown(host: Host, a):
-    m = manifest(a.manifest)
+    m = manifest(host, a.manifest)
     if m["prefix"] != a.confirm:
         raise Refused(f"client-setup: the manifest's prefix is {m['prefix']}, --confirm says {a.confirm}")
-    hit = touches(m["prefix"], SYSTEM) or touches(m["prefix"], CLIENT_STATE)
-    if m["prefix"] == "/" or hit:
-        raise Refused(f"client-setup: the prefix {m['prefix']} touches the system path {hit or '/'}")
+    why = H.rehearsal_prefix_problem(m["prefix"], also=SYSTEM)
+    if why:
+        raise Refused(f"client-setup: the manifest's prefix {why}")
+    # Membership, every item before anything is stopped or removed.
     prefix = pathlib.PurePosixPath(m["prefix"])
     for path in m["paths"]:
         if path not in CLIENT_STATE and prefix not in pathlib.PurePosixPath(path).parents:
             raise Refused(f"client-setup: the manifest names {path}, neither under {prefix} nor client state")
     for unit in m["units"]:
+        if unit not in UNITS and not H.REHEARSAL_UNIT.fullmatch(unit):
+            raise Refused(f"client-setup: the manifest names the unit {unit}, neither the client's nor a "
+                          "kozane-rehearsal-*.service")
+    for unit in m["units"]:
         host.change(["systemctl", "disable", "--now", unit], ok_codes=(0, 1, 5))
-    for path in m["paths"]:
-        host.remove(path)
-    host.remove(m["prefix"])
+    # Reached from the seam's root through descriptors, never a link.
+    for p in [*map(pathlib.PurePosixPath, m["paths"]), prefix]:
+        if host.dry:
+            print(f"dry-run: would remove {p}")
+            continue
+        try:
+            H.remove_at(host.seam.root, p.parts[1:], str(p), "client-setup")
+        except H.TeardownError as e:
+            raise Refused(str(e))
     print(f"client-setup: removed the rehearsal under {m['prefix']} and its client state")
 
 
