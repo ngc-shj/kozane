@@ -92,11 +92,17 @@ host-setup manufacture-tpm --expect-commit X
 host-check install
 ```
 
-- `install-system` builds the pinned QEMU 9.0. It moves the uplink onto
-  `br-kozane-out` through `netplan try`: confirm within the timeout, or
-  it reverts.
-- If another netplan file names the uplink, remove it from that file
-  first. Netplan merges files.
+- `install-system` builds the pinned QEMU 9.0. It moves the uplink and
+  its address onto `br-kozane-out` with `netplan apply` and reads the
+  result back; on a mismatch it removes its netplan file and applies the
+  rest. Run it from a session that does not ride the uplink (Wi-Fi,
+  tailscale): `netplan try` cannot revert bridge parameters, so there is
+  no timed confirmation.
+- If another netplan file names the uplink, move it aside first (for a
+  NetworkManager connection, its `/etc/netplan/90-NM-<uuid>.yaml`): netplan
+  merges files. `sudo netplan generate` must succeed beforehand; a file it
+  cannot parse (one left zero-filled by a crash, say) stops every netplan
+  run until it is moved aside.
 - `manufacture-tpm` refuses with swap on: `install-system` turns it off.
 - `host-check install` must print no `FAIL`.
 

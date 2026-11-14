@@ -1216,6 +1216,16 @@ CASES = [
      lambda t: append(t / "host/crates/kozane-vm/src/main.rs", "\nuse sigsum_wire as sw;\n")),
     ("P45 the release crate re-exported from main", {"P45"},
      lambda t: append(t / "host/crates/kozane-vm/src/main.rs", "\npub use release::manifest as m;\n")),
+    # Only allowed names, and no release:: path outside the `use`: the
+    # import alone must be what P45 refuses.
+    ("P45 the adjudicator imported by its allowed name", {"P45"},
+     lambda t: append(t / "host/crates/kozane-vm/src/pin.rs",
+                      "\nuse release::verify_release;\nfn v() { let _ = verify_release; }\n")),
+    ("P45 the adjudicator imported under another name", {"P45"},
+     lambda t: append(t / "host/crates/kozane-vm/src/pin.rs",
+                      "\nuse release::verify_release as second_adjudicator;\nfn v() { let _ = second_adjudicator; }\n")),
+    ("P45 an allowed name re-exported", {"P45"},
+     lambda t: append(t / "host/crates/kozane-vm/src/main.rs", "\npub use release::Release;\n")),
     # P40 (M9 plan C4, C10): the seams' two modules.
     ("P40 a test-seams cfg in the launcher's main", {"P40"},
      lambda t: append(t / "host/crates/kozane-vm/src/main.rs", '\n#[cfg(feature = "test-seams")]\nfn seam() {}\n')),

@@ -106,8 +106,11 @@ elif name == "useradd":
     with open(P("/etc/passwd"), "a") as f:
         f.write(f"{argv[-1]}:x:{uid}:{gid}::/nonexistent:/usr/sbin/nologin\n")
 elif name == "netplan":
-    state["moved"] = True
-    save()
+    # apply moves the uplink when kozane's file is there, and moves it back
+    # when it is gone; generate changes nothing. "stuck": apply moves nothing.
+    if argv[:1] == ["apply"] and not conf.get("stuck"):
+        state["moved"] = P("/etc/netplan/60-kozane.yaml").exists()
+        save()
 elif name == "swapoff":
     P("/proc/swaps").write_text("Filename\tType\tSize\tUsed\tPriority\n")
 elif name == "systemctl":
@@ -601,7 +604,7 @@ def case_empty_root(base) -> list:
                 all(line in printed.splitlines() for line in want), printed))
     netplan = w.p(H.NETPLAN).read_text() if w.p(H.NETPLAN).exists() else ""
     out.append(("run: the uplink's address moved onto br-kozane-out and was recorded",
-                f'addresses: ["{HOST_ADDR}"]' in netplan and "netplan try --timeout 120" in w.calls()
+                f'addresses: ["{HOST_ADDR}"]' in netplan and "netplan generate" in w.calls() and "netplan apply" in w.calls()
                 and w.p(H.HOST_CONF).read_text() == f"cpuset={CPUSET}\noutside_host_address={HOST_ADDR}\nuplink={UPLINK}\n",
                 netplan))
     backend = w.p("/etc/systemd/system/kozane-backend.service").read_text()
@@ -649,9 +652,29 @@ def case_dry_run(base) -> list:
     out.append(("dry-run: on an empty root it lists the QEMU build and the changes, and runs none",
                 rc == 0 and changing(e.calls()) == [] and snapshot(e.root) == snap
                 and "dry-run: would build QEMU 9.0.0 (https://download.qemu.org/qemu-9.0.0.tar.xz" in text
-                and "dry-run: would run: useradd" in text and "dry-run: would run: netplan try" in text
+                and "dry-run: would run: useradd" in text and "dry-run: would run: netplan apply" in text
                 and "dry-run: would run: swapoff -a" in text and "dry-run: would write /etc/netplan/60-kozane.yaml" in text,
                 text + "\n".join(changing(e.calls()))))
+    return out
+
+
+def case_netplan(base) -> list:
+    """`netplan try` cannot revert bridge parameters, so install-system
+    applies and reads back; a failure leaves neither kozane's netplan file
+    nor host.conf, and applies the rest again."""
+    out = []
+    for name, setting, needle in (("apply leaves the uplink where it was", ("stuck", True),
+                                   "after netplan apply br-kozane-out holds []"),
+                                  ("netplan fails", ("fail", {"netplan": 1}), "netplan generate")):
+        w = fresh(base, f"netplan-{setting[0]}")
+        w.settings[setting[0]] = setting[1]
+        w.save()
+        rc, text = w.system()
+        applies = [c for c in w.calls() if c.startswith("netplan apply")]
+        ok = (rc == 1 and needle in text and not w.p(H.NETPLAN).exists() and not w.p(H.HOST_CONF).exists()
+              and (len(applies) == 2 if setting[0] == "stuck" else True))
+        out.append((f"install-system deny: {name}; kozane's netplan file removed, no host.conf", ok,
+                    text + "\n".join(w.calls())))
     return out
 
 
@@ -1128,7 +1151,7 @@ def main() -> int:
     results = []
     with tempfile.TemporaryDirectory(prefix="host-setup-") as d:
         base = pathlib.Path(d)
-        for case in (case_empty_root, case_dry_run, case_reruns, case_tree_guards, case_teardown, case_provision,
+        for case in (case_empty_root, case_dry_run, case_netplan, case_reruns, case_tree_guards, case_teardown, case_provision,
                      case_delete_keys, case_install_release, case_qemu, case_text, case_one_mksecrets):
             results += case(base)
     bad = 0

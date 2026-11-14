@@ -22,7 +22,7 @@ a non-root user can write, or a build recorded at another commit, and
 
 | Step | What it does |
 |---|---|
-| `install-system --uplink IF --cpuset CPUS --gateway-toml F` | once per host, a re-run changes nothing: packages, the pinned QEMU, the users, the bridges (through `netplan try`), swap, KSM and sleep off, the cpuset, the console log's filesystem, the backend |
+| `install-system --uplink IF --cpuset CPUS --gateway-toml F` | once per host, a re-run changes nothing: packages, the pinned QEMU, the users, the bridges (`netplan apply`, read back), swap, KSM and sleep off, the cpuset, the console log's filesystem, the backend |
 | `install-node` | the node's directories, `vm.conf`, `swtpm.key` and the unit (not enabled); refuses a re-run |
 | `build --pin-file <roster.sha256>` | the shipped policy, release and mksecrets builds, the policy build pinned to the fleet's roster digest |
 | `manufacture-tpm` | the TPM state with its EK certificate (below) |

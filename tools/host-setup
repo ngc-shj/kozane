@@ -27,9 +27,10 @@ install-system (shared system state, D10; a re-run changes nothing):
 packages, QEMU built from the dev image's pinned source (docker/Dockerfile:
 its URL, sha256 and configure flags, --prefix /opt/kozane-qemu; the
 distribution's QEMU is below host.md's), the service users, the bridges
-through netplan (`netplan try`, which reverts unless confirmed: the
-uplink's addresses and routes move onto br-kozane-out and are recorded in
-/etc/kozane/host.conf, RM10-P7), swap, KSM and the sleep targets off, the
+through netplan (the uplink's addresses and routes move onto
+br-kozane-out and are recorded in /etc/kozane/host.conf, RM10-P7;
+`netplan generate`, `apply`, then read back, and a failure removes
+kozane's file and applies the rest), swap, KSM and the sleep targets off, the
 AllowedCPUs drop-ins (the complement of --cpuset), the console log's own
 filesystem, and the backend: a network namespace on br-kozane-in alone,
 its address, MAC and route from --gateway-toml, serving a fixed response
@@ -498,17 +499,22 @@ def install_users(host: Host):
                          "--shell", "/usr/sbin/nologin", name])
 
 
-def uplink_state(host: Host, uplink: str) -> tuple:
-    """The uplink's static addresses and its routes through a gateway."""
-    data = json.loads(host.ro(["ip", "-j", "addr", "show", "dev", uplink]) or "[]")
+def uplink_addrs(host: Host, dev: str) -> list:
+    """`dev`'s static addresses, link-local ones left out."""
     addrs = []
-    for link in data:
+    for link in json.loads(host.ro(["ip", "-j", "addr", "show", "dev", dev]) or "[]"):
         for a in link.get("addr_info", []):
             if a.get("scope") == "link":
                 continue
             if a.get("dynamic"):
-                raise Refused(f"host-setup: {uplink}'s address {a['local']} is dynamic; give it a static one")
+                raise Refused(f"host-setup: {dev}'s address {a['local']} is dynamic; give it a static one")
             addrs.append(str(ipaddress.ip_interface(f"{a['local']}/{a['prefixlen']}")))
+    return addrs
+
+
+def uplink_state(host: Host, uplink: str) -> tuple:
+    """The uplink's static addresses and its routes through a gateway."""
+    addrs = uplink_addrs(host, uplink)
     routes = []
     for family in ("-4", "-6"):
         for r in json.loads(host.ro(["ip", family, "-j", "route", "show", "dev", uplink]) or "[]"):
@@ -559,11 +565,24 @@ def install_network(host: Host, uplink: str, cpuset: str):
                           "outside_host_address": ",".join(addrs) or "none", "uplink": uplink})
     host.mkdir("/etc/netplan", 0o755)
     host.write(H.NETPLAN, render_netplan(uplink, addrs, routes).encode(), 0o600, new=True)
+    # `netplan try` refuses bridge parameters (it cannot revert them), and
+    # stp: false is one: generate checks the whole set, apply moves the
+    # uplink, and the result is read back. A failure removes the file and
+    # applies the rest; the uplink is left unconfigured, management being
+    # off the wired segment (D1, D-P5).
     try:
-        # Interactive: netplan reverts unless the owner confirms in time.
-        host.change(["netplan", "try", "--timeout", "120"], interactive=True)
+        host.change(["netplan", "generate"])
+        host.change(["netplan", "apply"])
+        if not host.dry:
+            moved_addrs = uplink_addrs(host, H.BRIDGE_OUT)
+            ports = {link.get("ifname") for link in
+                     json.loads(host.ro(["ip", "-j", "link", "show", "master", H.BRIDGE_OUT]) or "[]")}
+            if sorted(moved_addrs) != sorted(addrs) or ports != {uplink}:
+                raise Refused(f"host-setup: after netplan apply {H.BRIDGE_OUT} holds {moved_addrs} with ports "
+                              f"{sorted(ports)}, want {addrs} with [{uplink}]")
     except Refused:
         host.remove(H.NETPLAN)
+        host.change(["netplan", "apply"], ok_codes=(0, 1))
         raise
     host.mkdir(H.ETC, 0o755)
     host.write(H.HOST_CONF, record.encode(), 0o644, new=True)

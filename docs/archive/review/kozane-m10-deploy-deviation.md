@@ -211,3 +211,11 @@ Counts: HOST-SETUP-CASES 79 → 88, CLIENT-SETUP-CASES 43 → 53, REHEARSE-CASES
 | ID | Fix | Tests |
 |---|---|---|
 | R3-1 | host-setup teardown-rehearsal refuses a manifest prefix that `hostspec.rehearsal_prefix_problem` refuses (two levels deep, `kozane-rehearsal*`, no system or production path), after the production-path check so that check's messages stand | deny: prefix `/home/alice` with a matching `--confirm`. HOST-SETUP-CASES 88 → 89. Self-test `host-setup-teardown-prefix-rule`, red-proved on a scratch copy |
+
+## After the review: an outside finding and the first owner run
+
+| Finding | Fix | Tests |
+|---|---|---|
+| Outside review: P45's one-adjudicator check passes `use release::verify_release as second_adjudicator` (an allowed name imported under another name: a second call site the count cannot see) | check-pins refuses any `use` statement naming the release crate in the launcher sources; the launcher names it `release::…` at each use, as it already did | test_check_pins: the allowed name imported, imported under another name, an allowed name re-exported. CHECK-PINS-FIXTURES 447 → 450. Self-test `check-pins-p45-import` |
+| Owner run of step 0 on gx10 at eea05ce: `netplan try` refuses the bridge parameters (`reverting custom parameters for bridges and bonds is not supported`, exit 78), and `stp: false` cannot be dropped (netplan's default is STP on) | install-system runs `netplan generate`, then `netplan apply`, then reads back br-kozane-out's addresses and ports; on a mismatch or a failure it removes 60-kozane.yaml and applies the rest. No timed confirmation: management is off the wired segment (D1, D-P5), and a revert could not restore a file the operator moved aside anyway | allow: generate and apply ran, the address recorded; deny: apply leaves the uplink in place, netplan fails: no 60-kozane.yaml, no host.conf, apply run again. HOST-SETUP-CASES 89 → 91. Self-test `host-setup-netplan-readback` |
+| The same run: a NetworkManager file named enP7s7 (moved aside, as host-setup asked), and a zero-filled `90-NM-<uuid>.yaml` with no connection behind it made every netplan parse fail (netplan's own error path then crashed on the garbage) | deploy.md: move such files aside; `netplan generate` must succeed first | test_deploy_doc unchanged |

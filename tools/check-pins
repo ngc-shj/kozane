@@ -2080,8 +2080,15 @@ def check_pin_adjudicator(root: pathlib.Path, out: list):
         for m in re.finditer(r"\brelease\s*::\s*(\{|\*|\w+)", code):
             if m.group(1) not in PIN_RELEASE_NAMES:
                 out.append(f"P45 {rel}:{line(m)}: release::{m.group(1)}: verify_release is the adjudicator")
-        for m in re.finditer(r"\b(?:use|crate)\s+(?:::\s*)?release\b(?!\s*::)|\brelease\s+as\b", code):
+        for m in re.finditer(r"\bcrate\s+(?:::\s*)?release\b|\brelease\s+as\b", code):
             out.append(f"P45 {rel}:{line(m)}: `{m.group(0)}` binds the release crate under another name")
+        # Any import from it, an allowed name included (`use
+        # release::verify_release as v` is a second adjudicator call site
+        # the count above cannot see): the launcher names it fully qualified.
+        for m in re.finditer(r"\buse\b[^;]*;", code):
+            if re.search(r"\brelease\b", m.group(0)):
+                out.append(f"P45 {rel}:{line(m)}: `{' '.join(m.group(0).split())}` imports from the release crate: "
+                           "name it as release::... at each use")
         for m in re.finditer(r"\bsigsum_wire\b", code):
             out.append(f"P45 {rel}:{line(m)}: sigsum_wire in the launcher: verify_release is the adjudicator")
 
