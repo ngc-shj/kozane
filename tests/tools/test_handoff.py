@@ -234,6 +234,20 @@ def blob_cases(d: pathlib.Path) -> list:
     return out
 
 
+def constant_window_cases(d: pathlib.Path) -> list:
+    """A secret with a run of zeros (as the McEliece private key has) does
+    not refuse a file of zeros (a package's PCRs 0-7, in hex), and its
+    random part is still found."""
+    out = []
+    with tempfile.TemporaryDirectory(dir=d) as t:
+        c = Case(pathlib.Path(t), SECRET + bytes(48) + SECRET[::-1])
+        pcrs = ("00" * 32 + "\n") * 8
+        ok, why = c.pair(pcrs.encode(), (pcrs + SECRET.hex() + "\n").encode(), "hex")
+        out.append(("constant windows dropped: zero PCRs pass beside a zero run in the secret, its random part refused",
+                    ok, why))
+    return out
+
+
 def public_cases(d: pathlib.Path) -> list:
     out = []
     with tempfile.TemporaryDirectory(dir=d) as t:
@@ -271,7 +285,7 @@ def main() -> int:
     results = []
     with tempfile.TemporaryDirectory(prefix="handoff-") as d:
         for group in (form_cases, boundary_cases, admission_cases, secret_cases, marker_cases, blob_cases,
-                      public_cases, cli_cases):
+                      constant_window_cases, public_cases, cli_cases):
             results += group(pathlib.Path(d))
     bad = 0
     for name, ok, text in results:

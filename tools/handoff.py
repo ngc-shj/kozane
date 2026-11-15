@@ -40,6 +40,12 @@ Spans shorter than 16 bytes, and what is left of a span between public
 windows when shorter than 16 bytes, hold no 16-byte window and are not
 scanned. Every real key and seed is at least 32 bytes.
 
+A window of one byte repeated (a run of zeros, say) carries nothing of
+the secret and is dropped: the McEliece private key holds hundreds of
+zero windows, which matched the zero PCRs 0-7 in a package's public
+`pcrs` (M10 owner run). A random key holds one with probability about
+2^-120.
+
 Control class: fail-closed verification gate over the forms listed; not a
 boundary against a deliberate re-encoding (encryption, compression, another
 alphabet).
@@ -175,18 +181,22 @@ class Needles:
         return None
 
 
+def constant(window: bytes) -> bool:
+    return len(set(window)) == 1
+
+
 class SecretSet:
     def __init__(self, spans: list):
         self.raw, self.hex, self.b64 = Needles(WINDOW), Needles(2 * WINDOW), Needles(WINDOW)
         for s in spans:
             for i in range(len(s) - WINDOW + 1):
-                self.raw.add(s[i:i + WINDOW])
-            h = s.hex().encode()
-            for i in range(0, len(h) - 2 * WINDOW + 1, 2):
-                self.hex.add(h[i:i + 2 * WINDOW])
+                if not constant(s[i:i + WINDOW]):
+                    self.raw.add(s[i:i + WINDOW])
+                    self.hex.add(s[i:i + WINDOW].hex().encode())
             for core in b64_cores(s):
                 for i in range(0, len(core) - WINDOW + 1, 4):
-                    self.b64.add(core[i:i + WINDOW])
+                    if not constant(base64.b64decode(core[i:i + WINDOW])):
+                        self.b64.add(core[i:i + WINDOW])
         self.empty = not self.raw.full
 
     def found(self, data: bytes):
