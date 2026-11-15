@@ -40,11 +40,13 @@ Spans shorter than 16 bytes, and what is left of a span between public
 windows when shorter than 16 bytes, hold no 16-byte window and are not
 scanned. Every real key and seed is at least 32 bytes.
 
-A window of one byte repeated (a run of zeros, say) carries nothing of
-the secret and is dropped: the McEliece private key holds hundreds of
-zero windows, which matched the zero PCRs 0-7 in a package's public
-`pcrs` (M10 owner run). A random key holds one with probability about
-2^-120.
+A window in which one byte value fills half or more (a run of zeros and
+its edges) is dropped: the McEliece private key's control bits hold long
+zero runs, whose windows matched the zero PCRs 0-7 in a package's
+`pcrs` and the zero-padded data of every PD ELF in `published.img` (M10
+owner runs). A random window is one with probability about 2^-42, so a
+random key keeps all its windows to about 1 in 10^9; the rest of a
+low-entropy key is still scanned.
 
 Control class: fail-closed verification gate over the forms listed; not a
 boundary against a deliberate re-encoding (encryption, compression, another
@@ -181,8 +183,8 @@ class Needles:
         return None
 
 
-def constant(window: bytes) -> bool:
-    return len(set(window)) == 1
+def low_entropy(window: bytes) -> bool:
+    return max(window.count(b) for b in set(window)) * 2 >= len(window)
 
 
 class SecretSet:
@@ -190,12 +192,12 @@ class SecretSet:
         self.raw, self.hex, self.b64 = Needles(WINDOW), Needles(2 * WINDOW), Needles(WINDOW)
         for s in spans:
             for i in range(len(s) - WINDOW + 1):
-                if not constant(s[i:i + WINDOW]):
+                if not low_entropy(s[i:i + WINDOW]):
                     self.raw.add(s[i:i + WINDOW])
                     self.hex.add(s[i:i + WINDOW].hex().encode())
             for core in b64_cores(s):
                 for i in range(0, len(core) - WINDOW + 1, 4):
-                    if not constant(base64.b64decode(core[i:i + WINDOW])):
+                    if not low_entropy(base64.b64decode(core[i:i + WINDOW])):
                         self.b64.add(core[i:i + WINDOW])
         self.empty = not self.raw.full
 

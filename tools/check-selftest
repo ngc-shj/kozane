@@ -2170,7 +2170,7 @@ CASES = {
         "        if False:"),
         "FAIL deny: --policy-bin as root, the swtpm socket outside the rehearsal prefix"),
     "handoff-constant-windows": (["transparency"], lambda t: edit(
-        t, "tools/handoff.py", "    return len(set(window)) == 1\n", "    return False\n"),
+        t, "tools/handoff.py", "    return max(window.count(b) for b in set(window)) * 2 >= len(window)\n", "    return False\n"),
         "FAIL constant windows dropped: zero PCRs pass beside a zero run in the secret"),
     "keyhost-release-pub-names": (["transparency"], lambda t: edit(
         t, "tools/keyhost", "    if names != sorted(RELEASE_PUB_FILES):", "    if False:"),

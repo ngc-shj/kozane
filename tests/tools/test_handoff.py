@@ -235,16 +235,22 @@ def blob_cases(d: pathlib.Path) -> list:
 
 
 def constant_window_cases(d: pathlib.Path) -> list:
-    """A secret with a run of zeros (as the McEliece private key has) does
-    not refuse a file of zeros (a package's PCRs 0-7, in hex), and its
-    random part is still found."""
+    """A secret with a run of zeros (as the McEliece private key's control
+    bits have) refuses neither a file of zeros (a package's PCRs 0-7, in
+    hex) nor a binary holding the run's edge (`86` and zeros, as the PD
+    ELFs do); its random part is still found."""
     out = []
     with tempfile.TemporaryDirectory(dir=d) as t:
-        c = Case(pathlib.Path(t), SECRET + bytes(48) + SECRET[::-1])
+        c = Case(pathlib.Path(t), SECRET + b"\x86" + bytes(48) + b"\x16" + SECRET[::-1])
         pcrs = ("00" * 32 + "\n") * 8
         ok, why = c.pair(pcrs.encode(), (pcrs + SECRET.hex() + "\n").encode(), "hex")
         out.append(("constant windows dropped: zero PCRs pass beside a zero run in the secret, its random part refused",
                     ok, why))
+    with tempfile.TemporaryDirectory(dir=d) as t:
+        c = Case(pathlib.Path(t), SECRET + b"\x86" + bytes(48) + b"\x16" + SECRET[::-1])
+        elf = b"\x7fELF" + b"\x86" + bytes(15) + bytes(15) + b"\x16" + b"\x01\x02"
+        ok, why = c.pair(elf, elf + SECRET[:20], "raw")
+        out.append(("low-entropy windows dropped: a zero run's edges in a binary pass, the random part refused", ok, why))
     return out
 
 
