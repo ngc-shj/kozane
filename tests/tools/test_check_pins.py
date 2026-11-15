@@ -1196,6 +1196,9 @@ CASES = [
      lambda t: append(t / "crates/sigsum-wire/Cargo.toml", '\n[dependencies.ed25519-dalek]\nversion = "=2.1.1"\n')),
     ("P44 alloc outside cfg(test) in sigsum-wire", {"P44"},
      lambda t: edit(t / "crates/sigsum-wire/src/lib.rs", "#[cfg(test)]\nextern crate alloc;", "extern crate alloc;")),
+    # P46: a rule's prerequisite defined further down is empty when read.
+    ("P46 firmware defined after the rules that need it", {"P46"},
+     lambda t: (edit(t / "Makefile", "firmware ?= $(uboot)\n", ""), append(t / "Makefile", "\nfirmware ?= $(uboot)\n"))),
     # P45 (M10 plan C5): pin-firmware's adjudicator.
     ("P45 pin.rs parses the manifest itself", {"P45"},
      lambda t: edit(t / "host/crates/kozane-vm/src/pin.rs",

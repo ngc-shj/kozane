@@ -239,7 +239,7 @@ CASES_FOR_GATE = {
              # M10 deploy code review round 1 (batch 1): one per new guard.
              "host-setup-teardown-outside", "host-setup-teardown-unit", "host-setup-teardown-owner",
              "host-setup-teardown-mode", "host-setup-teardown-manifest-link", "host-setup-teardown-walk",
-             "host-setup-teardown-prefix-rule", "host-setup-netplan-readback", "host-setup-address-flag", "host-setup-address-restore", "host-setup-networkd", "host-setup-linklocal", "host-setup-uplink-flush", "host-setup-uplink-readback", "host-setup-apparmor-other", "host-setup-apparmor-write", "host-check-apparmor", "check-pins-p45-import",
+             "host-setup-teardown-prefix-rule", "host-setup-netplan-readback", "host-setup-address-flag", "host-setup-address-restore", "host-setup-networkd", "host-setup-linklocal", "host-setup-uplink-flush", "host-setup-uplink-readback", "host-setup-apparmor-other", "host-setup-apparmor-write", "host-check-apparmor", "check-pins-p45-import", "check-pins-p46-order",
              "host-setup-sources-tree", "host-setup-pin-name", "host-setup-seam-root", "host-setup-d8-umount",
              "host-setup-d8-namespace", "host-setup-handoff-swtpm", "host-setup-handoff-delete",
              "host-setup-step-inputs", "host-setup-seq-floor", "host-setup-launcher-after-pin",
@@ -1997,6 +1997,9 @@ CASES = {
     "check-pins-p45-import": (["pins"], lambda t: edit(
         t, "tools/check-pins", '            if re.search(r"\\brelease\\b", m.group(0)):', "            if False:"),
         "FAIL P45 the adjudicator imported under another name"),
+    "check-pins-p46-order": (["pins"], lambda t: edit(
+        t, "tools/check-pins", "            if defined.get(name, 0) > n:", "            if False:"),
+        "FAIL P46 firmware defined after the rules that need it"),
     "host-setup-address-flag": (["pins"], lambda t: edit(
         t, "tools/host-setup", "    if addrs and sorted(addrs) != sorted(wanted):", "    if False:"),
         "FAIL install-system deny: the uplink holds another address than --outside-host-address"),

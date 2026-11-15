@@ -126,6 +126,16 @@ image: pds kernel-config $(BUILD)/secrets-placeholder.bin $(BUILD)/pq-secrets-pl
 		-r $(BUILD)/report.txt \
 		-o $(loader)
 
+# The firmware, set before the first rule that names $(firmware) as a
+# prerequisite: make expands a rule's prerequisites as it reads the line,
+# so defined further down, package, run and package-fault-inject-% went
+# without it and a fresh checkout never built U-Boot (M10 owner run).
+uboot_tarball ?= /opt/u-boot/u-boot-2025.01.tar.bz2
+uboot := $(BUILD)/u-boot-shipped/u-boot.bin
+uboot_measure := $(BUILD)/u-boot-measure/u-boot.bin
+firmware ?= $(uboot)
+firmware_measure := $(uboot_measure)
+
 # The published image, its boot descriptor and the four blobs sealed to
 # one TPM's SRK and the image's PCR 8 (M5 plan C8, C11, M6 plan C12, M8
 # plan C10);
@@ -531,9 +541,7 @@ test-kzc: ct firmware host-launcher mksecrets-tool kzc-seams
 # boot); both come from the same command lines (tools/uboot-config).
 # LOCALVERSION= (set, though empty) keeps setlocalversion from appending
 # "+" for an untagged tree; the fragment turns LOCALVERSION_AUTO off.
-uboot_tarball ?= /opt/u-boot/u-boot-2025.01.tar.bz2
-uboot := $(BUILD)/u-boot-shipped/u-boot.bin
-uboot_measure := $(BUILD)/u-boot-measure/u-boot.bin
+# uboot_tarball, uboot and uboot_measure are set above, before package.
 .PHONY: uboot
 uboot: $(uboot) $(uboot_measure)
 
@@ -550,10 +558,9 @@ $(BUILD)/u-boot-%/u-boot.bin: support/u-boot/kozane.config support/u-boot/boot.c
 		|| { tail -30 $(BUILD)/u-boot-$*.log; exit 1; }
 
 # M9 plan C2: the firmware is U-Boot alone, run as -bios at EL1 (EL2 under
-# TCG, deviation D-2); TF-A left with M9 (D1). `firmware` is the shipped
-# variant, `firmware_measure` the one that stops after measuring.
-firmware ?= $(uboot)
-firmware_measure := $(uboot_measure)
+# TCG, deviation D-2); TF-A left with M9 (D1). `firmware` (the shipped
+# variant) and `firmware_measure` (the one that stops after measuring) are
+# set above, before package.
 .PHONY: firmware
 firmware: $(firmware) $(firmware_measure)
 
