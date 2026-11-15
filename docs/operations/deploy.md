@@ -32,8 +32,11 @@ Every host runs the same commit, X, the one you deploy:
     tree and any HEAD but `--expect-commit X`.
   - The session's own checkout, for `tools/nodehost-docker`. Its `package`
     records HEAD, so this one must be clean at X too.
-- **The client:** a root-owned checkout at X, with `make client` built in
-  it. `client-setup install` installs that build.
+- **The client:** a root-owned checkout at X and the dev image tagged
+  `kozane-dev:latest` (on an x86_64 host, `make -C docker image`'s native
+  build). `client-setup build` runs `make client` in it as root, with the
+  dev container's seccomp profile and `/dev/net/tun` for its kernel
+  WireGuard test; `client-setup install` installs that build.
 
 `keyhost-docker` and `nodehost-docker` need the dev image (`make -C
 docker image`) on their host.
@@ -119,6 +122,7 @@ checkouts:
 
 ```
 rehearse-deploy prepare --log <rehearsal log> --expect-commit X --template <NODEDIR>/gateway-template.toml
+client-setup build
 rehearse-deploy client-keys --log <client log>
 ```
 
@@ -166,6 +170,7 @@ Hand `<NODEDIR>/fleet/fleet.toml` to the key host.
 ## 3. The client's keys (client)
 
 ```
+client-setup build
 client-setup install
 kzc keygen
 client-setup export <hand-off: client entry>

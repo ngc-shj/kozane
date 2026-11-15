@@ -53,7 +53,9 @@ never writes over an existing file (an equal one is left alone), never
 writes a key and never sets a capability; `--dry-run` prints each change
 instead.
 
-1. `make client` builds the shipped `kzc` and `kzc-psk`. Then
+1. `client-setup build` runs `make client` in the dev image as root (the
+   dev container's seccomp profile and `/dev/net/tun`, for the kernel
+   WireGuard test), which builds the shipped `kzc` and `kzc-psk`. Then
    `client-setup install`: the group `kozane-net`, the users `kozane-net`
    (in it) and `kozane-psk`, both binaries to `/usr/bin` (each must report
    `SEAMS=0`), the units from `client/dist/` to `/etc/systemd/system/`,

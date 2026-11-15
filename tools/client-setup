@@ -3,12 +3,18 @@
 deploy plan C7; docs/operations/client.md), each one command run with sudo.
 
 Usage (every subcommand also takes --dry-run):
+  client-setup build
   client-setup install
   client-setup export DIR
   client-setup configure HANDOFF_DIR
   client-setup clean MANIFEST
   client-setup teardown-rehearsal MANIFEST --confirm PREFIX
 
+build: `make client` in the dev image (kozane-dev:latest), as root over
+this tree, with the dev container's seccomp profile and /dev/net/tun (its
+kernel WireGuard test runs in an unprivileged user and network namespace)
+and the image's own toolchain; then each shipped binary must report
+SEAMS=0.
 install: the group kozane-net, the users kozane-net (in it) and kozane-psk,
 the shipped kzc and kzc-psk (`make client`'s build/client/target-ship,
 each reporting SEAMS=0) to /usr/bin, the units from client/dist to
@@ -68,6 +74,11 @@ import hostspec as H  # noqa: E402
 import safecopy  # noqa: E402
 
 SHIP = ROOT / "build/client/target-ship/release"
+IMAGE = "kozane-dev:latest"
+# What `build` compiles as root and the target trees it leaves, which
+# `install` copies from and a later build reuses: none may be a non-root
+# user's to change (D11, as host-setup's CHECKED_SOURCES).
+BUILD_TOPS = ("client", "crates", "third_party", "docker", "Makefile", "build/client")
 DIST = ROOT / "client/dist"
 BINARIES = ("kzc", "kzc-psk")
 UNITS = ("kozane-psk.service", "kozane-net.service")
@@ -107,14 +118,22 @@ class Host:
     def p(self, fixed: str) -> pathlib.Path:
         return self.seam.p(fixed)
 
-    def run(self, cmd: list, *, change: bool, ok_codes=(0,)) -> tuple:
+    def run(self, cmd: list, *, change: bool, ok_codes=(0,), interactive=False) -> tuple:
         """(exit, stdout) of `cmd`. A changing command under --dry-run is
         printed instead. A missing binary or an exit outside `ok_codes` is
-        refused."""
+        refused. `interactive`: its output goes to the terminal, untimed."""
         cmd = [str(c) for c in cmd]
         if change and self.dry:
             print(f"dry-run: would run: {' '.join(cmd)}")
             return 0, ""
+        if interactive:
+            try:
+                r = subprocess.run(cmd)
+            except OSError as e:
+                raise Refused(f"client-setup: {pathlib.Path(cmd[0]).name}: {e}")
+            if r.returncode not in ok_codes:
+                raise Refused(f"client-setup: {' '.join([pathlib.Path(cmd[0]).name, *cmd[1:4]])} exited {r.returncode}")
+            return r.returncode, ""
         try:
             r = subprocess.run(cmd, capture_output=True, timeout=600)
         except (OSError, subprocess.TimeoutExpired) as e:
@@ -125,8 +144,8 @@ class Host:
             raise Refused(f"client-setup: {what} exited {r.returncode}" + (f": {detail}" if detail else ""))
         return r.returncode, r.stdout.decode(errors="replace")
 
-    def change(self, cmd: list, ok_codes=(0,)):
-        self.run(cmd, change=True, ok_codes=ok_codes)
+    def change(self, cmd: list, ok_codes=(0,), interactive=False):
+        self.run(cmd, change=True, ok_codes=ok_codes, interactive=interactive)
 
     def names(self, fixed: str) -> set:
         try:
@@ -208,6 +227,18 @@ def shipped(host: Host, name: str) -> bytes:
     if "SEAMS=0" not in info.splitlines() or "SEAMS=1" in info.splitlines():
         raise Refused(f"client-setup: {src} reports {info.strip()!r}, not the shipped build (SEAMS=0)")
     return src.read_bytes()
+
+
+def cmd_build(host: Host, a):
+    host.change(["docker", "run", "--rm", "--user", "0:0", "--network", "host", *H.DEV_IMAGE_ROOT_ENV,
+                 "--security-opt", f"seccomp={ROOT / 'docker/seccomp-userns.json'}", "--device", "/dev/net/tun",
+                 "--mount", f"type=bind,src={ROOT},dst=/work", IMAGE, "make", "-s", "-C", "/work", "client"],
+                interactive=True)
+    if host.dry:
+        return
+    for b in BINARIES:
+        shipped(host, b)
+    print("client-setup: built; next client-setup install")
 
 
 def cmd_install(host: Host, a):
@@ -482,6 +513,7 @@ def cmd_teardown(host: Host, a):
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="client-setup", description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
+    b = sub.add_parser("build")
     i = sub.add_parser("install")
     e = sub.add_parser("export")
     e.add_argument("dir")
@@ -492,7 +524,7 @@ def main(argv=None) -> int:
     t = sub.add_parser("teardown-rehearsal")
     t.add_argument("manifest")
     t.add_argument("--confirm", required=True)
-    for q in (i, e, c, cl, t):
+    for q in (b, i, e, c, cl, t):
         q.add_argument("--dry-run", action="store_true")
         q.add_argument("--root", default="/", help=argparse.SUPPRESS)
         q.add_argument("--trusted-uid", type=int, default=0, help=argparse.SUPPRESS)
@@ -505,12 +537,13 @@ def main(argv=None) -> int:
         if not host.seam.seamed and os.geteuid() != 0:
             raise Refused("client-setup: run it as root (sudo)")
         try:
-            H.check_tree(ROOT, [ROOT / "tools", DIST], [SHIP / "kzc", SHIP / "kzc-psk"], host.seam, "client-setup")
+            H.check_tree(ROOT, [ROOT / "tools", DIST, *(ROOT / s for s in BUILD_TOPS)], [SHIP / "kzc", SHIP / "kzc-psk"],
+                         host.seam, "client-setup")
         except H.TreeError as e:
             raise Refused(str(e))
         if a.dry_run:
             print("client-setup: dry run; nothing is written and no changing command runs")
-        {"install": cmd_install, "export": cmd_export, "configure": cmd_configure, "clean": cmd_clean,
+        {"build": cmd_build, "install": cmd_install, "export": cmd_export, "configure": cmd_configure, "clean": cmd_clean,
          "teardown-rehearsal": cmd_teardown}[a.cmd](host, a)
     except Refused as e:
         print(e, file=sys.stderr)

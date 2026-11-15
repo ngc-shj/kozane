@@ -251,7 +251,7 @@ CASES_FOR_GATE = {
              # Code review round 2: one per new guard.
              "host-setup-anchor-first", "host-setup-vm-active", "host-setup-cargo-tree", "host-setup-target-tree",
              "host-setup-node-form", "host-setup-record-keys-sha-form", "client-setup-teardown-manifest",
-             "client-setup-teardown-unit", "client-setup-teardown-walk", "rehearse-prefix-parents", "rehearse-dev-toolchain", "rehearse-seams-cwd", "host-setup-build-toolchain",
+             "client-setup-teardown-unit", "client-setup-teardown-walk", "rehearse-prefix-parents", "client-setup-build-netns", "client-setup-build-seams", "client-setup-build-tops", "rehearse-dev-toolchain", "rehearse-seams-cwd", "host-setup-build-toolchain",
              "provision-seam-root",
              # M10 deploy plan C7: one per client-setup guard and its handoff call site.
              "client-setup-dry-run", "client-setup-overwrite", "client-setup-seams", "client-setup-handoff",
@@ -2142,6 +2142,16 @@ CASES = {
         t, "tools/host-setup", '"--network", "host", *H.DEV_IMAGE_ROOT_ENV,\n                 "--mount"',
         '"--network", "host",\n                 "--mount"'),
         "FAIL guard allow: build runs as root on the image's toolchain and fetches none"),
+    "client-setup-build-netns": (["pins"], lambda t: edit(
+        t, "tools/client-setup", "\"--security-opt\", f\"seccomp={ROOT / 'docker/seccomp-userns.json'}\", \"--device\", \"/dev/net/tun\",\n",
+        "\n"),
+        "FAIL allow: build runs make client as root on the image's toolchain, with the dev seccomp and tun"),
+    "client-setup-build-seams": (["pins"], lambda t: edit(
+        t, "tools/client-setup", "    for b in BINARIES:\n        shipped(host, b)\n    print(\"client-setup: built", "    print(\"client-setup: built"),
+        "FAIL deny: build whose binaries report SEAMS=1"),
+    "client-setup-build-tops": (["pins"], lambda t: edit(
+        t, "tools/client-setup", "[ROOT / \"tools\", DIST, *(ROOT / s for s in BUILD_TOPS)]", "[ROOT / \"tools\", DIST]"),
+        "FAIL deny: build over a group-writable source it compiles as root"),
     "rehearse-prefix-parents": (["pins"], lambda t: edit(
         t, "tools/rehearse-deploy", '    if problems:\n        raise Refused(f"rehearse-deploy: --prefix {prefix} lies under',
         '    if False:\n        raise Refused(f"rehearse-deploy: --prefix {prefix} lies under'),
@@ -2948,7 +2958,8 @@ CASES = {
         "FAIL file deny: no LF"),
     "client-setup-writable-tree": (["pins"], lambda t: edit(
         t, "tools/client-setup",
-        '            H.check_tree(ROOT, [ROOT / "tools", DIST], [SHIP / "kzc", SHIP / "kzc-psk"], host.seam, "client-setup")\n',
+        '            H.check_tree(ROOT, [ROOT / "tools", DIST, *(ROOT / s for s in BUILD_TOPS)], [SHIP / "kzc", SHIP / "kzc-psk"],\n'
+        '                         host.seam, "client-setup")\n',
         "            pass\n"),
         "FAIL deny: tools/client-setup group-writable"),
     # Phase 2-5 self-check: one mksecrets path, the shipped-path pin, links.

@@ -34,8 +34,8 @@ through tools/safecopy.py. Everything else lives under the prefix (default
 and `host-check clean` / `client-setup clean` verify.
 
 Shared, assumed installed: `host-setup install-system` on gx10 (users,
-bridges, QEMU, the backend) and `make client` + `client-setup install`'s
-inputs on ul9c. --template is the gateway template install-system was run
+bridges, QEMU, the backend) and `client-setup build` on ul9c (client-keys
+runs install from it). --template is the gateway template install-system was run
 with, so the rehearsal's backend is the installed one. The taps are fixed
 names: every gx10 phase refuses while kozane-vm.service or host-setup's
 provisioning swtpm is active, and production stays stopped throughout. In

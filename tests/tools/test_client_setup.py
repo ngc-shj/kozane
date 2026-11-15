@@ -120,7 +120,7 @@ class World:
         self.bin.mkdir()
         (self.bin / "fakehost").write_text(FAKE.replace("__CONF__", repr(str(self.conf))))
         (self.bin / "fakehost").chmod(0o755)
-        for name in ("groupadd", "useradd", "systemctl", "modprobe", "setcap"):
+        for name in ("groupadd", "useradd", "systemctl", "modprobe", "setcap", "docker"):
             os.symlink("fakehost", self.bin / name)
         self.reset()
 
@@ -179,6 +179,38 @@ class World:
 
     def enabled(self) -> list:
         return json.loads(self.state.read_text())["enabled"] if self.state.exists() else []
+
+
+def build_cases(w: World) -> list:
+    """`make client` in the dev image with what its netns test needs; the
+    shipped binaries checked after it (the fake docker builds nothing: the
+    tree's stand-ins are the build)."""
+    out = []
+    w.reset()
+    rc, text, calls = w.run("build")
+    docker = next((c for c in calls if c.startswith("docker ")), "")
+    out.append(("allow: build runs make client as root on the image's toolchain, with the dev seccomp and tun",
+                rc == 0 and docker.startswith("docker run --rm --user 0:0 --network host --env RUSTUP_HOME=/home/dev/.rustup "
+                                              "--env CARGO_HOME=/home/dev/.cargo --env RUSTUP_AUTO_INSTALL=0 "
+                                              f"--security-opt seccomp={w.tree}/docker/seccomp-userns.json --device /dev/net/tun ")
+                and docker.endswith("kozane-dev:latest make -s -C /work client")
+                and "kzc --build-info" in calls and "kzc-psk --build-info" in calls, text + repr(calls)))
+    rc, text, calls = w.run("build", CS_SEAMS="1")
+    out.append(("deny: build whose binaries report SEAMS=1", rc == 1 and "not the shipped build (SEAMS=0)" in text, text))
+    src = w.tree / "crates/wg-core/src"
+    src.mkdir(parents=True)
+    (src / "lib.rs").write_text("// SYNTHETIC\n")
+    (src / "lib.rs").chmod(0o664)
+    rc, text, calls = w.run("build")
+    out.append(("deny: build over a group-writable source it compiles as root",
+                rc == 1 and "a non-root user can write" in text and "crates/wg-core/src/lib.rs" in text
+                and not any(c.startswith("docker") for c in calls), text))
+    shutil.rmtree(w.tree / "crates")
+    rc, text, calls = w.run("build", "--dry-run")
+    out.append(("dry-run: build prints the docker run and runs nothing",
+                rc == 0 and "dry-run: would run: docker run" in text and not any(c.startswith("docker") for c in calls),
+                text + repr(calls)))
+    return out
 
 
 def install_cases(w: World) -> list:
@@ -549,7 +581,7 @@ def main() -> int:
     results = []
     with tempfile.TemporaryDirectory(prefix="client-setup-") as d:
         w = World(pathlib.Path(d))
-        for cases in (tree_cases, install_cases, dry_run_cases, export_cases, export_dir_cases, seam_root_cases,
+        for cases in (tree_cases, build_cases, install_cases, dry_run_cases, export_cases, export_dir_cases, seam_root_cases,
                       configure_cases, clean_teardown_cases):
             results += cases(w)
     bad = 0
