@@ -210,8 +210,17 @@ def client_python_cases() -> list:
             "print('loaded')\n")
     r = subprocess.run([sys.executable, "-B", "-c", code, str(ROOT / "tools/rehearse-deploy")],
                        capture_output=True, text=True)
-    return [("client python: rehearse-deploy loads without tomllib", r.returncode == 0 and r.stdout == "loaded\n",
-             r.stdout + r.stderr)]
+    out = [("client python: rehearse-deploy loads without tomllib", r.returncode == 0 and r.stdout == "loaded\n",
+            r.stdout + r.stderr)]
+    # What 3.10 lacks and the dev image's Python has, so no run here finds
+    # it: shutil.rmtree's dir_fd (3.11) failed the owner's client teardown.
+    # A top-level tomllib import only: a gateway-only function may take it.
+    used = [f"{name}:{n}" for name in ("rehearse-deploy", "client-setup", "hostspec.py", "safecopy.py", "handoff.py")
+            for n, line in enumerate((ROOT / "tools" / name).read_text().splitlines(), 1)
+            if re.search(r"shutil\.rmtree\([^)]*dir_fd|^import tomllib\b|datetime\.UTC\b|hashlib\.file_digest", line)
+            and not line.lstrip().startswith("#")]
+    out.append(("client python: no Python 3.11 API in a client-side tool", used == [], " ".join(used)))
+    return out
 
 
 def dev_step_cases() -> list:

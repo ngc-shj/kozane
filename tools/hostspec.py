@@ -12,7 +12,6 @@ import ipaddress
 import os
 import pathlib
 import re
-import shutil
 import stat
 
 ETC = "/etc/kozane"
@@ -319,6 +318,22 @@ def open_dir(top: pathlib.Path, parts: tuple, tool: str):
     return fd
 
 
+def rmtree_at(dir_fd: int, name: str):
+    """`name` under `dir_fd` removed as a tree through descriptors, never
+    following a link: shutil.rmtree takes dir_fd from Python 3.11, and the
+    client host's is 3.10 (Ubuntu 22.04)."""
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    try:
+        for entry in os.listdir(fd):
+            if stat.S_ISDIR(os.stat(entry, dir_fd=fd, follow_symlinks=False).st_mode):
+                rmtree_at(fd, entry)
+            else:
+                os.unlink(entry, dir_fd=fd)
+    finally:
+        os.close(fd)
+    os.rmdir(name, dir_fd=dir_fd)
+
+
 def remove_at(top: pathlib.Path, parts: tuple, shown: str, tool: str):
     """`top`/`parts` removed: its parent reached by open_dir, the entry
     itself unlinked or removed as a tree through that descriptor."""
@@ -331,7 +346,7 @@ def remove_at(top: pathlib.Path, parts: tuple, shown: str, tool: str):
         except FileNotFoundError:
             return
         if stat.S_ISDIR(st.st_mode):
-            shutil.rmtree(parts[-1], dir_fd=fd)
+            rmtree_at(fd, parts[-1])
         else:
             os.unlink(parts[-1], dir_fd=fd)
     except OSError as e:
