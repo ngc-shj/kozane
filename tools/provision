@@ -6,11 +6,11 @@ node's anti-rollback NV state and its first bundle.
 
 Usage: provision --tcti TCTI --ek-root CERT --ek-intermediates CERTS --out FILE
        provision record --tcti TCTI --ledger DIR --keys-pub DIR --node NAME --out FILE
-                        (--expect-pin FILE | --policy-bin BIN [--expect-pin FILE])
+                        (--expect-pin FILE | --policy-bin BIN [--expect-pin FILE] [--rehearsal-prefix P])
        provision record-sign --record FILE --key PEM --out FILE
        provision nv --tcti TCTI --ledger DIR --keys-pub DIR --node NAME --record FILE
                     --record-sigs SIG SIG --delete-pub PEM PEM [--delete-keys PEM PEM]
-                    --slot-a FILE (--expect-pin FILE | --policy-bin BIN [--expect-pin FILE])
+                    --slot-a FILE (--expect-pin FILE | --policy-bin BIN [--expect-pin FILE] [--rehearsal-prefix P])
                     [--record-keys FILE --record-keys-sha256 HEX] [--node-dir DIR]
 
 The SRK flow, failing at the first step that fails:
@@ -64,7 +64,10 @@ only through TPM2_NV_UndefineSpaceSpecial with both operators' PolicySigned
 
 M10 Phase 4 (C3, D4, D6): the tools are release builds at fixed paths
 (tools/policy's shipped build, `make policy-tool`; mksecrets, `make
-mksecrets-tool`); `--policy-bin` is the fixtures' test-seams build. The
+mksecrets-tool`); `--policy-bin` is the fixtures' test-seams build, which
+root takes only with --rehearsal-prefix P (rehearse-deploy's): P a
+rehearsal prefix by hostspec's rule, and the swtpm socket and every output
+under it, so the seam never reaches a production TPM or path. The
 shipped policy build's compiled-in genesis pin must equal --expect-pin (the
 key host's roster.sha256, 64 hex digits and LF); a missing, malformed or
 different pin is refused. `nv` takes the fleet's record keys from
@@ -306,15 +309,34 @@ def check_pin(a, path: str, scratch: pathlib.Path):
         raise Refused(f"provision: --expect-pin {a.expect_pin}: {e}")
 
 
+def seam_as_root(a):
+    """Root's --policy-bin (code review R2-S5): only inside a rehearsal
+    prefix, with the swtpm socket and each output under it."""
+    if not a.rehearsal_prefix:
+        raise Refused("provision: --policy-bin is the fixtures' test seam; as root only with --rehearsal-prefix")
+    why = hostspec.rehearsal_prefix_problem(a.rehearsal_prefix)
+    if why:
+        raise Refused(f"provision: --rehearsal-prefix {why}")
+    prefix = os.path.realpath(a.rehearsal_prefix)
+    m = re.fullmatch(r"swtpm:path=(/[^,]+)", a.tcti)
+    named = {"--tcti": m.group(1) if m else a.tcti}
+    for flag in ("out", "slot_a", "node_dir"):
+        if getattr(a, flag, None):
+            named["--" + flag.replace("_", "-")] = getattr(a, flag)
+    for flag, path in named.items():
+        if not path.startswith("/") or not os.path.realpath(path).startswith(prefix + "/"):
+            raise Refused(f"provision: {flag} {path} lies outside --rehearsal-prefix {a.rehearsal_prefix}")
+
+
 def policy_binary(a, scratch: pathlib.Path) -> str:
     """tools/policy, checked by its build info before any other use (M10
     plan C4): the default path must be the shipped build (SEAMS=0, the
     production trust policy); `--policy-bin` is the fixtures' test-seams
     build (SEAMS=1). Anything else, build info missing included, is
     refused. Then its genesis pin (check_pin). As root (host-setup's
-    provisioning) the test seam is refused outright."""
+    provisioning) the test seam is the rehearsal's alone (seam_as_root)."""
     if a.policy_bin and os.geteuid() == 0:
-        raise Refused("provision: --policy-bin is the fixtures' test seam; refused as root")
+        seam_as_root(a)
     path, want = (str(a.policy_bin), "SEAMS=1") if a.policy_bin else (str(POLICY_BIN), "SEAMS=0")
     try:
         r = subprocess.run([path, "--build-info"], capture_output=True, text=True, cwd=ROOT)
@@ -652,6 +674,7 @@ def subcommand(name: str, argv: list) -> int:
             ap.add_argument(f"--{opt}", required=True)
         ap.add_argument("--policy-bin")
         ap.add_argument("--expect-pin")
+        ap.add_argument("--rehearsal-prefix")
     if name == "record":
         ap.add_argument("--out", required=True)
     if name == "record-sign":

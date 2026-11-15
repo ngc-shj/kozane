@@ -252,7 +252,7 @@ CASES_FOR_GATE = {
              "host-setup-anchor-first", "host-setup-vm-active", "host-setup-cargo-tree", "host-setup-target-tree",
              "host-setup-node-form", "host-setup-record-keys-sha-form", "client-setup-teardown-manifest",
              "client-setup-teardown-unit", "client-setup-teardown-walk", "rehearse-prefix-parents", "rehearse-client-python", "client-setup-build-netns", "client-setup-build-seams", "client-setup-build-tops", "rehearse-dev-toolchain", "rehearse-seams-cwd", "host-setup-build-toolchain",
-             "provision-seam-root",
+             "provision-seam-root", "provision-seam-root-paths",
              # M10 deploy plan C7: one per client-setup guard and its handoff call site.
              "client-setup-dry-run", "client-setup-overwrite", "client-setup-seams", "client-setup-handoff",
              "client-setup-gw-path", "client-setup-etc-mode", "client-setup-teardown-confirm",
@@ -2162,6 +2162,10 @@ CASES = {
     "provision-seam-root": (["pins"], lambda t: edit(
         t, "tools/provision", "    if a.policy_bin and os.geteuid() == 0:", "    if False:"),
         "FAIL deny: --policy-bin as root"),
+    "provision-seam-root-paths": (["pins"], lambda t: edit(
+        t, "tools/provision", '        if not path.startswith("/") or not os.path.realpath(path).startswith(prefix + "/"):',
+        "        if False:"),
+        "FAIL deny: --policy-bin as root, the swtpm socket outside the rehearsal prefix"),
     "keyhost-release-pub-names": (["transparency"], lambda t: edit(
         t, "tools/keyhost", "    if names != sorted(RELEASE_PUB_FILES):", "    if False:"),
         "FAIL deny: release-pub-sums over a release-pub with another file"),

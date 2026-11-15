@@ -954,7 +954,8 @@ def provision_args(run: Run) -> dict:
     kd, h = work / "keys", work / "h"
     return {"tcti": f"swtpm:path={run.host.p(pp(run, SOCKETS))}/tpm.sock",
             "common": ["--ledger", h / "v0/ledger", "--keys-pub", h / "v0/keys-pub", "--node", NODE,
-                       "--policy-bin", POLICY_SEAMS, "--expect-pin", kd / "public/roster.sha256"],
+                       "--policy-bin", POLICY_SEAMS, "--expect-pin", kd / "public/roster.sha256",
+                       "--rehearsal-prefix", run.host.p(run.state["prefix"])],
             "out": run.host.p(pp(run, H.PROVISIONED)), "h": h, "kd": kd}
 
 

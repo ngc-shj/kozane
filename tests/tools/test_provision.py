@@ -241,9 +241,28 @@ def seams_fixtures(run_dir: pathlib.Path, ledger: "Ledger", results: list):
                             "--ledger", ledger.dir, "--keys-pub", ledger.keys, "--node", "n1", "--out", out,
                             "--policy-bin", shipped], capture_output=True, text=True, cwd=ROOT)
         text = r.stdout + r.stderr
-        refused_root = "test seam; refused as root" in text
+        refused_root = "as root only with --rehearsal-prefix" in text
         results.append((name, r.returncode != 0 and not out.exists()
                         and (refused_root if euid else not refused_root and "want SEAMS=1" in text), text))
+    # As root the seam is the rehearsal's: a rehearsal prefix holding the
+    # swtpm socket and the output passes on to the build-info check; a
+    # socket or an output outside it, or no rehearsal prefix, refuses.
+    reh = run_dir / "kozane-rehearsal-p"
+    reh.mkdir()
+    sock = f"swtpm:path={reh}/run/kozane-swtpm/tpm.sock"
+    for name, prefix, tcti, dst, needle in (
+            ("allow: --policy-bin as root inside a rehearsal prefix", reh, sock, reh / "seams.record", "want SEAMS=1"),
+            ("deny: --policy-bin as root, the swtpm socket outside the rehearsal prefix", reh,
+             "swtpm:path=/run/kozane-swtpm/tpm.sock", reh / "seams.record", "--tcti /run/kozane-swtpm/tpm.sock lies outside"),
+            ("deny: --policy-bin as root, the output outside the rehearsal prefix", reh, sock, out, f"--out {out} lies outside"),
+            ("deny: --policy-bin as root under a prefix that is no rehearsal's", run_dir, sock, reh / "seams.record",
+             "its last component must start with kozane-rehearsal")):
+        launch = "import os; os.geteuid = lambda: 0; " + LAUNCH
+        r = subprocess.run([sys.executable, "-c", launch, str(TOOL), str(run_dir / "none"), "record", "--tcti", tcti,
+                            "--ledger", ledger.dir, "--keys-pub", ledger.keys, "--node", "n1", "--out", dst,
+                            "--policy-bin", shipped, "--rehearsal-prefix", prefix], capture_output=True, text=True, cwd=ROOT)
+        text = r.stdout + r.stderr
+        results.append((name, r.returncode != 0 and not dst.exists() and needle in text, text))
     zero, pin, upper = run_dir / "zero.sha256", run_dir / "roster.sha256", run_dir / "upper.sha256"
     zero.write_text("0" * 64 + "\n")
     pin.write_text(ledger.pin + "\n")
