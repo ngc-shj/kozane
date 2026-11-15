@@ -1049,7 +1049,8 @@ def boot(run: Run, release_seq: str):
     refuse_production_active(run)
     cpuset = HS.host_conf(run.host)["cpuset"]
     Manifest(run.log / "manifest").add("unit", VM_UNIT)
-    run.host.change(["systemd-run", f"--unit={VM_UNIT}", "--collect", "--quiet", "--property=KillMode=mixed",
+    run.host.change(["systemd-run", f"--unit={VM_UNIT}", f"--slice={H.VM_SLICE}", "--collect", "--quiet",
+                     "--property=KillMode=mixed",
                      "--property=TimeoutStopSec=30", "--property=LimitMEMLOCK=infinity", "--property=LimitCORE=0",
                      f"--property=CPUAffinity={cpuset}", "--", run.host.p(pp(run, H.LAUNCHER)),
                      "--root-prefix", run.host.p(run.state["prefix"])])

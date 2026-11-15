@@ -22,8 +22,8 @@ a non-root user can write, or a build recorded at another commit, and
 
 | Step | What it does |
 |---|---|
-| `install-system --uplink IF --cpuset CPUS --gateway-toml F --outside-host-address CIDR\|none` | once per host, a re-run changes nothing: packages, the pinned QEMU, the users, the bridges (`netplan apply`, read back), swap, KSM and sleep off, the cpuset, the console log's filesystem, the backend |
-| `install-node` | the node's directories, `vm.conf`, `swtpm.key` and the unit (not enabled); refuses a re-run |
+| `install-system --uplink IF --cpuset CPUS --gateway-toml F --outside-host-address CIDR\|none` | once per host, a re-run changes nothing: packages, the pinned QEMU, the users, the bridges (`netplan apply`, read back), swap, KSM and sleep off, the cpuset, `kozane.slice` and the unit in it (not enabled), the console log's filesystem, the backend |
+| `install-node` | the node's directories, `vm.conf` and `swtpm.key`; refuses a re-run |
 | `build --pin-file <roster.sha256>` | the shipped policy, release and mksecrets builds, the policy build pinned to the fleet's roster digest |
 | `manufacture-tpm` | the TPM state with its EK certificate (below) |
 | `provision clear`, `record`, `nv` | the runbook's provisioning on that state (below) |
@@ -63,8 +63,8 @@ sealed (H2).
 | Requirement | Setting | Why |
 |---|---|---|
 | [HC-smt] SMT off | `nosmt` on the kernel command line, or `/sys/devices/system/cpu/smt/control` reads `notsupported` | A19 |
-| [HC-affinity] the VM's cores pinned | `CPUAffinity=` in the unit: the cores `/etc/kozane/host.conf` records as `cpuset` | A19 |
-| [HC-cpuset] the VM's cores shared with nothing else | `AllowedCPUs=` drop-ins give `system.slice`, `user.slice` and `init.scope` every online core outside `cpuset` | A19 |
+| [HC-affinity] the VM's cores pinned | `CPUAffinity=` in the unit: the cores `/etc/kozane/host.conf` records as `cpuset`, and `Slice=kozane.slice` (in `system.slice`, which holds none of them, systemd fails the unit with 215/CPUAFFINITY) | A19 |
+| [HC-cpuset] the VM's cores shared with nothing else | `AllowedCPUs=` drop-ins give `system.slice`, `user.slice` and `init.scope` every online core outside `cpuset`; `kozane.slice` has `AllowedCPUs=` exactly `cpuset` | A19 |
 | [HC-ksm] KSM off | `/sys/kernel/mm/ksm/run` reads 0, and `ksmtuned` masked | A19 |
 | [HC-swap] swap off | `/proc/swaps` lists no entry | H2; `host-setup` keeps the swtpm CA and the delete keys on a `noswap` tmpfs and refuses to run with swap on |
 | [HC-sleep] hibernation off | `hibernate.target` and `hybrid-sleep.target` masked | H2 |
@@ -260,6 +260,7 @@ KillMode=mixed
 TimeoutStopSec=30
 LimitMEMLOCK=infinity
 LimitCORE=0
+Slice=kozane.slice
 CPUAffinity=<cpuset from /etc/kozane/host.conf>
 
 [Install]

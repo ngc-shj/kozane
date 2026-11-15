@@ -124,7 +124,7 @@ elif name == "systemctl":
                                          else "not-found"))
         elif prop in ("ActiveState", "InvocationID"):
             print(u.get(prop, "inactive" if prop == "ActiveState" else ""))
-        elif prop in ("AllowedCPUs", "CPUAffinity", "LimitCORE", "LimitMEMLOCK"):
+        elif prop in ("AllowedCPUs", "CPUAffinity", "LimitCORE", "LimitMEMLOCK", "Slice"):
             v = unit_prop(unit, prop)
             print(v if v is not None else {"LimitCORE": "infinity", "LimitMEMLOCK": "8388608"}.get(prop, ""))
     elif argv[0] == "mask":
@@ -759,6 +759,14 @@ def case_reruns(base) -> list:
     out.append(("re-run: install-system is a no-op (QEMU at 9.0.0 kept, nothing changed)",
                 rc == 0 and "QEMU 9.0.0 is at /opt/kozane-qemu" in text and changing(w.calls()) == [],
                 text + "\n".join(changing(w.calls()))))
+    # gx10's unit, from before kozane.slice: a re-run converges it.
+    unit = w.p(f"{H.UNIT_DIR}/{H.UNIT}")
+    unit.write_text(unit.read_text().replace(f"Slice={H.VM_SLICE}\n", ""))
+    rc, text = w.system()
+    out.append(("re-run: install-system puts an older unit into kozane.slice, which holds only the VM's cores",
+                rc == 0 and f"Slice={H.VM_SLICE}\nCPUAffinity={CPUSET}\n" in unit.read_text()
+                and w.p(f"{H.UNIT_DIR}/{H.VM_SLICE}").read_text().endswith(f"[Slice]\nAllowedCPUs={CPUSET}\n"),
+                text + unit.read_text()))
     rc, text = w.setup("install-node")
     out.append(("re-run: install-node refuses by name", rc == 1 and "install-node ran here before" in text, text))
     rc, text = w.setup("manufacture-tpm")

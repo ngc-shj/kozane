@@ -239,7 +239,7 @@ CASES_FOR_GATE = {
              # M10 deploy code review round 1 (batch 1): one per new guard.
              "host-setup-teardown-outside", "host-setup-teardown-unit", "host-setup-teardown-owner",
              "host-setup-teardown-mode", "host-setup-teardown-manifest-link", "host-setup-teardown-walk",
-             "host-setup-teardown-prefix-rule", "host-setup-netplan-readback", "host-setup-address-flag", "host-setup-address-restore", "host-setup-networkd", "host-setup-linklocal", "host-setup-uplink-flush", "host-setup-uplink-readback", "host-setup-apparmor-other", "host-setup-apparmor-write", "host-check-apparmor", "check-pins-p45-import", "check-pins-p46-order",
+             "host-setup-teardown-prefix-rule", "host-setup-netplan-readback", "host-setup-address-flag", "host-setup-address-restore", "host-setup-networkd", "host-setup-vm-slice", "host-setup-unit-converges", "host-check-vm-slice", "host-setup-linklocal", "host-setup-uplink-flush", "host-setup-uplink-readback", "host-setup-apparmor-other", "host-setup-apparmor-write", "host-check-apparmor", "check-pins-p45-import", "check-pins-p46-order",
              "host-setup-sources-tree", "host-setup-pin-name", "host-setup-seam-root", "host-setup-d8-umount",
              "host-setup-d8-namespace", "host-setup-handoff-swtpm", "host-setup-handoff-delete",
              "host-setup-step-inputs", "host-setup-seq-floor", "host-setup-launcher-after-pin",
@@ -2007,6 +2007,15 @@ CASES = {
         t, "tools/host-setup", '            host.change(["ip", "addr", "replace", a, "dev", uplink], ok_codes=(0, 1, 2))',
         "            pass"),
         "FAIL install-system deny: apply leaves the uplink where it was"),
+    "host-setup-vm-slice": (["pins"], lambda t: edit(
+        t, "tools/host-setup", "LimitCORE=0\nSlice=kozane.slice\nCPUAffinity", "LimitCORE=0\nCPUAffinity"),
+        "FAIL run: then host-check install is all ok"),
+    "host-setup-unit-converges": (["pins"], lambda t: edit(
+        t, "tools/host-setup", "    if host.write(f\"{H.UNIT_DIR}/{H.UNIT}\", VM_UNIT.format(cpuset=H.render_cpus(vm)).encode(), 0o644):\n        changed = True\n", ""),
+        "FAIL run: the whole sequence on an empty root"),
+    "host-check-vm-slice": (["pins"], lambda t: edit(
+        t, "tools/host-check", "    if slice_ != H.VM_SLICE:", "    if False:"),
+        "FAIL deny: HC-affinity in system.slice"),
     "host-setup-networkd": (["pins"], lambda t: edit(
         t, "tools/host-setup", '    quiet = "      renderer: networkd\\n      dhcp4: false\\n',
         '    quiet = "      dhcp4: false\\n'),

@@ -136,6 +136,8 @@ def responses() -> dict:
     }
     for unit in H.CPUSET_UNITS:
         r[show.format("AllowedCPUs", unit)] = [0, "0-15\n"]
+    r[show.format("AllowedCPUs", H.VM_SLICE)] = [0, f"{CPUSET}\n"]
+    r[show.format("Slice", H.UNIT)] = [0, f"{H.VM_SLICE}\n"]
     return r
 
 
@@ -422,9 +424,13 @@ CASES = {
     "HC-cpuset": ([("user.slice on every core", respond(SHOW.format("AllowedCPUs", "user.slice"), 0, "\n"),
                     "user.slice AllowedCPUs=(all), want 0-15"),
                    ("init.scope on the VM's", respond(SHOW.format("AllowedCPUs", "init.scope"), 0, "0-19\n"),
-                    "init.scope AllowedCPUs=0-19, want 0-15")],
+                    "init.scope AllowedCPUs=0-19, want 0-15"),
+                   ("the VM's slice on every core", respond(SHOW.format("AllowedCPUs", H.VM_SLICE), 0, "\n"),
+                    "kozane.slice AllowedCPUs=(all), want 16-19")],
                   (remove("/sys/devices/system/cpu/online"), "cpu/online: No such file")),
-    "HC-affinity": ([("every core", respond(SHOW.format("CPUAffinity", H.UNIT), 0, "0-19\n"), "CPUAffinity=0-19, want 16-19")],
+    "HC-affinity": ([("every core", respond(SHOW.format("CPUAffinity", H.UNIT), 0, "0-19\n"), "CPUAffinity=0-19, want 16-19"),
+                     ("in system.slice", respond(SHOW.format("Slice", H.UNIT), 0, "system.slice\n"),
+                      "Slice=system.slice, want kozane.slice")],
                     (respond(SHOW.format("CPUAffinity", H.UNIT), 0, "x-y\n"), "CPUAffinity='x-y'")),
     "HC-unit-limits": ([("core dumps", respond(SHOW.format("LimitCORE", H.UNIT), 0, "infinity\n"), "LimitCORE=infinity, want 0"),
                         ("a memlock limit", respond(SHOW.format("LimitMEMLOCK", H.UNIT), 0, "8388608\n"),

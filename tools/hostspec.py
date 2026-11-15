@@ -71,6 +71,10 @@ MEDIA = ("u-boot.bin", "published.img", "boot.desc")
 ENVELOPES = {"secrets.env": "key", "pq_secrets.env": "pq", "tls_secrets.env": "tls", "audit_secrets.env": "audit"}
 SLOTS = ("slot-a.bin", "slot-b.bin")
 CPUSET_UNITS = ("system.slice", "user.slice", "init.scope")
+# The VM's own slice, AllowedCPUs= its cpuset: a unit left in system.slice
+# (the cores outside cpuset) cannot set CPUAffinity= to the VM's cores and
+# fails with 215/CPUAFFINITY (the M10 rehearsal's first boot).
+VM_SLICE = "kozane.slice"
 SLEEP_TARGETS = ("hibernate.target", "hybrid-sleep.target")
 
 KERNEL_MIN = "6.17"

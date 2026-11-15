@@ -451,7 +451,7 @@ def cpuset(ctx) -> set:
         raise unevaluable(f"{H.HOST_CONF}: {e}")
 
 
-@check("HC-cpuset", INSTALL, "AllowedCPUs=", *H.CPUSET_UNITS)
+@check("HC-cpuset", INSTALL, "AllowedCPUs=", *H.CPUSET_UNITS, H.VM_SLICE)
 def allowed_cpus(ctx):
     try:
         online = H.parse_cpus(ctx.read("/sys/devices/system/cpu/online"))
@@ -466,10 +466,16 @@ def allowed_cpus(ctx):
             raise unevaluable(f"{unit} AllowedCPUs={value!r}")
         if got != want:
             raise Fail(f"{unit} AllowedCPUs={value or '(all)'}, want {H.render_cpus(want)}")
+    value = ctx.show(H.VM_SLICE, "AllowedCPUs")
+    if value.strip() != H.render_cpus(cpuset(ctx)):
+        raise Fail(f"{H.VM_SLICE} AllowedCPUs={value.strip() or '(all)'}, want {H.render_cpus(cpuset(ctx))}")
 
 
-@check("HC-affinity", INSTALL, "CPUAffinity=")
+@check("HC-affinity", INSTALL, "CPUAffinity=", H.VM_SLICE)
 def affinity(ctx):
+    slice_ = ctx.show(H.UNIT, "Slice").strip()
+    if slice_ != H.VM_SLICE:
+        raise Fail(f"{H.UNIT} Slice={slice_ or '(none)'}, want {H.VM_SLICE}: system.slice holds none of its cores")
     value = ctx.show(H.UNIT, "CPUAffinity")
     try:
         got = H.parse_cpus(value)

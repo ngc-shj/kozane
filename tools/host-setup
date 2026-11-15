@@ -34,13 +34,14 @@ each link rendered by networkd, which keeps link-local addresses off;
 `netplan generate`, `apply`, then read back, and a failure removes
 kozane's file and applies the rest), swtpm's AppArmor site include
 (kozane's paths; other rules there refuse), swap, KSM and the sleep targets off, the
-AllowedCPUs drop-ins (the complement of --cpuset), the console log's own
-filesystem, and the backend: a network namespace on br-kozane-in alone,
+AllowedCPUs drop-ins (the complement of --cpuset), kozane.slice on
+--cpuset and kozane-vm.service in it (CPUAffinity --cpuset, not
+enabled), the console log's own filesystem, and the backend: a network namespace on br-kozane-in alone,
 its address, MAC and route from --gateway-toml, serving a fixed response
 under DynamicUser, ProtectSystem=strict and NoNewPrivileges.
 
-install-node: the node's directories, vm.conf, swtpm.key and the unit
-(CPUAffinity from host.conf, not enabled). It refuses a re-run.
+install-node: the node's directories, vm.conf and swtpm.key (host.conf
+must exist). It refuses a re-run.
 manufacture-tpm (D3): in a private mount namespace, an EK CA on a noswap
 tmpfs, the TPM state with its EK certificate, the CA's certificates as
 ek-root.pem and ek-intermediates.pem; the CA's keys go with the tmpfs. It
@@ -152,6 +153,7 @@ KillMode=mixed
 TimeoutStopSec=30
 LimitMEMLOCK=infinity
 LimitCORE=0
+Slice=kozane.slice
 CPUAffinity={cpuset}
 
 [Install]
@@ -682,6 +684,13 @@ def install_cpuset(host: Host, cpuset: str) -> bool:
                       f"[{section}]\nAllowedCPUs={H.render_cpus(rest)}\n".encode(), 0o644):
             changed = True
             host.change(["systemctl", "set-property", "--runtime", unit, f"AllowedCPUs={H.render_cpus(rest)}"])
+    if host.write(f"{H.UNIT_DIR}/{H.VM_SLICE}", f"[Unit]\nDescription=Kozane gateway VM's cores\n\n"
+                  f"[Slice]\nAllowedCPUs={H.render_cpus(vm)}\n".encode(), 0o644):
+        changed = True
+    # The unit takes only the cpuset, so it is written here, where a re-run
+    # converges it, not by install-node, which never runs twice.
+    if host.write(f"{H.UNIT_DIR}/{H.UNIT}", VM_UNIT.format(cpuset=H.render_cpus(vm)).encode(), 0o644):
+        changed = True
     return changed
 
 
@@ -812,7 +821,7 @@ def cmd_install_node(host: Host, a):
     for fixed in (H.VM_CONF, H.SWTPM_KEY):
         if os.path.lexists(host.p(pp(fixed))):
             raise Refused(f"host-setup: {pp(fixed)} exists: install-node ran here before; it never runs twice")
-    cpuset = host_conf(host)["cpuset"]
+    host_conf(host)
     host.owner(H.SWTPM_USER)
     host.mkdir(pp(H.ETC), 0o755)
     host.write(pp(H.VM_CONF), H.VM_CONF_TEXT.encode(), 0o644, new=True)
@@ -822,8 +831,6 @@ def cmd_install_node(host: Host, a):
         host.mkdir(pp(fixed), 0o755)
     host.mkdir(pp(H.SWTPM_STATE), 0o700, H.SWTPM_USER)
     host.mkdir(pp(H.LOG_DIR), 0o700)
-    host.mkdir(pp(H.UNIT_DIR), 0o755)
-    host.write(pp(f"{H.UNIT_DIR}/{H.UNIT}"), VM_UNIT.format(cpuset=cpuset).encode(), 0o644)
     if a.prefix:
         kvm = host.p(pp("/dev/kvm"))
         if not os.path.lexists(kvm):
@@ -832,9 +839,7 @@ def cmd_install_node(host: Host, a):
                 print(f"dry-run: would link {pp('/dev/kvm')} to /dev/kvm")
             else:
                 kvm.symlink_to("/dev/kvm")
-    else:
-        host.change(["systemctl", "daemon-reload"])
-    print(f"host-setup: install-node done{' under ' + a.prefix if a.prefix else ''} (the unit is not enabled)")
+    print(f"host-setup: install-node done{' under ' + a.prefix if a.prefix else ''}")
 
 
 # ---------------------------------------------------------------- build
