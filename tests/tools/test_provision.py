@@ -61,7 +61,7 @@ LAUNCH = ("import pathlib, sys; src = sys.argv[1]; g = {'__file__': src, '__name
           "exec(compile(open(src).read(), src, 'exec'), g); g['RECORD_KEYS'] = pathlib.Path(sys.argv[2]); "
           "sys.argv = [src] + sys.argv[3:]; sys.exit(g['main']())")
 RECORD_DOMAIN = b"kozane-reprovision-v1\0"
-FIXTURES = 48
+FIXTURES = 52
 
 
 def make_ca(run_dir: pathlib.Path, name: str) -> pathlib.Path:
