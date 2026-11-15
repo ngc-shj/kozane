@@ -138,6 +138,9 @@ def responses() -> dict:
         r[show.format("AllowedCPUs", unit)] = [0, "0-15\n"]
     r[show.format("AllowedCPUs", H.VM_SLICE)] = [0, f"{CPUSET}\n"]
     r[show.format("Slice", H.UNIT)] = [0, f"{H.VM_SLICE}\n"]
+    r[show.format("ActiveState", H.BACKEND_UNIT)] = [0, "active\n"]
+    r[f"ip -j link show master {H.BRIDGE_IN}"] = [0, json.dumps([{"ifindex": 9, "ifname": H.BACKEND_VETH,
+                                                                  "master": H.BRIDGE_IN}]) + "\n"]
     return r
 
 
@@ -410,6 +413,12 @@ CASES = {
                        "br-kozane-in holds ['10.99.0.254/24']")],
                      (respond(f"ip -j addr show dev {H.BRIDGE_IN}", 1, 'Device "br-kozane-in" does not exist.\n'),
                       "exited 1")),
+    "HC-backend": ([("failed", respond(SHOW.format("ActiveState", H.BACKEND_UNIT), 0, "failed\n"),
+                     "kozane-backend.service is failed, not active"),
+                    ("the veth off the bridge", respond(f"ip -j link show master {H.BRIDGE_IN}", 0, "[]\n"),
+                     "does not hold the backend's kb-host")],
+                   (respond(f"ip -j link show master {H.BRIDGE_IN}", 1, 'Device "br-kozane-in" does not exist.\n'),
+                    "exited 1")),
     "HC-uplink": ([("the address left on the uplink", respond(f"ip -j addr show dev {UPLINK}", 0, ip_addr(UPLINK, [HOST_ADDR])),
                     "the uplink enP7s7 holds")],
                   (remove(H.HOST_CONF), "/etc/kozane/host.conf: No such file")),

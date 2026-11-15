@@ -412,6 +412,16 @@ def bridge_in(ctx):
         raise Fail(f"{H.BRIDGE_IN} holds {sorted(got)}")
 
 
+@check("HC-backend", INSTALL, H.BACKEND_UNIT, H.BACKEND_VETH)
+def backend(ctx):
+    state = ctx.show(H.BACKEND_UNIT, "ActiveState").strip()
+    if state != "active":
+        raise Fail(f"{H.BACKEND_UNIT} is {state or 'unknown'}, not active")
+    ports = {link.get("ifname") for link in ctx.json(["ip", "-j", "link", "show", "master", H.BRIDGE_IN])}
+    if H.BACKEND_VETH not in ports:
+        raise Fail(f"{H.BRIDGE_IN} does not hold the backend's {H.BACKEND_VETH} (holds {sorted(map(str, ports))})")
+
+
 @check("HC-uplink", INSTALL, "uplink")
 def uplink(ctx):
     dev = ctx.host_conf()["uplink"]

@@ -129,6 +129,9 @@ elif name == "systemctl":
             print(v if v is not None else {"LimitCORE": "infinity", "LimitMEMLOCK": "8388608"}.get(prop, ""))
     elif argv[0] == "mask":
         units.setdefault(argv[1], {})["LoadState"] = "masked"
+    elif argv[0] == "restart":
+        for unit in argv[1:]:
+            units.setdefault(unit, {})["ActiveState"] = "active"
     elif argv[0] == "stop":
         units.setdefault(argv[1], {}).update(ActiveState="inactive", InvocationID="")
     elif argv[:2] == ["enable", "--now"] and argv[2] == "var-log-kozane.mount":
@@ -183,7 +186,11 @@ elif name == "ip":
         state["flushed"] = not conf.get("sticky")
         save()
     elif argv[:4] == ["-j", "link", "show", "master"]:
-        print(json.dumps([{"ifname": conf["uplink"]}] if moved else []))
+        if argv[4] == "br-kozane-in":
+            up = state.get("units", {}).get("kozane-backend-netns.service", {}).get("ActiveState") == "active"
+            print(json.dumps([{"ifname": "kb-host"}] if up else []))
+        else:
+            print(json.dumps([{"ifname": conf["uplink"]}] if moved else []))
     elif "route" in argv:
         print("[]")
 elif name == "openssl":
@@ -632,10 +639,16 @@ def case_empty_root(base) -> list:
     netns = w.p("/etc/systemd/system/kozane-backend-netns.service").read_text()
     out.append(("run: the backend: netns on br-kozane-in alone, values from gateway.toml, confined server",
                 all(x in backend for x in ("DynamicUser=yes", "ProtectSystem=strict", "NoNewPrivileges=yes",
-                                           "InaccessiblePaths=/etc/kozane /var/lib/kozane", "10.99.0.2 8080"))
+                                           "InaccessiblePaths=-/etc/kozane -/var/lib/kozane", "10.99.0.2 8080"))
                 and "master br-kozane-in" in netns and "br-kozane-out" not in netns
                 and "address 02:00:00:00:99:02" in netns and "10.99.0.2/24" in netns and "default via 10.99.0.1" in netns,
                 backend + netns))
+    dev = "sys-subsystem-net-devices-br\\x2dkozane\\x2din.device"
+    out.append(("run: the backend's netns follows the inside bridge's device, the server follows the netns",
+                f"BindsTo={dev}\n" in netns and f"WantedBy=multi-user.target {dev}\n" in netns
+                and "ExecStartPre=-/usr/sbin/ip link del kb-host\n" in netns
+                and "BindsTo=kozane-backend-netns.service\n" in backend
+                and "WantedBy=multi-user.target kozane-backend-netns.service\n" in backend, netns + backend))
     return out
 
 

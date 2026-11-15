@@ -134,6 +134,7 @@ bridge 169.254/16 and fe80:: despite `link-local: []`):
 |---|---|
 | [HC-bridge-out] the outside bridge `br-kozane-out` | the uplink toward the clients and the internet, and nothing on the host's own management network; as host addresses exactly those `host.conf` records as `outside_host_address` (`none`, unless the uplink's own address was in use: RM10-P7) |
 | [HC-bridge-in] the inside bridge `br-kozane-in` | the protected LAN, and no host address, link-local ones included |
+| [HC-backend] the deployment's backend | `kozane-backend.service` active in its namespace, whose veth `kb-host` is a port of `br-kozane-in` (the netns unit is bound to the bridge's device, so a bridge made anew takes the veth again) |
 | [HC-uplink] the uplink itself | no address: install-system moves its addresses and routes onto the outside bridge |
 
 A tap name already in use, or a missing bridge, refuses the start.

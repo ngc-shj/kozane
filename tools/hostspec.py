@@ -75,6 +75,10 @@ CPUSET_UNITS = ("system.slice", "user.slice", "init.scope")
 # (the cores outside cpuset) cannot set CPUAffinity= to the VM's cores and
 # fails with 215/CPUAFFINITY (the M10 rehearsal's first boot).
 VM_SLICE = "kozane.slice"
+# install-system's backend: its unit, and the veth its netns unit joins to
+# the inside bridge.
+BACKEND_UNIT = "kozane-backend.service"
+BACKEND_VETH = "kb-host"
 SLEEP_TARGETS = ("hibernate.target", "hybrid-sleep.target")
 
 KERNEL_MIN = "6.17"

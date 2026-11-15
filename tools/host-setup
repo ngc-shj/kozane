@@ -736,36 +736,44 @@ def backend_config(path: str) -> dict:
 def install_backend(host: Host, gateway_toml: str) -> bool:
     b = backend_config(gateway_toml)
     ip = "/usr/sbin/ip"
+    # Bound to the inside bridge's device: a `netplan apply` that makes the
+    # bridge anew stops this unit and starts it again, so the veth is never
+    # left outside the new bridge (the M10 rehearsal's backend was).
+    bridge_dev = "sys-subsystem-net-devices-" + H.BRIDGE_IN.replace("-", "\\x2d") + ".device"
     netns_unit = (
         "[Unit]\nDescription=Kozane backend network namespace (on the inside bridge only)\n"
-        "After=network-online.target\nWants=network-online.target\n\n"
+        f"BindsTo={bridge_dev}\nAfter={bridge_dev}\n\n"
         "[Service]\nType=oneshot\nRemainAfterExit=yes\n"
+        f"ExecStartPre=-{ip} link del {H.BACKEND_VETH}\n"
+        f"ExecStartPre=-{ip} netns del {NETNS}\n"
         f"ExecStart={ip} netns add {NETNS}\n"
-        f"ExecStart={ip} link add kb-host type veth peer name kb-ns netns {NETNS}\n"
-        f"ExecStart={ip} link set kb-host master {H.BRIDGE_IN} up\n"
+        f"ExecStart={ip} link add {H.BACKEND_VETH} type veth peer name kb-ns netns {NETNS}\n"
+        f"ExecStart={ip} link set {H.BACKEND_VETH} master {H.BRIDGE_IN} up\n"
         f"ExecStart={ip} -n {NETNS} link set kb-ns address {b['mac']}\n"
         f"ExecStart={ip} -n {NETNS} addr add {b['ip']}/{b['len']} dev kb-ns\n"
         f"ExecStart={ip} -n {NETNS} link set lo up\n"
         f"ExecStart={ip} -n {NETNS} link set kb-ns up\n"
         f"ExecStart={ip} -n {NETNS} route add default via {b['via']}\n"
-        f"ExecStop=-{ip} link del kb-host\n"
-        f"ExecStop={ip} netns del {NETNS}\n\n"
-        "[Install]\nWantedBy=multi-user.target\n")
+        f"ExecStop=-{ip} link del {H.BACKEND_VETH}\n"
+        f"ExecStop=-{ip} netns del {NETNS}\n\n"
+        f"[Install]\nWantedBy=multi-user.target {bridge_dev}\n")
     caps = "AmbientCapabilities=CAP_NET_BIND_SERVICE\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE\n" \
         if b["port"] < 1024 else "CapabilityBoundingSet=\n"
     server_unit = (
         "[Unit]\nDescription=Kozane backend (a fixed response)\n"
-        "Requires=kozane-backend-netns.service\nAfter=kozane-backend-netns.service\n\n"
+        "BindsTo=kozane-backend-netns.service\nAfter=kozane-backend-netns.service\n\n"
         f"[Service]\nExecStart=/usr/bin/python3 -I {BACKEND_PY} {b['ip']} {b['port']}\n"
         f"NetworkNamespacePath=/run/netns/{NETNS}\n"
         "DynamicUser=yes\nProtectSystem=strict\nProtectHome=yes\nNoNewPrivileges=yes\nPrivateTmp=yes\n"
-        f"InaccessiblePaths={H.ETC} {H.VAR} {H.LOG_DIR}\n"
+        # `-`: install-system runs before install-node makes them, and a
+        # missing path would fail the unit (226/NAMESPACE).
+        f"InaccessiblePaths=-{H.ETC} -{H.VAR} -{H.LOG_DIR}\n"
         f"RestrictAddressFamilies=AF_INET AF_INET6\n{caps}"
-        "Restart=always\n\n[Install]\nWantedBy=multi-user.target\n")
+        "Restart=always\n\n[Install]\nWantedBy=multi-user.target kozane-backend-netns.service\n")
     host.mkdir(str(pathlib.PurePosixPath(BACKEND_PY).parent), 0o755)
     changed = host.write(BACKEND_PY, BACKEND_SERVER.encode(), 0o644)
     changed |= host.write(f"{H.UNIT_DIR}/kozane-backend-netns.service", netns_unit.encode(), 0o644)
-    changed |= host.write(f"{H.UNIT_DIR}/kozane-backend.service", server_unit.encode(), 0o644)
+    changed |= host.write(f"{H.UNIT_DIR}/{H.BACKEND_UNIT}", server_unit.encode(), 0o644)
     return changed
 
 
