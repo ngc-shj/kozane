@@ -61,8 +61,12 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import measure  # noqa: E402
+import hostspec  # noqa: E402
 
 RELEASE_BIN = ROOT / "build/release/target/release/release"
+# `make mksecrets-tool`'s build: a host has no cargo (host-setup build makes
+# it in the dev image), so --envelope never runs `cargo run`.
+MKSECRETS_BIN = ROOT / hostspec.MKSECRETS_BIN_REL
 # The tools/release build in use, set once its build info is checked.
 release_bin = None
 SUBMITTER_FILE = "sigsum-submitter.pub"
@@ -319,7 +323,9 @@ def verify(a) -> None:
     # Hash first: only the signed launcher is run for its build info.
     checked_launcher(rel / "kozane-vm", want=fields.get("kozane_vm_sha256", ""))
     if a.envelope:
-        r = subprocess.run(["cargo", "run", "--locked", "-q", "-p", "mksecrets", "--", "check-envelope",
+        if not MKSECRETS_BIN.is_file():
+            raise Refused(f"{MKSECRETS_BIN} is missing; run make mksecrets-tool")
+        r = subprocess.run([str(MKSECRETS_BIN), "check-envelope",
                             "--kind", a.kind, "--envelope", a.envelope, "--pcrs", fields["pcrs"]],
                            cwd=ROOT, capture_output=True, text=True)
         if r.returncode != 0:

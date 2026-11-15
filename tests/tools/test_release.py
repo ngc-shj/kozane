@@ -535,7 +535,8 @@ def case_default_bin_seams(d):
     """A seams build at RELEASE_BIN is refused: tools/release.py run from a
     copy of the tree whose shipped path holds the seams binary."""
     tree = d / "tree"
-    for rel in ("tools/release.py", "tools/measure.py", "crates/release-seq/src/lib.rs", "crates/limits/src/lib.rs"):
+    for rel in ("tools/release.py", "tools/measure.py", "tools/hostspec.py", "crates/release-seq/src/lib.rs",
+                "crates/limits/src/lib.rs"):
         (tree / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / rel, tree / rel)
     shipped = tree / "build/release/target/release/release"
@@ -548,8 +549,36 @@ def case_default_bin_seams(d):
     return rc == 1 and "reports 'SEAMS=1', want SEAMS=0" in out, out
 
 
+def case_envelope_shipped_mksecrets(d):
+    """--envelope runs `make mksecrets-tool`'s build, never cargo (a host
+    has none): refused naming the target without it, and with it (a
+    stand-in) handed exactly check-envelope and the signed PCRs."""
+    tree = d / "tree"
+    for rel in ("tools/release.py", "tools/measure.py", "tools/hostspec.py", "crates/release-seq/src/lib.rs",
+                "crates/limits/src/lib.rs"):
+        (tree / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / rel, tree / rel)
+    make(d)
+    env_file = d / "secrets.env"
+    env_file.write_bytes(b"SYNTHETIC envelope")
+    args = [sys.executable, str(tree / "tools/release.py"), "verify", "--pub", str(d / "keys"), "--release",
+            str(d / "rel"), "--allow-dirty", "--release-bin", SEAMS_BIN, "--envelope", str(env_file), "--kind", "key"]
+    rc, out = run(*args)
+    missing = rc == 1 and "mksecrets is missing; run make mksecrets-tool" in out
+    stand_in = tree / "build/mksecrets/target/release/mksecrets"
+    stand_in.parent.mkdir(parents=True)
+    log = d / "mksecrets.args"
+    stand_in.write_text(f"#!/bin/sh\necho \"$@\" > {log}\n")
+    stand_in.chmod(0o755)
+    rc2, out2 = run(*args)
+    called = log.read_text() if log.exists() else ""
+    return missing and rc2 == 0 and "envelope sealed to its PCRs 0-8" in out2 \
+        and called.startswith(f"check-envelope --kind key --envelope {env_file} --pcrs "), out + out2 + called
+
+
 CASES = [
     ("a release made and verified with its own key", case_allow),
+    ("--envelope runs the built mksecrets, never cargo", case_envelope_shipped_mksecrets),
     ("a published image changed after signing is refused", case_image),
     ("a boot descriptor changed after signing is refused", case_desc),
     ("a firmware image changed after signing is refused", case_firmware),
