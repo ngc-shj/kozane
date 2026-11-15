@@ -38,6 +38,8 @@ Two rules hold from first start:
 - Linux with kernel WireGuard. Load the module before the units start
   (`modprobe wireguard`, or `wireguard` in `/etc/modules-load.d/`). The
   unit's `ProtectKernelModules=yes` may keep it from loading on demand.
+- Python 3.10 or later as root runs it (`/usr/bin/python3`; Ubuntu 22.04's
+  is 3.10) for `tools/client-setup` and the rehearsal's client phases.
 - systemd 249 or later. `Upholds=` restarts the pair together; an older
   systemd ignores it.
 - The two users `kozane-psk` and `kozane-net`, and the group `kozane-net`.

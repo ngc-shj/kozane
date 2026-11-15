@@ -251,7 +251,7 @@ CASES_FOR_GATE = {
              # Code review round 2: one per new guard.
              "host-setup-anchor-first", "host-setup-vm-active", "host-setup-cargo-tree", "host-setup-target-tree",
              "host-setup-node-form", "host-setup-record-keys-sha-form", "client-setup-teardown-manifest",
-             "client-setup-teardown-unit", "client-setup-teardown-walk", "rehearse-prefix-parents", "client-setup-build-netns", "client-setup-build-seams", "client-setup-build-tops", "rehearse-dev-toolchain", "rehearse-seams-cwd", "host-setup-build-toolchain",
+             "client-setup-teardown-unit", "client-setup-teardown-walk", "rehearse-prefix-parents", "rehearse-client-python", "client-setup-build-netns", "client-setup-build-seams", "client-setup-build-tops", "rehearse-dev-toolchain", "rehearse-seams-cwd", "host-setup-build-toolchain",
              "provision-seam-root",
              # M10 deploy plan C7: one per client-setup guard and its handoff call site.
              "client-setup-dry-run", "client-setup-overwrite", "client-setup-seams", "client-setup-handoff",
@@ -2152,6 +2152,9 @@ CASES = {
     "client-setup-build-tops": (["pins"], lambda t: edit(
         t, "tools/client-setup", "[ROOT / \"tools\", DIST, *(ROOT / s for s in BUILD_TOPS)]", "[ROOT / \"tools\", DIST]"),
         "FAIL deny: build over a group-writable source it compiles as root"),
+    "rehearse-client-python": (["pins"], lambda t: edit(
+        t, "tools/host-setup", "import time\n\nROOT", "import time\nimport tomllib\n\nROOT"),
+        "FAIL client python: rehearse-deploy loads without tomllib"),
     "rehearse-prefix-parents": (["pins"], lambda t: edit(
         t, "tools/rehearse-deploy", '    if problems:\n        raise Refused(f"rehearse-deploy: --prefix {prefix} lies under',
         '    if False:\n        raise Refused(f"rehearse-deploy: --prefix {prefix} lies under'),

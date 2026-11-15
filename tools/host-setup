@@ -95,7 +95,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -706,6 +705,9 @@ def backend_config(path: str) -> dict:
     """The backend as the gateway sees it (N10f): its address and port,
     its MAC from the neighbour entry, its prefix and the gateway's inside
     address as its route."""
+    # Here, not at the top: rehearse-deploy loads this module on the client
+    # host too, whose Python may be 3.10 (Ubuntu 22.04's), without tomllib.
+    import tomllib
     try:
         cfg = tomllib.loads(pathlib.Path(path).read_text())
         gw, backend = cfg["gateway"], cfg["gateway"]["backend"]

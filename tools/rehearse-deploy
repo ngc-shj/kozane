@@ -76,7 +76,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -865,6 +864,7 @@ def head_commit() -> str:
 def template_values(path: str) -> dict:
     """The gateway's outside address, ports and backend from the gateway
     template (host-setup install-system's input, so the installed backend)."""
+    import tomllib  # gx10 alone: the client host's Python may be 3.10, without it
     b = HS.backend_config(path)
     gw = tomllib.loads(pathlib.Path(path).read_text())["gateway"]
     return {"outside_ip": gw["outside_ip"], "wg_port": int(gw["listen_port"]), "rp_port": int(gw["rp_port"]),

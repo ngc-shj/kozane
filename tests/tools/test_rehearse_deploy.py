@@ -198,6 +198,22 @@ def assertion_cases() -> list:
     return out
 
 
+def client_python_cases() -> list:
+    """The client host's Python may be 3.10 (Ubuntu 22.04's, what sudo
+    runs): rehearse-deploy, and host-setup and client-setup it loads, must
+    load and parse a client phase without tomllib (3.11)."""
+    code = ("import sys, importlib.machinery, importlib.util\n"
+            "sys.modules['tomllib'] = None\n"
+            "loader = importlib.machinery.SourceFileLoader('rd', sys.argv[1])\n"
+            "mod = importlib.util.module_from_spec(importlib.util.spec_from_loader('rd', loader))\n"
+            "loader.exec_module(mod)\n"
+            "print('loaded')\n")
+    r = subprocess.run([sys.executable, "-B", "-c", code, str(ROOT / "tools/rehearse-deploy")],
+                       capture_output=True, text=True)
+    return [("client python: rehearse-deploy loads without tomllib", r.returncode == 0 and r.stdout == "loaded\n",
+             r.stdout + r.stderr)]
+
+
 def dev_step_cases() -> list:
     """A dev-image step runs as root on the image's toolchain, fetching
     none, in the work directory; its seams build runs from the tree,
@@ -903,6 +919,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="rehearse-") as d:
         base = pathlib.Path(d)
         results += assertion_cases()
+        results += client_python_cases()
         results += dev_step_cases()
         results += console_verdict_cases()
         results += inventory_cases(base)
