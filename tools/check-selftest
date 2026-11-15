@@ -251,7 +251,7 @@ CASES_FOR_GATE = {
              # Code review round 2: one per new guard.
              "host-setup-anchor-first", "host-setup-vm-active", "host-setup-cargo-tree", "host-setup-target-tree",
              "host-setup-node-form", "host-setup-record-keys-sha-form", "client-setup-teardown-manifest",
-             "client-setup-teardown-unit", "client-setup-teardown-walk", "rehearse-prefix-parents",
+             "client-setup-teardown-unit", "client-setup-teardown-walk", "rehearse-prefix-parents", "rehearse-dev-toolchain", "rehearse-seams-cwd", "host-setup-build-toolchain",
              "provision-seam-root",
              # M10 deploy plan C7: one per client-setup guard and its handoff call site.
              "client-setup-dry-run", "client-setup-overwrite", "client-setup-seams", "client-setup-handoff",
@@ -2130,6 +2130,18 @@ CASES = {
         t, "tools/client-setup", '            H.remove_at(host.seam.root, p.parts[1:], str(p), "client-setup")',
         '            shutil.rmtree(host.seam.root / str(p).lstrip("/"), ignore_errors=True)'),
         "FAIL deny: teardown through a link on the way to an item"),
+    "rehearse-dev-toolchain": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '"--network", "host", *H.DEV_IMAGE_ROOT_ENV,\n                     "--mount"',
+        '"--network", "host",\n                     "--mount"'),
+        "FAIL dev step: root on the image's toolchain, none fetched"),
+    "rehearse-seams-cwd": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", "               env=dict(os.environ, KOZANE_POLICY_GENESIS_PIN=pin), cwd=ROOT)",
+        "               env=dict(os.environ, KOZANE_POLICY_GENESIS_PIN=pin))"),
+        "FAIL dev step: the seams cargo build runs from the tree"),
+    "host-setup-build-toolchain": (["pins"], lambda t: edit(
+        t, "tools/host-setup", '"--network", "host", *H.DEV_IMAGE_ROOT_ENV,\n                 "--mount"',
+        '"--network", "host",\n                 "--mount"'),
+        "FAIL guard allow: build runs as root on the image's toolchain and fetches none"),
     "rehearse-prefix-parents": (["pins"], lambda t: edit(
         t, "tools/rehearse-deploy", '    if problems:\n        raise Refused(f"rehearse-deploy: --prefix {prefix} lies under',
         '    if False:\n        raise Refused(f"rehearse-deploy: --prefix {prefix} lies under'),

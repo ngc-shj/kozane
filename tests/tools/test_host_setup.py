@@ -802,6 +802,9 @@ def case_tree_guards(base) -> list:
     out.append(("guard allow: build passes the pin file through the environment, not a command line (S7)",
                 rc == 0 and f"--env GENESIS_PIN_FILE=/pin/{w.pin_file.name} kozane-dev:latest make -s -C /work "
                 "policy-tool release-tool mksecrets-tool" in text and "sh -c" not in text, text))
+    out.append(("guard allow: build runs as root on the image's toolchain and fetches none",
+                rc == 0 and "--user 0:0 --network host --env RUSTUP_HOME=/home/dev/.rustup --env CARGO_HOME=/home/dev/.cargo "
+                "--env RUSTUP_AUTO_INSTALL=0 " in text, text))
     odd = w.base / "roster$(id).sha256"
     odd.write_text(PIN + "\n")
     rc, text = w.setup("build", "--pin-file", odd, "--dry-run")

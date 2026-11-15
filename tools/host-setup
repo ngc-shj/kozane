@@ -845,7 +845,7 @@ def cmd_build(host: Host, a, commit: str):
     read_pin_file(str(pin))
     # The name reaches make through the environment, read there as
     # "$$GENESIS_PIN_FILE": never part of a shell or make command line.
-    host.change(["docker", "run", "--rm", "--user", "0:0", "--network", "host",
+    host.change(["docker", "run", "--rm", "--user", "0:0", "--network", "host", *H.DEV_IMAGE_ROOT_ENV,
                  "--mount", f"type=bind,src={ROOT},dst=/work",
                  "--mount", f"type=bind,src={pin.parent},dst=/pin,readonly",
                  "--env", f"GENESIS_PIN_FILE=/pin/{pin.name}", IMAGE,

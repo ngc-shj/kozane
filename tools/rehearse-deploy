@@ -812,10 +812,10 @@ def refuse_client_state(run: Run):
 # ---------------------------------------------------------------- helpers
 
 
-def sh(cmd: list, *, env=None, capture=False, check=True) -> subprocess.CompletedProcess:
+def sh(cmd: list, *, env=None, capture=False, check=True, cwd=None) -> subprocess.CompletedProcess:
     cmd = [str(c) for c in cmd]
     print(f"+ {' '.join(cmd)}", flush=True)
-    r = subprocess.run(cmd, env=env, capture_output=capture, text=True)
+    r = subprocess.run(cmd, env=env, capture_output=capture, text=True, cwd=cwd)
     if capture:
         sys.stdout.write(r.stdout)
         sys.stderr.write(r.stderr)
@@ -832,7 +832,7 @@ def dev(run: Run, step: str, params: dict):
     """One step of a phase in the dev image, as root over this tree (as
     `host-setup build` runs), with the work directory at its own path."""
     work = run.state["work"]
-    run.host.change(["docker", "run", "--rm", "--user", "0:0", "--network", "host",
+    run.host.change(["docker", "run", "--rm", "--user", "0:0", "--network", "host", *H.DEV_IMAGE_ROOT_ENV,
                      "--mount", f"type=bind,src={ROOT},dst=/work", "--mount", f"type=bind,src={work},dst={work}",
                      "-w", work, IMAGE, "python3", "-B", "/work/tools/rehearse-deploy", "_dev", step,
                      json.dumps({**params, "work": work})], interactive=True)
@@ -1270,9 +1270,11 @@ def dev_main(step: str, p: dict) -> int:
             tool(KEYHOST, "add-operators", kd)
             tool(KEYHOST, "record-keys", kd, "--out", h / "record-keys")
             pin = roster.read_text().strip()
+            # From the tree: rustup takes the toolchain from rust-toolchain.toml
+            # in the current directory, and this step runs in the work one.
             sh(["cargo", "build", "--locked", "--release", "--manifest-path", ROOT / "tools/policy/Cargo.toml",
                 "--features", "test-seams", "--target-dir", REHEARSAL_BUILD / "policy-seams"],
-               env=dict(os.environ, KOZANE_POLICY_GENESIS_PIN=pin))
+               env=dict(os.environ, KOZANE_POLICY_GENESIS_PIN=pin), cwd=ROOT)
             if sh([POLICY_SEAMS, "--build-info"], capture=True).stdout != "SEAMS=1\n" \
                     or sh([POLICY_SEAMS, "--genesis-pin"], capture=True).stdout != pin + "\n":
                 raise Refused(f"rehearse-deploy: {POLICY_SEAMS} is not the seams build pinned to {roster}")

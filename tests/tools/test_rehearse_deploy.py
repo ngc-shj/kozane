@@ -198,6 +198,32 @@ def assertion_cases() -> list:
     return out
 
 
+def dev_step_cases() -> list:
+    """A dev-image step runs as root on the image's toolchain, fetching
+    none, in the work directory; its seams build runs from the tree,
+    where rust-toolchain.toml names the toolchain."""
+    seen = []
+
+    class Host:
+        def change(self, argv, **kw):
+            seen.append([str(a) for a in argv])
+
+    class Run:
+        host = Host()
+        state = {"work": "/opt/kozane-rehearsal/work"}
+
+    RD.dev(Run(), "prepare", {})
+    argv = " ".join(seen[0]) if seen else ""
+    out = [("dev step: root on the image's toolchain, none fetched",
+            "--user 0:0 --network host --env RUSTUP_HOME=/home/dev/.rustup --env CARGO_HOME=/home/dev/.cargo "
+            "--env RUSTUP_AUTO_INSTALL=0 " in argv and "-w /opt/kozane-rehearsal/work " in argv, argv)]
+    src = (ROOT / "tools/rehearse-deploy").read_text()
+    call = src[src.index('sh(["cargo", "build"'):]
+    out.append(("dev step: the seams cargo build runs from the tree",
+                call[:call.index("\n            if sh(")].rstrip().endswith("cwd=ROOT)"), call[:400]))
+    return out
+
+
 def console_verdict_cases() -> list:
     """T2: boot() judges the whole derived view and writes out only its
     policy lines; both halves through the one function."""
@@ -877,6 +903,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="rehearse-") as d:
         base = pathlib.Path(d)
         results += assertion_cases()
+        results += dev_step_cases()
         results += console_verdict_cases()
         results += inventory_cases(base)
         results += manifest_cases(base)
