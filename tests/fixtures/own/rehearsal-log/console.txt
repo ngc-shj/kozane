@@ -1,0 +1,12 @@
+policy: accepted version=0 slot=A lost=0
+policy: release_seq=2 lost=0
+policy: logged log=0 size_low=4 lost=0
+policy: logged size_high=0 lost=0
+policy: logged root0=02cf3675 lost=0
+policy: logged root1=6ff56ac3 lost=0
+policy: logged root2=d60a307a lost=0
+policy: logged root3=2dda7394 lost=0
+policy: logged root4=75c06646 lost=0
+policy: logged root5=657b9d73 lost=0
+policy: logged root6=299c6d20 lost=0
+policy: logged root7=f668c6ed lost=0

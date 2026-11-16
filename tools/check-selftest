@@ -118,6 +118,13 @@ def append(tree: pathlib.Path, rel: str, text: str):
     p.write_text(p.read_text() + text)
 
 
+def remove(tree: pathlib.Path, rel: str):
+    p = tree / rel
+    if not p.is_file():
+        raise SystemExit(f"selftest: {rel} missing")
+    p.unlink()
+
+
 def two_key_channel(tree: pathlib.Path, caller: str, caller_id: int, callee: str, callee_id: int):
     edit(tree, "system/kozane.system", "</system>",
          f'    <channel>\n        <end pd="{caller}" id="{caller_id}" pp="true" notify="false" />\n'
@@ -251,7 +258,7 @@ CASES_FOR_GATE = {
              # Code review round 2: one per new guard.
              "host-setup-anchor-first", "host-setup-vm-active", "host-setup-cargo-tree", "host-setup-target-tree",
              "host-setup-node-form", "host-setup-record-keys-sha-form", "client-setup-teardown-manifest",
-             "client-setup-teardown-unit", "client-setup-teardown-walk", "rehearse-prefix-parents", "rehearse-client-python", "rehearse-client-rmtree", "client-setup-build-netns", "client-setup-build-seams", "client-setup-build-tops", "rehearse-dev-toolchain", "rehearse-seams-cwd", "host-setup-build-toolchain",
+             "client-setup-teardown-unit", "client-setup-teardown-walk", "rehearse-prefix-parents", "rehearse-client-python", "rehearse-own-gap", "rehearse-own-console-seq", "own-privacy-list", "own-privacy-redaction", "rehearse-client-rmtree", "client-setup-build-netns", "client-setup-build-seams", "client-setup-build-tops", "rehearse-dev-toolchain", "rehearse-seams-cwd", "host-setup-build-toolchain",
              "provision-seam-root", "provision-seam-root-paths", "release-envelope-mksecrets", "release-relative-paths",
              # M10 deploy plan C7: one per client-setup guard and its handoff call site.
              "client-setup-dry-run", "client-setup-overwrite", "client-setup-seams", "client-setup-handoff",
@@ -278,6 +285,10 @@ CASES_FOR_GATE = {
              "client-setup-export-by-fd",
              # M10 plan C2, C5: the release verifier and release.py.
              "release-blob-unchecked", "release-seams-field", "release-attach-cross-check", "release-bin-unchecked",
+             # M10 plan OWN: the owner's slot and release, one per deny.
+             "own-slot-unsigned", "own-slot-c1-leaf", "own-slot-c1-quorum", "own-slot-missing",
+             "own-release-blob", "own-release-c1-leaf-text", "own-release-c1-quorum-text", "own-release-sig-text",
+             "own-release-missing",
              "package-debug", "package-waiver", "package-waiver-removed", "mkcert-constraints",
              "l14-constructor", "l14-codepoint", "finished-ct-eq", "c13-pass-due-pin", "cap-barrier-pin",
              "supervisor-allowlist",
@@ -292,6 +303,8 @@ CASES_FOR_GATE = {
     "audit": {"audit"},
     "lint-pds": {"lint-pds", "tls-audit-names"},
     "unit": {"unit", "c1-too-long", "c1-unsound-submitter", "c1-decimal-2-63", "d2-bundle-domain", "d2-release-domain", "mksecrets-spans",
+             # M10 plan OWN: the owner's proofs under the production policy.
+             "own-c1-leaf-signature", "own-c1-quorum", "own-proof-missing",
              # M10 plan C2, C3: the trailer, the log page, `[transparency]`.
              "policy-trailer-bound", "policy-trailer-tail", "policy-log-slots", "transparency-quorum-none",
              "c5-forward-burst", "c5-backlog", "c5-interval", "c5-key-calls",
@@ -326,6 +339,8 @@ CASES_FOR_GATE = {
                      # Review T1: one per C1 check the oracle reaches.
                      "c1-subgroup-counted", "c1-all-threshold", "submit-release-unchecked", "submit-seams-partial", "submit-release-copy", "c1-unknown-log", "c1-submitter-mismatch", "c1-leaf-signature", "c1-tree-head-signature", "c1-bad-cosignature-counted", "c1-unknown-witness-counted", "c1-quorum", "c1-index-range", "c1-root", "c1-small-order-key", "c1-duplicate-cosignature", "c1-too-many-nodes", "c1-uppercase-hex", "c1-path-length",
                      "transparency-submit-inside-repo",
+                     # M10 plan OWN: the owner's proofs in the oracle.
+                     "own-oracle-leaf-signature", "own-oracle-quorum", "own-oracle-missing",
                      # The key host (D-29): tools/keyhost.
                      "keyhost-release-pub-sums", "keyhost-release-pub-names", "handoff-constant-windows", "keyhost-config-public", "keyhost-docker-dotdot", "keyhost-docker-portable", "nodehost-docker-portable", "keyhost-record-keys-sha-kept",
                      "keyhost-docker-eq", "keyhost-abbrev", "nodehost-docker-eq", "nodehost-abbrev",
@@ -2173,6 +2188,22 @@ CASES = {
     "rehearse-client-rmtree": (["pins"], lambda t: edit(
         t, "tools/hostspec.py", "            rmtree_at(fd, parts[-1])", "            import shutil; shutil.rmtree(parts[-1], dir_fd=fd)"),
         "FAIL client python: no Python 3.11 API in a client-side tool"),
+    "rehearse-own-gap": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '    if ev["rehearsal_ok"] != ev["commit"] and (ev["rehearsal_ok"], ev["commit"]) not in gaps:',
+        '    if False:'),
+        "FAIL own deny: the rehearsal at another commit without the owner's REHEARSAL-GAP line"),
+    "rehearse-own-console-seq": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '    "console_policy": r"policy: accepted version=0 slot=A lost=0( seq=\\d+)?",',
+        '    "console_policy": r"policy: accepted version=0 slot=A lost=0",'),
+        "FAIL allow: evidence with the console lines as printed"),
+    "own-privacy-list": (["pins"], lambda t: edit(
+        t, "tests/fixtures/own/privacy.txt", "image.toml gateway.outside_router_mac network\n", ""),
+        "FAIL own: every OWN field is on the privacy list (N12)"),
+    "own-privacy-redaction": (["pins"], lambda t: edit(
+        t, "tests/fixtures/own/rehearsal-log/inventory-after.json",
+        '"mtime_ns": 1794671738600592278,\n"sha256": "redacted: root-only 0600"',
+        '"mtime_ns": 1794671738600592278,\n"sha256": "' + "0" * 64 + '"'),
+        "FAIL own: every OWN field is on the privacy list (N12)"),
     "rehearse-client-python": (["pins"], lambda t: edit(
         t, "tools/host-setup", "import time\n\nROOT", "import time\nimport tomllib\n\nROOT"),
         "FAIL client python: rehearse-deploy loads without tomllib"),
@@ -2358,7 +2389,7 @@ CASES = {
         '            elif False:'),
         'FAIL deny: verdict with a failure then a pass'),
     "rehearse-evidence-tie": (["pins"], lambda t: edit(
-        t, "tools/rehearse-deploy", '    if ev["rehearsal_ok"] != ev["commit"]:',
+        t, "tools/rehearse-deploy", '    if ev["rehearsal_ok"] != ev["commit"] and (ev["rehearsal_ok"], ev["commit"]) not in gaps:',
         '    if False:'),
         'FAIL deny: evidence the rehearsal at another commit (T24)'),
     "rehearse-evidence-sha": (["pins"], lambda t: edit(
@@ -2440,7 +2471,7 @@ CASES = {
         t, "tools/rehearse-deploy", '        copy_in(self.log / "inbox" / name, dst)', '        shutil.copytree(self.log / "inbox" / name, dst)'),
         'FAIL deny: finish with inbox/client a link'),
     "rehearse-evidence-log-tie": (["pins"], lambda t: edit(
-        t, "tools/rehearse-deploy", '        if logged != ev["commit"]:', '        if False:'),
+        t, "tools/rehearse-deploy", '        if logged != ev["rehearsal_ok"]:', '        if False:'),
         'FAIL deny: evidence a rehearsal log at another commit'),
     "rehearse-evidence-log-line": (["pins"], lambda t: edit(
         t, "tools/rehearse-deploy", '        problems.append(f"the rehearsal log: {e}")', '        pass'),
@@ -3310,6 +3341,54 @@ CASES = {
     "pin-firmware-media": (["host"], lambda t: edit(
         t, "tools/release/src/lib.rs", "        if shipped != get(key) {", "        if shipped != get(key) && false {"),
                            "pin-firmware: pinned a release without loader_img_sha256: the release's published.img is"),
+    # M10 plan OWN: the owner's first bundle and release. The verifiers'
+    # checks are shared with earlier suites of the same gate, so the
+    # release tool's cases take C1's or the signature's text away (the
+    # earlier suites match only "refused" / "does not verify").
+    "own-c1-leaf-signature": (["unit"], lambda t: edit(t, "crates/sigsum-wire/src/lib.rs", '    if !ed25519(submitter, leaf_msg.bytes(), &p.leaf_sig) {\n', '    if false {\n'),
+        "---- tests::own_proofs_with_a_leaf_signature_byte_flipped_are_refused stdout ----"),
+    "own-c1-quorum": (["unit"], lambda t: edit(t, "crates/sigsum-wire/src/lib.rs", '    if !policy.satisfied(&ok) {\n', '    if false {\n'),
+        "---- tests::own_proofs_with_cosignatures_cut_below_quorum_are_refused stdout ----"),
+    "own-proof-missing": (["unit"], lambda t: remove(t, "tests/fixtures/own/bundle/v0.proof"),
+        "tests/fixtures/own/bundle/v0.proof"),
+    "own-oracle-leaf-signature": (["transparency"], lambda t: edit(t, "crates/sigsum-wire/src/lib.rs", '    if !ed25519(submitter, leaf_msg.bytes(), &p.leaf_sig) {\n', '    if false {\n'),
+        "own-release-leaf-flipped: sigsum-wire '"),
+    "own-oracle-quorum": (["transparency"], lambda t: edit(t, "crates/sigsum-wire/src/lib.rs", '    if !policy.satisfied(&ok) {\n', '    if false {\n'),
+        "own-bundle-below-quorum: sigsum-wire 'accept"),
+    "own-oracle-missing": (["transparency"], lambda t: remove(t, "tests/fixtures/own/release/release/manifest.sig"),
+        "OWN fixture missing: tests/fixtures/own/release/release/manifest.sig"),
+    "own-slot-unsigned": (["pins"], lambda t: edit(
+        t, "tools/policy/src/main.rs",
+        "        sig::bundle_verify(&keys_pub, policy_wire::DOMAIN, split.body(), split.sig_ed25519(), split.sig_mldsa65()).map_err(|e| format!(\"verify: {e}\"))?;\n",
+        "        let _ = (&keys_pub, &split);\n"),
+        "FAIL the owner's slot with a signed byte flipped is refused (OWN)"),
+    "own-slot-c1-leaf": (["pins"], lambda t: edit(
+        t, "tools/policy/src/main.rs",
+        "        let accepted = transparency::check(&slot, split.proof(), &submitter, &transparency::trust_policy()?).map_err(|e| format!(\"verify: {e}\"))?;",
+        "        let accepted = sigsum_wire::Accepted { log: 0, size: 0, root: [0; 32] };\n        let _ = &submitter;"),
+        "FAIL the owner's slot with a proof byte flipped is refused (OWN)"),
+    "own-slot-c1-quorum": (["pins"], lambda t: edit(
+        t, "tools/policy/src/main.rs",
+        "        let accepted = transparency::check(&slot, split.proof(), &submitter, &transparency::trust_policy()?).map_err(|e| format!(\"verify: {e}\"))?;",
+        "        let accepted = sigsum_wire::Accepted { log: 0, size: 0, root: [0; 32] };\n        let _ = &submitter;"),
+        "FAIL the owner's slot with cosignatures below quorum is refused (OWN)"),
+    "own-slot-missing": (["pins"], lambda t: remove(t, "tests/fixtures/own/bundle/v0.slot"),
+        "OWN fixture missing: tests/fixtures/own/bundle/v0.slot"),
+    "own-release-blob": (["pins"], lambda t: edit(
+        t, "tools/release/src/lib.rs", "    check_image(r.image, &expected_blob(submitter)?)?;\n", ""),
+        "---- tests::verify_release_refuses_the_owners_release_for_another_submitter_by_blob stdout ----"),
+    "own-release-c1-leaf-text": (["pins"], lambda t: edit(
+        t, "tools/release/src/lib.rs", '        .map_err(|e| format!("the Sigsum proof is refused: {e:?}"))?;\n', '        .map_err(|_| "the Sigsum proof is refused".to_string())?;\n'),
+        "---- tests::verify_release_refuses_the_owners_release_with_a_proof_byte_flipped stdout ----"),
+    "own-release-c1-quorum-text": (["pins"], lambda t: edit(
+        t, "tools/release/src/lib.rs", '        .map_err(|e| format!("the Sigsum proof is refused: {e:?}"))?;\n', '        .map_err(|_| "the Sigsum proof is refused".to_string())?;\n'),
+        "---- tests::verify_release_refuses_the_owners_release_with_cosignatures_below_quorum stdout ----"),
+    "own-release-sig-text": (["pins"], lambda t: edit(
+        t, "tools/release/src/lib.rs", "    sig::verify(keys, r.manifest, r.sig).map_err(|e| e.to_string())?;\n",
+        '    sig::verify(keys, r.manifest, r.sig).map_err(|_| "the manifest does not verify".to_string())?;\n'),
+        "---- tests::verify_release_refuses_the_owners_release_with_a_signed_byte_flipped stdout ----"),
+    "own-release-missing": (["pins"], lambda t: remove(t, "tests/fixtures/own/release/release/published.img"),
+        "OWN fixture tests/fixtures/own/release/release/published.img"),
     "release-blob-unchecked": (["pins"], lambda t: edit(
         t, "tools/release/src/lib.rs", "    check_image(r.image, &expected_blob(submitter)?)?;\n", ""),
                                "---- tests::verify_release_refuses_the_other_policys_image_by_blob stdout ----"),

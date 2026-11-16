@@ -588,6 +588,100 @@ def check(text, manifest=MANIFEST, release_proof=RELEASE_PROOF, bundle_proof=BUN
         return [str(e)]
 
 
+OWN = ROOT / "tests/fixtures/own"
+DEVIATION = ROOT / "docs/archive/review/kozane-m10-deploy-deviation.md"
+
+
+def own_fields(own: pathlib.Path, evidence_text: str) -> set:
+    """(source, key) of every field the OWN fixtures carry (N12): the node's
+    image.toml (what published.img embeds), the release manifest, the C9
+    evidence block, the rehearsal's state.json and inventory."""
+    import tomllib
+
+    def flat(d, prefix=""):
+        for k, v in d.items():
+            if isinstance(v, list) and v and all(isinstance(x, dict) for x in v):
+                for x in v:
+                    yield from flat(x, f"{prefix}{k}.")
+            elif isinstance(v, dict):
+                yield from flat(v, f"{prefix}{k}.")
+            else:
+                yield f"{prefix}{k}"
+
+    fields = {("image.toml", k) for k in flat(tomllib.loads((own / "node/image.toml").read_text()))}
+    fields |= {("manifest", line.split("=", 1)[0])
+               for line in (own / "release/release/manifest").read_text().splitlines() if "=" in line}
+    fields |= {("evidence", k) for k in RD.parse_evidence(evidence_text)}
+    fields |= {("state.json", k) for k in json.loads((own / "rehearsal-log/state.json").read_text())}
+    for name in ("inventory-before.json", "inventory-after.json"):
+        for e in json.loads((own / "rehearsal-log" / name).read_text()).values():
+            fields |= {("inventory", k) for k in e}
+            if e.get("sha256", "").startswith("redacted"):
+                fields.add(("inventory", "sha256-of-root-only"))
+    return fields
+
+
+def privacy_problems(own: pathlib.Path, evidence_text: str) -> list:
+    listed = {tuple(line.split()[:2]) for line in (own / "privacy.txt").read_text().splitlines()
+              if line.strip() and not line.startswith("#")}
+    try:
+        fields = own_fields(own, evidence_text)
+    except RD.Failed as e:
+        return [f"the evidence: {e}"]
+    problems = [f"unlisted field: {s} {k}" for s, k in sorted(fields - listed)]
+    # A root-only secret's digest stays withheld in the committed inventory.
+    for name in ("inventory-before.json", "inventory-after.json"):
+        for path, e in json.loads((own / "rehearsal-log" / name).read_text()).items():
+            if e.get("uid") == 0 and e.get("mode", 0) & 0o077 == 0 and e.get("type") == "file" \
+                    and not str(e.get("sha256", "redacted")).startswith("redacted"):
+                problems.append(f"{name}: {path} is root-only and its sha256 is not redacted")
+    return problems
+
+
+def own_cases(base: pathlib.Path) -> list:
+    """C10's tie gate (T24, T26) over the committed OWN fixtures and C9's
+    evidence in the deviation log, and the N12 privacy list."""
+    out = []
+    args = ["--release", OWN / "release/release", "--bundle-proof", OWN / "bundle/v0.proof",
+            "--rehearsal-log", OWN / "rehearsal-log/rehearsal-ok"]
+
+    def tie(doc, *extra):
+        r = subprocess.run([sys.executable, "-B", str(ROOT / "tools/rehearse-deploy"), "check-evidence", str(doc),
+                            *map(str, extra or args)], capture_output=True, text=True)
+        return r.returncode, r.stdout + r.stderr
+
+    rc, text = tie(DEVIATION)
+    out.append(("own: C9's evidence ties to the OWN release, bundle proof and rehearsal log",
+                rc == 0 and "ties to the fixture release" in text, text))
+    gapless = base / "deviation-no-gap.md"
+    gapless.write_text(re.sub(r"^REHEARSAL-GAP .*\n", "", DEVIATION.read_text(), flags=re.M))
+    rc, text = tie(gapless)
+    out.append(("own deny: the rehearsal at another commit without the owner's REHEARSAL-GAP line",
+                rc != 0 and "no REHEARSAL-GAP line accepts the pair" in text, text))
+    rc, text = tie(DEVIATION, *args[:-1], OWN / "rehearsal-log/absent")
+    out.append(("own deny: a missing fixture fails by name", rc != 0 and "rehearsal-log/absent" in text, text))
+
+    evidence_text = DEVIATION.read_text()
+    got = privacy_problems(OWN, evidence_text)
+    out.append(("own: every OWN field is on the privacy list (N12)", got == [], "\n".join(got)))
+    copy = base / "own-copy"
+    shutil.copytree(OWN, copy, ignore=shutil.ignore_patterns("published.img", "kozane-vm", "u-boot.bin", "v0.slot"))
+    (copy / "node/image.toml").write_text((copy / "node/image.toml").read_text()
+                                          + '\n[site]\nowner_email = "x@example.org"\n')
+    got = privacy_problems(copy, evidence_text)
+    out.append(("own deny: an unlisted field in the fixtures (N12)",
+                "unlisted field: image.toml site.owner_email" in got, "\n".join(got)))
+    (copy / "node/image.toml").write_text((OWN / "node/image.toml").read_text())
+    inv = copy / "rehearsal-log/inventory-after.json"
+    d = json.loads(inv.read_text())
+    d["/etc/kozane/swtpm.key"]["sha256"] = "0" * 64
+    inv.write_text(json.dumps(d))
+    got = privacy_problems(copy, evidence_text)
+    out.append(("own deny: a root-only secret's digest left in the inventory (N12)",
+                any("/etc/kozane/swtpm.key is root-only" in p for p in got), "\n".join(got)))
+    return out
+
+
 def evidence_cases(base: pathlib.Path) -> list:
     out = []
     keys = release_keys()
@@ -599,6 +693,17 @@ def evidence_cases(base: pathlib.Path) -> list:
                 check(evidence()) == [], str(check(evidence()))))
     got = check(evidence(release_leaf_index="0"), release_proof=proof(1, None))
     out.append(("allow: evidence for a one-leaf proof, which has no leaf_index line", got == [], str(got)))
+    got = check(evidence(console_policy="policy: accepted version=0 slot=A lost=0 seq=3",
+                         console_release_seq="policy: release_seq=2 lost=0 seq=4"))
+    out.append(("allow: evidence with the console lines as printed, their audit seq after", got == [], str(got)))
+    other = "7" * 40
+    try:
+        got = RD.check_evidence(RD.parse_evidence(evidence(rehearsal_ok=other)), MANIFEST, release_proof=RELEASE_PROOF,
+                                bundle_proof=BUNDLE_PROOF, rehearsal_log=f"REHEARSAL-OK {other}\n",
+                                gaps=((other, COMMIT),))
+    except RD.Failed as e:
+        got = [str(e)]
+    out.append(("allow: the rehearsal at another commit the owner's REHEARSAL-GAP accepts (T24)", got == [], str(got)))
     for name, kw, needle in (
             ("a key missing", {"text": evidence(monitor_exit=None)}, "lacks monitor_exit"),
             ("an unknown key", {"text": evidence().replace("root=/\n", "root=/\nnote=x\n")}, "not a known"),
@@ -937,6 +1042,7 @@ def main() -> int:
         results += log_cases(base)
         results += verdict_cases()
         results += evidence_cases(base)
+        results += own_cases(base)
         results += guard_cases(base)
         results += swtpm_cases(base)
         results += seam_root_cases(base)

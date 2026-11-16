@@ -1,0 +1,8 @@
+ok swtpm-eacces
+ok pin-firmware
+ok console
+ok reprovision
+ok seams0
+ok host-clean
+ok inventory
+ok git-clean

@@ -1,0 +1,6 @@
+nv_without_delete_keys_exit=1
+nv_without_delete_keys=provision: NV index 0x1500100, 0x1500101 already exists; deleting it needs both operators' delete authorizations (--delete-keys)
+nv_with_delete_keys_exit=0
+nv_ctr_name=000b2f0d1b5488797a70e7c86b2a47ca3e6fb8de989fed1e368510d1a98ed1570c82
+nv_base_name=000b0a9eac1b04e633fd0ca47298c8683d6521a6e1dab49aad751834a60f835a7320
+reset_at_provision=0

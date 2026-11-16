@@ -1,0 +1,6 @@
+root=/
+ok CL-paths
+ok CL-prefix
+ok CL-units
+ok CL-processes
+checks=4

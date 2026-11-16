@@ -1,0 +1,11 @@
+{
+ "backend_ip": "10.99.0.2",
+ "backend_port": 8080,
+ "client_ip": "10.200.0.10",
+ "commit": "490f79f0874e66255acbcfd60bfce1dcbc9817b2",
+ "outside_ip": "192.168.20.21",
+ "prefix": "/opt/kozane-rehearsal",
+ "rp_port": 51819,
+ "wg_port": 51820,
+ "work": "/opt/kozane-rehearsal/work"
+}

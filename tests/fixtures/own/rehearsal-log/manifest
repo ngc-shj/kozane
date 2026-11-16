@@ -1,0 +1,4 @@
+prefix /opt/kozane-rehearsal
+path /opt/kozane-src/build/rehearsal
+unit kozane-rehearsal-swtpm.service
+unit kozane-rehearsal-vm.service

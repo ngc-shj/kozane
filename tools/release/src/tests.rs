@@ -351,6 +351,102 @@ fn verify_release_refuses_a_forged_or_unparsable_manifest() {
     assert_eq!(verify_release(&r.pk, &key, &r.release(b"")), Err("manifest key zzz is unknown".into()));
 }
 
+/// The owner's first release (M10 plan OWN), the whole directory as
+/// published, read at run time (the image is 23 MB). A missing file fails
+/// by its name.
+struct Own {
+    keys: sig::VerifyingKeys,
+    submitter: [u8; 32],
+    manifest: Vec<u8>,
+    sig: Vec<u8>,
+    proof: Vec<u8>,
+    attached: Vec<u8>,
+    image: Vec<u8>,
+    desc: Vec<u8>,
+}
+
+impl Own {
+    fn release<'a>(&'a self, manifest: &'a [u8], proof: &'a [u8]) -> Release<'a> {
+        Release { manifest, sig: &self.sig, proof, image: &self.image, desc: &self.desc }
+    }
+}
+
+fn own() -> Own {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/own/release");
+    let read = |rel: &str| std::fs::read(dir.join(rel)).unwrap_or_else(|e| panic!("OWN fixture tests/fixtures/own/release/{rel}: {e}"));
+    let keys = crate::load_verifying(&dir.join("release-pub")).unwrap();
+    let submitter = crate::parse_submitter(&read("release-pub/sigsum-submitter.pub")).unwrap();
+    Own {
+        keys,
+        submitter,
+        manifest: read("release/manifest"),
+        sig: read("release/manifest.sig"),
+        proof: read("release.proof"),
+        attached: read("release/manifest.sigsum-proof"),
+        image: read("release/published.img"),
+        desc: read("release/boot.desc"),
+    }
+}
+
+/// The shipped (non-seams) build only, the one `make pins` tests: the
+/// release is `seams=0`. Both copies of the proof verify.
+#[test]
+fn verify_release_accepts_the_owners_first_release() {
+    assert_eq!(this_seams(), "0", "the owner's release is seams=0");
+    let o = own();
+    for proof in [&o.proof, &o.attached] {
+        let fields = verify_release(&o.keys, &o.submitter, &o.release(&o.manifest, proof)).unwrap();
+        assert!(fields.contains(&("release_seq".into(), "2".into())), "{fields:?}");
+    }
+}
+
+#[test]
+fn verify_release_refuses_the_owners_release_for_another_submitter_by_blob() {
+    let o = own();
+    let err = verify_release(&o.keys, &submitter(), &o.release(&o.manifest, &o.proof)).unwrap_err();
+    assert_eq!(err, "the image's trust blob is not this verifier's (another trust policy or submitter key)");
+}
+
+/// The first hex digit of the proof's leaf signature changed: C1's refusal.
+#[test]
+fn verify_release_refuses_the_owners_release_with_a_proof_byte_flipped() {
+    let o = own();
+    let mut bad = o.proof.clone();
+    let at = String::from_utf8_lossy(&bad).find("\nleaf=").unwrap() + "\nleaf=".len() + 65;
+    bad[at] = if bad[at] == b'0' { b'1' } else { b'0' };
+    let err = verify_release(&o.keys, &o.submitter, &o.release(&o.manifest, &bad)).unwrap_err();
+    assert_eq!(err, "the Sigsum proof is refused: LeafSignature");
+}
+
+#[test]
+fn verify_release_refuses_the_owners_release_with_cosignatures_below_quorum() {
+    let o = own();
+    let mut seen = 0;
+    let keep_one: String = String::from_utf8(o.proof.clone())
+        .unwrap()
+        .lines()
+        .filter(|l| !l.starts_with("cosignature=") || {
+            seen += 1;
+            seen == 1
+        })
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let err = verify_release(&o.keys, &o.submitter, &o.release(&o.manifest, keep_one.as_bytes())).unwrap_err();
+    assert_eq!(err, "the Sigsum proof is refused: Quorum");
+}
+
+/// One hex digit of the signed commit changed: still a canonical manifest,
+/// refused by the signature before anything else is looked at.
+#[test]
+fn verify_release_refuses_the_owners_release_with_a_signed_byte_flipped() {
+    let o = own();
+    let mut bad = o.manifest.clone();
+    let at = String::from_utf8_lossy(&bad).find("\ncommit=").unwrap() + "\ncommit=".len();
+    bad[at] = if bad[at] == b'0' { b'1' } else { b'0' };
+    let err = verify_release(&o.keys, &o.submitter, &o.release(&bad, &o.proof)).unwrap_err();
+    assert_eq!(err, "the Ed25519 signature does not verify");
+}
+
 /// C2's image check: the magic once, and the expected bytes there.
 #[test]
 fn check_image_wants_the_expected_blob_exactly_once() {

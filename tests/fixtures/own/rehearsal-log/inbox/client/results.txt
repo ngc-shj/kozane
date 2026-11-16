@@ -1,0 +1,4 @@
+ok curl
+ok restart
+ok curl-after-restart
+ok client-clean

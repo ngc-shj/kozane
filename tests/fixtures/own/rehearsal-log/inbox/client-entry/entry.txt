@@ -1,0 +1,5 @@
+# client-setup export: this client's peers.toml entry (kzc keygen's)
+# rp_digest = 779e55bf9a526c983233b53091a8d0d34fc81816e3d480b4cdb2d761a396f7c7
+[[peers]]
+wg_pub = "qIN58RjxKyTLrehL0NeRIK0GnJb4d0sw5eckwZMSmHU="
+rp_pub_path = "rp.pub"

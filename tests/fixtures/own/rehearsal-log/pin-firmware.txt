@@ -1,0 +1,1 @@
+kozane-vm: pinned firmware 4114920e5e19473294fcf53f882e26b1c428fcd3c27008c7b1d2c19bdb221df6 from release_seq 2

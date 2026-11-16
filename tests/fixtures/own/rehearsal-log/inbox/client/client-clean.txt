@@ -1,0 +1,10 @@
+ok absent /opt/kozane-rehearsal
+ok absent /etc/kozane/client.conf
+ok absent /etc/kozane/gw-rp.pub
+ok absent /var/lib/kozane-psk
+ok absent /var/lib/kozane-net
+ok unit kozane-psk.service not enabled
+ok unit kozane-psk.service not active
+ok unit kozane-net.service not enabled
+ok unit kozane-net.service not active
+checks=9

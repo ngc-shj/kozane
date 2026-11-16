@@ -1,0 +1,6 @@
+nodehost_package_exit=0
+check_image_exit=0
+verify_package_node_exit=0
+keyhost_release_exit=0
+manifest_seams=0
+manifest_commit=490f79f0874e66255acbcfd60bfce1dcbc9817b2

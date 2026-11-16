@@ -399,6 +399,43 @@ def production_cases(d):
         (d / f"{name}.proof").write_bytes(data)
         out.append({"name": name, "proof": f"{name}.proof", "policy": "production.policy", "key_file": "p3.key",
                     "key": key, "message": msg, "wire": wire, "go": go})
+    return out + own_cases(d)
+
+
+def own_fixture(rel):
+    """An OWN fixture's bytes; a missing one fails by its name."""
+    p = ROOT / "tests/fixtures/own" / rel
+    if not p.is_file():
+        raise SystemExit(f"sigsum-testlog: OWN fixture missing: tests/fixtures/own/{rel}")
+    return p.read_bytes()
+
+
+def own_cases(d):
+    """The owner's first bundle and release proofs (M10 plan OWN) under the
+    production policy, each refused with a leaf signature byte flipped and
+    with its cosignatures cut to one."""
+    bundle = own_fixture("bundle/v0.message").decode().strip()
+    release = sha256(b"kozane-release-v1\0", own_fixture("release/release/manifest"),
+                     own_fixture("release/release/manifest.sig")).hex()
+    (d / "own-bundle.key").write_bytes(own_fixture("bundle/keys-pub/sigsum-submitter.pub"))
+    (d / "own-release.key").write_bytes(own_fixture("release/release-pub/sigsum-submitter.pub"))
+    out = []
+    for name, rel, msg, kf in [("own-bundle", "bundle/v0.proof", bundle, "own-bundle.key"),
+                               ("own-release", "release/release.proof", release, "own-release.key"),
+                               ("own-release-attached", "release/release/manifest.sigsum-proof", release, "own-release.key")]:
+        proof = own_fixture(rel)
+        key = base64.b64decode((d / kf).read_text().split()[1])[-32:].hex()
+        at = proof.index(b"\nleaf=") + len(b"\nleaf=") + 65
+        flipped = proof[:at] + (b"1" if proof[at:at + 1] == b"0" else b"0") + proof[at + 1:]
+        lines = proof.split(b"\n")
+        first = next(i for i, l in enumerate(lines) if l.startswith(b"cosignature="))
+        below = b"\n".join(l for i, l in enumerate(lines) if not (l.startswith(b"cosignature=") and i != first))
+        for case, data, wire, go in [(name, proof, "accept", "accept"),
+                                     (f"{name}-leaf-flipped", flipped, "refuse LeafSignature", "refuse"),
+                                     (f"{name}-below-quorum", below, "refuse Quorum", "refuse")]:
+            (d / f"{case}.proof").write_bytes(data)
+            out.append({"name": case, "proof": f"{case}.proof", "policy": "production.policy", "key_file": kf,
+                        "key": key, "message": msg, "wire": wire, "go": go})
     return out
 
 

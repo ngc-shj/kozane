@@ -455,8 +455,9 @@ EVIDENCE = {
     "host_check_install_exit": r"0",
     "host_check_start": r"checks=[1-9]\d*",
     "host_check_start_exit": r"0",
-    "console_policy": r"policy: accepted version=0 slot=A lost=0",
-    "console_release_seq": r"policy: release_seq=\d+ lost=0",
+    # As the console prints them, with or without the audit seq after.
+    "console_policy": r"policy: accepted version=0 slot=A lost=0( seq=\d+)?",
+    "console_release_seq": r"policy: release_seq=\d+ lost=0( seq=\d+)?",
     "curl_body_sha256": r"[0-9a-f]{64}",
     "kzc_status": r"[ -~]+",
     "monitor_exit": r"0",
@@ -499,11 +500,19 @@ def proof_leaf_index(text: str) -> int:
     raise Failed(f"size={sizes[0]} with {len(indices)} leaf_index= lines")
 
 
-def check_evidence(ev: dict, manifest: bytes, *, release_proof: str, bundle_proof: str, rehearsal_log: str) -> list:
+# The owner's acceptance of a release made at another commit than the one
+# rehearsed, as a line of the evidence's own document (C9's deviation
+# entry): M10's production at 6d2deba rested on REHEARSAL-OK 490f79f.
+REHEARSAL_GAP = re.compile(r"^REHEARSAL-GAP ([0-9a-f]{40}) ([0-9a-f]{40})$", re.M)
+
+
+def check_evidence(ev: dict, manifest: bytes, *, release_proof: str, bundle_proof: str, rehearsal_log: str,
+                   gaps: tuple = ()) -> list:
     """Every evidence field with a counterpart in the fixture release (its
     manifest and proof), the bundle's proof or the committed rehearsal log,
-    tied to it: the log's one REHEARSAL-OK commit, the evidence's commit and
-    its rehearsal_ok are one commit (T24)."""
+    tied to it: the log's one REHEARSAL-OK commit is the evidence's
+    rehearsal_ok, which is its commit (T24) unless `gaps` holds the pair
+    (rehearsed, released) the owner accepted."""
     fields = dict(line.split("=", 1) for line in manifest.decode(errors="replace").splitlines() if "=" in line)
     seq = fields.get("release_seq")
     problems = []
@@ -531,14 +540,15 @@ def check_evidence(ev: dict, manifest: bytes, *, release_proof: str, bundle_proo
     except Failed as e:
         problems.append(f"the rehearsal log: {e}")
     else:
-        if logged != ev["commit"]:
-            problems.append(f"the rehearsal log's REHEARSAL-OK names {logged}, the evidence {ev['commit']}")
-    if ev["console_release_seq"] != f"policy: release_seq={seq} lost=0":
+        if logged != ev["rehearsal_ok"]:
+            problems.append(f"the rehearsal log's REHEARSAL-OK names {logged}, the evidence {ev['rehearsal_ok']}")
+    if re.sub(r" seq=\d+$", "", ev["console_release_seq"]) != f"policy: release_seq={seq} lost=0":
         problems.append(f"console_release_seq is not the fixture's release_seq {seq}")
     if ev["commit"] != fields.get("commit"):
         problems.append(f"commit {ev['commit']} is not the fixture release's {fields.get('commit')}")
-    if ev["rehearsal_ok"] != ev["commit"]:
-        problems.append(f"the rehearsal ran at {ev['rehearsal_ok']}, the release is {ev['commit']}")
+    if ev["rehearsal_ok"] != ev["commit"] and (ev["rehearsal_ok"], ev["commit"]) not in gaps:
+        problems.append(f"the rehearsal ran at {ev['rehearsal_ok']}, the release is {ev['commit']}, and no "
+                        "REHEARSAL-GAP line accepts the pair")
     if fields.get("seams") != "0":
         problems.append(f"the fixture release says seams={fields.get('seams')}")
     if ev["curl_body_sha256"] != hashlib.sha256(BACKEND_BODY).hexdigest():
@@ -1386,7 +1396,8 @@ def cmd_check_evidence(a):
         raise Refused(f"rehearse-deploy: check-evidence: {e}")
     problems = check_evidence(ev, manifest, release_proof=release_proof.decode(errors="replace"),
                               bundle_proof=bundle_proof.decode(errors="replace"),
-                              rehearsal_log=log.decode(errors="replace"))
+                              rehearsal_log=log.decode(errors="replace"),
+                              gaps=tuple(REHEARSAL_GAP.findall(evidence.decode(errors="replace"))))
     if problems:
         raise Refused("rehearse-deploy: the evidence is not the fixture's:\n  " + "\n  ".join(problems))
     print("rehearse-deploy: the evidence ties to the fixture release")

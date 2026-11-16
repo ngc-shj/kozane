@@ -474,6 +474,73 @@ fn p3_with_cosignatures_cut_below_quorum_is_refused() {
     assert_eq!(verify(keep_one.as_bytes(), &message, &submitter, &p), Err(Reject::Quorum));
 }
 
+// The owner's first bundle and release (M10 plan OWN): the proofs as
+// logged on the production log, under the production policy.
+
+const OWN_BUNDLE_PROOF: &[u8] = include_bytes!("../../../tests/fixtures/own/bundle/v0.proof");
+const OWN_BUNDLE_MESSAGE: &[u8] = include_bytes!("../../../tests/fixtures/own/bundle/v0.message");
+const OWN_BUNDLE_SUBMITTER: &[u8] = include_bytes!("../../../tests/fixtures/own/bundle/keys-pub/sigsum-submitter.pub");
+const OWN_RELEASE_PROOF: &[u8] = include_bytes!("../../../tests/fixtures/own/release/release.proof");
+// The copy `release-attach` stored: canonical, so its bytes differ.
+const OWN_RELEASE_ATTACHED: &[u8] = include_bytes!("../../../tests/fixtures/own/release/release/manifest.sigsum-proof");
+const OWN_MANIFEST: &[u8] = include_bytes!("../../../tests/fixtures/own/release/release/manifest");
+const OWN_MANIFEST_SIG: &[u8] = include_bytes!("../../../tests/fixtures/own/release/release/manifest.sig");
+const OWN_RELEASE_SUBMITTER: &[u8] = include_bytes!("../../../tests/fixtures/own/release/release-pub/sigsum-submitter.pub");
+
+/// (name, proof, message, submitter).
+type OwnProof = (&'static str, &'static [u8], [u8; 32], [u8; 32]);
+
+fn own_proofs() -> [OwnProof; 3] {
+    let bundle = h32(core::str::from_utf8(OWN_BUNDLE_MESSAGE).unwrap().trim_end_matches('\n'));
+    let release = release_message(OWN_MANIFEST, OWN_MANIFEST_SIG);
+    let bundle_sub = crate::ssh::parse_openssh_ed25519(OWN_BUNDLE_SUBMITTER).unwrap();
+    let release_sub = crate::ssh::parse_openssh_ed25519(OWN_RELEASE_SUBMITTER).unwrap();
+    [
+        ("bundle", OWN_BUNDLE_PROOF, bundle, bundle_sub),
+        ("release", OWN_RELEASE_PROOF, release, release_sub),
+        ("release attached", OWN_RELEASE_ATTACHED, release, release_sub),
+    ]
+}
+
+#[test]
+fn own_proofs_are_accepted_under_the_production_policy() {
+    let p = policy::parse(PRODUCTION).unwrap();
+    for (name, proof, message, submitter) in own_proofs() {
+        assert!(verify(proof, &message, &submitter, &p).is_ok(), "{name}");
+    }
+}
+
+/// The first hex digit of the leaf signature (its R) changed: C1's leaf
+/// check, not the Merkle path, refuses it.
+#[test]
+fn own_proofs_with_a_leaf_signature_byte_flipped_are_refused() {
+    let p = policy::parse(PRODUCTION).unwrap();
+    for (name, proof, message, submitter) in own_proofs() {
+        let mut bad = proof.to_vec();
+        let at = core::str::from_utf8(proof).unwrap().find("\nleaf=").unwrap() + "\nleaf=".len() + 65;
+        bad[at] = if bad[at] == b'0' { b'1' } else { b'0' };
+        assert_eq!(verify(&bad, &message, &submitter, &p), Err(Reject::LeafSignature), "{name}");
+    }
+}
+
+#[test]
+fn own_proofs_with_cosignatures_cut_below_quorum_are_refused() {
+    let p = policy::parse(PRODUCTION).unwrap();
+    for (name, proof, message, submitter) in own_proofs() {
+        let mut seen = 0;
+        let keep_one: String = core::str::from_utf8(proof)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.starts_with("cosignature=") || {
+                seen += 1;
+                seen == 1
+            })
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert_eq!(verify(keep_one.as_bytes(), &message, &submitter, &p), Err(Reject::Quorum), "{name}");
+    }
+}
+
 #[test]
 fn policy_text_refusals() {
     let w = world();

@@ -1,0 +1,4 @@
+socket path=/opt/kozane-rehearsal/run/kozane-swtpm/tpm.sock exists=yes
+probe uid=1000 path=/opt/kozane-rehearsal/run/kozane-swtpm/tpm.sock result=EACCES
+socket path=/opt/kozane-rehearsal/run/kozane-swtpm/tpm.sock.ctrl exists=yes
+probe uid=1000 path=/opt/kozane-rehearsal/run/kozane-swtpm/tpm.sock.ctrl result=EACCES

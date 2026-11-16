@@ -1574,6 +1574,75 @@ def case_the_shipped_build_refuses_a_test_log_proof(d):
     return rc != 0 and "the Sigsum proof is refused: UnknownLog" in out, out
 
 
+# --- M10 plan OWN: the owner's first bundle -------------------------------
+
+OWN = ROOT / "tests/fixtures/own/bundle"
+
+
+def own(rel: str) -> pathlib.Path:
+    """An OWN fixture; a missing one fails the case by its name."""
+    p = OWN / rel
+    assert p.is_file(), f"OWN fixture missing: {p.relative_to(ROOT)}"
+    return p
+
+
+def own_verify(d, slot: bytes) -> tuple:
+    """The shipped build (production trust policy, `verify --slot` reads no
+    genesis pin) on `slot`, with the owner's public keys."""
+    for rel in ("keys-pub/ed25519.pub", "keys-pub/ml-dsa-65.pub", "keys-pub/sigsum-submitter.pub"):
+        own(rel)
+    path = d / "own.slot"
+    path.write_bytes(slot)
+    return run(ROOT / "build/policy/target/release/policy", "verify", "--keys-pub", OWN / "keys-pub", "--slot", path)
+
+
+def own_slot_proof() -> tuple:
+    """(slot, offset of the stored proof, the proof): the proof follows its
+    two-byte length, the zero padding follows the proof."""
+    slot = own("v0.slot").read_bytes()
+    at = slot.index(b"version=2\nlog=")
+    proof = slot[at:at + int.from_bytes(slot[at - 2:at], "big")]
+    assert slot[at + len(proof):].strip(b"\0") == b"", "the stored proof is not followed by padding"
+    return slot, at, proof
+
+
+def case_own_slot_verifies(d):
+    """The owner's composed v0 slot verifies under the shipped build."""
+    rc, out = own_verify(d, own("v0.slot").read_bytes())
+    return rc == 0 and "both signatures verify; version=0" in out and "the Sigsum proof verifies" in out, out
+
+
+def case_own_slot_refuses_a_proof_byte_flipped(d):
+    """The first hex digit of the stored proof's leaf signature changed:
+    C1's refusal."""
+    slot, at, proof = own_slot_proof()
+    i = at + proof.index(b"\nleaf=") + len(b"\nleaf=") + 65
+    bad = slot[:i] + (b"1" if slot[i:i + 1] == b"0" else b"0") + slot[i + 1:]
+    rc, out = own_verify(d, bad)
+    return rc != 0 and "the Sigsum proof is refused: LeafSignature" in out, out
+
+
+def case_own_slot_refuses_cosignatures_below_quorum(d):
+    """The stored proof recomposed with one cosignature: C1's refusal."""
+    slot, at, proof = own_slot_proof()
+    lines = proof.split(b"\n")
+    first = next(i for i, l in enumerate(lines) if l.startswith(b"cosignature="))
+    cut = b"\n".join(l for i, l in enumerate(lines) if not (l.startswith(b"cosignature=") and i != first))
+    composed = slot[:at - 2] + len(cut).to_bytes(2, "big") + cut
+    rc, out = own_verify(d, composed + bytes(len(slot) - len(composed)))
+    return rc != 0 and "the Sigsum proof is refused: Quorum" in out, out
+
+
+def case_own_slot_refuses_a_signed_byte_flipped(d):
+    """The signed body's last byte changed: the signature check's refusal,
+    before the proof is read."""
+    slot, at, _ = own_slot_proof()
+    i = at - 2 - 3309 - 64 - 1
+    bad = slot[:i] + bytes([slot[i] ^ 1]) + slot[i + 1:]
+    rc, out = own_verify(d, bad)
+    return rc != 0 and "the Ed25519 signature does not verify" in out, out
+
+
 def case_every_proof_command_needs_the_submitter_key(d):
     """The submitter key absent, all zero and unreadable (mode 000), for each
     command that runs C1: refused with that key's own text and nothing
@@ -1671,6 +1740,10 @@ CASES = [
     ("verify --ledger --messages prints each version's log message (M10)", case_verify_ledger_messages),
     ("the submitter key is required and not the placeholder (M10)", case_the_submitter_key_is_required),
     ("--build-info names the seams (M10)", case_build_info_names_the_seams),
+    ("the owner's v0 slot verifies under the shipped build (OWN)", case_own_slot_verifies),
+    ("the owner's slot with a proof byte flipped is refused (OWN)", case_own_slot_refuses_a_proof_byte_flipped),
+    ("the owner's slot with cosignatures below quorum is refused (OWN)", case_own_slot_refuses_cosignatures_below_quorum),
+    ("the owner's slot with a signed byte flipped is refused (OWN)", case_own_slot_refuses_a_signed_byte_flipped),
     ("--genesis-pin prints the compiled pin (M10 Phase 4)", case_genesis_pin_prints_the_compiled_pin),
     ("make policy-tool GENESIS_PIN_FILE compiles the pin in, plain make the zero pin (M10 Phase 4)",
      case_make_policy_tool_compiles_the_pin_file),

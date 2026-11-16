@@ -239,3 +239,63 @@ Counts: HOST-SETUP-CASES 79 → 88, CLIENT-SETUP-CASES 43 → 53, REHEARSE-CASES
 | C9 step 8 on z1mn at 78454f5: `keyhost release` refused its own --out: `release/kozane-vm holds a secret's bytes (raw)`. A diagnostic run by the owner (file names and offsets only, no secret byte shown) named sigsum-submit.toml: keyhost counted every non-.pub file outside public/ as secret, and the config's key path and domain matched strings in kozane-vm. The rehearsal's config named the test log's domain and paths, so it never met this | sigsum-submit.toml is public to keyhost's hand-off check: it holds the key's path, the domain and the genesis pin, no secret. A test plants the config's text in a release |
 | The same run: `keyhost log-release --release release/release` (a path relative to the working directory) logged the release on seasalp (`3f4e7858…`), then failed at `release.py attach-proof`: release.py runs its binary with the checkout as cwd and passed the relative path through. The logged entry is a correct release's; it was never handed on, and the release is made again at the next commit | release.py makes every path argument absolute before use. handoff's `mksecrets spans` call and provision's --policy-bin had the same shape and take absolute paths too. A test runs release.py verify from another directory with relative paths |
 | Red proofs of test_release wrote throwaway keys into the real build/release/keys-in-repo twice: the scratch copy links build/ to the real one, so the keys-in-repo refusal compared against the scratch root. The owner deleted them each time | The case targets tools/keys-in-repo, a real directory in both the checkout and a scratch copy: a broken refusal would show in git status |
+
+## C9: the first production deployment (2026-11-16)
+
+Production runs at 6d2deba on gx10 (gateway gw1), with the keys on z1mn and the client on ul9c, deploy.md steps 0 to 11.
+
+- The fleet's version 0 is logged on seasalp at leaf 80717 and the release on ginkgo at leaf 6244.
+- The gateway booted with `policy: accepted version=0 slot=A`.
+- The client reached the backend through the tunnel; kzc's gateway `rp_digest` is fleet.toml's.
+- The monitor runs on ul9c and its first run exited 0 after one cleared finding: the release 3f4e7858 that m10(57)'s relative-path failure logged at 78454f5 and never handed on.
+
+**Rehearsal and production commits differ.** The rehearsal passed at 490f79f (REHEARSAL-OK). Production is at 6d2deba, after these fixes:
+
+- m10(55) a test count;
+- m10(56) the docker wrappers on a macOS key host;
+- m10(57) keyhost's config treated as public, and release.py taking absolute paths.
+
+Each was found at the closing gates or on z1mn, and each was gated before use. None touches what the rehearsal exercised on gx10 and ul9c beyond those tools. The owner accepted the rehearsal at 490f79f as the evidence for 6d2deba. The tie gate holds the pair to this line:
+
+REHEARSAL-GAP 490f79f0874e66255acbcfd60bfce1dcbc9817b2 6d2deba827f77de7613aaf65b23b054595d6d723
+
+**How the monitor runs.**
+
+- It runs on ul9c inside the dev image (`docker run … kozane-dev:latest python3 -B tools/sigsum-monitor`). The image's builds of tools/policy and tools/release need glibc 2.39, which ul9c's Ubuntu 22.04 host lacks.
+- The first gateway capture went from gx10's root-only console log to ul9c through the owner's own account, mode 0600 at each end. That is not yet the root-only channel host.md asks for; the periodic capture and run are still to be set up.
+
+**The OWN fixtures** (tests/fixtures/own) carry the gateway's router MAC and private outside address inside published.img and node/image.toml. The owner accepted publishing them (N12): the MAC names a NIC already implied by the host's name, and the address is RFC 1918. privacy.txt lists every field and the gate refuses an unlisted one.
+
+--- kozane-deploy-evidence v1 ---
+commit=6d2deba827f77de7613aaf65b23b054595d6d723
+release_manifest_sha256=1ab50dea84de95b63d3a434960e9afe5b74464fb2ab22ee83cd2dfdbe2af32c8
+release_seq=2
+bundle_leaf_index=80717
+release_leaf_index=6244
+rehearsal_ok=490f79f0874e66255acbcfd60bfce1dcbc9817b2
+root=/
+pin_firmware=kozane-vm: pinned firmware 4114920e5e19473294fcf53f882e26b1c428fcd3c27008c7b1d2c19bdb221df6 from release_seq 2
+host_check_install=checks=28
+host_check_install_exit=0
+host_check_start=checks=32
+host_check_start_exit=0
+console_policy=policy: accepted version=0 slot=A lost=0 seq=3
+console_release_seq=policy: release_seq=2 lost=0 seq=4
+curl_body_sha256=0d15c7971a95269cafb355299fcdacadfbfba7f82791879c12863b107aac35f0
+kzc_status=kozane-psk.service and kozane-net.service active; curl through kz0 gave http=200, kozane backend
+monitor_exit=0
+--- end kozane-deploy-evidence ---
+
+## C10: the OWN fixtures and gates
+
+tests/fixtures/own holds the owner's version 0 bundle (message, proof, slot, keys-pub), the release (the whole directory, its first-fetched proof and release-pub), the node's image.toml, the rehearsal log (log12, root-only digests redacted) and privacy.txt; 31.7 MB, under the 32 MiB limit.
+
+Gated:
+- UNIT-SIGSUM-WIRE and the sigsum-go oracle accept every proof under the production policy and refuse each with a leaf-signature byte flipped and with cosignatures below quorum;
+- the shipped `policy verify --slot` accepts the slot and refuses the same tamperings and a flipped body byte;
+- the non-seams `verify_release` accepts the release and refuses another submitter's blob, a proof byte, quorum and a signed byte;
+- a missing fixture fails by its path;
+- rehearse-deploy's tie gate checks C9's evidence block against the fixtures and the rehearsal log, honouring the REHEARSAL-GAP line above;
+- the N12 gate refuses a fixture field privacy.txt does not list and an unredacted root-only digest.
+
+Two existing self-test anchors followed the tie gate's new lines.

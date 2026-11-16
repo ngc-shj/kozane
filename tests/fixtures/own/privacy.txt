@@ -1,0 +1,91 @@
+# Every field the OWN fixtures carry, by source, with why it may be public
+# (M10 deploy plan N12). tests/tools/test_rehearse_deploy.py derives the
+# fields from the fixtures and refuses one not listed here.
+#
+# Classes:
+#   public   a public key, digest, commit or log index, published anyway
+#   network  the deployment's own addresses: RFC 1918 or link-local, or a
+#            MAC; the owner accepted publishing them on 2026-11-16 (the
+#            router MAC names a NIC the client host's name already implies)
+#   shape    a port, size, path or name fixed by the tools, not the site
+#   redacted present only with its value withheld
+#
+# source key class
+
+image.toml gateway.public_key public
+image.toml gateway.listen_port shape
+image.toml gateway.rp_port shape
+image.toml gateway.https_port shape
+image.toml gateway.rp_pub_path shape
+image.toml gateway.rp_hash public
+image.toml gateway.outside_ip network
+image.toml gateway.outside_mac network
+image.toml gateway.outside_router_mac network
+image.toml gateway.inside_ip network
+image.toml gateway.inside_prefix network
+image.toml gateway.inside_mac network
+image.toml gateway.tls_ports.start shape
+image.toml gateway.tls_ports.count shape
+image.toml gateway.backend.ip network
+image.toml gateway.backend.port shape
+image.toml gateway.tls_cert shape
+image.toml gateway.tls_public public
+image.toml neighbors.ip network
+image.toml neighbors.mac network
+image.toml policy.fleet_id public
+image.toml policy.ed25519_pub public
+image.toml policy.mldsa65_pub shape
+image.toml policy.nv_ctr_name public
+image.toml policy.nv_base_name public
+image.toml transparency.policy shape
+image.toml transparency.submitter shape
+
+manifest boot_desc_sha256 public
+manifest cargo_lock_sha256 public
+manifest commit public
+manifest dev_image public
+manifest firmware_sha256 public
+manifest kani public
+manifest kozane_vm_sha256 public
+manifest loader_img_sha256 public
+manifest pcrs public
+manifest release_seq public
+manifest seams public
+manifest version public
+manifest verus public
+
+evidence commit public
+evidence release_manifest_sha256 public
+evidence release_seq public
+evidence bundle_leaf_index public
+evidence release_leaf_index public
+evidence rehearsal_ok public
+evidence root shape
+evidence pin_firmware public
+evidence host_check_install shape
+evidence host_check_install_exit shape
+evidence host_check_start shape
+evidence host_check_start_exit shape
+evidence console_policy public
+evidence console_release_seq public
+evidence curl_body_sha256 public
+evidence kzc_status shape
+evidence monitor_exit shape
+
+state.json backend_ip network
+state.json backend_port shape
+state.json client_ip network
+state.json commit public
+state.json outside_ip network
+state.json prefix shape
+state.json rp_port shape
+state.json wg_port shape
+state.json work shape
+
+inventory gid shape
+inventory mode shape
+inventory mtime_ns shape
+inventory sha256 public
+inventory type shape
+inventory uid shape
+inventory sha256-of-root-only redacted
