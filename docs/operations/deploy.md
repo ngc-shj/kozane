@@ -71,6 +71,7 @@ node directory and a client's key directories never leave their hosts.
 The one exception is the two NV delete keys on a re-provisioning (M10
 deploy plan D8): they travel over a pipe into `provision nv`, which holds
 them on a tmpfs of its own, and never land on the gateway host's disk.
+After each copy, compare the files' sha256 on both hosts.
 
 `nodehost-docker` and `keyhost-docker` see only their node or key
 directory and the directory they are run from. Run them from a working
@@ -285,6 +286,22 @@ prints with the published ones (client.md).
 On a host the signers cannot write, run `tools/sigsum-monitor init` with
 `--roster-sha256`, then `enrol`, `ack` and `run`, as the runbook's monitor
 section describes. The first `run` must exit 0.
+
+- Its inputs are copies of the key host's public files: release-pub,
+  `ack.allowed-signers`, record-keys, `roster.sha256`, the fleet's
+  keys-pub and ledger. The gateway's inputs are `audit.pub`, its record and
+  the two record signatures. `ack` takes the hand-off's release and
+  `ack.sig`.
+- The monitor runs `tools/policy` (built pinned to the roster) and
+  `tools/release` from its checkout. Where the host's glibc is older than
+  the dev image's (Ubuntu 22.04, say), run the monitor inside the image,
+  with the checkout, the inputs and the state's parent directory
+  mounted.
+- The first `run` reads each log from its first leaf, which takes long
+  on a public log.
+- An entry the monitor cannot account for, and whose cause is known (a
+  release logged but never handed on), is cleared with its reason; the
+  reason is printed on every later run.
 
 ## Re-provisioning
 

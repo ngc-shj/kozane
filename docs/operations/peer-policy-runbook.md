@@ -396,6 +396,12 @@ daily. It is a report, not a gate: nothing waits for it.
   log's first run fetches every leaf from 0 to recompute its root, which
   takes long on a public log; a tree head recorded earlier
   (`--checkpoint <log>=<size>:<root>`) must then be reached exactly.
+- **Where it runs:** from a checkout at the deployed commit, with
+  `tools/policy` built pinned to the roster (`make policy-tool
+  GENESIS_PIN_FILE=<roster.sha256>`) and `tools/release` built (`make
+  release-tool`), both in the dev image. A host whose glibc is older than
+  the image's runs the monitor inside the image as well, mounting the
+  checkout, the inputs and the state's parent directory.
 - **Each node, once:** `tools/sigsum-monitor enrol --state <dir> <node> --pub audit.pub --from-provisioning <node>.record --record-sigs <sig1> <sig2>`,
   before its first boot after provisioning. The record must carry the
   two record operators' signatures by its own fleet's record keys, as
