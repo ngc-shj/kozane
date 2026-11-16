@@ -269,6 +269,18 @@ def world_cases(w: World) -> list:
     out.append(("deny: release-pub-sums over a release-pub with another file", rc2 == 1
                 and "holds ['ed25519.pub', 'ml-dsa-65.pub', 'sigsum-submitter.pub', 'stray.pub']" in text2, text2))
 
+    # A release `release` would refuse to hand on is never logged.
+    unhanded = d / "rel-unhanded"
+    shutil.copytree(w.release, unhanded)
+    rc, text = keyhost("log-release", w.kd, "--release", unhanded, "--out", d / "r-again", *w.seams, env=w.env())
+    out.append(("deny: log-release of a release already carrying a proof, before anything is logged", rc == 1
+                and "already carries a proof" in text and not (d / "r-again/release.proof").exists(), text))
+    (unhanded / "manifest.sigsum-proof").unlink()
+    shutil.copyfile(w.kd / "release-keys/ed25519.key", unhanded / "notes")
+    rc, text = keyhost("log-release", w.kd, "--release", unhanded, "--out", d / "r-unhanded", *w.seams, env=w.env())
+    out.append(("deny: log-release of a release the hand-off check refuses, before anything is logged", rc == 1
+                and "notes is not admitted" in text and not (d / "r-unhanded/release.proof").exists()
+                and "sigsum-submit" not in text, text))
     rc, text = keyhost("log-release", w.kd, "--release", leak_release, "--out", d / "r-leak", *w.seams,
                        env=w.env(KH_PLANT=str(w.kd / "release-keys/ed25519.key")))
     out.append(("deny: log-release's --out holding a planted file", rc == 1 and "planted is not admitted" in text,

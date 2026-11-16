@@ -342,7 +342,7 @@ CASES_FOR_GATE = {
                      # M10 plan OWN: the owner's proofs in the oracle.
                      "own-oracle-leaf-signature", "own-oracle-quorum", "own-oracle-missing",
                      # The key host (D-29): tools/keyhost.
-                     "keyhost-release-pub-sums", "keyhost-release-pub-names", "handoff-constant-windows", "keyhost-config-public", "keyhost-docker-dotdot", "keyhost-docker-portable", "nodehost-docker-portable", "keyhost-record-keys-sha-kept",
+                     "keyhost-release-pub-sums", "keyhost-release-pub-names", "handoff-constant-windows", "keyhost-config-public", "keyhost-log-release-handoff-first", "keyhost-log-release-once", "keyhost-docker-dotdot", "keyhost-docker-portable", "nodehost-docker-portable", "keyhost-record-keys-sha-kept",
                      "keyhost-docker-eq", "keyhost-abbrev", "nodehost-docker-eq", "nodehost-abbrev",
                      "nodehost-provisioned-regular", "nodehost-srk-record",
                      "keyhost-leak", "keyhost-inside-repo", "keyhost-out-in-keydir", "keyhost-attach",
@@ -2239,6 +2239,12 @@ CASES = {
     "release-relative-paths": (["pins"], lambda t: edit(
         t, "tools/release.py", "            setattr(a, name, os.path.abspath(getattr(a, name)))\n", "            pass\n"),
         "FAIL paths relative to the caller's directory"),
+    "keyhost-log-release-handoff-first": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", "    handed_on(rel, kd, config, RELEASE_DIR)\n", ""),
+        "FAIL deny: log-release of a release the hand-off check refuses, before anything is logged"),
+    "keyhost-log-release-once": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", '    if os.path.lexists(rel / "manifest.sigsum-proof"):', "    if False:"),
+        "FAIL deny: log-release of a release already carrying a proof"),
     "keyhost-release-pub-names": (["transparency"], lambda t: edit(
         t, "tools/keyhost", "    if names != sorted(RELEASE_PUB_FILES):", "    if False:"),
         "FAIL deny: release-pub-sums over a release-pub with another file"),

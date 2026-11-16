@@ -584,9 +584,20 @@ def log_bundle(a) -> None:
     print(f"keyhost: version {n} logged and attached; hand on {out}")
 
 
+# What `release` hands on: tools/release.py make's directory, before its proof.
+RELEASE_DIR = ["boot.desc", "kozane-vm", "manifest", "manifest.sig", "published.img", "u-boot.bin"]
+
+
 def log_release(a) -> None:
     kd, config, out = keydir(a)
     rel, pub = pathlib.Path(a.release), kd / "public/release-pub"
+    # The log entry cannot be taken back: the release passes release's own
+    # hand-off check first (the owner's first production release was logged
+    # after `keyhost release` had refused to hand it on), and one already
+    # carrying a proof was logged before.
+    if os.path.lexists(rel / "manifest.sigsum-proof"):
+        raise Refused(f"keyhost: {rel} already carries a proof: it was logged; log a release once")
+    handed_on(rel, kd, config, RELEASE_DIR)
     submit(a, config, out / "release.proof", "--release", rel, "--keys-pub", pub)
     run([sys.executable, "-B", RELEASE_PY, "attach-proof", "--pub", pub, "--release", rel, "--proof", out / "release.proof",
          *(["--release-bin", a.release_bin] if a.release_bin else [])])

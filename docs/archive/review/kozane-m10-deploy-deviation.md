@@ -299,3 +299,7 @@ Gated:
 - the N12 gate refuses a fixture field privacy.txt does not list and an unredacted root-only digest.
 
 Two existing self-test anchors followed the tie gate's new lines.
+
+| After C9 | Change |
+|---|---|
+| `keyhost log-release` logged first and handed-on checks came last. The owner's 78454f5 release was logged although `keyhost release` had refused to hand it on, and a release already carrying a proof could be logged a second time | log-release refuses a release already carrying a proof and runs release's own hand-off check over the release directory before anything is logged |
