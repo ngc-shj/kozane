@@ -359,6 +359,12 @@ def main() -> int:
     a = ap.parse_args()
     if a.cmd == "verify" and bool(a.envelope) != bool(a.kind):
         ap.error("--envelope and --kind go together")
+    # The release binary and git run in the checkout (cwd=ROOT): a path
+    # given relative to the caller's directory would name another file
+    # there (the owner's first `keyhost log-release --release release/...`).
+    for name in ("keys", "pkg", "out", "pub", "release", "proof", "envelope", "kozane_vm", "release_bin"):
+        if getattr(a, name, None):
+            setattr(a, name, os.path.abspath(getattr(a, name)))
     try:
         {"make": make, "attach-proof": attach_proof, "verify": verify}[a.cmd](a)
     except (Refused, measure.DescriptorError, OSError) as e:

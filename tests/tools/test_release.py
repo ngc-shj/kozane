@@ -258,8 +258,11 @@ def case_existing_out(d):
 
 
 def case_keys_in_repo(d):
-    rc, out = run(BIN, "keygen", "--dir", str(ROOT / "build/release/keys-in-repo"), "--forbid", str(ROOT))
-    return rc == 1 and "keys must live elsewhere" in out and not (ROOT / "build/release/keys-in-repo").exists(), out
+    # Under tools/, never build/: a red-proof copy links build/ to the real
+    # one, where a refusal that failed wrote throwaway keys (M10 deploy).
+    target = ROOT / "tools/keys-in-repo"
+    rc, out = run(BIN, "keygen", "--dir", str(target), "--forbid", str(ROOT))
+    return rc == 1 and "keys must live elsewhere" in out and not target.exists(), out
 
 
 def case_sign_fails_leaves_nothing(d):
@@ -549,6 +552,16 @@ def case_default_bin_seams(d):
     return rc == 1 and "reports 'SEAMS=1', want SEAMS=0" in out, out
 
 
+def case_relative_paths(d):
+    """Paths relative to the caller's directory name the caller's files,
+    though the release binary runs in the checkout (the owner's first
+    `keyhost log-release --release release/release`)."""
+    make(d)
+    r = subprocess.run([*RELEASE, "verify", "--pub", "keys", "--release", "rel", "--allow-dirty",
+                        "--release-bin", SEAMS_BIN], cwd=d, capture_output=True, text=True)
+    return r.returncode == 0 and "release: verified" in r.stdout, r.stdout + r.stderr
+
+
 def case_envelope_shipped_mksecrets(d):
     """--envelope runs `make mksecrets-tool`'s build, never cargo (a host
     has none): refused naming the target without it, and with it (a
@@ -579,6 +592,7 @@ def case_envelope_shipped_mksecrets(d):
 CASES = [
     ("a release made and verified with its own key", case_allow),
     ("--envelope runs the built mksecrets, never cargo", case_envelope_shipped_mksecrets),
+    ("paths relative to the caller's directory", case_relative_paths),
     ("a published image changed after signing is refused", case_image),
     ("a boot descriptor changed after signing is refused", case_desc),
     ("a firmware image changed after signing is refused", case_firmware),

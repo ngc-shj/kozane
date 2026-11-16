@@ -230,7 +230,8 @@ def marker(data: bytes):
 def blob_spans(blob: pathlib.Path, mksecrets: list) -> list:
     data = read(blob, "the secrets blob")
     try:
-        r = subprocess.run([*map(str, mksecrets), "spans", str(blob)], capture_output=True, text=True, cwd=ROOT,
+        # Absolute: mksecrets runs in the checkout, not the caller's directory.
+        r = subprocess.run([*map(str, mksecrets), "spans", os.path.abspath(blob)], capture_output=True, text=True, cwd=ROOT,
                            timeout=600)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise Refused(f"handoff: mksecrets spans {blob}: {e}") from e

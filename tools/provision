@@ -337,7 +337,8 @@ def policy_binary(a, scratch: pathlib.Path) -> str:
     provisioning) the test seam is the rehearsal's alone (seam_as_root)."""
     if a.policy_bin and os.geteuid() == 0:
         seam_as_root(a)
-    path, want = (str(a.policy_bin), "SEAMS=1") if a.policy_bin else (str(POLICY_BIN), "SEAMS=0")
+    # Absolute: the build info is read with the checkout as cwd.
+    path, want = (os.path.abspath(a.policy_bin), "SEAMS=1") if a.policy_bin else (str(POLICY_BIN), "SEAMS=0")
     try:
         r = subprocess.run([path, "--build-info"], capture_output=True, text=True, cwd=ROOT)
     except OSError as e:

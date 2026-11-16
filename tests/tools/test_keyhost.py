@@ -580,6 +580,10 @@ def release_cases(w: World) -> list:
     rc, text, calls, _ = release("leak", head + "\n", KH_PLANT=str(w.kd / "release-keys/ml-dsa-65.key"))
     out.append(("deny: release's --out holding a key directory secret", rc == 1
                 and "holds a secret's bytes" in text and calls != "", text))
+    # The config names the key's path and the domain, which the shipped
+    # launcher may hold as strings (the owner's first production release).
+    rc, text, calls, _ = release("config", head + "\n", KH_PLANT=str(w.kd / "sigsum-submit.toml"))
+    out.append(("allow: release's --out holding sigsum-submit.toml's text (no secret)", rc == 0, text))
     return out
 
 

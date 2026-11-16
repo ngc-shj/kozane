@@ -235,11 +235,14 @@ def keydir(a) -> tuple:
 
 def handed_on(out: pathlib.Path, kd: pathlib.Path, config: pathlib.Path, admit: list) -> None:
     """tools/handoff.py over --out, with KEYDIR's secrets: every file outside
-    public/ that is not a .pub, and the submitter key; public/ and every
-    .pub are what it already publishes."""
+    public/ that is not a .pub or sigsum-submit.toml, and the submitter key;
+    public/, every .pub and the config are what it already publishes. The
+    config holds the key's path, the domain and the genesis pin, no secret:
+    as a secret, its path and domain matched kozane-vm's own strings (the
+    owner's first production release)."""
     key = pathlib.Path(tomllib.loads(config.read_text())["key"])
     files = [p for p in kd.rglob("*") if p.is_file() and not p.is_symlink()]
-    public = {pathlib.Path(f"{key}.pub"),
+    public = {pathlib.Path(f"{key}.pub"), config,
               *(p for p in files if p.suffix == ".pub" or kd / "public" in p.parents)}
     secrets = {key, *(p for p in files if p not in public)}
     try:
