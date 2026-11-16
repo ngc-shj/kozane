@@ -630,6 +630,17 @@ def docker_cases(w: World) -> list:
                     and "outside KEYDIR and the current directory" in text and argv is None, text))
     rc, text, argv = docker(here, "genesis", w.kd, "--work", w.kd / "w")
     out.append(("allow: keyhost-docker --work inside KEYDIR", rc == 0 and argv is not None, text))
+    # A macOS key host: its realpath has no -m (the owner's z1mn).
+    (shim / "realpath").write_text('#!/bin/sh\n[ "$1" = -m ] && { echo "realpath: illegal option -- m" >&2; exit 64; }\n'
+                                   f'exec {shutil.which("realpath")} "$@"\n')
+    (shim / "realpath").chmod(0o755)
+    rc, text, argv = docker(here, "record-keys", w.kd, "--out", "record-keys")
+    out.append(("allow: keyhost-docker on a realpath without -m (macOS)", rc == 0 and argv is not None
+                and argv[-2:] == ["--out", "record-keys"], text))
+    rc, text, argv = docker(here, "record-keys", w.kd, "--out", "new/../../elsewhere")
+    out.append(("deny: keyhost-docker --out climbing out below a missing directory", rc == 2
+                and ". or .. below a missing directory" in text and argv is None, text))
+    (shim / "realpath").unlink()
     # Round 2 N6: `--flag=value` would slip the guard; refused outright.
     rc, text, argv = docker(here, "record-keys", w.kd, f"--out={d / 'elsewhere'}")
     out.append(("deny: keyhost-docker --out=VALUE", rc == 2 and "write --flag value, not --flag=value" in text

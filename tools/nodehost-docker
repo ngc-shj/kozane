@@ -26,7 +26,24 @@ here=$(pwd -P)
 case "$here/" in
 "$repo"/*) echo "nodehost-docker: run it from outside the repository" >&2; exit 2 ;;
 esac
-nodedir=$(realpath -m -- "$nodedir")
+# GNU `realpath -m`, portably: a macOS key host's realpath has no -m.
+# The deepest existing ancestor goes through realpath (links resolved);
+# the missing rest is appended as given and may hold no . or .., which
+# would be resolved against nothing.
+canon() {
+	p=$1
+	case "$p" in /*) ;; *) p=$(pwd -P)/$p ;; esac
+	rest=
+	while [ ! -e "$p" ] && [ ! -L "$p" ]; do
+		rest=/${p##*/}$rest
+		p=${p%/*}
+		[ -n "$p" ] || p=/
+	done
+	case "$rest/" in */./* | */../*) return 1 ;; esac
+	p=$(realpath -- "$p") || return 1
+	printf '%s\n' "${p%/}$rest"
+}
+nodedir=$(canon "$nodedir") || { echo "nodehost-docker: NODEDIR: . or .. below a missing directory" >&2; exit 2; }
 case "$nodedir/" in
 "$repo"/*) echo "nodehost-docker: NODEDIR $nodedir is inside the repository" >&2; exit 2 ;;
 esac
@@ -46,7 +63,7 @@ done
 [ -d "$nodedir" ] || { [ "$cmd" = template ] && mkdir -p -m 700 "$nodedir"; } \
 	|| { echo "nodehost-docker: NODEDIR $nodedir is missing; nodehost template makes it" >&2; exit 2; }
 inside() {
-	p=$(realpath -m -- "$1")
+	p=$(canon "$1") || return 1
 	case "$p/" in "$nodedir"/* | "$here"/*) return 0 ;; esac
 	return 1
 }

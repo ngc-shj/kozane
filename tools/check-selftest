@@ -327,7 +327,7 @@ CASES_FOR_GATE = {
                      "c1-subgroup-counted", "c1-all-threshold", "submit-release-unchecked", "submit-seams-partial", "submit-release-copy", "c1-unknown-log", "c1-submitter-mismatch", "c1-leaf-signature", "c1-tree-head-signature", "c1-bad-cosignature-counted", "c1-unknown-witness-counted", "c1-quorum", "c1-index-range", "c1-root", "c1-small-order-key", "c1-duplicate-cosignature", "c1-too-many-nodes", "c1-uppercase-hex", "c1-path-length",
                      "transparency-submit-inside-repo",
                      # The key host (D-29): tools/keyhost.
-                     "keyhost-release-pub-sums", "keyhost-release-pub-names", "handoff-constant-windows", "keyhost-record-keys-sha-kept",
+                     "keyhost-release-pub-sums", "keyhost-release-pub-names", "handoff-constant-windows", "keyhost-docker-dotdot", "keyhost-docker-portable", "nodehost-docker-portable", "keyhost-record-keys-sha-kept",
                      "keyhost-docker-eq", "keyhost-abbrev", "nodehost-docker-eq", "nodehost-abbrev",
                      "nodehost-provisioned-regular", "nodehost-srk-record",
                      "keyhost-leak", "keyhost-inside-repo", "keyhost-out-in-keydir", "keyhost-attach",
@@ -2193,6 +2193,15 @@ CASES = {
     "handoff-constant-windows": (["transparency"], lambda t: edit(
         t, "tools/handoff.py", "    return max(window.count(b) for b in set(window)) * 2 >= len(window)\n", "    return False\n"),
         "FAIL constant windows dropped: zero PCRs pass beside a zero run in the secret"),
+    "keyhost-docker-dotdot": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", "\tcase \"$rest/\" in */./* | */../*) return 1 ;; esac\n", ""),
+        "FAIL deny: keyhost-docker --out climbing out below a missing directory"),
+    "keyhost-docker-portable": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", "\t\tp=$(canon \"$arg\") ||", "\t\tp=$(realpath -m -- \"$arg\") ||"),
+        "FAIL allow: keyhost-docker on a realpath without -m (macOS)"),
+    "nodehost-docker-portable": (["transparency"], lambda t: edit(
+        t, "tools/nodehost-docker", "\tp=$(canon \"$1\") || return 1\n", "\tp=$(realpath -m -- \"$1\") || return 1\n"),
+        "FAIL allow: nodehost-docker on a realpath without -m (macOS)"),
     "keyhost-release-pub-names": (["transparency"], lambda t: edit(
         t, "tools/keyhost", "    if names != sorted(RELEASE_PUB_FILES):", "    if False:"),
         "FAIL deny: release-pub-sums over a release-pub with another file"),

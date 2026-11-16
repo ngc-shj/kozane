@@ -482,6 +482,18 @@ def docker_cases(w: World) -> list:
     out.append(("allow: nodehost-docker config pins the build to the handed-on roster.sha256 and checks it", ok,
                 text + repr(argv)))
 
+    # A realpath without -m (macOS): the same calls pass, and a path
+    # climbing out below a missing directory is refused.
+    (shim / "realpath").write_text('#!/bin/sh\n[ "$1" = -m ] && { echo "realpath: illegal option -- m" >&2; exit 64; }\n'
+                                   f'exec {shutil.which("realpath")} "$@"\n')
+    (shim / "realpath").chmod(0o755)
+    rc, text, argv2 = docker(here, "config", nd, "--fleet-id-file", "fleet-id", "--roster", "roster.sha256")
+    out.append(("allow: nodehost-docker on a realpath without -m (macOS)", rc == 0 and argv2 == argv, text))
+    rc, text, argv = docker(here, "package", nd, "--keys-pub", "new/../../k", "--pin-file", "roster.sha256",
+                            "--provisioned", "p")
+    out.append(("deny: nodehost-docker an input climbing out below a missing directory", rc == 2
+                and "outside NODEDIR and the current directory" in text and argv is None, text))
+    (shim / "realpath").unlink()
     rc, text, argv = docker(here, "package", nd, "--keys-pub", "k", "--pin-file", "absent.sha256", "--provisioned", "p")
     out.append(("deny: nodehost-docker package without the roster.sha256", rc == 2 and "absent.sha256 is missing" in text
                 and argv is None, text))
