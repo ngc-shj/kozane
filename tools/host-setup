@@ -13,6 +13,9 @@ Usage (every subcommand also takes --expect-commit X and --dry-run):
              --record-sigs DIR --record-keys F --record-keys-sha256 H [--delete-keys-stdin]
   host-setup install-release HANDOFF_DIR --package PKG --expect-release-pub-sha256 F
   host-setup reseed-gen
+  host-setup install-ship --gateway NAME --island ADDR --island-port N --hop-user U --inbox-user U
+             --inbox-port N --island-host-key F --island-fingerprint SHA256:B64
+             --monitor-host-key F --monitor-fingerprint SHA256:B64
   host-setup teardown-rehearsal MANIFEST --confirm PREFIX
 
 Before anything else every subcommand refuses unless the tree it runs from
@@ -78,7 +81,17 @@ owner's recovery for a start kozane-vm refuses, with kozane-vm stopped):
 a generation file without its sidecar gets one from its header, an empty
 or header-only console.log is removed, and the counter is set to the
 highest sidecar's generation plus one; an unparsable header, or no
-sidecar at all, refuses. teardown-rehearsal
+sidecar at all, refuses. install-ship (M11 plan C1): the shipper, as
+root's timer: /etc/kozane/ship.conf from the flags, ul9c-island's and
+ul9c's ed25519 host keys pinned in /etc/kozane/ship/known_hosts under the
+aliases capture-ship names, each only after its SHA256 fingerprint is the
+one the owner compared out of band (R2), the shipping key made when
+absent (its public half printed for monitorhost), capture-ship with
+hostspec.py and crates/layout's source in /usr/local/lib/kozane/ship, and
+kozane-capture-ship.timer enabled. It refuses, before writing anything,
+while a logrotate rule names /var/log/kozane (D3 rotates it) and when an
+existing ship.conf or known_hosts differs: a pin is changed by removing it
+first. teardown-rehearsal
 removes what rehearse-deploy's manifest lists: a root-owned manifest whose
 paths lie in --confirm's prefix (or are this tree's build/rehearsal) and
 whose units are kozane-rehearsal-*.service, removed by a walk that never
@@ -93,6 +106,7 @@ shipped invocation never passes them, and they are refused as root.
 """
 
 import argparse
+import base64
 import hashlib
 import ipaddress
 import json
@@ -1477,6 +1491,149 @@ def cmd_reseed_gen(host: Host):
     print(f"host-setup: reseed-gen: console.gen set to {high + 1}")
 
 
+# ---------------------------------------------------------------- install-ship
+
+SHIP_LIB = "/usr/local/lib/kozane/ship"
+# What the installed copy needs: capture-ship imports hostspec from its
+# ../tools, and hostspec reads CAPTURE_MAX from ../crates/layout.
+SHIP_FILES = (("tools/capture-ship", 0o755), ("tools/hostspec.py", 0o644), ("crates/layout/src/lib.rs", 0o644))
+SHIP_SERVICE = "kozane-capture-ship.service"
+SHIP_TIMER = "kozane-capture-ship.timer"
+SHIP_UNIT = f"""[Unit]
+Description=Kozane console log shipper (M11 plan D4)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I {SHIP_LIB}/tools/capture-ship run
+ProtectSystem=strict
+ReadWritePaths={H.LOG_DIR} {pathlib.PurePosixPath(H.SHIP_STATE).parent}
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+TimeoutStartSec=1h
+"""
+SHIP_TIMER_UNIT = f"""[Unit]
+Description=Ship the Kozane console log every minute
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+
+[Install]
+WantedBy=timers.target
+"""
+LOGROTATE = ("/etc/logrotate.conf", "/etc/logrotate.d")
+USER_NAME = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
+HOST_NAME = re.compile(r"[A-Za-z0-9]([A-Za-z0-9-]{0,62})(\.[A-Za-z0-9]([A-Za-z0-9-]{0,62}))*")
+
+
+def ssh_fingerprint(blob: bytes) -> str:
+    return "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+
+
+def host_key(path: str, fingerprint: str, flag: str) -> str:
+    """`ssh-ed25519 <base64>` from a .pub file (one line, a comment
+    allowed), refused unless its fingerprint is `fingerprint`."""
+    try:
+        fields = pathlib.Path(path).read_text().split()
+        blob = base64.b64decode(fields[1], validate=True) if len(fields) in (2, 3) else b""
+    except (OSError, UnicodeDecodeError, ValueError) as e:
+        raise Refused(f"host-setup: {flag} {path}: {e}")
+    if fields[:1] != ["ssh-ed25519"] or blob[:15] != b"\0\0\0\x0bssh-ed25519" or len(blob) != 51:
+        raise Refused(f"host-setup: {flag} {path} is not one ssh-ed25519 public key")
+    got = ssh_fingerprint(blob)
+    if got != fingerprint:
+        raise Refused(f"host-setup: {flag} {path} has fingerprint {got}, not the compared {fingerprint}")
+    return f"ssh-ed25519 {fields[1]}"
+
+
+def logrotate_rules(host: Host) -> list:
+    """The logrotate files that name the console log's directory."""
+    files = []
+    for fixed in LOGROTATE:
+        path = host.p(fixed)
+        files += sorted(path.iterdir()) if path.is_dir() else [path] if path.is_file() else []
+    hits = []
+    for f in files:
+        try:
+            lines = f.read_text(errors="replace").splitlines()
+        except OSError as e:
+            raise Refused(f"host-setup: {f}: {e.strerror}")
+        if any(H.LOG_DIR in line.split("#", 1)[0] for line in lines):
+            hits.append("/" + str(f.relative_to(host.p("/"))))
+    return hits
+
+
+def pinned(host: Host, fixed: str, data: bytes):
+    """An existing pin must be `data` already; it is never rewritten."""
+    path = host.p(fixed)
+    if os.path.lexists(path) and (path.is_symlink() or not path.is_file() or path.read_bytes() != data):
+        raise Refused(f"host-setup: {fixed} exists and differs; remove it first to change what is pinned")
+
+
+def ship_conf(a) -> bytes:
+    if not H.GATEWAY_NAME.fullmatch(a.gateway):
+        raise Refused(f"host-setup: --gateway {a.gateway!r} is not a gateway name")
+    try:
+        island = str(ipaddress.ip_address(a.island))
+    except ValueError:
+        if not HOST_NAME.fullmatch(a.island):
+            raise Refused(f"host-setup: --island {a.island!r} is not an address or host name")
+        island = a.island
+    for flag, user in (("--hop-user", a.hop_user), ("--inbox-user", a.inbox_user)):
+        if not USER_NAME.fullmatch(user):
+            raise Refused(f"host-setup: {flag} {user!r} is not a user name")
+    for flag, port in (("--island-port", a.island_port), ("--inbox-port", a.inbox_port)):
+        if not re.fullmatch(r"[1-9][0-9]{0,4}", port) or int(port) > 65535:
+            raise Refused(f"host-setup: {flag} {port!r} is not a port")
+    values = (a.gateway, island, a.island_port, a.hop_user, a.inbox_user, a.inbox_port)
+    return "".join(f"{k}={v}\n" for k, v in zip(H.SHIP_CONF_KEYS, values)).encode()
+
+
+def cmd_install_ship(host: Host, a):
+    # Everything decided before anything is written.
+    conf = ship_conf(a)
+    rules = logrotate_rules(host)
+    if rules:
+        raise Refused(f"host-setup: {', '.join(rules)} names {H.LOG_DIR}; kozane-vm rotates the console log "
+                      "itself (M11 plan D3), so remove that rule first")
+    known = (f"ul9c-island {host_key(a.island_host_key, a.island_fingerprint, '--island-host-key')}\n"
+             f"ul9c {host_key(a.monitor_host_key, a.monitor_fingerprint, '--monitor-host-key')}\n").encode()
+    pinned(host, H.SHIP_CONF, conf)
+    pinned(host, H.SHIP_KNOWN_HOSTS, known)
+    program = [(f"{SHIP_LIB}/{rel}", (ROOT / rel).read_bytes(), mode) for rel, mode in SHIP_FILES]
+
+    key_dir = str(pathlib.PurePosixPath(H.SHIP_KEY).parent)
+    host.mkdir(key_dir, 0o700)
+    host.mkdir(str(pathlib.PurePosixPath(H.SHIP_STATE).parent), 0o700)
+    host.write(H.SHIP_CONF, conf, 0o600)
+    host.write(H.SHIP_KNOWN_HOSTS, known, 0o600)
+    if not os.path.lexists(host.p(H.SHIP_KEY)):
+        host.change(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"kozane-ship@{a.gateway}",
+                     "-f", host.p(H.SHIP_KEY)])
+    changed = False
+    for fixed, data, mode in program:
+        changed |= host.write(fixed, data, mode)
+    changed |= host.write(f"{H.UNIT_DIR}/{SHIP_SERVICE}", SHIP_UNIT.encode(), 0o644)
+    changed |= host.write(f"{H.UNIT_DIR}/{SHIP_TIMER}", SHIP_TIMER_UNIT.encode(), 0o644)
+    if changed:
+        host.change(["systemctl", "daemon-reload"])
+    if host.unit_value(SHIP_TIMER, "UnitFileState") != "enabled" or changed:
+        host.change(["systemctl", "enable", "--now", SHIP_TIMER])
+    if not host.dry:
+        try:
+            pub = host.p(H.SHIP_KEY + ".pub").read_text().split()
+            line = f"{pub[0]} {pub[1]} ({ssh_fingerprint(base64.b64decode(pub[1], validate=True))})"
+        except (OSError, IndexError, ValueError) as e:
+            raise Refused(f"host-setup: {H.SHIP_KEY}.pub: {e}")
+        print(f"host-setup: the shipping key for monitorhost: {line}")
+    print("host-setup: install-ship done")
+
+
 # ---------------------------------------------------------------- teardown-rehearsal
 
 
@@ -1564,12 +1721,16 @@ def main(argv=None) -> int:
     r.add_argument("--package", required=True)
     r.add_argument("--expect-release-pub-sha256")
     rg = sub.add_parser("reseed-gen")
+    sh = sub.add_parser("install-ship")
+    for flag in ("--gateway", "--island", "--island-port", "--hop-user", "--inbox-user", "--inbox-port",
+                 "--island-host-key", "--island-fingerprint", "--monitor-host-key", "--monitor-fingerprint"):
+        sh.add_argument(flag, required=True)
     t = sub.add_parser("teardown-rehearsal")
     t.add_argument("manifest")
     t.add_argument("--confirm", required=True)
     for q in (n, m, mi, p):
         q.add_argument("--prefix", default="")
-    for q in (s, n, b, m, mi, nk, p, r, rg, t):
+    for q in (s, n, b, m, mi, nk, p, r, rg, sh, t):
         if q not in (mi, nk):
             q.add_argument("--expect-commit", required=True)
             q.add_argument("--dry-run", action="store_true")
@@ -1598,6 +1759,7 @@ def main(argv=None) -> int:
          "provision": lambda: cmd_provision(host, a, commit),
          "install-release": lambda: cmd_install_release(host, a, commit),
          "reseed-gen": lambda: cmd_reseed_gen(host),
+         "install-ship": lambda: cmd_install_ship(host, a),
          "teardown-rehearsal": lambda: cmd_teardown(host, a)}[a.cmd]()
     except Refused as e:
         print(e, file=sys.stderr)

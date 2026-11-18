@@ -103,6 +103,33 @@ PRODUCTION = (ETC, VAR, LOG_DIR, LAUNCHER, QEMU_PREFIX, f"{UNIT_DIR}/{UNIT}", NE
 MKSECRETS_BIN_REL = "build/mksecrets/target/release/mksecrets"
 
 
+# crates/layout's capture module (M11 plan D3, D4): the shipper, the inbox
+# and the monitor take its numbers from there, never a copy.
+LAYOUT_SRC = pathlib.Path(__file__).resolve().parents[1] / "crates/layout/src/lib.rs"
+# A gateway's name in the shipper's config, the inbox key's forced command
+# and the monitor's state (sigsum-monitor's GATEWAY).
+GATEWAY_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")
+# The shipper on the gateway host (M11 plan D4): `host-setup install-ship`
+# writes these and tools/capture-ship reads them.
+SHIP_CONF = f"{ETC}/ship.conf"
+SHIP_CONF_KEYS = ("gateway", "island", "island_port", "hop_user", "inbox_user", "inbox_port")
+SHIP_KEY = f"{ETC}/ship/id"
+SHIP_KNOWN_HOSTS = f"{ETC}/ship/known_hosts"
+SHIP_STATE = f"{VAR}/ship/state"
+
+
+def capture_const(name: str) -> int:
+    """`pub const NAME: u64 = <n>;` or `= <a> << <b>;` in crates/layout's
+    capture module."""
+    text = LAYOUT_SRC.read_text()
+    body = text.split("pub mod capture {", 1)[1].split("\n}\n", 1)[0]
+    m = re.findall(rf"^    pub const {name}: u64 = (\d+)(?: << (\d+))?;$", body, re.M)
+    if len(m) != 1:
+        raise ValueError(f"{LAYOUT_SRC}: no single u64 {name} in the capture module")
+    value, shift = m[0]
+    return int(value) << int(shift or 0)
+
+
 class Seam:
     """Where a fixed path is, and whose ownership counts as root's."""
 

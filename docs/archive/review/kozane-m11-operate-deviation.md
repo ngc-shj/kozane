@@ -80,3 +80,36 @@ Each is fixed in Phase 2 by the slice named; none is deferred.
   variable live in `resolve.rs`, the one file check-pins P40 lets carry the
   test-seams cfg; `rotate.rs` calls them. The crash-table unit tests return
   early in the plain (SEAMS=0) run and run in the seams run.
+- **install-ship's inputs (slice 2):** the plan names no flags. ship.conf
+  is rendered from six flags (gateway, island, ports, both users), and
+  each host key is a `.pub` file with the fingerprint the owner compared
+  out of band (R2, S13, S32): ssh-ed25519 only, compared in Python
+  (`SHA256:` of the blob), never by `ssh-keyscan` at install. An existing
+  ship.conf or known_hosts that differs refuses: a pin changes only by
+  the owner removing it first.
+- **The shipper's install layout (slice 2):** capture-ship reads
+  CAPTURE_MAX from crates/layout's source through hostspec, so
+  install-ship copies the three files it needs (capture-ship, hostspec.py,
+  crates/layout/src/lib.rs) into /usr/local/lib/kozane/ship at their tree
+  paths; the unit runs that copy with `python3 -I`. The timer runs every
+  minute (the plan names no interval); the service is a hardened oneshot
+  writing only the log directory and its state.
+- **The rename race (slice 2):** the test hook first ran after console.log
+  was opened, which could not show the dangerous window (console.log
+  already the next generation when opened). It now runs between the look
+  for console.log.<g> and the open of console.log, and the shipper treats
+  console.log as g only while console.log.<g> is still absent after the
+  open, else it opens the renamed file. This replaces an inode comparison
+  that did not cover that window.
+- **An acknowledgement of other bytes (slice 2):** added as its own case
+  (the inbox answers another sha256): the offset stays, exit 1.
+- **GitHub's tag badges (for slice 10, C11):** GitHub shows v0.1.0 and
+  v0.2.0 as Verified and v0.3.0 as Unverified. The only cause is whether
+  GitHub holds a verification record (API: v0.1.0 `verified_at`
+  2026-10-28, v0.2.0 2026-11-08, v0.3.0 `verified_at=null`,
+  `reason=unknown_key`): GitHub never verified v0.3.0 before the old key
+  (6eAn) was removed from GitHub. All three are signed by that same old
+  key. GitHub's badge is not provenance; what vouches for the tags is the
+  YubiKey-signed list (1244ae0). The old key is not restored: restoring it
+  would also badge tags the session makes with it. C11's README edit says
+  so.

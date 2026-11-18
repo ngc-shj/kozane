@@ -1,0 +1,337 @@
+#!/usr/bin/env python3
+"""Ships the gateway's console log to the monitor host (M11 plan D4, C1):
+root on the gateway host, run by kozane-capture-ship.timer, which
+`host-setup install-ship` installs.
+
+Usage: capture-ship run
+       capture-ship status
+
+Byte-level: root never parses guest output. It reads the generations'
+sidecars (never a header), the files' sizes and their bytes. A segment is
+one header line,
+
+  kozane-segment v1 gateway=<name> gen=<g> nonce=<32 hex> offset=<o> length=<n>
+
+then exactly `length` bytes of generation g from offset o, ending at a
+newline; a segment is at most CAPTURE_MAX bytes, its header included
+(crates/layout). It goes over ssh to the monitor host's kozane-inbox
+account through the island hop, both host keys pinned in a root-owned
+known_hosts; the inbox's forced command (`monitorhost receive <gateway>`)
+stores it durably and answers `stored <sha256 of the segment>`. The
+offset moves only on that answer, so a failed send is sent again and a
+second copy is harmless (the monitor keys a segment by gen, nonce and
+offset).
+
+A renamed generation is shipped to its end, then removed with its sidecar
+once its end is acknowledged; the current one only up to its last newline.
+A generation smaller than the acknowledged offset is refused: bytes the
+monitor already has were replaced. Release 2's launcher keeps no
+generations: its console.log is generation 0 with nonce 0.
+
+Files it reads are root's, regular, mode 0600, opened without following a
+link. Its state (/var/lib/kozane/ship/state) is root's.
+
+--root PATH and --trusted-uid N are the test seam, as in tools/host-setup;
+the shipped invocation never passes them, and they are refused as root.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import pathlib
+import re
+import stat
+import subprocess
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+import hostspec as H  # noqa: E402
+
+CONF, CONF_KEYS = H.SHIP_CONF, H.SHIP_CONF_KEYS
+KEY, KNOWN_HOSTS, STATE = H.SHIP_KEY, H.SHIP_KNOWN_HOSTS, H.SHIP_STATE
+SIDE = re.compile(r"console\.side\.(0|[1-9][0-9]{0,19})")
+RENAMED = re.compile(r"console\.log\.(0|[1-9][0-9]{0,19})")
+SIDE_TEXT = re.compile(rb"gen=(0|[1-9][0-9]{0,19})\nnonce=([0-9a-f]{32})\n")
+STORED = re.compile(r"stored ([0-9a-f]{64})\n")
+ZERO_NONCE = "0" * 32
+# Segments per run: the timer's next run takes the rest.
+RUN_SEGMENTS = 16
+SSH_TIMEOUT = 600
+
+
+class Refused(Exception):
+    pass
+
+
+def capture_max() -> tuple:
+    """CAPTURE_MAX and SEGMENT_HEADER_MAX from crates/layout."""
+    return H.capture_const("CAPTURE_MAX"), H.capture_const("SEGMENT_HEADER_MAX")
+
+
+def read_checked(path: pathlib.Path, seam: H.Seam, limit: int) -> bytes:
+    """A root-owned 0600 regular file, never through a link, at most `limit`
+    bytes."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        check_fd(f.fileno(), path, seam)
+        data = f.read(limit + 1)
+    if len(data) > limit:
+        raise Refused(f"capture-ship: {path} is larger than {limit} bytes")
+    return data
+
+
+def check_fd(fd: int, path, seam: H.Seam) -> os.stat_result:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        raise Refused(f"capture-ship: {path} is not a regular file")
+    if st.st_uid != seam.trusted_uid:
+        raise Refused(f"capture-ship: {path} is owned by uid {st.st_uid}, not root's")
+    if stat.S_IMODE(st.st_mode) != 0o600:
+        raise Refused(f"capture-ship: {path} has mode {stat.S_IMODE(st.st_mode):04o}, not 0600")
+    return st
+
+
+def open_checked(path: pathlib.Path, seam: H.Seam):
+    """(fd, stat) of a root-owned 0600 regular file, or None if absent."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        raise Refused(f"capture-ship: {path}: {e.strerror}")
+    try:
+        return fd, check_fd(fd, path, seam)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def generations(logs: pathlib.Path, seam: H.Seam) -> dict:
+    """{gen: nonce} from the sidecars. None when the directory holds no
+    counter and no sidecar: release 2's launcher, whose log is gen 0."""
+    sides = {}
+    names = sorted(os.listdir(logs))
+    for n in names:
+        m = SIDE.fullmatch(n)
+        if not m:
+            continue
+        s = SIDE_TEXT.fullmatch(read_checked(logs / n, seam, 256))
+        if not s or int(s[1]) != int(m[1]):
+            raise Refused(f"capture-ship: {logs / n} is no sidecar of generation {m[1]}")
+        sides[int(m[1])] = s[2].decode()
+    if not sides and "console.gen" not in names:
+        return None
+    return sides
+
+
+def load_conf(seam: H.Seam) -> dict:
+    try:
+        return H.parse_kv(read_checked(seam.p(CONF), seam, 4096).decode(), CONF_KEYS)
+    except (OSError, UnicodeDecodeError, ValueError) as e:
+        raise Refused(f"capture-ship: {CONF}: {e}")
+
+
+def load_state(seam: H.Seam) -> dict:
+    p = seam.p(STATE)
+    if not os.path.lexists(p):
+        return {"gen": None, "nonce": None, "offset": 0}
+    try:
+        s = json.loads(read_checked(p, seam, 4096))
+    except (ValueError, UnicodeDecodeError) as e:
+        raise Refused(f"capture-ship: {STATE}: {e}")
+    if set(s) != {"gen", "nonce", "offset"} or not isinstance(s["offset"], int) or s["offset"] < 0:
+        raise Refused(f"capture-ship: {STATE}: not a shipper state")
+    return s
+
+
+def save_state(seam: H.Seam, s: dict):
+    p = seam.p(STATE)
+    tmp = p.with_name(".state.new")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(json.dumps(s, sort_keys=True))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, p)
+    dfd = os.open(p.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
+def ssh_argv(conf: dict, seam: H.Seam) -> list:
+    """Both hops pinned (StrictHostKeyChecking=yes against the root-owned
+    known_hosts, each under its own alias), the one key, no agent, no
+    config file: the remote command is the inbox key's forced one."""
+    common = ["-F", "/dev/null", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
+              "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={seam.p(KNOWN_HOSTS)}",
+              "-o", "GlobalKnownHostsFile=/dev/null", "-o", "UpdateHostKeys=no", "-i", str(seam.p(KEY))]
+    hop = " ".join(["ssh", *common, "-o", "HostKeyAlias=ul9c-island", "-p", conf["island_port"],
+                    "-W", f"127.0.0.1:{conf['inbox_port']}", f"{conf['hop_user']}@{conf['island']}"])
+    return ["ssh", *common, "-o", "HostKeyAlias=ul9c", "-o", f"ProxyCommand={hop}", "-p", conf["inbox_port"],
+            f"{conf['inbox_user']}@127.0.0.1"]
+
+
+def send(conf: dict, seam: H.Seam, segment: bytes) -> bool:
+    """Whether the inbox acknowledged exactly this segment."""
+    try:
+        r = subprocess.run(ssh_argv(conf, seam), input=segment, capture_output=True, timeout=SSH_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print(f"capture-ship: send: {e}", file=sys.stderr)
+        return False
+    m = STORED.fullmatch(r.stdout.decode(errors="replace"))
+    if r.returncode != 0 or not m or m[1] != hashlib.sha256(segment).hexdigest():
+        print(f"capture-ship: the inbox did not acknowledge (exit {r.returncode}): "
+              f"{(r.stderr or r.stdout).decode(errors='replace').strip()[:300]}", file=sys.stderr)
+        return False
+    return True
+
+
+def test_hook(seam: H.Seam, logs: pathlib.Path, gen: int):
+    """Test seam (C1): a rotation between the shipper's look for the renamed
+    generation and its open of console.log."""
+    if seam.seamed and os.environ.get("CAPTURE_SHIP_TEST_RENAME") == "1" and (logs / "console.log").exists():
+        os.rename(logs / "console.log", logs / f"console.log.{gen}")
+        fd = os.open(logs / "console.log", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.write(fd, f"kozane-vm: generation gen={gen + 1} nonce={'1' * 32}\n".encode())
+        os.close(fd)
+        (logs / f"console.side.{gen + 1}").write_text(f"gen={gen + 1}\nnonce={'1' * 32}\n")
+        os.chmod(logs / f"console.side.{gen + 1}", 0o600)
+        os.environ.pop("CAPTURE_SHIP_TEST_RENAME")
+
+
+def open_generation(logs: pathlib.Path, gen: int, seam: H.Seam):
+    """(fd, size, closed) of generation `gen`: console.log.<gen> once it was
+    renamed, else console.log. A rotation can rename console.log between
+    the two opens, and the launcher renames before it creates the next
+    one, so console.log is `gen` only while console.log.<gen> is still
+    absent after console.log was opened."""
+    renamed = logs / f"console.log.{gen}"
+    got = open_checked(renamed, seam)
+    if not got:
+        test_hook(seam, logs, gen)
+        got = open_checked(logs / "console.log", seam)
+        if not got:
+            raise Refused(f"capture-ship: neither {renamed} nor {logs / 'console.log'} exists")
+        if not os.path.lexists(renamed):
+            return got[0], got[1].st_size, False
+        os.close(got[0])
+        got = open_checked(renamed, seam)
+        if not got:
+            raise Refused(f"capture-ship: {renamed} went away while it was opened")
+    return got[0], got[1].st_size, True
+
+
+def read_at(fd: int, offset: int, n: int) -> bytes:
+    out = b""
+    while len(out) < n:
+        b = os.pread(fd, n - len(out), offset + len(out))
+        if not b:
+            break
+        out += b
+    return out
+
+
+def segment_for(conf: dict, gen: int, nonce: str, offset: int, fd: int, size: int, closed: bool) -> bytes | None:
+    """The next segment of generation `gen` from `offset`, or None when it
+    holds nothing new to send."""
+    cap, header_max = capture_max()
+    head = lambda n: (f"kozane-segment v1 gateway={conf['gateway']} gen={gen} nonce={nonce} "  # noqa: E731
+                      f"offset={offset} length={n}\n").encode()
+    room = cap - header_max
+    data = read_at(fd, offset, min(size - offset, room))
+    # Up to the last newline; a closed generation's own end may be a cut
+    # line's marker, which ends in one too, or the end of a generation that
+    # never got one (a release-2 log renamed by nobody), sent whole.
+    if not (closed and offset + len(data) == size):
+        data = data[:data.rfind(b"\n") + 1]
+    if not data:
+        if not closed and size - offset >= room:
+            raise Refused(f"capture-ship: generation {gen} has {size - offset} bytes past offset {offset} with no "
+                          "newline; the launcher's cut should have ended the line")
+        return None
+    h = head(len(data))
+    if len(h) > header_max:
+        raise Refused("capture-ship: the segment header is longer than SEGMENT_HEADER_MAX")
+    return h + data
+
+
+def run(seam: H.Seam) -> int:
+    conf = load_conf(seam)
+    if not H.GATEWAY_NAME.fullmatch(conf["gateway"]):
+        raise Refused(f"capture-ship: {CONF}: gateway {conf['gateway']!r} is not a gateway name")
+    logs = seam.p(H.LOG_DIR)
+    state = load_state(seam)
+    sent = 0
+    while sent < RUN_SEGMENTS:
+        sides = generations(logs, seam)
+        legacy = sides is None
+        if legacy:
+            sides = {0: ZERO_NONCE}
+        if not sides:
+            raise Refused(f"capture-ship: {H.LOG_DIR} has a counter but no sidecar; kozane-vm has not started yet")
+        if state["gen"] is None:
+            state = {"gen": min(sides), "nonce": sides[min(sides)], "offset": 0}
+        gen = state["gen"]
+        if gen not in sides:
+            raise Refused(f"capture-ship: generation {gen} (offset {state['offset']}) has no sidecar any more")
+        if sides[gen] != state["nonce"]:
+            raise Refused(f"capture-ship: generation {gen}'s nonce is now {sides[gen]}, the shipped bytes were "
+                          f"under {state['nonce']}")
+        fd, size, closed = open_generation(logs, gen, seam)
+        try:
+            if size < state["offset"]:
+                raise Refused(f"capture-ship: generation {gen} is {size} bytes, below the acknowledged offset "
+                              f"{state['offset']}: shipped bytes were replaced")
+            seg = segment_for(conf, gen, state["nonce"], state["offset"], fd, size, closed)
+        finally:
+            os.close(fd)
+        if seg is not None:
+            if not send(conf, seam, seg):
+                return 1
+            state = {**state, "offset": state["offset"] + len(seg) - seg.index(b"\n") - 1}
+            save_state(seam, state)
+            sent += 1
+            continue
+        if not closed:
+            break
+        # Generation `gen` is acknowledged to its end: the next one, then
+        # gen's files go (F22). The highest sidecar is never removed.
+        later = sorted(g for g in sides if g > gen)
+        if not later:
+            break
+        state = {"gen": later[0], "nonce": sides[later[0]], "offset": 0}
+        save_state(seam, state)
+        for name in (f"console.log.{gen}", f"console.side.{gen}"):
+            (logs / name).unlink(missing_ok=True)
+        print(f"capture-ship: generation {gen} acknowledged to its end; removed")
+    print(f"capture-ship: {sent} segment(s) sent; at generation {state['gen']} offset {state['offset']}")
+    return 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="capture-ship", description=__doc__.split("\n\n")[0])
+    ap.add_argument("command", choices=["run", "status"])
+    ap.add_argument("--root", default="/", help=argparse.SUPPRESS)
+    ap.add_argument("--trusted-uid", type=int, default=0, help=argparse.SUPPRESS)
+    a = ap.parse_args(argv)
+    seam = H.Seam(a.root, a.trusted_uid)
+    try:
+        if os.geteuid() == 0 and seam.seamed:
+            raise Refused("capture-ship: --root and --trusted-uid are the test seam; refused as root")
+        if not seam.seamed and os.geteuid() != 0:
+            raise Refused("capture-ship: run it as root")
+        if a.command == "status":
+            print(json.dumps(load_state(seam), sort_keys=True))
+            return 0
+        return run(seam)
+    except Refused as e:
+        print(e, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

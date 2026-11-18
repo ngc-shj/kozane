@@ -35,6 +35,7 @@ import os
 import pathlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -122,7 +123,7 @@ elif name == "systemctl":
         if prop == "LoadState":
             print(u.get("LoadState") or ("loaded" if (UNITS / unit).exists() or unit.endswith((".slice", ".scope", ".target"))
                                          else "not-found"))
-        elif prop in ("ActiveState", "InvocationID"):
+        elif prop in ("ActiveState", "InvocationID", "UnitFileState"):
             print(u.get(prop, "inactive" if prop == "ActiveState" else ""))
         elif prop in ("AllowedCPUs", "CPUAffinity", "LimitCORE", "LimitMEMLOCK", "Slice"):
             v = unit_prop(unit, prop)
@@ -136,6 +137,8 @@ elif name == "systemctl":
         units.setdefault(argv[1], {}).update(ActiveState="inactive", InvocationID="")
     elif argv[:2] == ["enable", "--now"] and argv[2] == "var-log-kozane.mount":
         state["logfs"] = True
+    elif argv[:2] == ["enable", "--now"]:
+        units.setdefault(argv[2], {}).update(UnitFileState="enabled", ActiveState="active")
     elif argv[0] == "--version":
         print("systemd 255 (255.4-1ubuntu8.6)")
     save()
@@ -193,6 +196,13 @@ elif name == "ip":
             print(json.dumps([{"ifname": conf["uplink"]}] if moved else []))
     elif "route" in argv:
         print("[]")
+elif name == "ssh-keygen":
+    import base64
+    key = pathlib.Path(argv[argv.index("-f") + 1])
+    key.write_text("SYNTHETIC ship key\n")
+    os.chmod(key, 0o600)
+    blob = b"\0\0\0\x0bssh-ed25519\0\0\0\x20" + secrets.token_bytes(32)
+    key.with_name(key.name + ".pub").write_text(f"ssh-ed25519 {base64.b64encode(blob).decode()} {argv[argv.index('-C') + 1]}\n")
 elif name == "openssl":
     sys.exit(0 if b"CERTIFICATE" in pathlib.Path(argv[-1]).read_bytes() else 1)
 elif name == "pgrep":
@@ -336,7 +346,7 @@ class World:
         (self.bin / "fakehost").chmod(0o755)
         for name in ("dpkg-query", "apt-get", "useradd", "netplan", "swapoff", "systemctl", "findmnt", "fallocate",
                      "chmod", "mkfs.ext4", "curl", "tar", "make", "ip", "openssl", "pgrep", "unshare", "setpriv",
-                     "mount", "umount", "swtpm_setup", "systemd-run", "docker", "apparmor_parser"):
+                     "mount", "umount", "swtpm_setup", "systemd-run", "docker", "apparmor_parser", "ssh-keygen"):
             os.symlink("fakehost", self.bin / name)
         self.make_tree()
         self.make_root()
@@ -355,7 +365,8 @@ class World:
     def make_tree(self):
         t = self.tree
         for rel in ("tools/host-setup", "tools/host-check", "tools/hostspec.py", "tools/pin.py", "tools/safecopy.py", "tools/measure.py",
-                    "tools/handoff.py", "crates/limits/src/lib.rs"):
+                    "tools/handoff.py", "crates/limits/src/lib.rs", "tools/capture-ship",
+                    "crates/layout/src/lib.rs"):
             (t / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / rel, t / rel)
         # Stand-ins for the other sources host-setup checks (S6), as a
@@ -1323,6 +1334,118 @@ def case_qemu(base) -> list:
     return out
 
 
+def ed25519_pub(seed: int) -> tuple:
+    """(a .pub line, its SHA256 fingerprint) for a SYNTHETIC host key."""
+    blob = b"\0\0\0\x0bssh-ed25519\0\0\0\x20" + bytes([seed]) * 32
+    fp = "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+    return f"ssh-ed25519 {base64.b64encode(blob).decode()} root@synthetic\n", fp
+
+
+def case_install_ship(base) -> list:
+    """M11 plan C1: install-ship's writes, its fingerprint compare, the
+    logrotate refusal, the pins never rewritten; the installed copy runs."""
+    out = []
+    island, island_fp = ed25519_pub(1)
+    monitor, monitor_fp = ed25519_pub(2)
+
+    def ship(w: World, *, fps=(island_fp, monitor_fp), gateway="gw1", extra=()) -> tuple:
+        (w.base / "island.pub").write_text(island)
+        (w.base / "monitor.pub").write_text(monitor)
+        return w.setup("install-ship", "--gateway", gateway, "--island", "192.0.2.13", "--island-port", "22",
+                       "--hop-user", "kozane-hop", "--inbox-user", "kozane-inbox", "--inbox-port", "3843",
+                       "--island-host-key", w.base / "island.pub", "--island-fingerprint", fps[0],
+                       "--monitor-host-key", w.base / "monitor.pub", "--monitor-fingerprint", fps[1], *extra)
+
+    def nothing_written(w: World) -> bool:
+        return not any(w.p(f).exists() for f in (H.SHIP_CONF, H.SHIP_KNOWN_HOSTS, H.SHIP_KEY,
+                                                 "/etc/systemd/system/kozane-capture-ship.timer")) \
+            and not any(c.startswith(("ssh-keygen", "systemctl enable")) for c in w.calls())
+
+    w = fresh(base, "ship")
+    # Another package's rule: not the console log's, so allowed.
+    w.p("/etc/logrotate.d").mkdir(parents=True)
+    w.p("/etc/logrotate.d/rsyslog").write_text("/var/log/syslog {\n  rotate 7\n}\n# not /var/log/kozane\n")
+    rc, text = ship(w)
+    known = w.p(H.SHIP_KNOWN_HOSTS).read_text() if w.p(H.SHIP_KNOWN_HOSTS).exists() else ""
+    out.append(("install-ship: both host keys pinned under capture-ship's aliases, the conf in its key order",
+                rc == 0 and known == f"ul9c-island {' '.join(island.split()[:2])}\nul9c {' '.join(monitor.split()[:2])}\n"
+                and w.p(H.SHIP_CONF).read_text() == "gateway=gw1\nisland=192.0.2.13\nisland_port=22\nhop_user=kozane-hop\n"
+                                                   "inbox_user=kozane-inbox\ninbox_port=3843\n"
+                and all(stat.S_IMODE(w.p(f).stat().st_mode) == 0o600 for f in (H.SHIP_CONF, H.SHIP_KNOWN_HOSTS)),
+                text + known))
+    out.append(("install-ship: the key made once, its public half and fingerprint printed, the timer enabled",
+                rc == 0 and "ssh-keygen -q -t ed25519 -N  -C kozane-ship@gw1 -f $ROOT/etc/kozane/ship/id" in w.calls()
+                and re.search(r"shipping key for monitorhost: ssh-ed25519 \S+ \(SHA256:[A-Za-z0-9+/]{43}\)", text)
+                and "systemctl enable --now kozane-capture-ship.timer" in w.calls()
+                and stat.S_IMODE(w.p("/etc/kozane/ship").stat().st_mode) == 0o700, text + "\n".join(w.calls())))
+    lib = w.p("/usr/local/lib/kozane/ship")
+    r = subprocess.run([sys.executable, "-I", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import hostspec; "
+                        "print(hostspec.capture_const('CAPTURE_MAX'))", str(lib / "tools")],
+                       capture_output=True, text=True)
+    unit = w.p("/etc/systemd/system/kozane-capture-ship.service").read_text()
+    out.append(("install-ship: the installed copy reads CAPTURE_MAX from its own layout source, the unit runs it",
+                r.returncode == 0 and r.stdout.strip() == str(64 << 20)
+                and "ExecStart=/usr/bin/python3 -I /usr/local/lib/kozane/ship/tools/capture-ship run" in unit
+                and (lib / "tools/capture-ship").read_bytes() == (ROOT / "tools/capture-ship").read_bytes(),
+                r.stdout + r.stderr + unit))
+    pub = w.p(H.SHIP_KEY + ".pub").read_text()
+    w.log.unlink()
+    rc, text = ship(w)
+    out.append(("install-ship: a re-run changes nothing and keeps the key",
+                rc == 0 and changing(w.calls()) == [] and w.p(H.SHIP_KEY + ".pub").read_text() == pub,
+                text + "\n".join(w.calls())))
+    rc, text = ship(w, gateway="gw2")
+    out.append(("install-ship deny: a different ship.conf is never rewritten",
+                rc == 1 and "ship.conf exists and differs" in text and "gateway=gw1\n" in w.p(H.SHIP_CONF).read_text(), text))
+
+    w = fresh(base, "ship-pin")
+    w.p(H.SHIP_KNOWN_HOSTS).parent.mkdir(parents=True)
+    w.p(H.SHIP_KNOWN_HOSTS).write_text("ul9c-island ssh-ed25519 AAAAold\n")
+    rc, text = ship(w)
+    out.append(("install-ship deny: a different known_hosts pin is never rewritten",
+                rc == 1 and "known_hosts exists and differs" in text
+                and w.p(H.SHIP_KNOWN_HOSTS).read_text() == "ul9c-island ssh-ed25519 AAAAold\n"
+                and not w.p(H.SHIP_CONF).exists(), text))
+
+    for name, fps, needle in (
+            ("ul9c-island's", (monitor_fp, monitor_fp), f"--island-host-key {base}/ship-island-fp/island.pub has fingerprint {island_fp}"),
+            ("ul9c's", (island_fp, island_fp), f"has fingerprint {monitor_fp}, not the compared {island_fp}")):
+        w = fresh(base, f"ship-{'island' if name.startswith('ul9c-') else 'monitor'}-fp")
+        rc, text = ship(w, fps=fps)
+        out.append((f"install-ship deny: {name} host key off the compared fingerprint, nothing written",
+                    rc == 1 and needle in text and nothing_written(w), text))
+
+    w = fresh(base, "ship-logrotate")
+    w.p("/etc/logrotate.d").mkdir(parents=True)
+    w.p("/etc/logrotate.d/kozane").write_text("/var/log/kozane/console.log {\n  size 10M\n}\n")
+    rc, text = ship(w)
+    out.append(("install-ship deny: a logrotate rule naming /var/log/kozane, nothing written",
+                rc == 1 and "/etc/logrotate.d/kozane names /var/log/kozane" in text and nothing_written(w), text))
+
+    w = fresh(base, "ship-badkey")
+    rsa = base64.b64encode(b"\0\0\0\x07ssh-rsa" + b"\1" * 64).decode()
+    (w.base / "island.pub").write_text(f"ssh-rsa {rsa} root@synthetic\n")
+    rc, text = w.setup("install-ship", "--gateway", "gw1", "--island", "192.0.2.13", "--island-port", "22",
+                       "--hop-user", "kozane-hop", "--inbox-user", "kozane-inbox", "--inbox-port", "3843",
+                       "--island-host-key", w.base / "island.pub", "--island-fingerprint", island_fp,
+                       "--monitor-host-key", w.base / "monitor.pub", "--monitor-fingerprint", monitor_fp)
+    out.append(("install-ship deny: a host key that is not ssh-ed25519",
+                rc == 1 and "is not one ssh-ed25519 public key" in text, text))
+
+    w = fresh(base, "ship-gw")
+    rc, text = ship(w, gateway="GW/1")
+    out.append(("install-ship deny: a gateway name outside [a-z0-9_-], nothing written",
+                rc == 1 and "is not a gateway name" in text and nothing_written(w), text))
+
+    w = fresh(base, "ship-dry")
+    snap = snapshot(w.root)
+    rc, text = ship(w, extra=("--dry-run",))
+    out.append(("install-ship: --dry-run writes nothing and runs no changing command",
+                rc == 0 and changing(w.calls()) == [] and snapshot(w.root) == snap and "dry-run: would" in text,
+                text + "\n".join(changing(w.calls()))))
+    return out
+
+
 def case_text(base) -> list:
     """The unit host.md shows is the one install-node writes; and the
     patterns the plan forbids in host-setup are absent."""
@@ -1366,7 +1489,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="host-setup-") as d:
         base = pathlib.Path(d)
         for case in (case_empty_root, case_dry_run, case_netplan, case_reruns, case_tree_guards, case_teardown, case_provision,
-                     case_delete_keys, case_install_release, case_generations, case_qemu, case_text, case_one_mksecrets):
+                     case_delete_keys, case_install_release, case_generations, case_install_ship, case_qemu, case_text, case_one_mksecrets):
             results += case(base)
     bad = 0
     for name, ok, text in results:
