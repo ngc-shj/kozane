@@ -1320,6 +1320,85 @@ reviews them with the rest of the diff.
   so the finding will be fixed in Phase 2, not accepted. The TODO marker
   tracks it.
 
+## Implementation Checklist
+
+Written at Phase 2 Step 2-1 (2026-11-18), from the code at 1244ae0. The
+carried-forward findings are dispositioned in
+[kozane-m11-operate-deviation.md](kozane-m11-operate-deviation.md), one
+entry per ID.
+
+### Code check of the carried-forward findings
+
+- **F99:** confirmed against the code. `release.py verify` compares the
+  manifest's `release_seq` with `crates/release-seq` of the tree that holds
+  that release.py (its `ROOT` is its own file's parent), so X's verify
+  refuses N, and a v0.3.0 worktree's release.py accepts it. The plan text
+  omits one need: that verify also runs the worktree's `mksecrets`
+  (`--envelope`) and `measure`, and N's release is made by the worktree's
+  nodehost, `release.py make` and keyhost. So the worktree runs the whole
+  M10 `prepare`/`package` dev steps (`policy-tool`, `release-seams`,
+  `mksecrets-tool`, `vm-seams`, `host-launcher`), not only the three named
+  artifacts. Implemented that way; recorded as a deviation.
+- **F103:** confirmed as a live R3 gap: `tools/host-setup` teardown-rehearsal
+  (`rehearsal_prefix_problem(m["prefix"])`, no `also=`) and
+  `tools/rehearse-deploy` `check_prefix` (`also=CLIENT_STATE`) disagree
+  today. `CLIENT_STATE` is defined in `tools/client-setup`.
+- **F102:** `boot()` already records `VM_UNIT` in the manifest before the
+  unit starts; `upgrade` reuses that name.
+- **T117:** `host/crates/kozane-vm/src/resolve.rs` already gates every seam
+  on `cfg(feature = "test-seams")`; the rotate override follows it.
+- **T118:** today the seams launcher is `build/host/target/debug/kozane-vm`
+  (`make vm-seams`), not under `host-setup build`. F97 moves it.
+- The rest (T116, T119-T122, F100, F101, F104, S80, S81) describe code that
+  does not exist yet; each is checked as its slice lands.
+
+### Files and locations
+
+| Slice | Files |
+|---|---|
+| 0 probes | P4 on gx10's NODEDIR (no repo change); P6 `docker/Dockerfile.monitor` (new). `docker/Dockerfile` frozen (F73) |
+| 1 layout + rotation | `crates/layout/src/lib.rs` (ROTATE_AT, CAPTURE_MAX, MAX_LINE, READ_BUF, SEGMENT_HEADER_MAX, const assert), `host/crates/kozane-vm/{Cargo.toml,src/serial.rs,src/main.rs,src/files.rs,src/resolve.rs}`, new `src/rotate.rs`; `tools/host-setup` (`reseed-gen`, counter seed in install-release); `host/crates/kozane-vm/tests/`; `tools/audit-verify` (cut marker) |
+| 2 shipper | new `tools/capture-ship`; `tools/host-setup install-ship`; `tests/tools/test_capture_ship.py` |
+| 3 monitor | `tools/sigsum-monitor` (spool, candidates, causes, clock, floor, status, migrate, custodian commands, child deadline); `tools/audit-verify --fresh-boot`; `tests/tools/test_sigsum_monitor.py`, `test_audit_verify.py` |
+| 4 monitor host | new `tools/monitorhost` (install, receive, tick, notify); `tests/tools/test_monitorhost.py` |
+| 5 rebuild domain | `crates/sigsum-wire` (`kozane-rebuild-v1`, law), `tools/release` (`check-rebuild-proof`), `tools/sigsum-submit --rebuild`, sigsum-wire-check cross-check |
+| 6 rebuild | new `tools/rebuild`, `tools/package --descriptor-only`, sigsum-monitor D17 |
+| 7 upgrade + fence | `crates/release-seq` (3), `tools/host-setup` (`upgrade`, `write-slot`, `build` → `build/host-seams`, install-release prefix refusal), `tools/hostspec.py` (`parent_problems`, `CLIENT_STATE`, prefix gate), `tools/nodehost retire-package`, `tools/policy verify --slot` output |
+| 8 rehearsal | `tools/rehearse-deploy` (v0.3.0 worktree, legs 1-7, verdict/finish without client), `tools/client-setup` (CLIENT_STATE import), `tests/tools/test_rehearse_deploy.py` |
+| 9 D18 + gates | `docs/operations/deploy.md` (shell), `tools/keyhost-docker`, `docker/Makefile`, `tools/check-pins` (frozen files, forbidden patterns, tag list), `tests/tools/test_deploy_doc.py`, `tests/manifest.txt`, Makefile `transparency`/`pins` allowlists, `tools/check-selftest` cases |
+| 10 docs | `docs/operations/{host,deploy,peer-policy-runbook,audit-map}.md`, README, PLAN.md |
+
+### Shared code to reuse (not reimplement)
+
+- `tools/hostspec.py`: `Seam`, `writable_by_others`, `check_tree`,
+  `read_manifest`, `rehearsal_prefix_problem`, `parse_kv`/`render_kv`,
+  `touches_production`, the path constants (`LOG_DIR`, `NODE`, `LAUNCHER`,
+  `SLOTS`, `ENVELOPES`).
+- `tools/safecopy.py` `copy_in` for anything read from a user-writable
+  inbox.
+- `tools/release.py` `release_seq`, `checked_release_bin`, `checked_launcher`;
+  `tools/host-setup` `release_seq(text, what)`, `Host.write/mkdir/change`.
+- `tools/sigsum-monitor` `verified`, `fetch`, `check_head`, `consistent`,
+  `audit_verify`, `finding`, `save_state` (atomic).
+- `host/crates/kozane-vm/src/resolve.rs` for every test seam; `files.rs`
+  for root-owned opens.
+- `crates/sigsum-wire` for every leaf message (no Python reimplementation
+  beyond the checked twin).
+
+### Patterns every site follows
+
+- A seam is `cfg(feature = "test-seams")` in Rust and `--root/--trusted-uid`
+  in Python; the release build compiles no seam read.
+- Root never parses guest output.
+- Every new suite prints a count key, listed in tests/manifest.txt and in
+  its gate's allowlist; every guard gets a check-selftest case whose needle
+  is the first catcher's failure line.
+
+### Gates
+
+- No CI (`.github` absent): the local gate set is `make check` plus the
+  split self-test. Nothing to diff; no parity gap.
+
 ## Open items
 
 - **O1:** the alert and heartbeat service. It must alarm on a missed
