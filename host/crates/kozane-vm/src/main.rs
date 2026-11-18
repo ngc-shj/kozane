@@ -16,7 +16,8 @@
 //! `vm.py`'s, embedded at build time (`build/host/vm-args.json`); the
 //! launcher adds nothing to it. It has no QMP and never parses guest output;
 //! when any child exits it stops the others and exits, and systemd restarts
-//! it (C3 row 1).
+//! it (C3 row 1). It rotates the console log when the reader asks
+//! (rotate.rs, M11 plan D3).
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
@@ -27,6 +28,7 @@ mod net;
 mod pin;
 mod privs;
 mod resolve;
+mod rotate;
 mod serial;
 mod spawn;
 mod vmargs;
@@ -34,7 +36,6 @@ mod vmargs;
 use std::fs::File;
 use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::{Child, ExitCode, Stdio};
 use std::time::Duration;
@@ -56,7 +57,6 @@ pub const RELEASE_KEYS: &str = "/etc/kozane/release-keys";
 /// provisioned envelopes, the policy slots).
 const NODE: &str = "/var/lib/kozane/node";
 const LOG_DIR: &str = "/var/log/kozane";
-const LOG: &str = "/var/log/kozane/console.log";
 /// The serial reader child's name.
 const READER: &str = "serial reader";
 
@@ -156,7 +156,8 @@ struct Opened {
     firmware: File,
     media: Vec<File>,
     key: File,
-    log: File,
+    logs: rotate::Dir,
+    current: rotate::Current,
 }
 
 fn open_inputs(res: &Resolver, args: &VmArgs) -> Result<Opened, String> {
@@ -217,45 +218,37 @@ fn open_inputs(res: &Resolver, args: &VmArgs) -> Result<Opened, String> {
     }
     let key = files::open_checked(&res.path(SWTPM_KEY), owner, Mode::Exact(0o600))?;
 
-    let log_dir = res.path(LOG_DIR);
-    files::check_dir(&log_dir, owner)?;
-    let log_path = res.path(LOG);
-    let log = std::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&log_path)
-        .map_err(|e| format!("{}: {e}", log_path.display()))?;
-    let meta = log.metadata().map_err(|e| format!("{}: {e}", log_path.display()))?;
-    files::check_meta(&log_path, &meta, owner, Mode::Exact(0o600), false)?;
-    Ok(Opened { conf, firmware, media, key, log })
+    let logs = rotate::Dir::open(&res.path(LOG_DIR), owner)?;
+    let current = rotate::start(&logs)?;
+    Ok(Opened { conf, firmware, media, key, logs, current })
 }
 
 fn boot(res: &Resolver) -> Result<bool, String> {
     let args = VmArgs::parse(VM_ARGS).map_err(|e| format!("embedded vm-args.json: {e}"))?;
     // Every fd from here on lands above the numbers the children get.
-    let first_free = args.max_fd().max(serial::HEARTBEAT_FD) + 1;
+    let first_free = args.max_fd().max(serial::ROTATE_FD) + 1;
     let _reserved = spawn::reserve_low_fds(first_free)?;
-    let opened = open_inputs(res, &args)?;
+    let Opened { conf, firmware, media, key, logs, current } = open_inputs(res, &args)?;
     let (tpm_qemu, tpm_swtpm) = spawn::socketpair()?;
-    let outside = net::open_tap(OUTSIDE_TAP, &opened.conf.outside_bridge)?;
-    let inside = net::open_tap(INSIDE_TAP, &opened.conf.inside_bridge)?;
+    let (rot_launcher, rot_reader) = rotate::channel()?;
+    let outside = net::open_tap(OUTSIDE_TAP, &conf.outside_bridge)?;
+    let inside = net::open_tap(INSIDE_TAP, &conf.inside_bridge)?;
     let swtpm_creds = res.creds(Service::Swtpm)?;
     let qemu_creds = res.creds(Service::Qemu)?;
     let reader_creds = res.creds(Service::Reader)?;
     let signals = signal_fd()?;
 
     let state = format!("dir={}", res.path(&args.swtpm_state).display());
+    let at = rotate::rotate_at();
     let swtpm_args: Vec<String> = args.swtpm.iter().map(|a| if *a == args.state_arg() { state.clone() } else { a.clone() }).collect();
 
     let mut children = Vec::new();
     let started = (|| -> Result<OwnedFd, String> {
         let s = &args.swtpm_fds;
         let swtpm = spawn::spawn(spawn::Spec {
-            program: &opened.conf.swtpm,
+            program: &conf.swtpm,
             args: &swtpm_args,
-            fds: vec![(tpm_swtpm.as_raw_fd(), s.ctrl), (opened.key.as_raw_fd(), s.key)],
+            fds: vec![(tpm_swtpm.as_raw_fd(), s.ctrl), (key.as_raw_fd(), s.key)],
             stdin: Stdio::null(),
             stdout: Stdio::inherit(),
             creds: &swtpm_creds,
@@ -268,8 +261,12 @@ fn boot(res: &Resolver) -> Result<bool, String> {
         let (beat_r, beat_w) = spawn::pipe()?;
         let reader = spawn::spawn(spawn::Spec {
             program: "/proc/self/exe",
-            args: &["serial-reader".to_string()],
-            fds: vec![(opened.log.as_raw_fd(), serial::LOG_FD), (beat_w.as_raw_fd(), serial::HEARTBEAT_FD)],
+            args: &reader_args(at),
+            fds: vec![
+                (current.file.as_raw_fd(), serial::LOG_FD),
+                (beat_w.as_raw_fd(), serial::HEARTBEAT_FD),
+                (rot_reader.as_raw_fd(), serial::ROTATE_FD),
+            ],
             stdin: Stdio::from(serial_r),
             stdout: Stdio::null(),
             creds: &reader_creds,
@@ -280,14 +277,14 @@ fn boot(res: &Resolver) -> Result<bool, String> {
 
         let q = &args.qemu_fds;
         let mut fds = vec![
-            (opened.firmware.as_raw_fd(), q.firmware),
+            (firmware.as_raw_fd(), q.firmware),
             (tpm_qemu.as_raw_fd(), q.tpm),
             (outside.as_raw_fd(), q.outside),
             (inside.as_raw_fd(), q.inside),
         ];
-        fds.extend(opened.media.iter().zip(&args.media).map(|(f, m)| (f.as_raw_fd(), m.fd)));
+        fds.extend(media.iter().zip(&args.media).map(|(f, m)| (f.as_raw_fd(), m.fd)));
         let qemu = spawn::spawn(spawn::Spec {
-            program: &opened.conf.qemu,
+            program: &conf.qemu,
             args: &args.qemu,
             fds,
             stdin: Stdio::null(),
@@ -301,10 +298,13 @@ fn boot(res: &Resolver) -> Result<bool, String> {
         Ok(beat_r)
     })();
     // Every resource now lives in the children only: the launcher's copies
-    // close, so QEMU's exit is swtpm's and the reader's end of input.
-    drop((opened, tpm_qemu, tpm_swtpm, outside, inside));
+    // close, so QEMU's exit is swtpm's and the reader's end of input. The
+    // launcher keeps the log directory, the current generation and its end
+    // of the rotation channel.
+    drop((conf, firmware, media, key, tpm_qemu, tpm_swtpm, outside, inside, rot_reader));
+    let rotation = Rotation { sock: rot_launcher, logs, current, at };
     match started {
-        Ok(beat) => Ok(supervise(children, File::from(beat), &signals)),
+        Ok(beat) => Ok(supervise(children, File::from(beat), &signals, rotation)),
         Err(e) => {
             stop_all(children);
             Err(e)
@@ -312,16 +312,32 @@ fn boot(res: &Resolver) -> Result<bool, String> {
     }
 }
 
+/// The serial reader's argv: the threshold travels in it, since a child
+/// gets no environment, and only the test-seams build passes one.
+fn reader_args(at: u64) -> Vec<String> {
+    if resolve::SEAMS { vec!["serial-reader".into(), "--rotate-at".into(), at.to_string()] } else { vec!["serial-reader".into()] }
+}
+
+/// What the launcher holds to rotate the console log.
+struct Rotation {
+    sock: OwnedFd,
+    logs: rotate::Dir,
+    current: rotate::Current,
+    at: u64,
+}
+
 /// Watches the children until one exits, then stops the rest. True when
 /// QEMU ended the run cleanly or a stop signal did.
-fn supervise(mut children: Vec<Running>, mut beat: File, signals: &OwnedFd) -> bool {
+fn supervise(mut children: Vec<Running>, mut beat: File, signals: &OwnedFd, mut rot: Rotation) -> bool {
     let mut beats: u64 = 0;
     let mut beat_open = true;
+    let mut rot_open = true;
     let mut stopping = false;
     let first = loop {
         let mut polls = vec![
             libc::pollfd { fd: signals.as_raw_fd(), events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: if beat_open { beat.as_raw_fd() } else { -1 }, events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: if rot_open { rot.sock.as_raw_fd() } else { -1 }, events: libc::POLLIN, revents: 0 },
         ];
         polls.extend(children.iter().map(|c| libc::pollfd { fd: c.pidfd.as_raw_fd(), events: libc::POLLIN, revents: 0 }));
         // SAFETY: `polls` is a valid array of its length.
@@ -357,7 +373,24 @@ fn supervise(mut children: Vec<Running>, mut beat: File, signals: &OwnedFd) -> b
                 }
             }
         }
-        if let Some(i) = (0..children.len()).find(|&i| ready(i + 2)) {
+        if let Some(p) = polls.get(2).filter(|p| p.revents != 0) {
+            if p.revents & libc::POLLIN != 0 {
+                match rotate::serve(&rot.sock, &rot.logs, &mut rot.current, rot.at, rotate::FREE_FLOOR) {
+                    Ok(true) => {}
+                    // The reader exited: its pidfd says how.
+                    Ok(false) => rot_open = false,
+                    // A reader that sends anything but its one request, or
+                    // a rotation that fails, ends the boot (D3).
+                    Err(e) => {
+                        eprintln!("kozane-vm: {READER}: {e}");
+                        break None;
+                    }
+                }
+            } else {
+                rot_open = false;
+            }
+        }
+        if let Some(i) = (0..children.len()).find(|&i| ready(i + 3)) {
             break Some(children.remove(i));
         }
     };
@@ -434,7 +467,12 @@ fn run(mut args: Vec<String>) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         ["serial-reader"] => {
-            serial::reader_main()?;
+            serial::reader_main(layout::capture::ROTATE_AT)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        // Only the test-seams launcher passes it (reader_args).
+        ["serial-reader", "--rotate-at", at] if resolve::SEAMS => {
+            serial::reader_main(at.parse().map_err(|_| format!("--rotate-at {at:?}"))?)?;
             Ok(ExitCode::SUCCESS)
         }
         _ => Err("usage: kozane-vm [pin-firmware <release-dir> | --build-info]".into()),

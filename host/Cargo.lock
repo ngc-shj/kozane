@@ -285,10 +285,15 @@ dependencies = [
 name = "kozane-vm"
 version = "0.1.0"
 dependencies = [
+ "layout",
  "libc",
  "libcrux-sha2",
  "release",
 ]
+
+[[package]]
+name = "layout"
+version = "0.1.0"
 
 [[package]]
 name = "libc"

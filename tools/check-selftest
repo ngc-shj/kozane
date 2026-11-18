@@ -233,7 +233,7 @@ KANI_HARNESS = (
 CASES_FOR_GATE = {
     "clean-counts": {"stale-counts", "check-propagation"},
     # pins runs the package checker fixtures; package-debug drives the real target.
-    "pins": {"pins", "pins-shipped-after-suites", "release-file-truncated", "policy-tool-key-only-with-proofs", "policy-tool-proof-replaced", "audit-verify-logged-interleave",
+    "pins": {"pins", "host-setup-gen-seed-stray", "host-setup-reseed-no-sidecar", "pins-shipped-after-suites", "release-file-truncated", "policy-tool-key-only-with-proofs", "policy-tool-proof-replaced", "audit-verify-logged-interleave",
              "policy-tool-messages-short", "audit-verify-logged-incomplete", "audit-verify-logged-cut", "audit-verify-logged-root-order", "audit-verify-logged-orphan", "policy-tool-no-proof-check", "policy-tool-c1-skipped",
              "policy-tool-ledger-proofs-skipped", "pins-trust-reader", "policy-tool-retired-ignored",
              "policy-tool-ambiguity-unchecked", "policy-tool-cross-check-skipped", "policy-tool-restore-no-proofs",
@@ -446,7 +446,11 @@ CASES_FOR_GATE = {
              # M10 plan C5: the pin binds the media; an M9 pin keeps its floor.
              "vm-launcher-media", "pin-firmware-older-m9",
              # Code review T1: the plain (shipped) configuration's own tests.
-             "host-plain-seam-option", "host-plain-owner"},
+             "host-plain-seam-option", "host-plain-owner",
+             # M11 plan C1: the console log's generations, one per guard.
+             "rotate-reader-rest", "rotate-sidecar-nonce", "rotate-threshold", "rotate-request-cmsg",
+             "rotate-request-length", "rotate-counter-ahead", "rotate-crash-row8", "rotate-cut-marker",
+             "rotate-seams-only", "rotate-s81-witness", "rotate-first-start-empty", "rotate-first-header"},
     # M9 plan C6, C11: the gates `make check` does not run, with their own
     # counts and manifests (EXTRA_GATES).
     "test-kvm": {"kvm-dev-missing", "kvm-proof", "kvm-tick", "kvm-swtpm-plaintext"},
@@ -3475,6 +3479,62 @@ CASES = {
                                                   "            return unsafe { (libc::geteuid(), libc::getegid()) };\n        }\n        (0, 0)\n",
                                                   "            return unsafe { (libc::geteuid(), libc::getegid()) };\n        }\n        (1, 1)\n"),
                          "without_seams_the_paths_are_fixed_and_the_owner_is_root ... FAILED"),
+    # M11 plan C1: the console log's generations (kozane-vm's rotate.rs
+    # and serial.rs), each guard taken away on its own.
+    "rotate-reader-rest": (["host"], lambda t: edit(t, "host/crates/kozane-vm/src/serial.rs",
+                                                    "        }\n        self.append(rest)\n", "        }\n        self.append(&rest[..0])\n"),
+                           "the_reader_and_launcher_keep_every_byte_across_rotations ... FAILED"),
+    "rotate-sidecar-nonce": (["host"], lambda t: edit(t, "host/crates/kozane-vm/src/rotate.rs",
+                                                      "sidecar_text(generation, &n).as_bytes())?;",
+                                                      "sidecar_text(generation, &[0; 16]).as_bytes())?;"),
+                             "the_reader_and_launcher_keep_every_byte_across_rotations ... FAILED"),
+    "rotate-threshold": (["host"], lambda t: edit(t, "host/crates/kozane-vm/src/rotate.rs",
+                                                  "    if len < at || dir.free()? < floor {", "    if len < at.min(1) || dir.free()? < floor {"),
+                         "a_request_below_the_threshold_rotates_nothing ... FAILED"),
+    "rotate-request-cmsg": (["host"], lambda t: edit(t, "host/crates/kozane-vm/src/rotate.rs",
+                                                     "    if msg.msg_flags & (libc::MSG_CTRUNC | libc::MSG_TRUNC) != 0 || n != 1 || buf[0] != REQUEST {",
+                                                     "    if n != 1 || buf[0] != REQUEST {"),
+                            "a_request_carrying_a_control_message_fails_the_reader ... FAILED"),
+    "rotate-request-length": (["host"], lambda t: edit(t, "host/crates/kozane-vm/src/rotate.rs",
+                                                       "    if msg.msg_flags & (libc::MSG_CTRUNC | libc::MSG_TRUNC) != 0 || n != 1 || buf[0] != REQUEST {",
+                                                       "    if msg.msg_flags & libc::MSG_CTRUNC != 0 || buf[0] != REQUEST {"),
+                              "a_malformed_request_fails_the_reader ... FAILED"),
+    "rotate-counter-ahead": (["host"], lambda t: edit(t, "host/crates/kozane-vm/src/rotate.rs",
+                                                      "    if counter.generation > high + 1 {", "    if counter.generation > high + 2 {"),
+                             "a_counter_more_than_one_ahead_is_refused ... FAILED"),
+    "rotate-crash-row8": (["host"], lambda t: edit(t, "host/crates/kozane-vm/src/rotate.rs",
+                                                   "        None if counter.generation == high + 1 =>",
+                                                   "        None if counter.generation >= high =>"),
+                          "an_absent_log_with_the_counter_at_the_highest_sidecar_is_refused ... FAILED"),
+    "rotate-cut-marker": (["host"], lambda t: edit(t, "host/crates/kozane-vm/src/rotate.rs",
+                                                   "    if last != *b\"\\n\" {", "    if last != *b\"\\n\" && len == 0 {"),
+                          "a_generation_ending_mid_line_is_closed_with_the_cut_marker_once ... FAILED"),
+    # T117: the threshold variable read outside the test-seams cfg.
+    "rotate-seams-only": (["host"], lambda t: edit(t, "host/crates/kozane-vm/src/resolve.rs",
+                                                   "    #[cfg(feature = \"test-seams\")]\n    if let Some(n) = var(",
+                                                   "    if let Some(n) = var("),
+                          "the_threshold_variable_is_read_by_the_seams_build_alone ... FAILED"),
+    "rotate-s81-witness": (["host"], lambda t: edit(t, "host/crates/kozane-vm/src/rotate.rs",
+                                                    "        None if counter.seeded_with_log == Some(true) => {",
+                                                    "        None if counter.seeded_with_log == Some(true) && counter.generation != 0 => {"),
+                           "a_log_the_seed_saw_is_refused_when_it_is_gone_at_the_first_start ... FAILED"),
+    # T120: an absent log at the first start taken by the F75 path (a
+    # header-bearing generation) instead of an empty generation 0.
+    "rotate-first-start-empty": (["host"], lambda t: edit(
+        t, "host/crates/kozane-vm/src/rotate.rs",
+        "        None => open_log(dir, libc::O_CREAT | libc::O_EXCL)?.ok_or_else(|| format!(\"{}: vanished\", dir.shown(LOG)))?,",
+        "        None => create(dir, 0)?,"),
+                                 "a_fresh_host_without_console_log_gets_an_empty_generation_0_then_generation_1 ... FAILED"),
+    "rotate-first-header": (["host"], lambda t: edit(t, "host/crates/kozane-vm/src/rotate.rs",
+                                                     "            if has_header(&first_bytes(&f)?) {",
+                                                     "            if has_header(&first_bytes(&f)?) && !l.renamed.is_empty() {"),
+                            "counter_0_with_a_header_bearing_log_is_refused ... FAILED"),
+    "host-setup-gen-seed-stray": (["pins"], lambda t: edit(
+        t, "tools/host-setup", "    if stray:\n        raise Refused(f\"host-setup: {H.LOG_DIR} holds",
+        "    if stray and False:\n        raise Refused(f\"host-setup: {H.LOG_DIR} holds"),
+                                  "FAIL generations deny F66: no counter but a renamed generation"),
+    "host-setup-reseed-no-sidecar": (["pins"], lambda t: edit(t, "tools/host-setup", "    if not sides:\n", "    if False:\n"),
+                                     "FAIL reseed-gen: row 9 deny"),
     "host-unit": (["host"], lambda t: append(t, "host/crates/kozane-vm/src/tests.rs", "\n#[test]\nfn selftest_injected_failure() {\n    let v = [1u8];\n    assert!(v.is_empty());\n}\n"),
                   "selftest_injected_failure ... FAILED"),
     "host-lint": (["host"], lambda t: append(t, "host/crates/kozane-vm/src/kv.rs", "\npub fn selftest_lint() -> usize {\n    let v = vec![1u8];\n    v.len()\n}\n"),

@@ -89,6 +89,9 @@ fn node(name: &str) -> Node {
     for m in MEDIA {
         write(&root.join("var/lib/kozane/node").join(m), &medium(m), 0o644);
     }
+    // The generation counter as install-release seeds it on a fresh host
+    // (M11 plan D3).
+    write(&root.join("var/log/kozane/console.gen"), b"gen=0\nconsole_log=absent\n", 0o600);
     root
 }
 
@@ -108,7 +111,12 @@ fn pin_text(hash: &str, seq: u32) -> String {
 /// `kozane-vm` as root of a new user and network namespace holding the two
 /// bridges its config names.
 fn boot(root: &Path) -> Output {
+    boot_with(root, &[])
+}
+
+fn boot_with(root: &Path, env: &[(&str, &str)]) -> Output {
     Command::new("unshare")
+        .envs(env.iter().copied())
         .args([
             "-rn",
             "sh",
@@ -261,4 +269,38 @@ fn a_missing_bridge_is_refused_before_any_child_starts() {
     let out = boot(&root);
     assert!(!out.status.success() && !ran(&root), "{}", text(&out));
     assert!(text(&out).contains("to bridge kzbr-none"), "{}", text(&out));
+}
+
+#[test]
+fn a_boot_without_the_generation_counter_is_refused_before_any_child_starts() {
+    let root = node("deny-nocounter");
+    std::fs::remove_file(root.join("var/log/kozane/console.gen")).unwrap();
+    let out = boot(&root);
+    assert!(!out.status.success() && !ran(&root), "{}", text(&out));
+    assert!(text(&out).contains("console.gen: missing"), "{}", text(&out));
+}
+
+#[test]
+fn the_launcher_rotates_the_log_the_reader_fills() {
+    // M11 plan C1: the real launcher and reader, the threshold small
+    // through the test-seams variable.
+    let root = node("rotate");
+    write(&root.join("stubs/console-lines"), b"300", 0o644);
+    let out = boot_with(&root, &[("KOZANE_TEST_ROTATE_AT", "2000")]);
+    assert!(out.status.success(), "{}", text(&out));
+    let logs = root.join("var/log/kozane");
+    let mut text_all = String::new();
+    let mut g = 0;
+    while let Ok(b) = std::fs::read_to_string(logs.join(format!("console.log.{g}"))) {
+        assert!(b.ends_with('\n'), "generation {g} ends mid-line");
+        assert!(logs.join(format!("console.side.{g}")).exists());
+        text_all.push_str(&b);
+        g += 1;
+    }
+    assert!(g >= 2, "{g} renamed generations");
+    text_all.push_str(&std::fs::read_to_string(logs.join("console.log")).unwrap());
+    let numbered: Vec<&str> = text_all.lines().filter(|l| l.starts_with("stand-in line ")).collect();
+    assert_eq!(numbered.len(), 300);
+    // `lines()` takes the console's CRLF off.
+    assert!(numbered.iter().enumerate().all(|(i, l)| *l == format!("stand-in line {i:05}")));
 }

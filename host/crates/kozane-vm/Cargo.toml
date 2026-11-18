@@ -22,3 +22,5 @@ libcrux-sha2 = "=0.0.9"
 # The release verifier (M9 plan C4): `pin-firmware` accepts exactly what
 # `release verify` accepts.
 release = { path = "../../../tools/release" }
+# The capture's sizes (M11 plan D3), shared with the shipper and the monitor.
+layout = { path = "../../../crates/layout" }

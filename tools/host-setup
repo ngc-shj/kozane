@@ -12,6 +12,7 @@ Usage (every subcommand also takes --expect-commit X and --dry-run):
   host-setup provision nv     NODEDIR --expect-pin F --node N --bundle DIR [--prefix P]
              --record-sigs DIR --record-keys F --record-keys-sha256 H [--delete-keys-stdin]
   host-setup install-release HANDOFF_DIR --package PKG --expect-release-pub-sha256 F
+  host-setup reseed-gen
   host-setup teardown-rehearsal MANIFEST --confirm PREFIX
 
 Before anything else every subcommand refuses unless the tree it runs from
@@ -68,8 +69,16 @@ absent and then only when each file's sha256 is the one
 apart from the hand-off), else byte-equal; the pin only by the verified
 copy's `kozane-vm pin-firmware`, and the launcher renamed into place only
 after it succeeds; then the media, the package's envelopes (each verified
-for its kind), slot-a.bin and a zeroed slot-b.bin; it ends with
-`host-check start` against the same sha256 list. teardown-rehearsal
+for its kind), slot-a.bin and a zeroed slot-b.bin, and the console log's
+generation counter when absent (M11 plan D3: `gen=0` with whether
+console.log exists, S81; an existing counter is kept, and a host with
+generations but no counter refuses before anything is written); it ends
+with `host-check start` against the same sha256 list. reseed-gen (the
+owner's recovery for a start kozane-vm refuses, with kozane-vm stopped):
+a generation file without its sidecar gets one from its header, an empty
+or header-only console.log is removed, and the counter is set to the
+highest sidecar's generation plus one; an unparsable header, or no
+sidecar at all, refuses. teardown-rehearsal
 removes what rehearse-deploy's manifest lists: a root-owned manifest whose
 paths lie in --confirm's prefix (or are this tree's build/rehearsal) and
 whose units are kozane-rehearsal-*.service, removed by a walk that never
@@ -1264,6 +1273,53 @@ def expected_release_pub(path: str) -> dict:
         raise Refused(f"host-setup: --expect-release-pub-sha256 {path}: {e}")
 
 
+# The console log's generations (M11 plan D3; kozane-vm's src/rotate.rs).
+GEN_COUNTER = f"{H.LOG_DIR}/console.gen"
+GEN_LOG = f"{H.LOG_DIR}/console.log"
+GEN_HEADER = re.compile(rb"kozane-vm: generation gen=(0|[1-9][0-9]{0,19}) nonce=([0-9a-f]{32})\n")
+GEN_SIDE = re.compile(r"console\.side\.(0|[1-9][0-9]{0,19})")
+GEN_RENAMED = re.compile(r"console\.log\.(0|[1-9][0-9]{0,19})")
+
+
+def log_names(host: Host, prefix: str = "") -> list:
+    d = host.p(prefixed(prefix, H.LOG_DIR))
+    return sorted(os.listdir(d)) if d.is_dir() and not d.is_symlink() else []
+
+
+def read_head(path: pathlib.Path, n: int) -> bytes:
+    """Up to `n` bytes from the start of `path`, never through a link."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise Refused(f"host-setup: {path.name} is not a regular file")
+        return f.read(n)
+
+
+def generation_seed(host: Host, prefix: str = "") -> bytes | None:
+    """The counter to seed (F37, F66, F76, S81), or None to keep the one
+    there (T60). Refuses a host that has generations but no counter: their
+    order would be guessed."""
+    if os.path.lexists(host.p(prefixed(prefix, GEN_COUNTER))):
+        return None
+    stray = [n for n in log_names(host, prefix) if GEN_SIDE.fullmatch(n) or GEN_RENAMED.fullmatch(n)]
+    if stray:
+        raise Refused(f"host-setup: {H.LOG_DIR} holds {', '.join(stray)} but no console.gen; "
+                      "`host-setup reseed-gen` rebuilds the counter")
+    log = host.p(prefixed(prefix, GEN_LOG))
+    present = os.path.lexists(log)
+    if present and read_head(log, 22) == b"kozane-vm: generation ":
+        raise Refused(f"host-setup: {GEN_LOG} has a generation header but there is no console.gen; "
+                      "`host-setup reseed-gen` rebuilds the counter")
+    return f"gen=0\nconsole_log={'present' if present else 'absent'}\n".encode()
+
+
+def seed_generations(host: Host, seed: bytes | None, prefix: str = ""):
+    if seed is None:
+        print(f"host-setup: kept the existing {GEN_COUNTER}")
+        return
+    host.write(prefixed(prefix, GEN_COUNTER), seed, 0o600, new=True)
+
+
 def cmd_install_release(host: Host, a, commit: str):
     check_build(commit)
     src, pkg = pathlib.Path(a.handoff), pathlib.Path(a.package)
@@ -1324,6 +1380,7 @@ def cmd_install_release(host: Host, a, commit: str):
             raise Refused(f"host-setup: {H.PROVISIONED}/slot-a.bin is missing; run provision nv first")
         if not host.p(H.NODE).is_dir():
             raise Refused(f"host-setup: {H.NODE} is missing; run install-node first")
+        seed = generation_seed(host)
 
         # Everything checked: install. pin-firmware reads release-keys.
         if not os.path.lexists(keys):
@@ -1347,6 +1404,7 @@ def cmd_install_release(host: Host, a, commit: str):
                 print(f"host-setup: kept the existing {H.NODE}/{name}")
             else:
                 host.write(f"{H.NODE}/{name}", data, 0o644, new=True)
+        seed_generations(host, seed)
         if host.dry:
             print("dry-run: would run host-check start")
             return
@@ -1358,6 +1416,65 @@ def cmd_install_release(host: Host, a, commit: str):
             raise Refused("host-setup: host-check start failed")
     finally:
         shutil.rmtree(work, ignore_errors=True)
+
+
+# ---------------------------------------------------------------- reseed-gen
+
+
+def cmd_reseed_gen(host: Host):
+    """C1's recovery column: every repair decided first, then made."""
+    state = host.unit_value(H.UNIT, "ActiveState")
+    if state not in ("inactive", "failed"):
+        raise Refused(f"host-setup: {H.UNIT} is {state}; stop it before reseed-gen")
+    log_dir = host.p(H.LOG_DIR)
+    names = log_names(host)
+    sides = {}
+    for n in names:
+        m = GEN_SIDE.fullmatch(n)
+        if m:
+            text = read_head(log_dir / n, 256)
+            s = re.fullmatch(rb"gen=(0|[1-9][0-9]{0,19})\nnonce=[0-9a-f]{32}\n", text)
+            # A torn sidecar counts as none (S71) and is replaced.
+            if s and int(s[1]) == int(m[1]):
+                sides[int(m[1])] = n
+    renamed = {int(m[1]): n for n in names if (m := GEN_RENAMED.fullmatch(n))}
+    if not sides:
+        # Row 9 (T115): a header is never trusted to say which generation
+        # came last.
+        raise Refused("host-setup: no generation has a sidecar; restore the generations from the copies the "
+                      "monitor received, then run reseed-gen again")
+    writes, removes = {}, []
+
+    def from_header(name: str, want: int | None):
+        head = read_head(log_dir / name, 80)
+        m = GEN_HEADER.match(head)
+        if not m or (want is not None and int(m[1]) != want):
+            raise Refused(f"host-setup: {H.LOG_DIR}/{name} has no sidecar and no header naming "
+                          f"{'its generation' if want is None else f'generation {want}'}; nothing was changed")
+        g = int(m[1])
+        writes[g] = f"gen={g}\nnonce={m[2].decode()}\n".encode()
+
+    for g, name in sorted(renamed.items()):
+        if g not in sides:
+            from_header(name, g)
+    high = max([*sides, *writes])
+    # console.log after the highest generation was renamed: the next one,
+    # which never got its sidecar.
+    if os.path.lexists(log_dir / "console.log") and high in renamed:
+        head = read_head(log_dir / "console.log", 4097)
+        if head == b"" or GEN_HEADER.fullmatch(head) is not None:
+            removes.append(GEN_LOG)
+        else:
+            from_header("console.log", high + 1)
+    high = max([*sides, *writes])
+    for g, data in sorted(writes.items()):
+        print(f"host-setup: reseed-gen: sidecar {g} from its header")
+        host.write(f"{H.LOG_DIR}/console.side.{g}", data, 0o600)
+    for fixed in removes:
+        print(f"host-setup: reseed-gen: removing {fixed} (empty or header only)")
+        host.remove(fixed)
+    host.write(GEN_COUNTER, f"gen={high + 1}\n".encode(), 0o600)
+    print(f"host-setup: reseed-gen: console.gen set to {high + 1}")
 
 
 # ---------------------------------------------------------------- teardown-rehearsal
@@ -1446,12 +1563,13 @@ def main(argv=None) -> int:
     r.add_argument("handoff")
     r.add_argument("--package", required=True)
     r.add_argument("--expect-release-pub-sha256")
+    rg = sub.add_parser("reseed-gen")
     t = sub.add_parser("teardown-rehearsal")
     t.add_argument("manifest")
     t.add_argument("--confirm", required=True)
     for q in (n, m, mi, p):
         q.add_argument("--prefix", default="")
-    for q in (s, n, b, m, mi, nk, p, r, t):
+    for q in (s, n, b, m, mi, nk, p, r, rg, t):
         if q not in (mi, nk):
             q.add_argument("--expect-commit", required=True)
             q.add_argument("--dry-run", action="store_true")
@@ -1479,6 +1597,7 @@ def main(argv=None) -> int:
          "manufacture-tpm": lambda: cmd_manufacture(host, a),
          "provision": lambda: cmd_provision(host, a, commit),
          "install-release": lambda: cmd_install_release(host, a, commit),
+         "reseed-gen": lambda: cmd_reseed_gen(host),
          "teardown-rehearsal": lambda: cmd_teardown(host, a)}[a.cmd]()
     except Refused as e:
         print(e, file=sys.stderr)

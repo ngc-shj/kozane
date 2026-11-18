@@ -46,3 +46,37 @@ Each is fixed in Phase 2 by the slice named; none is deferred.
   refused by the session's permission layer, and moving production's
   `pkg/` aside is D11's own step. It is first exercised by C8 leg 1 on the
   rehearsal NODEDIR.
+- **D3, the names (slice 1):** the counter is `console.gen`, a sidecar
+  `console.side.<g>` (`gen=<g>\nnonce=<32 hex>\n`), a renamed generation
+  `console.log.<g>`, and a header `kozane-vm: generation gen=<g>
+  nonce=<32 hex>`. The plan names none of them.
+- **D3 step 1 (slice 1):** the counter is replaced by temp file, fsync and
+  rename, not fsynced in place, so a torn write can only leave the old
+  count (a crash row the table already has), never a corrupt one.
+- **C1's crash rows (slice 1):** the hook stops the production handler
+  after step k with an error (a per-thread seam in the test-seams build)
+  rather than aborting the process, so the unit tests read the state it
+  left in the same run.
+- **T117 (slice 1):** a child gets no environment (spawn.rs), so the
+  launcher reads `KOZANE_TEST_ROTATE_AT` in the test-seams build only and
+  passes the threshold to the reader as `serial-reader --rotate-at N`,
+  which only that build accepts. "The release build ignores the variable"
+  is shown by the SEAMS=0 test build's unit test of the threshold function
+  (the host gate's plain run), with the cfg mutant red; a release-build
+  boot cannot run under the root-prefix seam.
+- **The reader's EOF (slice 1):** found by the launcher integration test:
+  the reader's exit makes the SEQPACKET end readable with 0 bytes, which
+  the first version read as a malformed request and failed the boot. A
+  0-byte read is now the channel closing, and the reader's pidfd decides.
+- **Deferred to slice 3:** C1's "`audit-verify` passes across the
+  rotation" (F54) and "the remainder fragment reads as a gap cause" (T82)
+  are judged on the monitor's reassembled spool, so they land with it.
+- **RT9 note (slice 1):** host-setup's seed and reseed-gen parse the
+  sidecar and header formats in Python, a twin of rotate.rs. The suite
+  builds its fixtures from the Python side; a cross-check against files
+  kozane-vm wrote is not in yet (open for slice 3's reassembly fixtures,
+  which use the real launcher's output).
+- **The seams' home (slice 1):** the crash hook and the threshold
+  variable live in `resolve.rs`, the one file check-pins P40 lets carry the
+  test-seams cfg; `rotate.rs` calls them. The crash-table unit tests return
+  early in the plain (SEAMS=0) run and run in the seams run.

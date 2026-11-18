@@ -4,18 +4,30 @@
 //! nothing goes to the journal), and writes one byte to the launcher (fd 4)
 //! per `audit` heartbeat line. Root never parses guest output.
 //!
-//! The guest chooses how much it prints, so the log is capped at `LOG_MAX`.
-//! Past the cap the reader drops console bytes, never heartbeats, and says
-//! so in the log: one line when it starts dropping, and one with the count
-//! when the log has room again (after a `copytruncate` rotation). `audit`'s
-//! own seq and chain numbers show which records the gap took.
+//! Once the current generation reaches the rotation threshold, the reader
+//! asks the launcher for the next one over fd 5 (M11 plan D3, rotate.rs),
+//! at a line boundary: it writes up to its last newline, asks, and writes
+//! the rest into the new generation. With no newline it waits up to
+//! `capture::MAX_LINE` past the threshold, then cuts the line with `CUT_MARKER`.
+//!
+//! The guest chooses how much it prints, so a generation is capped at
+//! `LOG_MAX`, which only a refused rotation (the launcher's free-space
+//! floor) lets it reach. Past the cap the reader drops console bytes, never
+//! heartbeats, and says so in the log: one line when it starts dropping,
+//! and one with the count when there is room again. `audit`'s own seq and
+//! chain numbers show which records the gap took.
 
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::fd::FromRawFd;
+use std::os::fd::{FromRawFd, OwnedFd};
+
+use layout::capture::{self, CUT_MARKER, READ_BUF};
+
+use crate::rotate;
 
 pub const LOG_FD: i32 = 3;
 pub const HEARTBEAT_FD: i32 = 4;
+pub const ROTATE_FD: i32 = 5;
 
 /// A console line longer than this is passed through but never counted.
 const MAX_LINE: usize = 4096;
@@ -88,6 +100,85 @@ impl Cap {
     }
 }
 
+/// Where the reader splits one chunk for a generation `len` bytes long
+/// that rotates at `at` (D3, F54, F64): the first `now` bytes go to the
+/// current generation, then (if `rotate`) the cut marker when `cut`, the
+/// request, and the rest into the next generation.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Split {
+    pub now: usize,
+    pub rotate: bool,
+    pub cut: bool,
+}
+
+pub fn split(len: u64, chunk: &[u8], at: u64) -> Split {
+    let size = |n: usize| len.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+    if let Some(i) = chunk.iter().rposition(|&b| b == b'\n')
+        && size(i + 1) >= at
+    {
+        return Split { now: i + 1, rotate: true, cut: false };
+    }
+    let rotate = size(chunk.len()) >= at.saturating_add(capture::MAX_LINE);
+    Split { now: chunk.len(), rotate, cut: rotate }
+}
+
+/// The current generation and what the reader knows about rotating it.
+pub struct Writer {
+    log: File,
+    /// The threshold the launcher rotates at.
+    base: u64,
+    /// The size at which the next request is made: `base` in a fresh
+    /// generation, pushed on by `base` after a refusal.
+    at: u64,
+    cap: Cap,
+}
+
+impl Writer {
+    pub fn new(log: File, base: u64) -> Self {
+        Self { log, base, at: base, cap: Cap::default() }
+    }
+
+    fn len(&self) -> Result<u64, String> {
+        // The length from fstat, not a count: the generation is the
+        // launcher's file, and the reader's writes are only part of it.
+        Ok(self.log.metadata().map_err(|e| format!("console log: {e}"))?.len())
+    }
+
+    fn append(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let len = self.len()?;
+        self.log.write_all(&self.cap.admit(len, bytes)).map_err(|e| format!("console log: {e}"))
+    }
+
+    /// One chunk, with `ask` the launcher's answer to a request: the next
+    /// generation, or None when it refused.
+    pub fn feed(&mut self, chunk: &[u8], ask: &mut dyn FnMut() -> Result<Option<File>, String>) -> Result<(), String> {
+        let s = split(self.len()?, chunk, self.at);
+        let (now, rest) = chunk.split_at(s.now);
+        self.append(now)?;
+        if s.rotate {
+            if s.cut {
+                self.log.write_all(CUT_MARKER).map_err(|e| format!("console log: {e}"))?;
+            }
+            match ask()? {
+                Some(next) => {
+                    self.log = next;
+                    self.at = self.base;
+                }
+                None => self.at = self.len()?.saturating_add(self.base),
+            }
+        }
+        self.append(rest)
+    }
+
+    #[cfg(test)]
+    pub fn log(&self) -> &File {
+        &self.log
+    }
+}
+
 fn inherited(fd: i32) -> Result<File, String> {
     // SAFETY: F_GETFD only asks whether `fd` is open.
     if unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1 {
@@ -97,13 +188,15 @@ fn inherited(fd: i32) -> Result<File, String> {
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
-pub fn reader_main() -> Result<(), String> {
-    let mut log = inherited(LOG_FD)?;
+/// `rotate_at` is the launcher's threshold: `layout`'s `ROTATE_AT`, or in
+/// the test-seams build the one it was started with.
+pub fn reader_main(rotate_at: u64) -> Result<(), String> {
+    let mut writer = Writer::new(inherited(LOG_FD)?, rotate_at);
     let mut heartbeat = inherited(HEARTBEAT_FD)?;
+    let sock = OwnedFd::from(inherited(ROTATE_FD)?);
     let mut stdin = std::io::stdin().lock();
     let mut lines = Lines::default();
-    let mut cap = Cap::default();
-    let mut buf = [0u8; 4096];
+    let mut buf = [0u8; READ_BUF];
     loop {
         let n = match stdin.read(&mut buf) {
             Ok(0) => return Ok(()),
@@ -112,9 +205,7 @@ pub fn reader_main() -> Result<(), String> {
             Err(e) => return Err(format!("console: {e}")),
         };
         let chunk = buf.get(..n).unwrap_or_default();
-        // The length from fstat, not a count: a rotation shrinks it.
-        let len = log.metadata().map_err(|e| format!("console log: {e}"))?.len();
-        log.write_all(&cap.admit(len, chunk)).map_err(|e| format!("console log: {e}"))?;
+        writer.feed(chunk, &mut || rotate::request(&sock))?;
         for _ in 0..lines.feed(chunk) {
             heartbeat.write_all(b"h").map_err(|e| format!("heartbeat pipe: {e}"))?;
         }

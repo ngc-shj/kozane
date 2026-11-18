@@ -107,6 +107,29 @@ pub mod audit {
     const _: () = assert!(HEARTBEAT_S > 0);
 }
 
+/// M11 plan D3, D4: the console capture on the gateway host, written by
+/// `kozane-vm` and shipped by `tools/capture-ship` to the monitor, whose
+/// tools read these numbers from this file. No PD uses them.
+pub mod capture {
+    /// A generation of the console log rotates once it holds this many
+    /// bytes, at a line boundary.
+    pub const ROTATE_AT: u64 = 48 << 20;
+    /// How far past `ROTATE_AT` a rotation waits for a newline; at this
+    /// many bytes past it the generation is cut mid-line.
+    pub const MAX_LINE: u64 = 64 << 10;
+    /// The serial reader's read buffer: the most one chunk adds.
+    pub const READ_BUF: usize = 4096;
+    /// Closes a generation that ends mid-line: it starts with a space and
+    /// ends the line with no seq trailer, so `audit-verify` reads a cut.
+    pub const CUT_MARKER: &[u8] = b" kozane-vm: cut\n";
+    /// The most a shipped segment's header takes.
+    pub const SEGMENT_HEADER_MAX: u64 = 512;
+    /// The most one shipped segment holds, its header included.
+    pub const CAPTURE_MAX: u64 = 64 << 20;
+    // A generation that rotated on time fits one segment.
+    const _: () = assert!(ROTATE_AT + MAX_LINE + READ_BUF as u64 + CUT_MARKER.len() as u64 + SEGMENT_HEADER_MAX < CAPTURE_MAX);
+}
+
 #[cfg(test)]
 mod tests;
 

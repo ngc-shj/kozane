@@ -1171,6 +1171,127 @@ def case_install_release(base) -> list:
     return out
 
 
+NONCE = "5a" * 16
+
+
+def header(g: int) -> bytes:
+    return f"kozane-vm: generation gen={g} nonce={NONCE}\n".encode()
+
+
+def side(g: int, nonce: str = NONCE) -> bytes:
+    return f"gen={g}\nnonce={nonce}\n".encode()
+
+
+def log_files(w: World) -> dict:
+    d = w.p(H.LOG_DIR)
+    return {p.name: p.read_bytes() for p in sorted(d.iterdir())} if d.is_dir() else {}
+
+
+def put_logs(w: World, files: dict):
+    """The log directory holding exactly `files` (name: bytes), each 0600."""
+    d = w.p(H.LOG_DIR)
+    for p in list(d.iterdir()):
+        p.unlink()
+    for name, data in files.items():
+        (d / name).write_bytes(data)
+        (d / name).chmod(0o600)
+
+
+def two_rotations(log: bytes | None, counter: int, sides=(0, 1)) -> dict:
+    """Generation 0 and 1 renamed, `log` as console.log (generation 2's
+    file, or None), the given sidecars and counter."""
+    files = {"console.log.0": b"release 2\n", "console.log.1": header(1) + b"one\n",
+             "console.gen": f"gen={counter}\n".encode(), **{f"console.side.{g}": side(g, "00" * 16 if g == 0 else NONCE) for g in sides}}
+    if log is not None:
+        files["console.log"] = log
+    return files
+
+
+def case_generations(base) -> list:
+    """M11 plan C1: install-release seeds the generation counter (F37,
+    F66, F76, T60, S81) and reseed-gen's recovery column (T65, T115)."""
+    out = []
+    w = fresh(base, "gen-fresh")
+    steps = full(w)
+    counter = w.p("/var/log/kozane/console.gen")
+    out.append(("generations: a fresh install seeds gen 0 with console.log absent, root-only",
+                all(rc == 0 for _, rc, _ in steps) and counter.read_bytes() == b"gen=0\nconsole_log=absent\n"
+                and (counter.stat().st_mode & 0o777) == 0o600, "\n".join(o for _, _, o in steps)))
+
+    w = fresh(base, "gen-present")
+    steps = full(w, release=False)
+    w.p(H.LOG_DIR).mkdir(parents=True, exist_ok=True)
+    (w.p(H.LOG_DIR) / "console.log").write_bytes(b"release 2 line\n")
+    (w.p(H.LOG_DIR) / "console.log").chmod(0o600)
+    rc, text = w.install_release()
+    out.append(("generations: a release-2 console.log is witnessed as present (S81)",
+                rc == 0 and w.p("/var/log/kozane/console.gen").read_bytes() == b"gen=0\nconsole_log=present\n", text))
+    w.p("/var/log/kozane/console.gen").write_bytes(b"gen=5\n")
+    rel = w.handoff / "release"
+    with open(rel / "kozane-vm", "a") as f:
+        f.write("# release 2\n")
+    sha = hashlib.sha256((rel / "kozane-vm").read_bytes()).hexdigest()
+    (rel / "manifest").write_text(f"commit={w.commit}\nkozane_vm_sha256={sha}\nrelease_seq=2\n")
+    rc, text = w.install_release()
+    out.append(("generations: an existing counter is kept across an install (T60)",
+                rc == 0 and w.p("/var/log/kozane/console.gen").read_bytes() == b"gen=5\n"
+                and "kept the existing /var/log/kozane/console.gen" in text, text))
+
+    for name, files, needle in (
+            ("a renamed generation", {"console.log.3": b"x\n"}, "holds console.log.3 but no console.gen"),
+            ("a sidecar", {"console.side.0": side(0)}, "holds console.side.0 but no console.gen"),
+            ("a header-bearing console.log", {"console.log": header(4) + b"x\n"}, "has a generation header")):
+        w = fresh(base, f"gen-deny-{name.split()[-1]}")
+        steps = full(w, release=False)
+        w.p(H.LOG_DIR).mkdir(parents=True, exist_ok=True)
+        put_logs(w, files)
+        rc, text = w.install_release()
+        out.append((f"generations deny F66: no counter but {name}: refused before anything is installed",
+                    all(r == 0 for _, r, _ in steps) and rc == 1 and needle in text and not w.p(H.LAUNCHER).exists()
+                    and log_files(w) == files, text))
+
+    w = fresh(base, "gen-reseed")
+    steps = full(w)
+    out.append(("generations: reseed-gen's host", all(rc == 0 for _, rc, _ in steps), "\n".join(o for _, _, o in steps)))
+
+    def reseed(name: str, files: dict, want: dict | None, needle: str):
+        put_logs(w, files)
+        rc, text = w.setup("reseed-gen")
+        got = log_files(w)
+        ok = (rc == 0 and got == want) if want is not None else (rc == 1 and got == files)
+        out.append((f"reseed-gen: {name}", ok and needle in text, f"{text}\n{got}"))
+
+    rows = two_rotations(b"", 2)
+    reseed("row 3: an empty console.log after the rename is removed; the counter is one ahead",
+           rows, {k: v for k, v in rows.items() if k != "console.log"}, "removing /var/log/kozane/console.log")
+    rows = two_rotations(header(2), 2)
+    reseed("row 4: a header-only console.log is removed",
+           rows, {k: v for k, v in rows.items() if k != "console.log"}, "(empty or header only)")
+    rows = two_rotations(header(2) + b"data\n", 2)
+    reseed("row 6: data whose sidecar was deleted gets it from its header; the counter follows",
+           rows, {**rows, "console.side.2": side(2), "console.gen": b"gen=3\n"}, "sidecar 2 from its header")
+    rows = {**two_rotations(header(2) + b"data\n", 2), "console.side.2": b"gen=2\nnonce=12"}
+    reseed("row 7: a torn sidecar is replaced from the header",
+           rows, {**rows, "console.side.2": side(2), "console.gen": b"gen=3\n"}, "sidecar 2 from its header")
+    rows = two_rotations(None, 2, sides=(0, 1, 2))
+    reseed("row 8: console.log absent with the counter at the highest sidecar: the counter one ahead",
+           rows, {**rows, "console.gen": b"gen=3\n"}, "console.gen set to 3")
+    rows = {k: v for k, v in two_rotations(header(2) + b"data\n", 2).items() if not k.startswith("console.side.")}
+    reseed("row 9 deny: no sidecar at all is refused, the parseable header notwithstanding (T115)",
+           rows, None, "no generation has a sidecar")
+    rows = two_rotations(b"no header, data\n", 2)
+    reseed("deny: data under no parseable header is refused, nothing changed",
+           rows, None, "no header naming generation 2")
+    rows = two_rotations(header(5) + b"data\n", 2)
+    reseed("deny: a header naming another generation is refused, nothing changed",
+           rows, None, "no header naming generation 2")
+    st = w.state()
+    st.setdefault("units", {})[H.UNIT] = {"ActiveState": "active"}
+    (w.base / "state.json").write_text(json.dumps(st))
+    reseed("deny: refused while kozane-vm runs", two_rotations(b"", 2), None, "stop it before reseed-gen")
+    return out
+
+
 def case_qemu(base) -> list:
     out = []
     import importlib.machinery
@@ -1245,7 +1366,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="host-setup-") as d:
         base = pathlib.Path(d)
         for case in (case_empty_root, case_dry_run, case_netplan, case_reruns, case_tree_guards, case_teardown, case_provision,
-                     case_delete_keys, case_install_release, case_qemu, case_text, case_one_mksecrets):
+                     case_delete_keys, case_install_release, case_generations, case_qemu, case_text, case_one_mksecrets):
             results += case(base)
     bad = 0
     for name, ok, text in results:

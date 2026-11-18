@@ -12,6 +12,46 @@ use std::path::PathBuf;
 /// `--build-info`'s `SEAMS=`.
 pub const SEAMS: bool = cfg!(feature = "test-seams");
 
+/// The console log's rotation threshold from `var("KOZANE_TEST_ROTATE_AT")`
+/// (M11 plan C1, T117): the test-seams build alone reads it; the shipped
+/// build never calls `var`.
+#[cfg_attr(not(feature = "test-seams"), allow(clippy::needless_pass_by_value))]
+pub fn rotate_at_override(var: impl Fn(&str) -> Option<String>, decimal: fn(&str) -> Option<u64>) -> Option<u64> {
+    #[cfg(feature = "test-seams")]
+    if let Some(n) = var("KOZANE_TEST_ROTATE_AT").and_then(|v| decimal(&v)).filter(|&n| n > 0) {
+        return Some(n);
+    }
+    let _ = (var, decimal);
+    None
+}
+
+// M11 plan C1 (T65): stop a rotation after a step, per thread so tests run
+// side by side.
+#[cfg(feature = "test-seams")]
+thread_local! {
+    static CRASH_AFTER: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether the rotation stops after step `k`: never in the shipped build.
+pub fn crash_after(k: u32) -> bool {
+    #[cfg(feature = "test-seams")]
+    return CRASH_AFTER.with(std::cell::Cell::get) == k;
+    #[cfg(not(feature = "test-seams"))]
+    {
+        let _ = k;
+        false
+    }
+}
+
+/// Sets the step `crash_after` stops after (0: none); a no-op in the
+/// shipped build.
+#[cfg(test)]
+pub fn set_crash_after(k: u32) {
+    #[cfg(feature = "test-seams")]
+    CRASH_AFTER.with(|c| c.set(k));
+    let _ = k;
+}
+
 /// The unprivileged users the launcher starts its children as.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Service {
