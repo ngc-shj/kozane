@@ -138,7 +138,7 @@ class Run:
         self.key, self.other = Key(), Key()
 
     def verify(self, data: bytes, pub: str = None, rec: str = None, after: bytes = None, flag: bool = True,
-               events: bool = False, anchor_pub: str = None) -> tuple:
+               events: bool = False, anchor_pub: str = None, fresh: bytes = None, extra: tuple = ()) -> tuple:
         self.n += 1
         cap, pubf, recf, oldf = (self.dir / f"{self.n}.{x}" for x in ("cap", "pub", "rec", "old"))
         cap.write_bytes(data)
@@ -149,9 +149,12 @@ class Run:
         if anchor_pub is not None:
             oldf.write_text(anchor_pub)
             args += ["--anchor-pub", str(oldf)]
-        if after is None and flag:
+        if fresh is not None:
+            args += ["--fresh-boot", fresh.decode()]
+        if after is None and fresh is None and flag:
             recf.write_text(rec or record())
             args += ["--from-provisioning", str(recf)]
+        args += [str(x) for x in extra]
         if events:
             args.append("--events")
         args.append(str(cap))
@@ -307,7 +310,7 @@ def cases(run: Run) -> list:
 
     # --from-provisioning.
     case("deny: the record's capture without the flag", run.verify(clean, flag=False), 2,
-         "one of the arguments --after --from-provisioning is required")
+         "one of the arguments --after --from-provisioning --fresh-boot is required")
     case("deny: a record for another TPM", run.verify(clean, rec=record(srk=OTHER_SRK)), 1,
          f"srk_name {SRK.hex()} does not match the provisioning record's {OTHER_SRK.hex()}")
     later = ready_boot(k, boot_id(1), RESET_AT_PROVISION + 2)
@@ -382,6 +385,61 @@ def cases(run: Run) -> list:
          "resumes the anchor's boot (first seq=13) across a key change")
     case("deny: --anchor-pub without --after", run.verify(capture(rotated), pub=new.pub, anchor_pub=k.pub), 2,
          "--anchor-pub needs --after")
+
+    # M11 plan D5: --fresh-boot, `reanchor`'s mode (T66, F67, T77, T85, T97).
+    # The anchor: the first boot's ready checkpoint, reset 5; the fresh boot
+    # three resets on (boots outside any capture between them).
+    fresh_reset = RESET_AT_PROVISION + 4
+    good = ready_boot(k, boot_id(7), fresh_reset)
+    case("fresh-boot allow: a seq-0 boot under the anchor's TPM, its reset above the anchor's",
+         run.verify(capture(good), fresh=anchor), 0, "audit-verify: ok")
+    case("fresh-boot allow: the reset need not follow the provisioning record (T77)",
+         run.verify(capture(good), fresh=anchor), 0, f"baseline srk={SRK.hex()} reset>{RESET_AT_PROVISION + 1}")
+    forged = ready_boot(k, boot_id(7), fresh_reset)
+    forged.lines[2] = forged.lines[2].replace(b"eth_in: ready", b"eth_in: reddy")
+    case("fresh-boot deny: a forged line before the first checkpoint",
+         run.verify(capture(forged), fresh=anchor), 1, "the chain does not match the lines before it")
+    case("fresh-boot deny: a checkpoint under another key",
+         run.verify(capture(ready_boot(run.other, boot_id(7), fresh_reset)), fresh=anchor), 1,
+         "the signature does not verify under the device key")
+    flipped = ready_boot(k, boot_id(7), fresh_reset)
+    flipped.lines[9] = flipped.lines[9][:-8] + bytes([flipped.lines[9][-8] ^ 1]) + flipped.lines[9][-7:]
+    case("fresh-boot deny: one flipped byte", run.verify(capture(flipped), fresh=anchor), 1, "FAIL")
+    case("fresh-boot deny: another TPM",
+         run.verify(capture(ready_boot(k, boot_id(7), fresh_reset, srk=OTHER_SRK)), fresh=anchor), 1,
+         "the fresh boot is on another TPM")
+    case("fresh-boot deny: a reset not above the anchor's",
+         run.verify(capture(ready_boot(k, boot_id(7), RESET_AT_PROVISION + 1, restart=1)), fresh=anchor), 1,
+         f"reset={RESET_AT_PROVISION + 1} is not above the anchor's reset={RESET_AT_PROVISION + 1}")
+    mid = Device(k, boot_id(7), fresh_reset, start=40)
+    mid.events(3)
+    mid.checkpoint()
+    case("fresh-boot deny: a boot that does not start at seq 0",
+         run.verify(capture(mid.lines), fresh=anchor), 1, "the fresh boot does not start at seq 0 (first seq=40)")
+    unsigned = Device(k, boot_id(7), fresh_reset)
+    unsigned.line("audit: ready")
+    unsigned.events(3)
+    case("fresh-boot deny: a boot with no signed checkpoint yet (T58)",
+         run.verify(capture(unsigned.lines), fresh=anchor), 1, "boot 0: no signed checkpoint")
+    case("fresh-boot deny: with --after (F67)",
+         run.verify(capture(good), fresh=anchor, after=anchor), 2, "not allowed with argument")
+    case("fresh-boot deny: with --from-provisioning (F67)",
+         run.verify(capture(good), fresh=anchor, extra=("--from-provisioning", run.dir / "1.rec")), 2,
+         "not allowed with argument")
+    case("deny: --anchor-pub with --from-provisioning (T97)",
+         run.verify(clean, anchor_pub=k.pub), 2, "--anchor-pub needs --after or --fresh-boot")
+    bad_anchor = anchor[:-30] + bytes([anchor[-30] ^ 1]) + anchor[-29:]
+    case("fresh-boot deny: an anchor line with one flipped byte (T85)",
+         run.verify(capture(good), fresh=bad_anchor), 1, "the --fresh-boot anchor's signature does not verify")
+    case("fresh-boot deny: an anchor valid only under the other key (T85)",
+         run.verify(capture(good), pub=run.other.pub, fresh=anchor), 1,
+         "the --fresh-boot anchor's signature does not verify under the device key")
+    fresh_new = ready_boot(new, boot_id(7), fresh_reset)
+    case("fresh-boot allow: after a rotation, the anchor under --anchor-pub (T85)",
+         run.verify(capture(fresh_new), pub=new.pub, fresh=anchor, anchor_pub=k.pub), 0, "audit-verify: ok")
+    case("fresh-boot deny: after a rotation, the same anchor under --pub alone (T85)",
+         run.verify(capture(fresh_new), pub=new.pub, fresh=anchor), 1,
+         "the --fresh-boot anchor's signature does not verify under the device key")
     return out
 
 

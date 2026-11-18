@@ -47,6 +47,13 @@ Continuity (C10 [S31, S32, F46, F48]): every capture is anchored.
     AUDIT_PUB. The capture's first boot must be a TPM Reset or Restart
     successor of the anchor; the same boot resumed is refused, since no
     boot's chain is signed by two keys.
+  --fresh-boot LINE (M11 plan D5, `sigsum-monitor reanchor`): a gap is
+    recovered at a boot that starts in the capture. LINE is the gateway's
+    stored anchor, verified under AUDIT_PUB, or under --anchor-pub after a
+    key rotation; it gives the TPM (srk) and a reset. The capture's first
+    boot must start at seq 0 with its first checkpoint signed, under the
+    same srk and with a reset above LINE's. Nothing is asked of the
+    provisioning record's reset and restart (F67).
   --from-provisioning RECORD: the first capture after provisioning, with
     tools/provision's record. Its srk_name must be the capture's, and its
     first boot must start at seq 0 with reset = reset_at_provision + 1,
@@ -235,7 +242,7 @@ def load_record(path: str) -> dict:
 
 
 def verify(capture: bytes, key: Ed25519PublicKey, after: Checkpoint = None, record: dict = None,
-           events: bool = False, rotated: bool = False) -> tuple:
+           events: bool = False, rotated: bool = False, fresh: Checkpoint = None) -> tuple:
     """(output lines, failure count)."""
     out, fails = [], []
 
@@ -248,6 +255,8 @@ def verify(capture: bytes, key: Ed25519PublicKey, after: Checkpoint = None, reco
 
     if after is not None:
         out.append(f"baseline srk={after.srk.hex()} reset={after.reset} restart={after.restart} seq={after.seq}")
+    elif fresh is not None:
+        out.append(f"baseline srk={fresh.srk.hex()} reset>{fresh.reset} restart=- seq=0 (a fresh boot)")
     else:
         out.append(f"baseline srk={record['srk_name']} reset={record['reset_at_provision']} restart=- seq=-")
 
@@ -325,7 +334,7 @@ def verify(capture: bytes, key: Ed25519PublicKey, after: Checkpoint = None, reco
             ok = b.verified_cp is not None and seq < b.verified_cp
             out.append(f"event boot={b.index} seq={seq} verified={'yes' if ok else 'no'}: {body.decode(errors='replace')}")
 
-    continuity(boots, after, record, fail, note, rotated)
+    continuity(boots, after, record, fail, note, rotated, fresh)
     last = next((b.signed[-1] for b in reversed(boots) if b.signed), None)
     if last is not None:
         out.append(f"anchor: {last.line.decode()}")
@@ -390,12 +399,23 @@ def check_checkpoint(b: Boot, body: bytes, seq: int, line: bytes, key, fail, not
         b.verified_cp = seq
 
 
-def continuity(boots: list, after: Checkpoint, record: dict, fail, note, rotated: bool = False):
+def continuity(boots: list, after: Checkpoint, record: dict, fail, note, rotated: bool = False,
+               fresh: Checkpoint = None):
     if not boots:
         return
     first = boots[0]
     cp = first.signed[0] if first.signed else None
-    if after is not None:
+    if fresh is not None:
+        if first.start_seq != 0:
+            fail(f"the fresh boot does not start at seq 0 (first seq={first.start_seq})")
+        elif cp is not None:
+            if cp.srk != fresh.srk:
+                fail(f"the fresh boot is on another TPM (srk {cp.srk.hex()}, the anchor's {fresh.srk.hex()})")
+            if cp.reset <= fresh.reset:
+                fail(f"the fresh boot's reset={cp.reset} is not above the anchor's reset={fresh.reset}")
+            if first.first_checkpoint != ("signed", cp.seq):
+                fail(f"the fresh boot's first checkpoint (seq={first.first_checkpoint[1]}) is not signed")
+    elif after is not None:
         if rotated and first.start_seq != 0:
             fail(f"the capture resumes the anchor's boot (first seq={first.start_seq}) across a key change "
                  "(--anchor-pub): its first boot must be a TPM Reset or Restart successor of the anchor")
@@ -439,12 +459,13 @@ def main(argv=None) -> int:
     anchor = ap.add_mutually_exclusive_group(required=True)
     anchor.add_argument("--after")
     anchor.add_argument("--from-provisioning")
+    anchor.add_argument("--fresh-boot")
     ap.add_argument("--anchor-pub")
     ap.add_argument("--events", action="store_true")
     ap.add_argument("capture")
     a = ap.parse_args(argv)
-    if a.anchor_pub is not None and a.after is None:
-        print("audit-verify: --anchor-pub needs --after")
+    if a.anchor_pub is not None and a.after is None and a.fresh_boot is None:
+        print("audit-verify: --anchor-pub needs --after or --fresh-boot")
         return 2
     try:
         key = load_pub(a.pub)
@@ -454,18 +475,21 @@ def main(argv=None) -> int:
     except (Usage, OSError) as e:
         print(f"audit-verify: {e}")
         return 2
-    after = None
-    if a.after is not None:
-        after = parse_signed(a.after.encode().rstrip(b"\r\n"))
-        if after is None:
-            print("audit-verify: --after is not a signed checkpoint line with its seq trailer")
+    after = fresh = None
+    for flag, given in (("--after", a.after), ("--fresh-boot", a.fresh_boot)):
+        if given is None:
+            continue
+        line = parse_signed(given.encode().rstrip(b"\r\n"))
+        if line is None:
+            print(f"audit-verify: {flag} is not a signed checkpoint line with its seq trailer")
             return 2
-        if not after.verifies(anchor_key):
-            print("FAIL: the --after anchor's signature does not verify under the "
+        if not line.verifies(anchor_key):
+            print(f"FAIL: the {flag} anchor's signature does not verify under the "
                   + ("old key (--anchor-pub)" if a.anchor_pub is not None else "device key"))
             print("audit-verify: FAILED (1)")
             return 1
-    out, failed = verify(capture, key, after, record, a.events, a.anchor_pub is not None)
+        after, fresh = (line, None) if flag == "--after" else (None, line)
+    out, failed = verify(capture, key, after, record, a.events, a.anchor_pub is not None and after is not None, fresh)
     print("\n".join(out))
     return 1 if failed else 0
 

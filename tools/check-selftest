@@ -237,6 +237,8 @@ CASES_FOR_GATE = {
              # M11 plan C1: the shipper's controls and install-ship's guards.
              "capture-ship-ack-ignored", "capture-ship-ack-sha", "capture-ship-shrink", "capture-ship-rename-race",
              "capture-ship-owner", "install-ship-fingerprint", "install-ship-logrotate", "install-ship-pin",
+             # M11 plan D5: audit-verify --fresh-boot, reanchor's mode.
+             "audit-verify-fresh-srk", "audit-verify-fresh-reset", "audit-verify-fresh-seq0",
              "pins-shipped-after-suites", "release-file-truncated", "policy-tool-key-only-with-proofs", "policy-tool-proof-replaced", "audit-verify-logged-interleave",
              "policy-tool-messages-short", "audit-verify-logged-incomplete", "audit-verify-logged-cut", "audit-verify-logged-root-order", "audit-verify-logged-orphan", "policy-tool-no-proof-check", "policy-tool-c1-skipped",
              "policy-tool-ledger-proofs-skipped", "pins-trust-reader", "policy-tool-retired-ignored",
@@ -3557,6 +3559,13 @@ CASES = {
     "install-ship-pin": (["pins"], lambda t: edit(t, "tools/host-setup", "    if os.path.lexists(path) and (path.is_symlink()",
                                                   "    if False and (path.is_symlink()"),
                          "FAIL install-ship deny: a different ship.conf is never rewritten"),
+    "audit-verify-fresh-srk": (["pins"], lambda t: edit(t, "tools/audit-verify", "            if cp.srk != fresh.srk:\n", "            if False:\n"),
+                               "FAIL fresh-boot deny: another TPM"),
+    "audit-verify-fresh-reset": (["pins"], lambda t: edit(t, "tools/audit-verify", "            if cp.reset <= fresh.reset:\n", "            if False:\n"),
+                                 "FAIL fresh-boot deny: a reset not above the anchor's"),
+    "audit-verify-fresh-seq0": (["pins"], lambda t: edit(t, "tools/audit-verify", '        if first.start_seq != 0:\n            fail(f"the fresh boot',
+                                                         '        if False:\n            fail(f"the fresh boot'),
+                                "FAIL fresh-boot deny: a boot that does not start at seq 0"),
     "host-unit": (["host"], lambda t: append(t, "host/crates/kozane-vm/src/tests.rs", "\n#[test]\nfn selftest_injected_failure() {\n    let v = [1u8];\n    assert!(v.is_empty());\n}\n"),
                   "selftest_injected_failure ... FAILED"),
     "host-lint": (["host"], lambda t: append(t, "host/crates/kozane-vm/src/kv.rs", "\npub fn selftest_lint() -> usize {\n    let v = vec![1u8];\n    v.len()\n}\n"),
