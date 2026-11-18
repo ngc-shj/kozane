@@ -1,0 +1,113 @@
+# The monitor host's static tools (M11 plan P6, D7): tools/release,
+# tools/policy and sigsum-go's sigsum-verify, linked statically for x86_64
+# Linux, so they run on ul9c (glibc 2.35) without its libraries. The build
+# host is x86_64 (native, the owner's on ul9c) or arm64 (cross, the
+# session's on gx10); P6 passes when both give the same sha256. Rust links
+# with the toolchain's own rust-lld and musl, and Go with no build id, so
+# neither depends on the build host. docker/Dockerfile is frozen at 6d2deba
+# (F73), so this is its own file.
+#
+# The context is the committed tree, never a working directory:
+#
+#   git archive --format=tar <commit> | docker build --network host --no-cache \
+#     --build-arg GENESIS_PIN="$(cat roster.sha256)" \
+#     -f docker/Dockerfile.monitor --output type=local,dest=<OUT> -
+#
+# <OUT> receives release, policy, sigsum-verify and SHA256SUMS. GENESIS_PIN
+# is the key host's roster.sha256 (64 lowercase hex), compiled into policy
+# and checked by its build.
+
+ARG RUSTUP_VERSION=1.29.1
+ARG RUSTUP_SHA256_ARM64=15f6e4ce9f583b929c996c91562bad6d4454f3281de858b02cdfdef615fac433
+ARG RUSTUP_SHA256_AMD64=dda7234360b7f578ca8b0ddcb80145646fa61a67c1720a5abc7051b35c9fcb71
+
+FROM debian:trixie@sha256:913f6706df59a68922d1dd08f78c2476560a8d367897200a6005b00e5f67c2d5 AS base
+ARG DEBIAN_SNAPSHOT=20261015T000000Z
+RUN set -eux; \
+    rm -f /etc/apt/sources.list.d/debian.sources; \
+    printf '%s\n' \
+        "deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT} trixie main" \
+        "deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT} trixie-updates main" \
+        "deb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/${DEBIAN_SNAPSHOT} trixie-security main" \
+        > /etc/apt/sources.list; \
+    apt-get update -q && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+
+# sigsum-go v1.0.0, as docker/Dockerfile's sigsum stage pins it, built for
+# linux/amd64 with cgo off; -buildid= drops the id that names the host's
+# compiler.
+FROM base AS sigsum
+ARG TARGETARCH
+ARG GO_VERSION=1.27.3
+ARG GO_SHA256_ARM64=a06e99309dbcbdca1a8ccd2282c3ee146e55930886e26b4f1193269587165f49
+ARG GO_SHA256_AMD64=65efbc80fdc1fa2cd2631cad5b481777a68e8725f34e89f50fc6ac714e379b40
+ARG SIGSUM_VERSION=v1.0.0
+ARG SIGSUM_SHA256=22c4415fb817c8134e994023714ab68fa1934e56e186a85ad195b1b89d419c72
+ENV PATH=/opt/go/bin:$PATH GOPATH=/opt/gopath GOTOOLCHAIN=local GOFLAGS=-mod=readonly CGO_ENABLED=0
+RUN set -eux; \
+    case "$TARGETARCH" in \
+        arm64) GO_SHA256="$GO_SHA256_ARM64";; \
+        amd64) GO_SHA256="$GO_SHA256_AMD64";; \
+        *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1;; \
+    esac; \
+    curl -sSfL -o /tmp/go.tar.gz "https://go.dev/dl/go${GO_VERSION}.linux-${TARGETARCH}.tar.gz"; \
+    echo "$GO_SHA256  /tmp/go.tar.gz" | sha256sum -c -; \
+    tar -xzf /tmp/go.tar.gz -C /opt; \
+    rm /tmp/go.tar.gz; \
+    curl -sSfL -o /tmp/sigsum.tar.gz "https://git.glasklar.is/sigsum/core/sigsum-go/-/archive/${SIGSUM_VERSION}/sigsum-go-${SIGSUM_VERSION}.tar.gz"; \
+    echo "$SIGSUM_SHA256  /tmp/sigsum.tar.gz" | sha256sum -c -; \
+    mkdir -p /src/sigsum-go; \
+    tar -xzf /tmp/sigsum.tar.gz -C /src/sigsum-go --strip-components=1; \
+    rm /tmp/sigsum.tar.gz; \
+    (cd /src/sigsum-go && go mod download)
+RUN --network=none set -eux; \
+    cd /src/sigsum-go; \
+    GOOS=linux GOARCH=amd64 go build -trimpath -ldflags=-buildid= -o /out/sigsum-verify ./cmd/sigsum-verify
+
+# The tree's own toolchain (rust-toolchain.toml), with the musl target. The
+# crates come from each tool's Cargo.lock; the build runs with no network.
+# The C compiler runs only the build scripts, on the build host.
+FROM base AS tools
+RUN apt-get update -q && apt-get install -y --no-install-recommends build-essential \
+    && rm -rf /var/lib/apt/lists/*
+ARG RUSTUP_VERSION
+ARG RUSTUP_SHA256_ARM64
+ARG RUSTUP_SHA256_AMD64
+ARG TARGETARCH
+ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:$PATH
+RUN set -eux; \
+    case "$TARGETARCH" in \
+        arm64) host=aarch64-unknown-linux-gnu RUSTUP_SHA256="$RUSTUP_SHA256_ARM64";; \
+        amd64) host=x86_64-unknown-linux-gnu RUSTUP_SHA256="$RUSTUP_SHA256_AMD64";; \
+        *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1;; \
+    esac; \
+    curl -sSfL -o /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/${host}/rustup-init"; \
+    echo "$RUSTUP_SHA256  /tmp/rustup-init" | sha256sum -c -; \
+    chmod +x /tmp/rustup-init; \
+    /tmp/rustup-init -y --no-modify-path --default-toolchain none --profile minimal; \
+    rm /tmp/rustup-init
+COPY . /src
+WORKDIR /src
+RUN set -eux; \
+    rustup toolchain install --profile minimal; \
+    rustup target add x86_64-unknown-linux-musl; \
+    for t in release policy; do cargo fetch --locked --manifest-path "tools/$t/Cargo.toml"; done
+ARG GENESIS_PIN
+ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C link-self-contained=yes -C strip=symbols"
+RUN --network=none set -eux; \
+    test -n "$GENESIS_PIN" || { echo "GENESIS_PIN (the key host's roster.sha256) is required" >&2; exit 1; }; \
+    cargo build --locked --offline --release --target x86_64-unknown-linux-musl \
+        --manifest-path tools/release/Cargo.toml --target-dir /build/release; \
+    KOZANE_POLICY_GENESIS_PIN="$GENESIS_PIN" cargo build --locked --offline --release \
+        --target x86_64-unknown-linux-musl --manifest-path tools/policy/Cargo.toml --target-dir /build/policy; \
+    mkdir -p /out; \
+    cp /build/release/x86_64-unknown-linux-musl/release/release /build/policy/x86_64-unknown-linux-musl/release/policy /out/
+
+FROM base AS sums
+COPY --from=tools /out/ /out/
+COPY --from=sigsum /out/ /out/
+RUN cd /out && sha256sum policy release sigsum-verify > SHA256SUMS
+
+FROM scratch
+COPY --from=sums /out/ /

@@ -26,4 +26,23 @@ Each is fixed in Phase 2 by the slice named; none is deferred.
 
 ## Implementation deviations
 
-(none yet)
+- **P6, `tools/policy` (slice 0):** `rename_noreplace` calls the
+  `renameat2` system call instead of libc's wrapper, because musl has no
+  wrapper and the monitor's static build links musl. Behavior on glibc is
+  unchanged (POLICY-FIXTURES 96, unit 32 green). Not in the plan's file
+  list.
+- **P6, the build itself (slice 0):** Dockerfile.monitor links Rust with
+  the toolchain's rust-lld and self-contained musl and builds sigsum-verify
+  with `-buildid=`, so the output does not depend on the build host; the
+  context is `git archive` of the commit. Two `--no-cache` builds on gx10
+  gave identical sha256, and the binaries ran on ul9c (glibc 2.35) as
+  kozane-session: `SEAMS=0` for both tools and the production genesis
+  pin. The owner's native ul9c build is the remaining half of P6.
+- **P4 (slice 0):** the four blobs are in gx10's NODEDIR
+  (`/var/lib/kozane-node/gw1/node`), and none is zero: the runbook's
+  "zeroize the audit blob" step was not carried out in M10, and D11's
+  reseal needs that blob, so C11 rewrites the step to keep it (D12). The
+  reseal itself was not probed: copying the blobs out of NODEDIR was
+  refused by the session's permission layer, and moving production's
+  `pkg/` aside is D11's own step. It is first exercised by C8 leg 1 on the
+  rehearsal NODEDIR.
