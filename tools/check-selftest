@@ -32,6 +32,10 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 MAKE_ENV = {**os.environ, "LC_ALL": "C", "GIT_DIR": str(ROOT / ".git")}
 # "crashes": old local crash files must not make the bolero case pass.
 SKIP = {"build", "target", ".git", "crashes"}
+# Local state that is no part of the source: an agent worktree under
+# .claude is a whole other checkout, which the pins walk would read.
+# Never copied, and removed from a warm copy (unlike SKIP, kept there).
+LOCAL = {".claude"}
 
 
 def manifest_count(key: str, manifest: str = "tests/manifest.txt") -> int:
@@ -2382,10 +2386,11 @@ CASES = {
         t, "tools/rehearse-deploy", '    if present:\n',
         '    if False:\n'),
         'FAIL deny: client-keys over an existing client.conf'),
+    # The needle is the first catcher's: test_provision checks the same prefix rule and runs before test_client_setup.
     "rehearse-prefix": (["pins"], lambda t: edit(
         t, "tools/hostspec.py", '    if not p.name.startswith(REHEARSAL_PREFIX_NAME):',
         '    if False:'),
-        'FAIL deny: prefix not a rehearsal directory'),
+        "FAIL deny: --policy-bin as root under a prefix that is no rehearsal's"),
     "rehearse-manifest-production": (["pins"], lambda t: edit(
         t, "tools/rehearse-deploy", '            hit = H.touches_production(value)',
         '            hit = None'),
@@ -3039,9 +3044,10 @@ CASES = {
     "safecopy-truncates": (["pins"], lambda t: edit(
         t, "tools/safecopy.py", "        if len(data) > limit:\n", "        if False:\n"),
         "FAIL deny: a file one byte over the limit, not truncated"),
+    # The needle is the first catcher's: test_sigsum_monitor reads pins through pin.py and runs before test_pin.
     "pin-lf-optional": (["transparency"], lambda t: edit(
         t, "tools/pin.py", 'PIN_LINE = re.compile(rb"[0-9a-f]{64}\\n")', 'PIN_LINE = re.compile(rb"[0-9a-f]{64}\\n?")'),
-        "FAIL file deny: no LF"),
+        "FAIL init refuses a malformed --roster-sha256 (D6)"),
     "client-setup-writable-tree": (["pins"], lambda t: edit(
         t, "tools/client-setup",
         '            H.check_tree(ROOT, [ROOT / "tools", DIST, *(ROOT / s for s in BUILD_TOPS)], [SHIP / "kzc", SHIP / "kzc-psk"],\n'
@@ -3061,10 +3067,11 @@ CASES = {
     "nodehost-docker-link": (["transparency"], lambda t: edit(
         t, "tools/nodehost-docker", "here=$(pwd -P)\n", "here=$(pwd)\n"),
         "FAIL deny: nodehost-docker run through a link into the repository"),
+    # The needle is the first catcher's: test_provision reads through safecopy and runs before test_safecopy.
     "safecopy-nofollow": (["pins"], lambda t: edit(
         t, "tools/safecopy.py", "                child = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)",
         "                child = os.open(name, os.O_RDONLY | os.O_NONBLOCK, dir_fd=fd)"),
-        "FAIL deny: a link inside the tree"),
+        "FAIL deny: a ledger holding a link"),
     "safecopy-excl": (["pins"], lambda t: edit(
         t, "tools/safecopy.py", "os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600",
         "os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600"),
@@ -3581,10 +3588,10 @@ CASES = {
 
 def copy_repo(dst: pathlib.Path):
     for item in ROOT.iterdir():
-        if item.name in SKIP:
+        if item.name in SKIP | LOCAL:
             continue
         if item.is_dir():
-            shutil.copytree(item, dst / item.name, ignore=shutil.ignore_patterns(*SKIP))
+            shutil.copytree(item, dst / item.name, ignore=shutil.ignore_patterns(*SKIP, *LOCAL))
         else:
             shutil.copy2(item, dst / item.name)
 
@@ -3603,10 +3610,11 @@ KEEP_BUILD = re.compile(r"^target")
 
 def sync_tree(src: pathlib.Path, dst: pathlib.Path):
     """`dst` made equal to `src`, SKIP names (at any depth) excluded on both
-    sides and left alone in `dst`. A file is rewritten only if its bytes or
-    mode differ, so unchanged files keep their mtime."""
+    sides and left alone in `dst`, LOCAL names excluded and removed. A file
+    is rewritten only if its bytes or mode differ, so unchanged files keep
+    their mtime."""
     dst.mkdir(exist_ok=True)
-    wanted = {e.name for e in src.iterdir() if e.name not in SKIP}
+    wanted = {e.name for e in src.iterdir() if e.name not in SKIP | LOCAL}
     for e in dst.iterdir():
         if e.name in SKIP or e.name in wanted:
             continue

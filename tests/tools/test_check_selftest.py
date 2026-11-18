@@ -95,6 +95,13 @@ def main() -> int:
     synced("a SKIP dir in the copy is kept",
            lambda s, d: ((d / "target").mkdir(), (d / "target/obj").write_text("o\n")),
            lambda s, d, t, now: "" if (d / "target/obj").exists() else "target removed")
+    # An agent worktree under .claude is no part of the source: not copied,
+    # and one left in a warm copy is removed.
+    synced("a LOCAL dir is neither copied nor kept",
+           lambda s, d: ((s / ".claude").mkdir(), (s / ".claude/w").write_text("s\n"),
+                         (d / "dir/.claude").mkdir(), (d / "dir/.claude/w").write_text("d\n")),
+           lambda s, d, t, now: "" if not (d / ".claude").exists() and not (d / "dir/.claude").exists()
+           else ".claude in the copy")
     synced("a mode change is synced", lambda s, d: (s / "a.rs").chmod(0o755),
            lambda s, d, t, now: "" if os.stat(d / "a.rs").st_mode & 0o777 == 0o755 else "mode not synced")
     synced("a dir replaced by a file is replaced",

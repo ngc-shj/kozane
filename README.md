@@ -94,8 +94,10 @@ These are known and accepted, not oversights:
 - **Client keys** are not encrypted at rest on Linux yet. A `SIGKILL`ed
   client leaves its last PSK until the next start or the gateway's L8
   window. Clients for Windows, macOS, iOS and Android are future work.
-- **Keys and rollback.** Release and bundle signing keys are development
-  keys kept on the build host. A bundle older than the TPM counter is
+- **Keys and rollback.** The keys in this repository are development
+  keys for the tests. A deployment's signing and submitter keys stay on a
+  key host of their own (`tools/keyhost`); one person still holds every
+  role (RM10-P1). A bundle older than the TPM counter is
   refused, and an older release refuses a bundle whose `min_release` is
   above it, so it stops serving. But an older signed release still boots
   until a bundle raises that floor.

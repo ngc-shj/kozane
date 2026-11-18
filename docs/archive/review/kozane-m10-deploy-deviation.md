@@ -303,3 +303,18 @@ Two existing self-test anchors followed the tie gate's new lines.
 | After C9 | Change |
 |---|---|
 | `keyhost log-release` logged first and handed-on checks came last. The owner's 78454f5 release was logged although `keyhost release` had refused to hand it on, and a release already carrying a proof could be logged a second time | log-release refuses a release already carrying a proof and runs release's own hand-off check over the release directory before anything is logged |
+
+## Closing
+
+The final `make check` (green) and the split self-test ran at a7c7e75: rest in 12 instances over gx10 and z1mn, every other partition on gx10 (logs build/st-a7c7e75). The merge held 684 cases: 680 ok and 4 FAIL. Each failing case's gate did go red, but the gate stopped before the case's needle:
+
+| Case | Why | Change |
+|---|---|---|
+| pin-lf-optional | since 1096cbd test_sigsum_monitor reads its pins through pin.py and runs before test_pin, so it refuses the mutant first | the needle is test_sigsum_monitor's line |
+| safecopy-nofollow | since 1096cbd test_provision reads through safecopy and runs before test_safecopy | the needle is test_provision's line |
+| rehearse-prefix | since 6cddcd9 test_provision checks the same prefix rule and runs before test_client_setup | the needle is test_provision's line |
+| pins-walk-not-tree | the self-test copied `.claude`, and gx10's checkout held two leftover agent worktrees, which the mutated walk read before test_check_pins ran; z1mn's clean clone passed the case | check-selftest neither copies `.claude` nor keeps one in a warm copy; test_check_selftest pins it (red-proved) |
+
+At the fix, the four cases ran alone on gx10's checkout with the worktrees still present: 4/4 ok. `check-selftest --dry` and the pins gate are green, and the new needles appear nowhere in a7c7e75's green logs. No product code and no gate changed, so the full self-test was not run again (owner, 2026-11-17).
+
+M10 closes on OWN, with production live since 6d2deba.
