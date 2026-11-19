@@ -379,16 +379,22 @@ CASES_FOR_GATE = {
                      "monitor-ack-identity", "monitor-global-freeze", "monitor-finding-not-persisted",
                      "monitor-window", "monitor-consistency",
                      # M10 plan C6: the gateway side.
-                     "monitor-downgrade-order", "monitor-rotation-successor", "monitor-anchor-new-key",
+                     "monitor-rotation-successor", "monitor-anchor-new-key",
                      "monitor-resume-rotated", "monitor-record-signature", "monitor-srk-differ",
                      "monitor-above-head", "monitor-enrol-resets-logs",
-                     "monitor-chain-per-capture", "monitor-not-resumed-unchanged", "monitor-drop-reason",
+                     "monitor-not-resumed-unchanged", "monitor-drop-reason",
                      "monitor-drop-cleared-log", "monitor-pending-rejudged", "monitor-ended-boot",
                      "monitor-pending-kept", "monitor-from-anchor-signature",
                      "monitor-from-anchor-srk", "monitor-enrol-record-signature", "monitor-enrol-record-sigs-needed",
                      "monitor-internal-error", "monitor-http-exception", "monitor-tool-timeout",
                      "monitor-retired-release-key", "monitor-ack-copy", "monitor-window-future-edge",
                      "monitor-default-path-shipped",
+                     # M11 plan C3: the spool, its child, the clock, the floor
+                     # and the custodian's commands.
+                     "monitor-first-wins", "monitor-group-kill", "monitor-empty-result", "monitor-child-consumes",
+                     "monitor-quota-edge", "monitor-flood-cap", "monitor-clear-exact", "monitor-waiting-edge",
+                     "monitor-lagging-edge", "monitor-migrate-guard", "monitor-reanchor-reason",
+                     "monitor-floor-downgrade", "monitor-spool-deadline", "monitor-reanchor-fresh",
                      # M10 Phase 4 C6, D6: the pin's compile-time check and
                      # the consumers' comparisons.
                      "policy-pin-const-check", "submit-pin-unchecked", "monitor-pin-unchecked"},
@@ -2622,14 +2628,13 @@ CASES = {
         t, "tools/sigsum-monitor", '"-Y", "verify", "-f", str(d / "ack.allowed-signers"), "-I", ack_principal(d),', '"-Y", "check-novalidate",'),
                              "FAIL ack refuses an ack.sig by a key other than the owner ack key"),
     "monitor-global-freeze": (["transparency"], lambda t: edit(
-        t, "tools/sigsum-monitor", "    save_state(d, state)\n    for path in spent:\n",
-        "    if not causes:\n        save_state(d, state)\n    for path in spent:\n"),
+        t, "tools/sigsum-monitor", "        views, causes = account(a, d, state, policy, urls, now)\n",
+        "        saved = json.loads(json.dumps(state[\"logs\"]))\n        views, causes = account(a, d, state, policy, urls, now)\n"
+        "        if causes:\n            state[\"logs\"] = saved\n"),
                               "FAIL one log unreachable, the other still advances"),
     "monitor-finding-not-persisted": (["transparency"], lambda t: edit(
         t, "tools/sigsum-monitor",
-        '        state["logs"][log_hex] = views[log_hex] = new\n        known = {f["id"] for f in state["findings"]}\n'
         '        state["findings"] += [f for f in found if f["id"] not in known]\n',
-        '        state["logs"][log_hex] = views[log_hex] = new\n        known = {f["id"] for f in state["findings"]}\n'
         '        print("".join(f"FINDING {f[\'id\']}\\n" for f in found if f["id"] not in known), end="")\n'),
                                       "FAIL a finding is reported again until cleared"),
     "monitor-window": (["transparency"], lambda t: edit(
@@ -2645,7 +2650,7 @@ CASES = {
         "        elif False:\n"),
                                    "FAIL a rotation whose first boot is reset + 2 is not examinable"),
     "monitor-anchor-new-key": (["transparency"], lambda t: edit(
-        t, "tools/audit-verify", "        if not after.verifies(anchor_key):\n", "        if not after.verifies(key):\n"),
+        t, "tools/audit-verify", "        if not line.verifies(anchor_key):\n", "        if not line.verifies(key):\n"),
                                "FAIL a rotation, then a new-key capture at reset + 1"),
     "monitor-resume-rotated": (["transparency"], lambda t: edit(
         t, "tools/audit-verify", "        if rotated and first.start_seq != 0:\n", "        if False:\n"),
@@ -2668,14 +2673,10 @@ CASES = {
                                   "FAIL enrol leaves the logs, acks and other gateways unchanged"),
     # Review round 1 (deviation D-27): the monitor's chain anchor, pending
     # acceptances, enrolment of a running node, exit 2 for every error.
-    "monitor-chain-per-capture": (["transparency"], lambda t: edit(
-        t, "tools/sigsum-monitor", '        g = {**g, "anchor": anchor, "record": None,',
-        '        g = {**g, "anchor": anchor if not any(judge(gw, x, None, policy, urls, views) for x in pending.values()) else g["anchor"], "record": None,'),
-        "FAIL a capture repeating a held capture's tail resumes the chain anchor"),
     "monitor-not-resumed-unchanged": (["transparency"], lambda t: edit(
-        t, "tools/sigsum-monitor", "        if NOT_RESUMED.search(out):\n",
-        "        if False:\n"),
-        "FAIL a capture that does not resume at the chain anchor changes nothing"),
+        t, "tools/sigsum-monitor", "    if not fresh and NOT_RESUMED.search(out):\n",
+        "    if False:\n"),
+        "FAIL a spool that does not resume at the chain anchor changes nothing"),
     "monitor-drop-reason": (["transparency"], lambda t: edit(
         t, "tools/sigsum-monitor", '        raise Unexaminable("drop-capture needs a non-empty --reason")\n',
         "        pass\n"),
@@ -2683,11 +2684,11 @@ CASES = {
     "monitor-drop-cleared-log": (["transparency"], lambda t: edit(
         t, "tools/sigsum-monitor", '    state["cleared"] += [{"id": name,',
         '    [] + [{"id": name,'),
-        "FAIL drop-capture with a reason, then the next capture resumes"),
+        "FAIL migrate after drop-capture"),
     "monitor-pending-rejudged": (["transparency"], lambda t: edit(
         t, "tools/sigsum-monitor", '    pending = {p["id"]: p for p in g["pending"]}\n',
         "    pending = {}\n"),
-        "FAIL a pending acceptance is judged again into a split view"),
+        "FAIL the chain anchor moves past a held acceptance, which stays pending"),
     "monitor-ended-boot": (["transparency"], lambda t: edit(
         t, "tools/sigsum-monitor", '        if acc["boot"] == open_boot:\n',
         "        if True:\n"),
@@ -2696,10 +2697,6 @@ CASES = {
         t, "tools/sigsum-monitor", "        keep.append(acc)\n",
         ""),
         "FAIL one log unreachable, the gateway naming the other advances"),
-    "monitor-downgrade-order": (["transparency"], lambda t: edit(
-        t, "tools/sigsum-monitor", '    if acc["release_seq"] < M10_RELEASE_SEQ:\n',
-        '    if acc["group"] is None:\n        return "cause", where\n    if acc["release_seq"] < M10_RELEASE_SEQ:\n'),
-        "FAIL a downgrade in the M9 shape is a finding"),
     "monitor-from-anchor-signature": (["transparency"], lambda t: edit(
         t, "tools/sigsum-monitor", "    if not cp.verifies(Ed25519PublicKey.from_public_bytes(bytes.fromhex(pub))):\n",
         "    if False:\n"),
@@ -2744,6 +2741,63 @@ CASES = {
         t, "tools/sigsum-monitor", '        want = "SEAMS=1" if given else "SEAMS=0"\n',
         '        want = "SEAMS=1"\n'),
         "FAIL the shipped builds at the default paths pass the build check"),
+    # M11 plan C3: the spool, its child, the clock, the floor and the custodian's commands.
+    "monitor-first-wins": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", '        win = verdicts.index("verified")\n',
+        '        win = 0\n'),
+        'FAIL run keeps the genuine stream sent second (T52)'),
+    "monitor-group-kill": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", '            os.killpg(p.pid, signal.SIGKILL)\n',
+        '            os.kill(p.pid, signal.SIGKILL)\n'),
+        "FAIL the spool child's process group is killed whole (T107)"),
+    "monitor-empty-result": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", '        raise Unexaminable("the child exited 0 with an empty result")\n',
+        '        return {"gateways": {}}\n'),
+        'FAIL an empty spool result: other (T109)'),
+    "monitor-child-consumes": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", '    raw = (json.dumps({"gateways": out}) + "\\n").encode()\n',
+        '    raw = (json.dumps({"gateways": out}) + "\\n").encode()\n    [(spool_dir(d, gw) / f).unlink() for gw in out for f in referenced(state["gateways"][gw]) - referenced(out[gw]["entry"])]\n'),
+        'FAIL a hung spool child: spool-timeout, the log side reported, the spool as before'),
+    "monitor-quota-edge": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", '    if size + extra > a.spool_quota:\n',
+        '    if size + extra >= a.spool_quota:\n'),
+        'FAIL a segment exactly at the spool quota is accepted'),
+    "monitor-flood-cap": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", '        if len(streams) >= CANDIDATES:\n',
+        '        if len(streams) > CANDIDATES:\n'),
+        'FAIL one conflicting copy past the cap: conflict-flood, refused'),
+    "monitor-clear-exact": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", '    standing = [(gw, c) for gw, g in state["gateways"].items() for c in g["causes"] if c["key"] == key]\n',
+        '    standing = [(gw, c) for gw, g in state["gateways"].items() for c in g["causes"] if c["key"].startswith(key)]\n'),
+        'FAIL clear of a partial key leaves the standing cause'),
+    "monitor-waiting-edge": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", '    if now - base > WAIT:\n',
+        '    if now - base >= WAIT - 1:\n'),
+        'FAIL waiting is absent at WAIT - 1 s'),
+    "monitor-lagging-edge": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", '    if lines < need:\n',
+        '    if lines <= need and need:\n'),
+        'FAIL lagging is absent at its threshold'),
+    "monitor-migrate-guard": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", '    if set(state) == STATE_KEYS_M10:\n        raise Unexaminable(f"the monitor state {d}/state.json is M10-shaped;',
+        '    if False:\n        raise Unexaminable(f"the monitor state {d}/state.json is M10-shaped;'),
+        'FAIL an M10-shaped state refuses run'),
+    "monitor-reanchor-reason": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", '        raise Unexaminable("reanchor needs a non-empty --reason")\n',
+        '        pass\n'),
+        'FAIL reanchor refuses without a reason'),
+    "monitor-floor-downgrade": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", '            if release_seq < floor:\n',
+        '            if release_seq < M10_RELEASE_SEQ:\n'),
+        'FAIL floor: 3 then 2 in one capture is a downgrade'),
+    "monitor-spool-deadline": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", '        out, err = p.communicate(job, timeout=a.spool_deadline)\n',
+        '        out, err = p.communicate(job, timeout=None)\n'),
+        'FAIL a hung spool child: spool-timeout, the log side reported, the spool as before'),
+    "monitor-reanchor-fresh": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-monitor", '    o = judged(gw, g, data, marks, *span, None, fresh=True)\n',
+        '    o = judged(gw, g, data, marks, *span, None, fresh=False)\n'),
+        'FAIL reanchor recovers a gap with a discontinuity finding'),
     # Review F4: the monitor reads every version's message from one
     # `verify --ledger --messages`; the last one dropped is refused.
     "policy-tool-messages-short": (["pins"], lambda t: edit(

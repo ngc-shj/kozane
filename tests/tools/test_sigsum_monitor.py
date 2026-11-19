@@ -1,12 +1,16 @@
-"""tools/sigsum-monitor (M10 plan C6): logs served from directories
-tools/sigsum-testlog writes (`file://` base URLs), a ledger from
-test_policy's fixture under its genesis-pinned test-seams `policy`,
+"""tools/sigsum-monitor (M10 plan C6, M11 plan C3): logs served from
+directories tools/sigsum-testlog writes (`file://` base URLs), a ledger
+from test_policy's fixture under its genesis-pinned test-seams `policy`,
 releases from test_release's fixture under the seams verifier, an owner
-ack key made with ssh-keygen, and gateway captures from
-test_audit_verify's device model, with provisioning records signed by
+ack key made with ssh-keygen, and gateway consoles from test_audit_verify's
+device model, shipped as tools/capture-ship's segments into an inbox owned
+by the test's uid (--inbox-uid), with provisioning records signed by
 `tools/provision record-sign` under record keys made for the run. The
 genesis pin (M10 Phase 4 D6) is the fixture roster's digest, which the real
-pinned `policy` carries.
+pinned `policy` carries. The spool child's hooks (--test-hook) and a stub
+audit-verify (--audit-verify) stand in for a hung, crashed or truncated
+verification; those cases run under a timeout, so a monitor that waits
+for ever fails them instead of hanging the suite.
 
 Usage: python3 -B tests/tools/test_sigsum_monitor.py
   (after `make release-tool release-seams policy-tool policy-seams`)
@@ -25,12 +29,15 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/tools"))
 import test_audit_verify as AV  # noqa: E402  (its signed-capture builder)
 import test_policy  # noqa: E402  (its pinned tools/policy build and ledger fixture)
 import test_release  # noqa: E402  (its release fixture and the seams verifier)
+sys.path.insert(0, str(ROOT / "tools"))
+import hostspec  # noqa: E402  (crates/layout's numbers, read as the monitor reads them)
 
 _loader = importlib.machinery.SourceFileLoader("sigsum_testlog", str(ROOT / "tools/sigsum-testlog"))
 _spec = importlib.util.spec_from_loader("sigsum_testlog", _loader)
@@ -44,6 +51,12 @@ LOG2 = TL.Key("log-2")
 OTHER = TL.Key("unwatched-submitter")
 FLEET, OTHER_FLEET = "cd" * 16, "ef" * 16
 NEW_SRK = bytes.fromhex("000b") + hashlib.sha256(b"srk after a clear").digest()
+HOUR = 3600
+ZERO = "0" * 32
+NONCE1, NONCE2 = "1" * 32, "2" * 32
+# D6: four checkpoint intervals of an idle node.
+WAIT = 4 * hostspec.audit_const("HEARTBEAT_S") * hostspec.audit_const("CHECKPOINT_EVERY")
+HEARTBEAT_S = hostspec.audit_const("HEARTBEAT_S")
 
 
 class World:
@@ -151,14 +164,18 @@ class Case:
                                "--fleet", "f1", keys_pub or W.keys_pub, self.ledger, *extra)
         assert rc == 0, out
 
-    def monitor(self, *args, env=None, now=NOW, seams=True) -> tuple:
+    def monitor(self, *args, env=None, now=NOW, seams=True, timeout=None, inbox_uid=None) -> tuple:
         flags = []
         if seams:
-            flags = ["--release-bin", test_release.SEAMS_BIN, "--policy-bin", W.policy_bin, "--now", now]
+            flags = ["--release-bin", test_release.SEAMS_BIN, "--policy-bin", W.policy_bin, "--now", now,
+                     "--inbox-uid", os.getuid() if inbox_uid is None else inbox_uid]
             flags += [x for log, path in self.urls.items() for x in ("--log-url", f"{log}=file://{path}")]
             flags += ["--policy", self.policy] if self.policy else []
-        r = subprocess.run([str(x) for x in (*MONITOR, args[0], "--state", self.state, *args[1:], *flags)], cwd=ROOT,
-                           capture_output=True, text=True, env=env)
+        try:
+            r = subprocess.run([str(x) for x in (*MONITOR, args[0], "--state", self.state, *args[1:], *flags)],
+                               cwd=ROOT, capture_output=True, text=True, env=env, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return None, f"TIMEOUT after {timeout} s"
         return r.returncode, r.stdout + r.stderr
 
     def run(self, **kw) -> tuple:
@@ -168,7 +185,12 @@ class Case:
         return (self.state / "state.json").read_bytes()
 
     def gateway(self, name: str) -> dict:
-            return json.loads(self.snapshot())["gateways"][name]
+        return json.loads(self.snapshot())["gateways"][name]
+
+    def spool(self) -> dict:
+        """Every spooled file of the state, by name, with its bytes."""
+        return {str(p.relative_to(self.state)): p.read_bytes() for p in sorted((self.state / "spool").rglob("*"))
+                if p.is_file()}
 
     def regrow(self, entries: list, **kw):
         shutil.rmtree(self.log_dir)
@@ -219,10 +241,12 @@ def record(srk: bytes = AV.SRK, reset: int = AV.RESET_AT_PROVISION, fleet: str =
 
 
 class Gw:
-    """One gateway of a Case: its audit key, captures and records."""
+    """One gateway of a Case: its audit key, its console as the shipper
+    sends it (generation, nonce, offset), and its records."""
 
     def __init__(self, c: Case, name: str = "gw1"):
         self.c, self.name, self.key, self.n = c, name, AV.Key(), 0
+        self.gen, self.nonce, self.offset = 0, ZERO, 0
 
     def file(self, data, suffix: str) -> pathlib.Path:
         self.n += 1
@@ -238,9 +262,28 @@ class Gw:
         extra = ["--from-anchor", anchor] if anchor is not None else []
         return self.enrol("--from-provisioning", rec, *(sigs if signers else []), *extra, now=now)
 
+    def segment(self, data: bytes, gen: int = None, nonce: str = None, offset: int = None, name: str = None) -> bytes:
+        """tools/capture-ship's segment: its header line, then the bytes."""
+        gen, nonce = self.gen if gen is None else gen, self.nonce if nonce is None else nonce
+        offset = self.offset if offset is None else offset
+        return (f"kozane-segment v1 gateway={name or self.name} gen={gen} nonce={nonce} offset={offset} "
+                f"length={len(data)}\n").encode() + data
+
+    def send(self, data: bytes, now=NOW, extra=(), **at) -> tuple:
+        """One segment into the inbox and `receive`; at the console's end
+        unless `at` (gen, nonce, offset) says otherwise."""
+        rc, out = self.c.monitor("receive", self.name, self.file(self.segment(data, **at), "seg"), *extra, now=now)
+        if rc == 0 and not at:
+            self.offset += len(data)
+        return rc, out
+
+    def rotate(self, nonce: str) -> bytes:
+        """The launcher's next generation: its header line."""
+        self.gen, self.nonce, self.offset = self.gen + 1, nonce, 0
+        return f"kozane-vm: generation gen={self.gen} nonce={nonce}\n".encode()
+
     def receive(self, *boots, raw: bytes = None, now=NOW) -> tuple:
-        return self.c.monitor("receive", self.name, self.file(raw if raw is not None else AV.capture(*boots), "cap"),
-                              now=now)
+        return self.send(raw if raw is not None else AV.capture(*boots), now=now)
 
     def sign(self, text: str, *signers: int) -> list:
         rec = self.file(text, "rec")
@@ -265,7 +308,7 @@ def anchored(d, entries=None) -> tuple:
     c = Case(d, entries)
     g = Gw(c)
     g.enrol_new()
-    first = boot(g.key, 1, AV.RESET_AT_PROVISION + 1, group(entries))
+    first = boot(g.key, 1, AV.RESET_AT_PROVISION + 1, group(entries), tail=0)
     g.receive(first)
     rc, out = c.run()
     assert rc == 0, out
@@ -359,7 +402,7 @@ def case_gateway_first_capture(d):
     g.receive(boot(g.key, 1, AV.RESET_AT_PROVISION + 1, group(bundles())))
     rc2, out2 = c.run()
     gw = c.gateway("gw1")
-    return rc1 == 0 and rc2 == 0 and gw["anchor"] is not None and gw["record"] is None and not gw["captures"], out1 + out2
+    return rc1 == 0 and rc2 == 0 and gw["anchor"] is not None and gw["record"] is None, out1 + out2
 
 
 def case_gateway_old_size_root(d):
@@ -385,13 +428,6 @@ def case_gateway_above_the_head_then_within(d):
     return rc1 == 2 and "not yet examinable" in out1 and rc2 == 0, out1 + out2
 
 
-def case_gateway_capture_exactly_a_day_after(d):
-    c = Case(d, bundles())
-    Gw(c).enrol_new(now=NOW - DAY)
-    rc, out = c.run()
-    return rc == 0, out
-
-
 def case_gateway_rotation(d):
     c, g, _ = anchored(d)
     new = AV.Key()
@@ -400,7 +436,7 @@ def case_gateway_rotation(d):
     g.receive(boot(new, 2, AV.RESET_AT_PROVISION + 2, group(bundles())))
     rc2, out2 = c.run()
     gw = c.gateway("gw1")
-    return rc1 == 0 and rc2 == 0 and gw["anchor_pub"] is None and not gw["captures"], out1 + out2
+    return rc1 == 0 and rc2 == 0 and gw["anchor_pub"] is None, out1 + out2
 
 
 def case_gateway_reprovision(d):
@@ -425,7 +461,7 @@ def case_gateway_reprovision_after_a_failed_capture(d):
     rc1, out1 = c.run()
     rc2, out2 = g.reprovision()
     rc3, out3 = c.run()
-    return (rc1 == 2 and rc2 == 0 and rc3 == 1 and "discontinuity" in out3 and "failed-capture" in out3,
+    return (rc1 == 2 and rc2 == 0 and rc3 == 1 and "discontinuity" in out3 and "failed-spool" in out3,
             out1 + out2 + out3)
 
 
@@ -666,13 +702,6 @@ def case_gateway_gap(d):
                            case=(c, g))
 
 
-def case_gateway_no_capture_for_a_day(d):
-    c = Case(d, bundles())
-    Gw(c).enrol_new(now=NOW - DAY - 1)
-    rc, out = c.run()
-    return rc == 2 and "no capture received for more than 24 h" in out, out
-
-
 def case_gateway_old_key_after_rotation(d):
     c, g, _ = anchored(d)
     g.enrol("--rotate", key=AV.Key())
@@ -775,7 +804,7 @@ def failed_capture(c, g):
 
 
 def case_rotate_with_the_anchor_not_current(d):
-    return enrol_refused(d, "the anchor is not current", lambda c, g: g.enrol("--rotate", key=AV.Key()),
+    return enrol_refused(d, "the spool holds a signed checkpoint past the anchor", lambda c, g: g.enrol("--rotate", key=AV.Key()),
                          setup=failed_capture)
 
 
@@ -853,7 +882,9 @@ def case_seams_binary_at_the_default_path(d):
     tree = d / "tree"
     (tree / "tools").mkdir(parents=True)
     shutil.copyfile(MONITOR[-1], tree / "tools/sigsum-monitor")
-    shutil.copyfile(ROOT / "tools/pin.py", tree / "tools/pin.py")
+    for rel in ("tools/pin.py", "tools/hostspec.py", "crates/layout/src/lib.rs"):
+        (tree / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / rel, tree / rel)
     for rel, src in (("build/release/target/release/release", test_release.SEAMS_BIN),
                      ("build/policy/target/release/policy", W.policy_bin)):
         (tree / rel).parent.mkdir(parents=True)
@@ -869,40 +900,40 @@ def case_seams_binary_at_the_default_path(d):
 # --- M10 review: the chain anchor, pending acceptances, enrolment, errors ---
 
 
-def tail_accepted(dev, entries, version=1):
+def tail_accepted(dev, entries, version=1, release=2):
     """`policy`'s acceptance of another version after the boot's last
     checkpoint: lines nothing has signed yet."""
     dev.line(f"policy: accepted version={version} slot=B lost=0")
-    dev.line("policy: release_seq=2 lost=0")
+    dev.line(f"policy: release_seq={release} lost=0")
     for text in group(entries):
         dev.line(text)
 
 
-def after_anchor(dev, start: int, events: int = 1) -> bytes:
-    """The SIEM's next capture of `dev`'s boot: from the line after the
-    anchor at `start` - 1, repeating the unsigned tail, then signed."""
+def more(dev, events: int = 1) -> bytes:
+    """The console's next bytes of `dev`'s boot: `events` lines, then a
+    signed checkpoint."""
+    start = len(dev.lines)
     dev.events(events)
     dev.checkpoint()
-    return AV.capture(dev.lines[start:])
+    return AV.capture(raw=dev.lines[start:])
 
 
 def held_then_resumed(d, regrow: bool):
-    """A capture held by the honest race (exit 2); the SIEM's next capture
-    repeats its unsigned tail. Each is verified from the chain anchor the
-    one before it left."""
+    """An acceptance held by the honest race (exit 2); the boot goes on and
+    its next checkpoint is verified from the chain anchor the cut before
+    it left."""
     entries = bundles()
     c = Case(d, entries[:1])
     g = Gw(c)
     g.enrol_new()
-    g.receive(boot(g.key, 1, AV.RESET_AT_PROVISION + 1, group(entries[:1])))
+    g.receive(boot(g.key, 1, AV.RESET_AT_PROVISION + 1, group(entries[:1]), tail=0))
     c.run()
     dev = boot(g.key, 2, AV.RESET_AT_PROVISION + 2, group(entries))
-    start = len(dev.lines) - 2
     g.receive(dev)
     rc1, out1 = c.run()
     if regrow:
         c.regrow(entries)
-    g.receive(raw=after_anchor(dev, start))
+    g.receive(raw=more(dev))
     rc2, out2 = c.run()
     return c, dev, rc1, rc2, out1 + out2
 
@@ -910,57 +941,71 @@ def held_then_resumed(d, regrow: bool):
 def case_gateway_overlapping_capture_after_a_hold(d):
     c, dev, rc1, rc2, out = held_then_resumed(d, regrow=True)
     gw = c.gateway("gw1")
-    return (rc1 == 2 and "not yet examinable" in out and rc2 == 0 and not gw["captures"] and not gw["pending"]
+    return (rc1 == 2 and "not yet examinable" in out and rc2 == 0 and not gw["pending"]
             and gw["anchor"] == dev.lines[-1].decode(), out)
 
 
 def case_gateway_overlapping_capture_still_held(d):
-    """The same, the log not grown: the second capture passes, the chain
-    anchor moves past it, the acceptance stays pending."""
-    c, _, rc1, rc2, out = held_then_resumed(d, regrow=False)
+    """The same, the log not grown: the chain anchor moves past the cut,
+    the acceptance stays pending."""
+    c, dev, rc1, rc2, out = held_then_resumed(d, regrow=False)
     gw = c.gateway("gw1")
-    return rc2 == 2 and not gw["captures"] and len(gw["pending"]) == 1 and "not yet examinable" in out, out
+    return (rc2 == 2 and gw["anchor"] == dev.lines[-1].decode() and len(gw["pending"]) == 1
+            and "not yet examinable" in out, out)
 
 
 def not_resuming(d):
-    """An anchored gateway and a capture that skips the line after the
-    anchor: (case, gateway, its stored file name)."""
+    """An anchored gateway whose console skips the line after the anchor,
+    then a good next boot: (case, gateway, the next boot's position)."""
     c, g, first = anchored(d)
-    raw = after_anchor(first, len(first.lines) - 1)
-    g.receive(raw=raw)
-    return c, g, hashlib.sha256(raw).hexdigest() + ".cap"
+    raw = more(first, 2)
+    g.receive(raw=raw[raw.index(b"\n") + 1:])
+    at = f"{g.gen}:{g.offset}"
+    g.receive(boot(g.key, 2, AV.RESET_AT_PROVISION + 2, group(bundles()), tail=0))
+    return c, g, at
 
 
 def case_gateway_capture_not_resuming_is_refused(d):
-    c, g, name = not_resuming(d)
-    before = c.snapshot()
-    ok, out = unchanged(c, before, *c.run(), f"capture {name} does not resume at the chain anchor")
-    return ok and (c.state / "gateways/gw1" / name).exists(), out
+    c, g, at = not_resuming(d)
+    before = c.gateway("gw1")
+    rc, out = c.run()
+    after = c.gateway("gw1")
+    return (rc == 2 and "CAUSE gap - gateway gw1: the spool from 0:" in out and "does not resume at the chain anchor"
+            in out and after["anchor"] == before["anchor"] and after["spool"]["streams"] == before["spool"]["streams"],
+            out)
 
 
-def case_drop_capture_then_the_next_resumes(d):
-    """The custodian drops the capture with a reason; the cleared log keeps
-    it and the next capture is verified from the same anchor."""
-    c, g, name = not_resuming(d)
+def case_drop_spool_then_the_next_resumes(d):
+    """The custodian moves the read position to the next boot with a
+    reason; the cleared log keeps it and the boot is verified from the same
+    anchor."""
+    c, g, at = not_resuming(d)
     c.run()
-    rc1, out1 = c.monitor("drop-capture", "gw1", name, "--reason", "a SIEM export cut at the wrong line")
-    g.receive(boot(g.key, 2, AV.RESET_AT_PROVISION + 2, group(bundles())))
+    rc1, out1 = c.monitor("drop-spool", "gw1", "--to", at, "--reason", "a console line lost before the shipper")
     rc2, out2 = c.run()
-    return (rc1 == 0 and rc2 == 0 and f"cleared {name} at {NOW}: a SIEM export cut at the wrong line" in out2
-            and not (c.state / "gateways/gw1" / name).exists(), out1 + out2)
+    return (rc1 == 0 and rc2 == 0 and f"cleared gw1@{at} at {NOW}: a console line lost before the shipper" in out2
+            and c.gateway("gw1")["spool"]["streams"][0]["read"] == [g.gen, g.offset], out1 + out2)
 
 
-def case_drop_capture_without_a_reason(d):
-    c, g, name = not_resuming(d)
+def case_drop_spool_without_a_reason(d):
+    c, g, at = not_resuming(d)
     before = c.snapshot()
-    return unchanged(c, before, *c.monitor("drop-capture", "gw1", name, "--reason", " "), "non-empty --reason")
+    return unchanged(c, before, *c.monitor("drop-spool", "gw1", "--to", at, "--reason", " "), "non-empty --reason")
 
 
-def case_drop_capture_unknown(d):
-    c, g, name = not_resuming(d)
+def case_drop_spool_past_the_end(d):
+    c, g, at = not_resuming(d)
     before = c.snapshot()
-    return unchanged(c, before, *c.monitor("drop-capture", "gw1", "00" * 32 + ".cap", "--reason", "no such"),
-                     "has no capture")
+    return unchanged(c, before, *c.monitor("drop-spool", "gw1", "--to", f"0:{g.offset + 1}", "--reason", "too far"),
+                     f"--to 0:{g.offset + 1} is not in gateway gw1's spool")
+
+
+def case_drop_spool_inside_a_line(d):
+    c, g, at = not_resuming(d)
+    before = c.snapshot()
+    inside = f"0:{int(at.split(':')[1]) + 3}"
+    return unchanged(c, before, *c.monitor("drop-spool", "gw1", "--to", inside, "--reason", "mid-line"),
+                     "is not at the start of a line")
 
 
 def case_gateway_above_the_head_then_a_new_capture(d):
@@ -969,7 +1014,7 @@ def case_gateway_above_the_head_then_a_new_capture(d):
     c = Case(d, entries[:1])
     g = Gw(c)
     g.enrol_new()
-    g.receive(boot(g.key, 1, AV.RESET_AT_PROVISION + 1, group(entries)))
+    g.receive(boot(g.key, 1, AV.RESET_AT_PROVISION + 1, group(entries), tail=0))
     rc1, out1 = c.run()
     c.regrow(entries)
     g.receive(boot(g.key, 2, AV.RESET_AT_PROVISION + 2, group(entries)))
@@ -991,41 +1036,97 @@ def case_gateway_pending_judged_into_a_split_view(d):
     return rc1 == 2 and rc2 == 1 and "split-view: boot boot=" in out2, out1 + out2
 
 
-def tail_case(d):
-    """An anchored gateway whose first capture ends with an acceptance after
-    its last checkpoint: (case, gateway, its device, the anchor's index)."""
+def tail_case(d, release: int = 2):
+    """An anchored gateway whose console ends with an acceptance after its
+    last checkpoint: (case, gateway, its device). The cut leaves it out."""
     entries = bundles()
     c = Case(d, entries)
     g = Gw(c)
     g.enrol_new()
     dev = boot(g.key, 1, AV.RESET_AT_PROVISION + 1, group(entries), tail=1)
-    start = len(dev.lines) - 1
-    tail_accepted(dev, entries)
+    tail_accepted(dev, entries, release=release)
     g.receive(dev)
     rc, out = c.run()
-    assert rc == 0 and len(c.gateway("gw1")["pending"]) == 1, out
-    return c, g, dev, start
+    assert rc == 0 and not c.gateway("gw1")["pending"], out
+    return c, g, dev
 
 
 def case_gateway_tail_acceptance_signed_next(d):
-    c, g, dev, start = tail_case(d)
-    g.receive(raw=after_anchor(dev, start))
+    c, g, dev = tail_case(d)
+    g.receive(raw=more(dev))
     rc, out = c.run()
-    return rc == 0 and not c.gateway("gw1")["pending"], out
+    gw = c.gateway("gw1")
+    return rc == 0 and not gw["pending"] and gw["last_accepted"]["version"] == 1, out
 
 
-def case_gateway_tail_acceptance_of_an_ended_boot(d):
-    """The next capture starts a new boot: the acceptance can never be
-    signed; exit 2 on every run until cleared by its id."""
-    c, g, dev, start = tail_case(d)
-    g.receive(boot(g.key, 2, AV.RESET_AT_PROVISION + 2, group(bundles())))
-    rc1, out1 = c.run()
+def ended_boot(d):
+    """The tail case, then a new boot: the cut starts at its seq 0 and its
+    first signed checkpoint keys the standing cause (D2)."""
+    c, g, dev = tail_case(d)
+    nxt = boot(g.key, 2, AV.RESET_AT_PROVISION + 2, group(bundles()), tail=0)
+    g.receive(nxt)
+    rc, out = c.run()
+    key = f"gw1:{AV.boot_id(2).hex()}:{AV.RESET_AT_PROVISION + 2}:0"
+    return c, g, nxt, key, rc, out
+
+
+def case_cut_without_a_signed_continuation(d):
+    c, g, nxt, key, rc, out = ended_boot(d)
     rc2, out2 = c.run()
-    ident = c.gateway("gw1")["pending"][0]["id"] if c.gateway("gw1")["pending"] else "-"
-    rc3, out3 = c.monitor("clear", ident, "--reason", "the node rebooted before its next checkpoint")
-    rc4, out4 = c.run()
-    return (rc1 == 2 and rc2 == 2 and "that boot ended unsigned" in out2 and f"(pending {ident})" in out2
-            and rc3 == 0 and rc4 == 0 and f"cleared {ident}" in out4, out1 + out2 + out3 + out4)
+    return (rc == 2 and f"CAUSE unverified-tail {key} gateway gw1: the anchor's boot ended" in out and rc2 == 2
+            and f"CAUSE unverified-tail {key}" in out2 and c.gateway("gw1")["anchor"] == nxt.lines[-1].decode(),
+            out + out2)
+
+
+def case_cut_with_a_signed_continuation(d):
+    """The anchor boot's continuation holds a signed checkpoint: the cut
+    includes it, then the next boot, and no cause stands."""
+    c, g, dev = tail_case(d)
+    nxt = boot(g.key, 2, AV.RESET_AT_PROVISION + 2, group(bundles()), tail=0)
+    g.receive(raw=more(dev) + AV.capture(nxt))
+    rc, out = c.run()
+    gw = c.gateway("gw1")
+    return rc == 0 and not gw["causes"] and gw["anchor"] == nxt.lines[-1].decode(), out
+
+
+def case_clear_a_standing_cause_by_its_exact_key(d):
+    c, g, nxt, key, rc, out = ended_boot(d)
+    rc1, out1 = c.monitor("clear", key, "--reason", "the node rebooted before its next checkpoint")
+    rc2, out2 = c.run()
+    return rc1 == 0 and rc2 == 0 and f"cleared {key} at {NOW}: the node rebooted" in out2, out1 + out2
+
+
+def clear_leaves(d, mutate) -> tuple:
+    c, g, nxt, key, rc, out = ended_boot(d)
+    before = c.snapshot()
+    ok, out1 = unchanged(c, before, *c.monitor("clear", mutate(key), "--reason", "not this one"), "clear: no finding")
+    rc2, out2 = c.run()
+    return ok and rc2 == 2 and f"CAUSE unverified-tail {key}" in out2, out1 + out2
+
+
+def case_clear_a_partial_key_leaves_the_cause(d):
+    return clear_leaves(d, lambda key: key.rsplit(":", 1)[0])
+
+
+def case_clear_another_key_leaves_the_cause(d):
+    return clear_leaves(d, lambda key: key[:-1] + "1")
+
+
+def case_clear_another_gateways_key_leaves_the_cause(d):
+    return clear_leaves(d, lambda key: key.replace("gw1:", "gw2:", 1))
+
+
+def case_clear_one_of_two_standing_causes(d):
+    c, g, nxt, key, rc, out = ended_boot(d)
+    nxt.events(2)
+    third = boot(g.key, 3, AV.RESET_AT_PROVISION + 3, group(bundles()), tail=0)
+    g.receive(raw=AV.capture(raw=nxt.lines[-2:]) + AV.capture(third))
+    c.run()
+    other = f"gw1:{AV.boot_id(3).hex()}:{AV.RESET_AT_PROVISION + 3}:0"
+    rc1, out1 = c.monitor("clear", key, "--reason", "reviewed")
+    rc2, out2 = c.run()
+    return (rc1 == 0 and rc2 == 2 and f"CAUSE unverified-tail {other}" in out2 and f"CAUSE unverified-tail {key}"
+            not in out2, out1 + out2)
 
 
 def running_node(c: Case, g: Gw) -> tuple:
@@ -1036,16 +1137,33 @@ def running_node(c: Case, g: Gw) -> tuple:
 
 
 def case_enrol_from_anchor(d):
-    """A node already running: enrolled from the SIEM's anchor line, its
-    next capture resumes from it."""
+    """A node already running: enrolled from the SIEM's anchor line; the
+    shipper sends its console from the start, which is read from just past
+    that line (D5's alignment)."""
     c = Case(d, bundles())
     g = Gw(c)
     dev, line, start = running_node(c, g)
     rc1, out1 = g.enrol_new(anchor=line)
-    g.receive(raw=after_anchor(dev, start))
+    g.receive(raw=AV.capture(dev) + more(dev))
     rc2, out2 = c.run()
     gw = c.gateway("gw1")
-    return rc1 == 0 and rc2 == 0 and gw["record"] is None and gw["anchor"] != line, out1 + out2
+    return (rc1 == 0 and rc2 == 0 and gw["record"] is None and gw["align"] is None
+            and gw["anchor"] == dev.lines[-1].decode(), out1 + out2)
+
+
+def case_enrol_from_anchor_the_line_absent(d):
+    """The spool lacks the exact anchor line: a cause, nothing read."""
+    c = Case(d, bundles())
+    g = Gw(c)
+    dev, line, start = running_node(c, g)
+    g.enrol_new(anchor=line)
+    lines = list(dev.lines)
+    del lines[-3]
+    g.receive(raw=AV.capture(lines))
+    rc, out = c.run()
+    gw = c.gateway("gw1")
+    return (rc == 2 and "CAUSE unaligned - gateway gw1: its anchor line is not in the spool from 0:0" in out
+            and gw["align"] == line and gw["anchor"] == line, out)
 
 
 def from_anchor_refused(d, needle, mutate=lambda g, line: line, enrolled=False, text=None):
@@ -1094,7 +1212,7 @@ def case_enrol_record_of_a_forged_fleet(d):
 def case_internal_error_exits_2(d):
     c, g, _ = anchored(d)
     state = json.loads(c.snapshot())
-    del state["gateways"]["gw1"]["last_received"]
+    state["gateways"]["gw1"]["clock"] = {}
     (c.state / "state.json").write_text(json.dumps(state))
     rc, out = c.run()
     return rc == 2 and "sigsum-monitor: internal error: KeyError" in out, out
@@ -1125,15 +1243,16 @@ def case_tool_within_its_timeout(d):
     return out == "within\n", out
 
 
-def served(c: Case, truncate: bool):
+def served(c: Case, truncate: bool, delay: float = 0):
     """Serves the case's log directory over HTTP, each body cut short when
-    `truncate`: (server, its base URL)."""
+    `truncate`, each answer `delay` seconds late: (server, its base URL)."""
     root = c.log_dir
 
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
         def do_GET(self):
+            time.sleep(delay)
             path = root / self.path.lstrip("/")
             if not path.is_file():
                 self.send_error(404)
@@ -1155,7 +1274,8 @@ def served(c: Case, truncate: bool):
         def log_message(self, *args):
             pass
 
-    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    server = (http.server.ThreadingHTTPServer if delay else http.server.HTTPServer)(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server, f"http://127.0.0.1:{server.server_port}"
 
@@ -1179,7 +1299,24 @@ def case_log_over_http(d):
 
 def case_log_body_cut_short_over_http(d):
     c, before, rc, out = over_http(d, truncate=True)
-    return unchanged(c, before, rc, out, f"NOT-EXAMINED log {TL.LOG.pub.hex()}: http://")
+    return unchanged(c, before, rc, out, f"CAUSE log - log {TL.LOG.pub.hex()}: http://")
+
+
+def case_log_side_past_its_deadline(d):
+    """A log that answers late: the log side stops at ACCOUNT_DEADLINE, and
+    the gateway's spool is still verified."""
+    c, g = enrolled(d)
+    g.send(AV.capture(first_boot(g)))
+    server, url = served(c, truncate=False, delay=20)
+    try:
+        c.urls = {}
+        t = time.monotonic()
+        rc, out = c.monitor("run", "--log-url", f"{TL.LOG.pub.hex()}={url}", "--account-deadline", "2", timeout=60)
+        t = time.monotonic() - t
+    finally:
+        server.shutdown()
+    return (rc == 2 and "CAUSE accounting - accounting: past ACCOUNT_DEADLINE (2.0 s)" in out and t < 15
+            and c.gateway("gw1")["anchor"] is not None, out)
 
 
 def retired_release_key(d) -> pathlib.Path:
@@ -1234,7 +1371,9 @@ def case_shipped_binaries_at_the_default_paths(d):
     tree = d / "tree"
     (tree / "tools").mkdir(parents=True)
     shutil.copyfile(MONITOR[-1], tree / "tools/sigsum-monitor")
-    shutil.copyfile(ROOT / "tools/pin.py", tree / "tools/pin.py")
+    for rel in ("tools/pin.py", "tools/hostspec.py", "crates/layout/src/lib.rs"):
+        (tree / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / rel, tree / rel)
     for rel in ("build/release/target/release/release", "build/policy/target/release/policy",
                 "crates/sigsum-wire/policy/sigsum-generic-2025-1.policy"):
         (tree / rel).parent.mkdir(parents=True)
@@ -1245,8 +1384,25 @@ def case_shipped_binaries_at_the_default_paths(d):
     before = c.snapshot()
     r = subprocess.run([sys.executable, "-B", str(tree / "tools/sigsum-monitor"), "run", "--state", str(c.state)],
                        capture_output=True, text=True)
-    ok, out = unchanged(c, before, r.returncode, r.stdout + r.stderr, "NOT-EXAMINED accounting: policy verify")
+    ok, out = unchanged(c, before, r.returncode, r.stdout + r.stderr, "CAUSE accounting - accounting: policy verify")
     return ok and "SEAMS" not in out and "genesis pin" not in out, out
+
+
+def case_shipped_build_refuses_a_spool_seam(d):
+    """The shipped builds at the default paths: a spool seam is refused
+    before anything is read."""
+    tree = d / "tree"
+    for rel in ("tools/pin.py", "tools/hostspec.py", "crates/layout/src/lib.rs", "build/release/target/release/release",
+                "build/policy/target/release/policy", "crates/sigsum-wire/policy/sigsum-generic-2025-1.policy"):
+        (tree / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(ROOT / rel, tree / rel)
+    shutil.copyfile(MONITOR[-1], tree / "tools/sigsum-monitor")
+    c = Case(d, bundles())
+    before = c.snapshot()
+    r = subprocess.run([sys.executable, "-B", str(tree / "tools/sigsum-monitor"), "run", "--state", str(c.state),
+                        "--spool-deadline", "1"], capture_output=True, text=True)
+    return unchanged(c, before, r.returncode, r.stdout + r.stderr, "--test-hook are test seams; they need the "
+                                                                   "test-seams binaries")
 
 
 # --- M10 Phase 4 D6: the genesis pin ---------------------------------------
@@ -1321,7 +1477,9 @@ def case_shipped_build_with_another_pin(d):
     tree = d / "tree"
     (tree / "tools").mkdir(parents=True)
     shutil.copyfile(MONITOR[-1], tree / "tools/sigsum-monitor")
-    shutil.copyfile(ROOT / "tools/pin.py", tree / "tools/pin.py")
+    for rel in ("tools/pin.py", "tools/hostspec.py", "crates/layout/src/lib.rs"):
+        (tree / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / rel, tree / rel)
     for rel in ("build/release/target/release/release", "build/policy/target/release/policy",
                 "crates/sigsum-wire/policy/sigsum-generic-2025-1.policy"):
         (tree / rel).parent.mkdir(parents=True)
@@ -1332,6 +1490,733 @@ def case_shipped_build_with_another_pin(d):
                        capture_output=True, text=True)
     ok, out = unchanged(c, before, r.returncode, r.stdout + r.stderr, f"carries genesis pin {'0' * 64}")
     return ok and "accounting" not in out, out
+
+
+# --- M11 plan C3: the spool ------------------------------------------------
+
+
+def enrolled(d, entries=None) -> tuple:
+    entries = entries or bundles()
+    c = Case(d, entries)
+    g = Gw(c)
+    rc, out = g.enrol_new()
+    assert rc == 0, out
+    return c, g
+
+
+def first_boot(g: Gw, **kw):
+    return boot(g.key, 1, AV.RESET_AT_PROVISION + 1, group(bundles()), **{"tail": 0, **kw})
+
+
+def streams(c: Case, gw: str = "gw1") -> list:
+    return c.gateway(gw)["spool"]["streams"]
+
+
+def case_spool_continuation_across_rotation(d):
+    """Gen 0 (nonce 0, release 2's log), then gen 1 under its header line:
+    the boot continues across the rotation and verifies."""
+    c, g = enrolled(d)
+    dev = first_boot(g, tail=3)
+    data = AV.capture(dev)
+    half = data.index(b"policy: ready")
+    rc1, out1 = g.send(data[:half])
+    head = g.rotate(NONCE1)
+    rc2, out2 = g.send(head + data[half:] + more(dev))
+    rc3, out3 = c.run()
+    return (rc1 == 0 and rc2 == 0 and rc3 == 0 and c.gateway("gw1")["anchor"] == dev.lines[-1].decode()
+            and streams(c)[0]["read"] == [1, g.offset], out1 + out2 + out3)
+
+
+def case_spool_cut_line_across_rotation(d):
+    """A generation closed mid-line by the launcher's cut marker: the rest
+    of the line opens the next generation, and audit-verify FAILs it."""
+    c, g = enrolled(d)
+    dev = first_boot(g, tail=3)
+    data = AV.capture(dev) + more(dev)
+    mid = data.index(b"policy: ready") + 5
+    g.send(data[:mid] + b" kozane-vm: cut\n")
+    g.send(g.rotate(NONCE1) + data[mid:])
+    rc, out = c.run()
+    return rc == 2 and "CAUSE failed - gateway gw1: the spool from 0:0: audit-verify FAILED" in out, out
+
+
+def case_spool_generation_without_its_header(d):
+    c, g = enrolled(d)
+    g.send(AV.capture(first_boot(g)))
+    g.rotate(NONCE1)
+    before = c.snapshot()
+    return unchanged(c, before, *g.send(b"audit: x seq=0\n"), "does not begin with its header line")
+
+
+def forged(data: bytes, old=b"audit: ready", new=b"audit: Ready") -> bytes:
+    return data.replace(old, new, 1)
+
+
+def case_spool_equal_overlap(d):
+    c, g = enrolled(d)
+    data = AV.capture(first_boot(g))
+    half = data.index(b"policy: ready")
+    g.send(data[:half])
+    rc1, out1 = g.send(data, offset=0)
+    rc2, out2 = c.run()
+    return rc1 == 0 and "stored" in out1 and len(streams(c)) == 1 and rc2 == 0, out1 + out2
+
+
+def case_spool_conflicting_overlap(d):
+    c, g = enrolled(d)
+    genuine = AV.capture(first_boot(g))
+    g.send(genuine)
+    rc, out = g.send(forged(genuine), offset=0)
+    return rc == 0 and "candidate stream" in out and len(streams(c)) == 2, out
+
+
+def gen_case(d) -> tuple:
+    """A console at gen 1 (nonce NONCE1) after gen 0's rotation."""
+    c, g = enrolled(d)
+    dev = first_boot(g, tail=2)
+    data = AV.capture(dev)
+    g.send(g.rotate(NONCE1) + data)
+    return c, g, dev
+
+
+def case_spool_next_generation(d):
+    c, g, dev = gen_case(d)
+    rc1, out1 = g.send(g.rotate(NONCE2) + more(dev))
+    rc2, out2 = c.run()
+    return rc1 == 0 and "stored" in out1 and len(streams(c)) == 1 and rc2 == 0, out1 + out2
+
+
+def case_spool_lower_generation(d):
+    c, g, dev = gen_case(d)
+    rc, out = g.send(b"audit: older seq=1\n", gen=0, nonce=ZERO, offset=0)
+    return rc == 0 and "candidate stream" in out and len(streams(c)) == 2, out
+
+
+def case_spool_same_nonce_continues(d):
+    c, g, dev = gen_case(d)
+    rc, out = g.send(more(dev))
+    return rc == 0 and "stored" in out and len(streams(c)) == 1, out
+
+
+def case_spool_nonce_changed_within_a_generation(d):
+    c, g, dev = gen_case(d)
+    rc, out = g.send(more(dev), nonce=NONCE2)
+    return rc == 0 and "candidate stream" in out and len(streams(c)) == 2, out
+
+
+def kept_genuine(c: Case, dev, rc, out) -> tuple:
+    gw = c.gateway("gw1")
+    return rc == 0 and len(gw["spool"]["streams"]) == 1 and gw["anchor"] == dev.lines[-1].decode(), out
+
+
+def case_run_keeps_the_genuine_stream_genuine_first(d):
+    c, g = enrolled(d)
+    dev = first_boot(g)
+    genuine = AV.capture(dev)
+    g.send(genuine)
+    g.send(forged(genuine), offset=0)
+    return kept_genuine(c, dev, *c.run())
+
+
+def case_run_keeps_the_genuine_stream_forged_first(d):
+    """T52: the forged copy arrived first; a first-wins monitor keeps it."""
+    c, g = enrolled(d)
+    dev = first_boot(g)
+    genuine = AV.capture(dev)
+    g.send(forged(genuine))
+    g.send(genuine, offset=0)
+    return kept_genuine(c, dev, *c.run())
+
+
+def case_conflict_neither_verifies(d):
+    c, g = enrolled(d)
+    genuine = AV.capture(first_boot(g))
+    g.send(forged(genuine))
+    g.send(forged(genuine, new=b"audit: READY"), offset=0)
+    rc1, out1 = c.run()
+    rc2, out2 = c.run()
+    key = streams(c)[1]["id"]
+    return rc1 == 2 and f"CAUSE conflict {key} gateway gw1: streams" in out1 and rc2 == 2 and key in out2, out1 + out2
+
+
+def case_conflict_both_verify(d):
+    """Two boots at the same place, both signed by the audit key: an
+    equivocation."""
+    c, g = enrolled(d)
+    one = AV.capture(first_boot(g))
+    two = AV.capture(boot(g.key, 1, AV.RESET_AT_PROVISION + 1, group(bundles()) + ["audit: src=ingress x lost=0"],
+                          tail=0))
+    g.send(one)
+    g.send(two, offset=0)
+    rc, out = c.run()
+    return rc == 1 and "equivocation: gateway gw1: streams" in out and len(streams(c)) == 1, out
+
+
+def case_further_copies_are_counted(d):
+    c, g = enrolled(d)
+    genuine = AV.capture(first_boot(g))
+    g.send(genuine)
+    g.send(forged(genuine), offset=0)
+    rc, out = g.send(forged(genuine), offset=0)
+    sp = c.gateway("gw1")["spool"]
+    return rc == 0 and "a copy of bytes held (counted: 1)" in out and sp["copies"] == 1 and len(sp["streams"]) == 2, out
+
+
+def case_conflict_flood(d):
+    """One conflicting copy past the cap: refused and counted, and the run
+    raises the standing conflict-flood cause."""
+    c, g = enrolled(d)
+    genuine = AV.capture(first_boot(g))
+    g.send(genuine)
+    g.send(forged(genuine), offset=0)
+    rc1, out1 = g.send(forged(genuine, new=b"audit: READY"), offset=0)
+    rc2, out2 = g.send(forged(genuine, new=b"audit: rEADY"), offset=0)
+    sp = c.gateway("gw1")["spool"]
+    rc3, out3 = c.run()
+    return (rc1 == 2 and rc2 == 2 and "conflict-flood" in out1 and sp["refused"] == 2 and len(sp["streams"]) == 2
+            and "CAUSE conflict-flood gw1:conflict-flood gateway gw1: 2 streams held" in out3, out1 + out2 + out3)
+
+
+def open_conflict(d) -> tuple:
+    """A conflict in the boot's unsigned tail; then the genuine boot signs
+    past it, the candidate never does."""
+    c, g = enrolled(d)
+    dev = first_boot(g, tail=2)
+    g.send(AV.capture(dev))
+    c.run()
+    at = g.offset - sum(len(line) + 3 for line in dev.lines[-2:])
+    g.send(AV.capture(raw=[dev.lines[-2].replace(b"total=1", b"total=7")]), offset=at)
+    rc1, out1 = c.run()
+    g.send(more(dev))
+    rc2, out2 = c.run()
+    return c, g, rc1, rc2, out1 + out2
+
+
+def case_clear_an_unverified_stream(d):
+    c, g, rc1, rc2, out = open_conflict(d)
+    first, cand = streams(c)
+    rc3, out3 = c.monitor("clear", cand["id"], "--reason", "a stray copy of the console")
+    rc4, out4 = c.run()
+    return (rc1 == 2 and rc2 == 2 and "CAUSE conflict" in out and first["verified"] and not cand["verified"]
+            and rc3 == 0 and rc4 == 0 and len(streams(c)) == 1, out + out3 + out4)
+
+
+def case_clear_a_verified_stream_is_refused(d):
+    c, g, rc1, rc2, out = open_conflict(d)
+    before = c.snapshot()
+    return unchanged(c, before, *c.monitor("clear", streams(c)[0]["id"], "--reason", "the wrong one"),
+                     "verified past the conflict")
+
+
+# --- the child, its deadline and its result (T68, T81, T89, T96, T107-T109,
+# T121) ---
+
+
+def spool_hook(d, *flags, timeout=60) -> tuple:
+    """A stray leaf under a watched key (the log side's finding) and one
+    gateway's boot in the spool across a rotation, so a cut retires
+    generation 0's file; the run with `flags`: (case, the spool and
+    gateways before, rc, output, seconds)."""
+    c, g = enrolled(d, bundles() + [(TL.sha256(b"stray"), TL.SUBMITTER)])
+    data = AV.capture(first_boot(g))
+    half = data.index(b"policy: ready")
+    g.send(data[:half])
+    g.send(g.rotate(NONCE1) + data[half:])
+    before = (c.spool(), json.loads(c.snapshot())["gateways"])
+    t = time.monotonic()
+    rc, out = c.monitor("run", *flags, timeout=timeout)
+    return c, before, rc, out, time.monotonic() - t
+
+
+def untouched(c: Case, before) -> bool:
+    return (c.spool(), json.loads(c.snapshot())["gateways"]) == before
+
+
+def case_spool_hung_past_its_deadline(d):
+    """T68, T81, T89, T96: the log side's finding is reported, the alert
+    carries spool-timeout, and the spool and its state are as before."""
+    c, before, rc, out, t = spool_hook(d, "--test-hook", "hang", "--spool-deadline", "2")
+    return (rc == 1 and "unaccounted: leaf 2" in out and "CAUSE spool-timeout - spool verification: past "
+            "SPOOL_DEADLINE" in out and untouched(c, before) and t < 30, out)
+
+
+def case_spool_within_its_deadline(d):
+    c, before, rc, out, t = spool_hook(d, "--spool-deadline", "60")
+    return (rc == 1 and "unaccounted: leaf 2" in out and "CAUSE" not in out and len(c.spool()) == 1
+            and not untouched(c, before), out)
+
+
+def case_spool_child_crashes(d):
+    c, before, rc, out, t = spool_hook(d, "--test-hook", "crash")
+    return (rc == 1 and "unaccounted: leaf 2" in out and "CAUSE other - spool verification: the child exited 3" in out
+            and untouched(c, before), out)
+
+
+def case_spool_child_empty_result(d):
+    """T109: exit 0 with nothing written is not "nothing to verify"."""
+    c, before, rc, out, t = spool_hook(d, "--test-hook", "empty")
+    return (rc == 1 and "CAUSE other - spool verification: the child exited 0 with an empty result" in out
+            and untouched(c, before), out)
+
+
+def case_spool_child_truncated_result(d):
+    c, before, rc, out, t = spool_hook(d, "--test-hook", "truncated")
+    return (rc == 1 and "CAUSE other - spool verification: the child's result is truncated" in out
+            and untouched(c, before), out)
+
+
+def case_spool_child_zero_items(d):
+    """T121: no gateway, a whole result with no entry: no cause, exit 0."""
+    c = Case(d, bundles())
+    rc, out = c.run()
+    return rc == 0 and "CAUSE" not in out and json.loads((c.state / "status.json").read_text())["gateways"] == {}, out
+
+
+def case_spool_child_group_killed(d):
+    """T107: a stub audit-verify (the child's child) sleeps holding the
+    result pipe; the tick ends within the budget and no process of the
+    group survives."""
+    pidfile = d / "stub.pid"
+    stub = d / "audit-verify-stub"
+    stub.write_text(f"#!/bin/sh\necho $$ > {pidfile}\nexec sleep 300 >/proc/$PPID/fd/1\n")
+    stub.chmod(0o755)
+    c, before, rc, out, t = spool_hook(d, "--audit-verify", stub, "--spool-deadline", "3", timeout=60)
+    pid = int(pidfile.read_text()) if pidfile.exists() else None
+    try:
+        state = pathlib.Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] if pid else "-"
+    except OSError:
+        state = "gone"
+    alive = state not in ("gone", "Z", "X")
+    if alive:
+        os.kill(pid, 9)
+    return (pid is not None and not alive and rc == 1 and "CAUSE spool-timeout" in out and t < 30
+            and untouched(c, before), f"{out}\nstub {pid}: {state}, {t:.1f} s")
+
+
+def quota_case(d, slack: int) -> tuple:
+    c, g = enrolled(d)
+    data = AV.capture(first_boot(g))
+    rc1, out1 = g.send(data, extra=("--spool-quota", len(data) + slack))
+    rc2, out2 = c.run()
+    return c, rc1, rc2, out1 + out2
+
+
+def case_spool_quota_exactly(d):
+    c, rc1, rc2, out = quota_case(d, 0)
+    return rc1 == 0 and rc2 == 0, out
+
+
+def case_spool_quota_one_byte_over(d):
+    c, rc1, rc2, out = quota_case(d, -1)
+    return (rc1 == 2 and "spool-quota" in out and not streams(c) and rc2 == 2
+            and "CAUSE spool-quota gw1:spool-quota gateway gw1: a segment of" in out, out)
+
+
+def receive_refused(d, needle, make) -> tuple:
+    c, g = enrolled(d)
+    path = make(c, g, g.file(g.segment(AV.capture(first_boot(g))), "seg"))
+    before = c.snapshot()
+    return unchanged(c, before, *c.monitor("receive", "gw1", path), needle)
+
+
+def case_receive_a_symlink(d):
+    def link(c, g, path):
+        (d / "link.seg").symlink_to(path)
+        return d / "link.seg"
+    return receive_refused(d, "receive: " + str(d / "link.seg"), link)
+
+
+def case_receive_a_hard_link(d):
+    def hard(c, g, path):
+        os.link(path, d / "hard.seg")
+        return path
+    return receive_refused(d, "has 2 links, not 1", hard)
+
+
+def case_receive_another_owner(d):
+    c, g = enrolled(d)
+    path = g.file(g.segment(AV.capture(first_boot(g))), "seg")
+    before = c.snapshot()
+    return unchanged(c, before, *c.monitor("receive", "gw1", path, inbox_uid=os.getuid() + 1),
+                     f"is owned by uid {os.getuid()}")
+
+
+def case_receive_another_gateways_segment(d):
+    return receive_refused(d, "the segment is gateway gw2's, received as gateway gw1's",
+                           lambda c, g, path: g.file(g.segment(b"x seq=0\n", name="gw2"), "seg"))
+
+
+# --- the clock (D6) ---------------------------------------------------------
+
+
+def clock_case(d, enrolled_at: int, received_at: int, lines: int) -> tuple:
+    """A gateway enrolled at `enrolled_at` whose first boot, received at
+    `received_at`, has `lines` verified lines; one run at NOW."""
+    c = Case(d, bundles())
+    g = Gw(c)
+    g.enrol_new(now=enrolled_at)
+    extra = ["audit: src=ingress Heartbeat lost=0"] * (lines - 14)
+    dev = boot(g.key, 1, AV.RESET_AT_PROVISION + 1, group(bundles()) + extra, tail=0)
+    assert len(dev.lines) - 1 == lines
+    g.receive(dev, now=received_at)
+    return c.run()
+
+
+def case_waiting_a_second_before(d):
+    rc, out = clock_case(d, NOW - WAIT - 60, NOW - WAIT + 1, 200)
+    return rc == 0 and "CAUSE" not in out, out
+
+
+def case_waiting_a_second_after(d):
+    rc, out = clock_case(d, NOW - WAIT - 60, NOW - WAIT - 1, 200)
+    return rc == 2 and f"CAUSE waiting - gateway gw1: no signed checkpoint verified for {WAIT + 1} s" in out, out
+
+
+def case_lagging_at_its_threshold(d):
+    rc, out = clock_case(d, NOW - DAY - 600, NOW - 60, DAY // (2 * HEARTBEAT_S))
+    return rc == 0 and "CAUSE" not in out, out
+
+
+def case_lagging_a_line_under(d):
+    need = DAY // (2 * HEARTBEAT_S)
+    rc, out = clock_case(d, NOW - DAY - 600, NOW - 60, need - 1)
+    return rc == 2 and f"CAUSE lagging - gateway gw1: {need - 1} lines verified in the last {DAY} s" in out, out
+
+
+def case_lagging_warm_up_at_its_threshold(d):
+    rc, out = clock_case(d, NOW - 6 * HOUR, NOW - 60, 6 * HOUR // (2 * HEARTBEAT_S))
+    return rc == 0 and "CAUSE" not in out, out
+
+
+def case_lagging_warm_up_a_line_under(d):
+    need = 6 * HOUR // (2 * HEARTBEAT_S)
+    rc, out = clock_case(d, NOW - 6 * HOUR, NOW - 60, need - 1)
+    return rc == 2 and f"CAUSE lagging - gateway gw1: {need - 1} lines verified in the last {6 * HOUR} s" in out, out
+
+
+# --- reanchor, rotation, reprovision (T38, T39, T58, F55) -------------------
+
+
+def gapped(d, nxt=None) -> tuple:
+    """An anchored gateway, then a boot two resets on (a boot missing): a
+    gap. (case, gateway, the boot's position, the boot)."""
+    c, g, first = anchored(d)
+    nxt = nxt or (lambda key: boot(key, 2, AV.RESET_AT_PROVISION + 3, group(bundles()), tail=0))
+    at = f"{g.gen}:{g.offset}"
+    dev = nxt(g.key)
+    g.receive(raw=dev if isinstance(dev, bytes) else AV.capture(dev))
+    rc, out = c.run()
+    assert rc == 2, out
+    return c, g, at, dev
+
+
+def case_reanchor_recovers_a_gap(d):
+    c, g, at, dev = gapped(d)
+    rc1, out1 = c.monitor("reanchor", "gw1", "--to", at, "--reason", "a boot outside the launcher")
+    rc2, out2 = c.run()
+    return (rc1 == 0 and rc2 == 1 and "discontinuity: gateway gw1 re-anchored at" in out2 and "a boot outside the "
+            "launcher" in out2 and "CAUSE" not in out2 and c.gateway("gw1")["anchor"] == dev.lines[-1].decode(),
+            out1 + out2)
+
+
+def reanchor_refused(d, needle, nxt=None, to=None, reason=("--reason", "recovery")) -> tuple:
+    c, g, at, dev = gapped(d, nxt)
+    before = c.snapshot()
+    return unchanged(c, before, *c.monitor("reanchor", "gw1", "--to", to(at, dev) if to else at, *reason), needle)
+
+
+def case_reanchor_forged_line_before_the_checkpoint(d):
+    return reanchor_refused(d, "the chain does not match", lambda key: forged(AV.capture(
+        boot(key, 2, AV.RESET_AT_PROVISION + 3, group(bundles()), tail=0))))
+
+
+def case_reanchor_checkpoint_under_another_key(d):
+    return reanchor_refused(d, "the signature does not verify under the device key", lambda key: boot(
+        AV.Key(), 2, AV.RESET_AT_PROVISION + 3, group(bundles()), tail=0))
+
+
+def case_reanchor_one_flipped_byte(d):
+    def flipped(key):
+        raw = AV.capture(boot(key, 2, AV.RESET_AT_PROVISION + 3, group(bundles()), tail=0))
+        i = raw.rindex(b" sig=") + 10
+        return raw[:i] + (b"0" if raw[i:i + 1] != b"0" else b"1") + raw[i + 1:]
+    return reanchor_refused(d, "the signature does not verify", flipped)
+
+
+def case_reanchor_another_srk(d):
+    return reanchor_refused(d, "the fresh boot is on another TPM", lambda key: boot(
+        key, 2, AV.RESET_AT_PROVISION + 3, group(bundles()), tail=0, srk=NEW_SRK))
+
+
+def case_reanchor_reset_not_above(d):
+    return reanchor_refused(d, "is not above the anchor's", lambda key: boot(
+        key, 2, AV.RESET_AT_PROVISION + 1, group(bundles()), tail=0))
+
+
+def case_reanchor_not_a_seq_0_boot(d):
+    def second_line(at, dev):
+        gen, off = at.split(":")
+        raw = AV.capture(dev)
+        return f"{gen}:{int(off) + raw.index(dev.lines[1])}"
+    return reanchor_refused(d, "the fresh boot does not start at seq 0", to=second_line)
+
+
+def case_reanchor_without_a_reason(d):
+    return reanchor_refused(d, "reanchor needs a non-empty --reason", reason=())
+
+
+def case_reanchor_no_signed_checkpoint(d):
+    def unsigned(key):
+        dev = AV.Device(key, AV.boot_id(2), AV.RESET_AT_PROVISION + 3)
+        dev.line("audit: ready")
+        dev.events(3)
+        return AV.capture(dev)
+    c, g, first = anchored(d)
+    at = f"{g.gen}:{g.offset}"
+    g.receive(raw=unsigned(g.key))
+    c.run()
+    before = c.snapshot()
+    return unchanged(c, before, *c.monitor("reanchor", "gw1", "--to", at, "--reason", "too soon"),
+                     "holds no signed checkpoint yet")
+
+
+def case_reanchor_feeds_status(d):
+    """F55: the boot's acceptance (release_seq 3) updates the status."""
+    c, g, at, dev = gapped(d, lambda key: boot(key, 2, AV.RESET_AT_PROVISION + 3, group(bundles()), tail=0,
+                                               release=3))
+    rc1, out1 = c.monitor("reanchor", "gw1", "--to", at, "--reason", "recovery")
+    rc2, out2 = c.monitor("status", "gw1")
+    return (rc1 == 0 and rc2 == 0 and "gateway gw1: floor=3" in out2 and "release_seq=3" in out2
+            and f"boot={AV.boot_id(2).hex()}" in out2, out1 + out2)
+
+
+def case_reanchor_below_floor_is_raised(d):
+    c, g, at, dev = gapped(d, lambda key: boot(key, 2, AV.RESET_AT_PROVISION + 3, group(bundles()) + [
+        "policy: unavailable reason=BelowFloor current=1 lost=0"], tail=0))
+    rc1, out1 = c.monitor("reanchor", "gw1", "--to", at, "--reason", "recovery")
+    rc2, out2 = c.run()
+    return rc1 == 0 and rc2 == 1 and "below-floor: boot boot=" in out2, out1 + out2
+
+
+def case_rotate_with_only_unsigned_lines(d):
+    c, g, first = anchored(d)
+    first.events(3)
+    g.receive(raw=AV.capture(raw=first.lines[-3:]))
+    c.run()
+    new = AV.Key()
+    rc1, out1 = g.enrol("--rotate", key=new)
+    g.key = new
+    g.receive(boot(new, 2, AV.RESET_AT_PROVISION + 2, group(bundles()), tail=0))
+    rc2, out2 = c.run()
+    return rc1 == 0 and rc2 == 2 and "CAUSE unverified-tail gw1:" in out2 and "CAUSE" not in out2.replace(
+        "CAUSE unverified-tail", ""), out1 + out2
+
+
+def case_reprovision_discards_the_spool(d):
+    c, g, first = anchored(d)
+    first.events(2)
+    g.receive(raw=AV.capture(raw=first.lines[-2:]))
+    c.run()
+    held = c.spool()
+    rc, out = g.reprovision()
+    return rc == 0 and held and not c.spool() and not streams(c), out
+
+
+# --- floor and status (D8) -------------------------------------------------
+
+
+def floor_case(d, *releases, runs=False) -> tuple:
+    c, g = enrolled(d)
+    devs = [boot(g.key, i + 1, AV.RESET_AT_PROVISION + 1 + i, group(bundles()), tail=0, release=r)
+            for i, r in enumerate(releases)]
+    out = ""
+    if runs:
+        for dev in devs:
+            g.receive(dev)
+            rc, o = c.run()
+            out += o
+    else:
+        g.receive(*devs)
+        rc, out = c.run()
+    return c, rc, out
+
+
+def case_floor_two_then_three(d):
+    c, rc, out = floor_case(d, 2, 3)
+    status = json.loads((c.state / "status.json").read_text())["gateways"]["gw1"]
+    return rc == 0 and status["floor"] == 3 and status["last_accepted"]["release_seq"] == 3, out
+
+
+def case_floor_three_then_two_in_one_capture(d):
+    c, rc, out = floor_case(d, 3, 2)
+    return rc == 1 and "downgrade: boot boot=" in out and "release_seq=2 (below 3)" in out, out
+
+
+def case_floor_three_then_two_across_runs(d):
+    c, rc, out = floor_case(d, 3, 2, runs=True)
+    return rc == 1 and "release_seq=2 (below 3)" in out, out
+
+
+def case_floor_of_one_gateway_leaves_another(d):
+    c = Case(d, bundles())
+    a, b = Gw(c, "gwa"), Gw(c, "gwb")
+    for g, release in ((a, 3), (b, 2)):
+        g.enrol_new()
+        g.receive(boot(g.key, 1, AV.RESET_AT_PROVISION + 1, group(bundles()), tail=0, release=release))
+    rc, out = c.run()
+    rc2, out2 = c.monitor("status", "gwb")
+    return rc == 0 and rc2 == 0 and "gateway gwb: floor=2" in out2, out + out2
+
+
+def case_status_ignores_unverified_bytes(d):
+    c, g, dev = tail_case(d, release=3)
+    rc, out = c.monitor("status", "gw1")
+    return (rc == 0 and "gateway gw1: floor=2" in out and "version=0 slot=A release_seq=2" in out
+            and "group=consistent" in out, out)
+
+
+def case_status_release_without_a_match(d):
+    c = Case(d, bundles() + [(W.release_msgs["rel"], TL.SUBMITTER)])
+    c.monitor("ack", W.releases["rel"], ack_sig(d, "rel"))
+    Gw(c).enrol_new()
+    rc, out = c.monitor("status", "gw1")
+    manifest = hashlib.sha256((W.releases["rel"] / "manifest").read_bytes()).hexdigest()
+    return rc == 0 and f"release {checksum(W.release_msgs['rel'])}: manifest_sha256={manifest} match=no" in out, out
+
+
+def case_below_floor_is_a_finding(d):
+    c, g = enrolled(d)
+    g.receive(boot(g.key, 1, AV.RESET_AT_PROVISION + 1, group(bundles()) + [
+        "policy: unavailable reason=BelowFloor current=1 lost=0"], tail=0))
+    rc, out = c.run()
+    return rc == 1 and "below-floor: boot boot=" in out and "CAUSE" not in out, out
+
+
+def case_other_unavailable_reason_is_a_cause(d):
+    c, g = enrolled(d)
+    g.receive(boot(g.key, 1, AV.RESET_AT_PROVISION + 1, group(bundles()) + [
+        "policy: unavailable reason=RolledBack current=2 lost=0"], tail=0))
+    rc, out = c.run()
+    return (rc == 2 and "CAUSE policy-unavailable gw1:policy-unavailable:" in out and "reason=RolledBack" in out
+            and "FINDING" not in out, out)
+
+
+# --- migrate (D9) ----------------------------------------------------------
+
+
+def m10_case(d, captures=(), pending=None) -> tuple:
+    """A state in M10's shape (an independent fixture: written here, not by
+    the monitor): one gateway anchored by a running node's line, the
+    release `rel` acked. (case, gateway, its device, the anchor line)."""
+    c = Case(d, bundles())
+    g = Gw(c)
+    dev, line, _ = running_node(c, g)
+    state = json.loads(c.snapshot())
+    for k in ("version", "releases", "rebuilders", "attestations"):
+        del state[k]
+    state["acks"] = [checksum(W.release_msgs["rel"])]
+    state["gateways"] = {"gw1": {"pub": g.key.pub.strip(), "anchor_pub": None, "fleet_id": FLEET, "node": "n1",
+                                 "anchor": line, "record": None, "last_received": NOW - 100,
+                                 "captures": [{"file": f, "received": NOW - 100, "examined": "held"} for f in captures]}}
+    if pending is not None:
+        state["gateways"]["gw1"]["pending"] = pending
+    (c.state / "state.json").write_text(json.dumps(state, indent=1, sort_keys=True) + "\n")
+    return c, g, dev, line
+
+
+def case_m10_state_refuses_run(d):
+    c, g, dev, line = m10_case(d)
+    before = c.snapshot()
+    return unchanged(c, before, *c.run(), "is M10-shaped; run `sigsum-monitor migrate` first")
+
+
+def case_migrate_preserves_and_seeds_every_member(d):
+    c, g, dev, line = m10_case(d)
+    m10 = json.loads(c.snapshot())
+    rc, out = c.monitor("migrate", "--release", W.releases["rel"])
+    manifest = (W.releases["rel"] / "manifest").read_bytes()
+    commit = next(l.split("=", 1)[1] for l in manifest.decode().splitlines() if l.startswith("commit="))
+    want = {**m10, "version": 2, "rebuilders": {}, "attestations": [],
+            "releases": {checksum(W.release_msgs["rel"]): {"manifest_sha256": hashlib.sha256(manifest).hexdigest(),
+                                                            "commit": commit, "time": NOW}},
+            "gateways": {"gw1": {"pub": g.key.pub.strip(), "anchor_pub": None, "fleet_id": FLEET, "node": "n1",
+                                 "anchor": line, "record": None, "pending": [], "floor": 2, "last_accepted": None,
+                                 "causes": [], "receipts": 0, "clock": {"base": NOW, "since": NOW}, "history": [],
+                                 "align": line, "spool": {"streams": [], "copies": 0, "refused": 0, "failed": False,
+                                                          "examined": 0}}}}
+    got = json.loads(c.snapshot())
+    return rc == 0 and got == want, out + "\n" + json.dumps(got, sort_keys=True)
+
+
+def case_migrated_gateway_aligns_at_its_anchor(d):
+    c, g, dev, line = m10_case(d)
+    c.monitor("migrate", "--release", W.releases["rel"])
+    g.receive(raw=AV.capture(dev) + more(dev))
+    rc, out = c.run()
+    return rc == 0 and c.gateway("gw1")["anchor"] == dev.lines[-1].decode(), out
+
+
+def case_migrate_an_ack_without_its_directory(d):
+    c, g, dev, line = m10_case(d)
+    before = c.snapshot()
+    return unchanged(c, before, *c.monitor("migrate"), f"acked checksum(s) {checksum(W.release_msgs['rel'])} have no "
+                                                       "--release directory")
+
+
+def case_migrate_a_directory_of_no_ack(d):
+    c, g, dev, line = m10_case(d)
+    before = c.snapshot()
+    return unchanged(c, before, *c.monitor("migrate", "--release", W.releases["rel"], W.releases["rel2"]),
+                     f"(checksum {checksum(W.release_msgs['rel2'])}) matches no ack")
+
+
+def case_migrate_twice_is_a_no_op(d):
+    c, g, dev, line = m10_case(d)
+    c.monitor("migrate", "--release", W.releases["rel"])
+    before = c.snapshot()
+    rc, out = c.monitor("migrate")
+    return rc == 0 and "already migrated" in out and c.snapshot() == before, out
+
+
+def case_migrate_refuses_held_captures(d):
+    c, g, dev, line = m10_case(d, captures=["ab" * 32 + ".cap"])
+    before = c.snapshot()
+    return unchanged(c, before, *c.monitor("migrate", "--release", W.releases["rel"]), "M10 captures are held")
+
+
+def case_migrate_after_drop_capture(d):
+    name = "ab" * 32 + ".cap"
+    c, g, dev, line = m10_case(d, captures=[name])
+    rc1, out1 = c.monitor("drop-capture", "gw1", name, "--reason", "read by M10's monitor")
+    rc2, out2 = c.monitor("migrate", "--release", W.releases["rel"])
+    state = json.loads(c.snapshot())
+    return (rc1 == 0 and rc2 == 0 and state["version"] == 2
+            and [x["id"] for x in state["cleared"]] == [name], out1 + out2)
+
+
+def case_drop_capture_without_a_reason(d):
+    name = "ab" * 32 + ".cap"
+    c, g, dev, line = m10_case(d, captures=[name])
+    before = c.snapshot()
+    return unchanged(c, before, *c.monitor("drop-capture", "gw1", name, "--reason", " "), "non-empty --reason")
+
+
+def case_migrated_acceptance_of_an_ended_boot(d):
+    """An M10 pending acceptance after its boot's last checkpoint, the
+    anchor now in another boot: it can never be signed; exit 2 on every
+    run until cleared by its id."""
+    ident = "ab" * 8
+    acc = {"id": ident, "boot": AV.boot_id(9).hex(), "seq": 40, "where": "boot boot=... seq=40", "release_seq": 2,
+           "group": None, "verified": False, "receipt": NOW - 100}
+    c, g, dev, line = m10_case(d, pending=[acc])
+    c.monitor("migrate", "--release", W.releases["rel"])
+    rc1, out1 = c.run()
+    rc2, out2 = c.run()
+    rc3, out3 = c.monitor("clear", ident, "--reason", "the node rebooted before its next checkpoint")
+    rc4, out4 = c.run()
+    return (rc1 == 2 and rc2 == 2 and f"CAUSE pending {ident} gateway gw1: boot boot=... seq=40: an acceptance after "
+            "its boot's last signed checkpoint, and that boot ended unsigned" in out2 and rc3 == 0 and rc4 == 0
+            and f"cleared {ident}" in out4, out1 + out2 + out3 + out4)
 
 
 CASES = [
@@ -1347,7 +2232,6 @@ CASES = [
     ("a new gateway from its record, then its first capture at reset 1", case_gateway_first_capture),
     ("an old-size honest root is consistent", case_gateway_old_size_root),
     ("a size above the head, cosigned before receipt: exit 2, then 0", case_gateway_above_the_head_then_within),
-    ("a capture exactly 24 h ago is in time", case_gateway_capture_exactly_a_day_after),
     ("a rotation, then a new-key capture at reset + 1", case_gateway_rotation),
     ("a reprovision leaves only the discontinuity, cleared to 0", case_gateway_reprovision),
     ("a reprovision after a FAILED capture leaves both findings", case_gateway_reprovision_after_a_failed_capture),
@@ -1367,7 +2251,6 @@ CASES = [
     ("an M10 acceptance missing root record 7 is not examinable", case_gateway_missing_root_record_7),
     ("a FAILED capture with no verified finding is not examinable", case_gateway_failed_capture),
     ("a continuity gap is not examinable", case_gateway_gap),
-    ("no capture for 24 h + 1 s is not examinable", case_gateway_no_capture_for_a_day),
     ("an old-key capture after a rotation is not examinable", case_gateway_old_key_after_rotation),
     ("a rotation whose first boot is reset + 2 is not examinable", case_gateway_rotation_reset_jump),
     ("a same-boot resume across a key change is not examinable", case_gateway_resume_across_rotation),
@@ -1380,7 +2263,7 @@ CASES = [
     ("reprovision refuses another fleet's record signed by its keys", case_reprovision_another_fleet),
     ("reprovision refuses a record signed by another fleet's keys", case_reprovision_unpinned_signer),
     ("enrol refuses a new gateway already enrolled", case_enrol_new_for_an_enrolled_gateway),
-    ("rotate refuses while the anchor is not current", case_rotate_with_the_anchor_not_current),
+    ("rotate refuses with a signed checkpoint past the anchor", case_rotate_with_the_anchor_not_current),
     ("reprovision refuses with a capture not examined", case_reprovision_with_an_unexamined_capture),
     ("missing state is not examinable", case_missing_state),
     ("an unreadable findings list is not examinable", case_unreadable_findings),
@@ -1404,18 +2287,26 @@ CASES = [
     ("clear refuses an empty reason", case_clear_empty_reason),
     ("a SEAMS=0 override is refused", case_seams_flags_need_seams_binaries),
     ("a seams binary at a default path is refused", case_seams_binary_at_the_default_path),
-    ("a capture repeating a held capture's tail resumes the chain anchor", case_gateway_overlapping_capture_after_a_hold),
-    ("the chain anchor moves past a held capture, the acceptance stays pending", case_gateway_overlapping_capture_still_held),
-    ("a capture that does not resume at the chain anchor changes nothing", case_gateway_capture_not_resuming_is_refused),
-    ("drop-capture with a reason, then the next capture resumes", case_drop_capture_then_the_next_resumes),
-    ("drop-capture refuses an empty reason", case_drop_capture_without_a_reason),
-    ("drop-capture refuses an unknown capture", case_drop_capture_unknown),
+    ("a boot going on after a held acceptance resumes the chain anchor", case_gateway_overlapping_capture_after_a_hold),
+    ("the chain anchor moves past a held acceptance, which stays pending", case_gateway_overlapping_capture_still_held),
+    ("a spool that does not resume at the chain anchor changes nothing", case_gateway_capture_not_resuming_is_refused),
+    ("drop-spool with a reason, then the next boot resumes", case_drop_spool_then_the_next_resumes),
+    ("drop-spool refuses an empty reason", case_drop_spool_without_a_reason),
+    ("drop-spool refuses a --to past the spool's end", case_drop_spool_past_the_end),
+    ("drop-spool refuses a --to inside a line", case_drop_spool_inside_a_line),
     ("a size above the head, then a new capture once it is within: exit 0", case_gateway_above_the_head_then_a_new_capture),
     ("a pending acceptance is judged again into a split view", case_gateway_pending_judged_into_a_split_view),
     ("an acceptance after the last checkpoint, signed in the next capture", case_gateway_tail_acceptance_signed_next),
-    ("an acceptance after the last checkpoint of a boot that ended stays until cleared",
-     case_gateway_tail_acceptance_of_an_ended_boot),
-    ("enrol --from-anchor a node already running", case_enrol_from_anchor),
+    ("the cut without a signed continuation starts at the next boot, a standing cause",
+     case_cut_without_a_signed_continuation),
+    ("the cut includes a signed continuation", case_cut_with_a_signed_continuation),
+    ("clear removes a standing cause by its exact key", case_clear_a_standing_cause_by_its_exact_key),
+    ("clear of a partial key leaves the standing cause", case_clear_a_partial_key_leaves_the_cause),
+    ("clear of another key leaves the standing cause", case_clear_another_key_leaves_the_cause),
+    ("clear of another gateway's key leaves the standing cause", case_clear_another_gateways_key_leaves_the_cause),
+    ("clear of one of two standing causes leaves the other", case_clear_one_of_two_standing_causes),
+    ("enrol --from-anchor a node already running, aligned at its exact anchor line", case_enrol_from_anchor),
+    ("the anchor line absent from the spool is a cause", case_enrol_from_anchor_the_line_absent),
     ("enrol --from-anchor refuses a gateway already enrolled", case_enrol_from_anchor_already_enrolled),
     ("enrol --from-anchor refuses a malformed line", case_enrol_from_anchor_malformed),
     ("enrol --from-anchor refuses a line under another key", case_enrol_from_anchor_under_another_key),
@@ -1427,11 +2318,13 @@ CASES = [
     ("a tool within its timeout returns its output", case_tool_within_its_timeout),
     ("a log served over HTTP is examined", case_log_over_http),
     ("an HTTP body cut short is not examinable", case_log_body_cut_short_over_http),
+    ("a log answering past ACCOUNT_DEADLINE stops the log side, not the spool", case_log_side_past_its_deadline),
     ("an entry under a retired release submitter key is a finding", case_retired_release_key_watched),
     ("an unwatched entry beside a retired release key is not", case_unwatched_key_beside_a_retired_release_key),
     ("ack acks the bytes release verify checked", case_ack_acks_the_bytes_it_verified),
     ("cosignatures exactly 5 min in the future count", case_cosignatures_exactly_5_min_ahead),
     ("the shipped builds at the default paths pass the build check", case_shipped_binaries_at_the_default_paths),
+    ("the shipped builds refuse a spool seam", case_shipped_build_refuses_a_spool_seam),
     ("init keeps the roster's pin in state (D6)", case_init_keeps_the_pin),
     ("init refuses a policy build with another pin (D6)", case_init_refuses_another_pin),
     ("init refuses without --roster-sha256 (D6)", case_init_needs_the_pin),
@@ -1439,6 +2332,74 @@ CASES = [
     ("run refuses a policy build whose pin is not the state's (D6)", case_run_refuses_a_pin_mismatch),
     ("run refuses a policy build that prints no pin (D6)", case_run_refuses_a_build_without_a_pin),
     ("the shipped build with another pin is refused before accounting (D6)", case_shipped_build_with_another_pin),
+    ("a continuation across a rotation verifies", case_spool_continuation_across_rotation),
+    ("a line cut at a rotation reads as a cause", case_spool_cut_line_across_rotation),
+    ("a generation without its header line is refused", case_spool_generation_without_its_header),
+    ("an equal overlap is accepted", case_spool_equal_overlap),
+    ("a conflicting overlap starts a candidate", case_spool_conflicting_overlap),
+    ("the next generation is accepted", case_spool_next_generation),
+    ("a lower generation starts a candidate", case_spool_lower_generation),
+    ("the same nonce continues the stream", case_spool_same_nonce_continues),
+    ("a changed nonce within a generation starts a candidate", case_spool_nonce_changed_within_a_generation),
+    ("run keeps the genuine stream sent first", case_run_keeps_the_genuine_stream_genuine_first),
+    ("run keeps the genuine stream sent second (T52)", case_run_keeps_the_genuine_stream_forged_first),
+    ("neither stream verifies: the conflict stays a cause", case_conflict_neither_verifies),
+    ("both streams verify: equivocation", case_conflict_both_verify),
+    ("further copies are counted, not kept", case_further_copies_are_counted),
+    ("one conflicting copy past the cap: conflict-flood, refused", case_conflict_flood),
+    ("clear removes an unverified conflict stream", case_clear_an_unverified_stream),
+    ("clear refuses a verified conflict stream", case_clear_a_verified_stream_is_refused),
+    ("a hung spool child: spool-timeout, the log side reported, the spool as before", case_spool_hung_past_its_deadline),
+    ("a spool child within its deadline consumes the spool", case_spool_within_its_deadline),
+    ("a crashed spool child: other", case_spool_child_crashes),
+    ("an empty spool result: other (T109)", case_spool_child_empty_result),
+    ("a truncated spool result: other", case_spool_child_truncated_result),
+    ("a whole zero-item result: no cause (T121)", case_spool_child_zero_items),
+    ("the spool child's process group is killed whole (T107)", case_spool_child_group_killed),
+    ("a segment exactly at the spool quota is accepted", case_spool_quota_exactly),
+    ("a segment one byte over the spool quota: spool-quota", case_spool_quota_one_byte_over),
+    ("receive refuses a symlink", case_receive_a_symlink),
+    ("receive refuses a hard-linked file", case_receive_a_hard_link),
+    ("receive refuses a file another uid owns", case_receive_another_owner),
+    ("receive refuses another gateway's segment", case_receive_another_gateways_segment),
+    ("waiting is absent at WAIT - 1 s", case_waiting_a_second_before),
+    ("waiting is raised at WAIT + 1 s", case_waiting_a_second_after),
+    ("lagging is absent at its threshold", case_lagging_at_its_threshold),
+    ("lagging is raised one line under it", case_lagging_a_line_under),
+    ("lagging while warming up is absent at the prorated threshold", case_lagging_warm_up_at_its_threshold),
+    ("lagging while warming up is raised one line under it", case_lagging_warm_up_a_line_under),
+    ("reanchor recovers a gap with a discontinuity finding", case_reanchor_recovers_a_gap),
+    ("reanchor refuses a forged line before the first checkpoint", case_reanchor_forged_line_before_the_checkpoint),
+    ("reanchor refuses a checkpoint under another key", case_reanchor_checkpoint_under_another_key),
+    ("reanchor refuses one flipped byte", case_reanchor_one_flipped_byte),
+    ("reanchor refuses another srk", case_reanchor_another_srk),
+    ("reanchor refuses a reset not above the anchor's", case_reanchor_reset_not_above),
+    ("reanchor refuses a --to that is not a seq-0 boot", case_reanchor_not_a_seq_0_boot),
+    ("reanchor refuses without a reason", case_reanchor_without_a_reason),
+    ("reanchor refuses a boot with no signed checkpoint", case_reanchor_no_signed_checkpoint),
+    ("reanchor's boot updates the status (F55)", case_reanchor_feeds_status),
+    ("reanchor's boot raises its BelowFloor (F55)", case_reanchor_below_floor_is_raised),
+    ("rotate with only unsigned lines past the anchor", case_rotate_with_only_unsigned_lines),
+    ("reprovision discards the spool", case_reprovision_discards_the_spool),
+    ("floor: 2 then 3 is clean", case_floor_two_then_three),
+    ("floor: 3 then 2 in one capture is a downgrade", case_floor_three_then_two_in_one_capture),
+    ("floor: 3 then 2 across runs is a downgrade", case_floor_three_then_two_across_runs),
+    ("one gateway's floor leaves another's", case_floor_of_one_gateway_leaves_another),
+    ("status ignores unverified bytes", case_status_ignores_unverified_bytes),
+    ("status shows a release without a counted match as no", case_status_release_without_a_match),
+    ("BelowFloor is a finding", case_below_floor_is_a_finding),
+    ("another unavailable reason is a cause", case_other_unavailable_reason_is_a_cause),
+    ("an M10-shaped state refuses run", case_m10_state_refuses_run),
+    ("migrate preserves or seeds every member", case_migrate_preserves_and_seeds_every_member),
+    ("a migrated gateway aligns at its anchor line", case_migrated_gateway_aligns_at_its_anchor),
+    ("migrate refuses an ack without its directory", case_migrate_an_ack_without_its_directory),
+    ("migrate refuses a directory of no ack", case_migrate_a_directory_of_no_ack),
+    ("a second migrate changes nothing", case_migrate_twice_is_a_no_op),
+    ("migrate refuses held M10 captures", case_migrate_refuses_held_captures),
+    ("migrate after drop-capture", case_migrate_after_drop_capture),
+    ("drop-capture refuses an empty reason", case_drop_capture_without_a_reason),
+    ("an acceptance after the last checkpoint of a boot that ended stays until cleared",
+     case_migrated_acceptance_of_an_ended_boot),
 ]
 
 

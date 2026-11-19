@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""The fleet's Sigsum monitor (M10 plan C6, D9): a report, not a gate, run
-on a host neither the signing-key nor the submitter-key custodians can
-write. Its custodian alone runs `init`, `enrol`, `ack`, `clear` and
-`drop-capture`.
+"""The fleet's Sigsum monitor (M10 plan C6, D9; M11 plan C3): a report, not
+a gate, run on a host neither the signing-key nor the submitter-key
+custodians can write. Its custodian alone runs `init`, `enrol`, `ack`,
+`clear`, `drop-spool`, `reanchor` and `migrate`.
 
 Usage:
   sigsum-monitor init --state DIR --release-keys DIR --ack-signers FILE
@@ -14,14 +14,21 @@ Usage:
                           [--from-anchor LINE]
                         | --rotate
                         | --reprovision RECORD --record-sigs SIG SIG)
-  sigsum-monitor receive --state DIR GATEWAY CAPTURE
+  sigsum-monitor receive --state DIR GATEWAY SEGMENT_FILE
   sigsum-monitor run --state DIR
+  sigsum-monitor status --state DIR GATEWAY
   sigsum-monitor ack --state DIR RELEASE_DIR ACK_SIG
-  sigsum-monitor clear --state DIR FINDING --reason TEXT
+  sigsum-monitor clear --state DIR KEY --reason TEXT
+  sigsum-monitor drop-spool --state DIR GATEWAY --to GEN:OFFSET --reason TEXT
+  sigsum-monitor reanchor --state DIR GATEWAY --to GEN:OFFSET --reason TEXT
+  sigsum-monitor migrate --state DIR [--release RELEASE_DIR...]
   sigsum-monitor drop-capture --state DIR GATEWAY CAPTURE_FILE --reason TEXT
+                              (an M10-shaped state only, before `migrate`)
 Seams (tests only, refused unless both tool binaries are test-seams
 builds): --release-bin BIN --policy-bin BIN --now SECONDS
---log-url LOG=URL --policy FILE.
+--log-url LOG=URL --policy FILE --inbox-uid UID --spool-quota BYTES
+--account-deadline SECONDS --spool-deadline SECONDS --audit-verify BIN
+--test-hook NAME.
 
 Each run, per log of the trust policy: fetch the tree head and require
 its log signature and a quorum of cosignatures timed in [now - 24 h,
@@ -34,27 +41,58 @@ fleet's ledger copy that `policy verify --ledger` passes under the keys in
 monitor state, or an acked release. Anything else is a finding, persisted
 and reported on every run until `ack` accounts for it or the custodian
 `clear`s it with a reason (kept in the cleared log every run prints).
+This log-side accounting runs first, within ACCOUNT_DEADLINE, and its
+result is written before any spool work (M11 plan D5, S44, S52).
 
-Each run, per gateway, each capture on its own in receipt order:
-`tools/audit-verify --events` from the chain anchor (`--after` the anchor
-line, with `--anchor-pub` after a rotation, or `--from-provisioning` its
-record). A capture that passes moves the chain anchor to its `anchor:`
-line and is deleted; its acceptances join the gateway's pending ones. A
-FAILED capture stays (exit 2), its signed part judged, and the captures
-behind it wait. A capture that does not resume at the chain anchor
-changes nothing (exit 2) and stays until `drop-capture` removes it with a
-reason (kept in the cleared log). Every pending acceptance is judged each
-run: `release_seq` below 2 is a downgrade finding; otherwise its `policy
-logged` group must be whole, and its (size, root) agree with the log's
-view: the checkpoint's root at its size, a consistency proof below it,
-and above it a split view only once the head was cosigned by a quorum at
-or after the capture's receipt (else not yet examinable). One after its
-boot's last signed checkpoint waits while that boot may resume; once a
-later capture shows another boot, it can never be signed. Decided ones
-leave; the rest stay pending, each exit 2 with its id, until decided or
-`clear`ed (an incomplete group, no release_seq line, a log not examined
-this run, a boot that ended unsigned). No capture for more than 24 h is
-exit 2.
+Each gateway's console reaches the monitor as segments (tools/capture-ship:
+a `kozane-segment v1` header line, then bytes of generation `gen` from
+`offset`). `receive` takes one segment file from the inbox (opened without
+following a link: regular, one link, owned by kozane-inbox, S34) and
+spools its bytes by (gen, nonce, offset): a copy of bytes held is counted;
+bytes that continue the stream (the next offset, or offset 0 of the next
+generation) are kept; a disagreement (other bytes at an offset held, a
+lower generation, another nonce within a generation) starts a candidate
+stream: the first copy and the first conflicting one are kept, at most
+CANDIDATES streams, and past that the segment is refused and counted
+under a standing `conflict-flood` cause (S29). A segment that would take
+the gateway's spool past SPOOL_QUOTA is refused under a standing
+`spool-quota` cause (S44). Every generation but a release-2 launcher's
+gen 0 (nonce 0) begins with its header line, which is not guest output
+and is left out when the stream is reassembled.
+
+Each run, after the log side, one child process in its own process group
+verifies every gateway's spool and returns a result; the run writes all
+state, atomically. At SPOOL_DEADLINE the whole group is killed and the
+spool and its state stay as they were (`spool-timeout`); any other end of
+the child than a whole result is `other` (S68, S75). Per gateway, the
+stream is read from where the last run left it: a migrated gateway's (or
+one enrolled `--from-anchor`) first skips up to and including its exact
+anchor line (`unaligned` while that line is absent). The cut (D5): it
+ends at the last signed checkpoint of the last boot that has one; bytes
+after it wait for the next run. If the anchor boot's continuation holds no
+signed checkpoint and a later boot exists, the cut starts at that boot's
+seq 0 and raises a standing `unverified-tail` cause keyed
+GATEWAY:BOOT:RESET:RESTART from that boot's first signed checkpoint (D2).
+`tools/audit-verify --events` judges the cut from the chain anchor
+(`--after`, with `--anchor-pub` after a rotation, or `--from-provisioning`
+its record); a pass moves the anchor to its `anchor:` line. A FAILED cut
+stays (`failed`), its signed part judged; one that does not resume at the
+anchor stays (`gap`) until `drop-spool` or `reanchor`. With two streams,
+the run keeps the one audit-verify accepts past the point where they
+differ, whichever arrived first; both accepted is an `equivocation`
+finding; otherwise `conflict` stands until one is decided or `clear`ed.
+
+Every acceptance is judged as in M10 (its `policy logged` group against
+the log's view; pending until decided or `clear`ed). Per gateway, in
+chain order (D8): the floor, the highest `release_seq` of any verified
+line (2 to begin with); an acceptance below it is a `downgrade` finding;
+`last_accepted` is the last verified acceptance; a verified `policy:
+unavailable reason=BelowFloor` is a finding, any other reason a standing
+`policy-unavailable` cause. The clock (D6) runs on the receipt time of the
+last verified signed checkpoint: `waiting` past WAIT; `lagging` when the
+lines verified in min(24 h, the gateway's history) fall below half the
+heartbeat rate over that window. Each run writes DIR/status.json (the
+floors, last acceptances and acked releases) for the evidence export.
 
 `enrol GATEWAY`, one gateway at a time, the logs and the other gateways
 untouched: `--from-provisioning` a new gateway from tools/provision's
@@ -62,14 +100,31 @@ record, signed by two of its fleet's record keys in state, and with
 `--from-anchor` a node already running, from the SIEM's current anchor
 line (its signature verified under AUDIT_PUB by audit-verify's own check,
 its srk the record's; custodian-attested); `--rotate` a new audit key on
-the same TPM, the anchor current (no capture since it) and kept under the
-old key, pending acceptances carried; `--reprovision` after a TPM2_Clear, the
-record signed by two of its fleet's record keys in state (tools/provision's
-`verify_record`), for this fleet and node, a new SRK and reset 0, every
-capture since the anchor examined up to the first FAILED one: a fresh
-anchor, with a discontinuity finding, one per FAILED capture and one per
-capture behind it. `receive GATEWAY CAPTURE` stores a
-capture with its receipt time.
+the same TPM, refused while the spool holds a signed checkpoint past the
+anchor (the new key's first boot goes through the cut); `--reprovision`
+after a TPM2_Clear, the record signed by two of its fleet's record keys in
+state (tools/provision's `verify_record`), for this fleet and node, a new
+SRK and reset 0, once every segment received has been run: a fresh
+anchor, the spool discarded, with a discontinuity finding (and a
+failed-spool one when the last run's cut FAILED).
+
+`drop-spool GATEWAY --to GEN:OFFSET` moves the gateway's read position
+forward to a line start it holds. `reanchor GATEWAY --to GEN:OFFSET`
+recovers a gap at a boot that starts there: `audit-verify --fresh-boot`
+the stored anchor verifies it from seq 0 to its last signed checkpoint
+(the anchor's srk, a reset above it); its lines feed the floor and status,
+and a discontinuity finding records the reason. `clear KEY` removes a
+finding, a pending acceptance, a standing cause (its exact key) or a
+conflict's stream not yet verified. Each needs a reason, kept in the
+cleared log.
+
+`migrate` turns an M10 state into this one (D9): new members enter only
+there, each gateway seeded with floor 2, an empty spool aligned to its
+anchor line, the clock started now; `--release DIR...` gives each acked
+release's directory, whose checksum is recomputed (an ack without a
+directory, or a directory of no ack, is refused). Every other command
+refuses an M10-shaped state; a second migrate changes nothing. An M10
+state holding captures is refused: `drop-capture` them first.
 
 `init --roster-sha256 FILE` (M10 Phase 4 D6) keeps the key host's
 roster.sha256 (64 hex digits and LF) in state, once the policy build's
@@ -82,23 +137,31 @@ monitor state (`release verify`: signatures, proof, media, trust blob),
 and ACK_SIG is the owner ack key's `ssh-keygen -Y sign -n
 kozane-release-ack` signature over the release's checksum (32 bytes),
 checked against the allowed-signers file in state. The checksum joins the
-ack list and its findings go, in one write.
+ack list with its manifest's sha256, commit and the ack time, and its
+findings go, in one write.
 
 State: DIR/state.json (checkpoints, gateways with their chain anchor,
-captures and pending acceptances, ack list, findings, cleared log),
-replaced by rename, so the ack list and the findings change in one
-atomic step; the key directories and record keys are written once, at
-`init`; captures are written once under DIR/gateways/, named by digest,
-before state.json names them.
+spool streams, pending acceptances, floor, causes and clock, ack list,
+findings, cleared log), replaced by rename; spooled bytes are written once
+under DIR/spool/GATEWAY/, named by digest, before state.json names them,
+and removed once it no longer does.
 
-Exit: 1 when any finding stands (listed, with any exit-2 causes); else 2
-when any subject could not be examined, each with its cause, and for
-every refused command or internal error; else 0.
+`run` prints `cleared ...` lines, `FINDING <id> <kind>: <detail>` lines,
+then one line per cause:
+
+  CAUSE <code> <key> <detail>
+
+<code> is one of CAUSES; <key> is what `clear` takes for a standing cause,
+a pending acceptance or a conflict, `-` for a cause that goes by itself.
+Exit: 1 when any finding stands; else 2 when any cause does, and for every
+refused command or internal error; else 0.
 Control class: detection or audit only.
 """
 
 import argparse
 import base64
+import bisect
+import copy
 import hashlib
 import http.client
 import importlib.machinery
@@ -106,8 +169,11 @@ import importlib.util
 import json
 import os
 import pathlib
+import pwd
 import re
 import shutil
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -119,6 +185,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
+import hostspec as H  # noqa: E402
 import pin as gpin  # noqa: E402
 RELEASE_BIN = ROOT / "build/release/target/release/release"
 POLICY_BIN = ROOT / "build/policy/target/release/policy"
@@ -131,19 +198,56 @@ ACK_NAMESPACE = "kozane-release-ack"
 WINDOW_PAST, WINDOW_FUTURE = 24 * 3600, 5 * 60
 RESPONSE_MAX = 4 << 20
 HEAD_MAX = 64 << 10
-CAPTURE_MAX = 64 << 20
+# crates/layout (M11 plan D3, D4): a segment, its header included.
+CAPTURE_MAX = H.capture_const("CAPTURE_MAX")
+SEGMENT_HEADER_MAX = H.capture_const("SEGMENT_HEADER_MAX")
 TOOL_TIMEOUT = 600
+# The tick's budget (M11 plan D5): ACCOUNT_DEADLINE + SPOOL_DEADLINE +
+# NOTIFY_TIMEOUT < TimeoutStartSec < the hourly timer's period, checked by
+# tools/monitorhost on the rendered units.
+ACCOUNT_DEADLINE = 900
+SPOOL_DEADLINE = 1800
+# The clock (M11 plan D6), from crates/layout: an idle node prints a
+# heartbeat every HEARTBEAT_S and signs a checkpoint every CHECKPOINT_EVERY
+# lines, so a checkpoint interval is their product (64 min).
+HEARTBEAT_S = H.audit_const("HEARTBEAT_S")
+CHECKPOINT_EVERY = H.audit_const("CHECKPOINT_EVERY")
+WAIT_CHECKPOINTS = 4
+WAIT = WAIT_CHECKPOINTS * HEARTBEAT_S * CHECKPOINT_EVERY
+LAG_WINDOW = 24 * 3600
+# The spool (M11 plan D5): a gateway's held bytes, and its streams (the
+# first copy and the first conflicting one).
+SPOOL_QUOTA = 4 * CAPTURE_MAX
+CANDIDATES = 2
+INBOX_USER = "kozane-inbox"
+ZERO_NONCE = "0" * 32
+SEGMENT = re.compile(rb"kozane-segment v1 gateway=([a-z0-9][a-z0-9_-]{0,62}) gen=(0|[1-9][0-9]{0,17}) "
+                     rb"nonce=([0-9a-f]{32}) offset=(0|[1-9][0-9]{0,17}) length=([1-9][0-9]{0,17})\n")
+# Every cause code `run` prints (the set kozane-notify enforces, M11 plan
+# D7, T103): unknown codes are `other` there.
+CAUSES = ("accounting", "log", "pending", "anchor", "failed", "gap", "unaligned", "unverified-tail", "conflict",
+          "conflict-flood", "spool-quota", "spool-timeout", "waiting", "lagging", "policy-unavailable", "other")
+# Test hooks of the spool child, between its work and its result.
+HOOKS = ("hang", "crash", "empty", "truncated")
 # What `release verify` reads of a release directory; `ack` copies these.
 RELEASE_FILES = ("manifest", "manifest.sig", "manifest.sigsum-proof", "published.img", "boot.desc")
-# The first release whose `policy` PD requires a proof (M10): an acceptance
-# reporting an older release_seq came from an image that does not.
+# The first release whose `policy` PD requires a proof (M10): every
+# gateway's floor starts there (M11 plan D9).
 M10_RELEASE_SEQ = 2
 GATEWAY = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")
-STATE_KEYS = {"logs", "fleets", "gateways", "acks", "findings", "cleared", "genesis_pin"}
+STATE_KEYS_M10 = {"logs", "fleets", "gateways", "acks", "findings", "cleared", "genesis_pin"}
+STATE_KEYS = STATE_KEYS_M10 | {"version", "releases", "rebuilders", "attestations"}
+STATE_VERSION = 2
+GATEWAY_KEYS = {"pub", "anchor_pub", "fleet_id", "node", "anchor", "record", "pending", "spool", "floor",
+                "last_accepted", "causes", "receipts", "clock", "history", "align"}
 
 
 class Unexaminable(Exception):
     """A subject that could not be examined: exit 2 with its cause."""
+
+    def __init__(self, msg: str, code: str = "other"):
+        super().__init__(msg)
+        self.code = code
 
 
 def sha256(*parts: bytes) -> bytes:
@@ -357,31 +461,40 @@ def fetch_leaves(base: str, start: int, end: int) -> list:
 # --- state -----------------------------------------------------------------
 
 
-def load_state(d: pathlib.Path) -> dict:
+def read_state(d: pathlib.Path) -> dict:
+    """The state file in either shape: M10's, or this one's."""
     try:
         state = json.loads((d / "state.json").read_text())
     except (OSError, ValueError) as e:
         raise Unexaminable(f"the monitor state {d}/state.json: {e}")
-    if not isinstance(state, dict) or set(state) != STATE_KEYS \
+    if not isinstance(state, dict) or set(state) not in (STATE_KEYS, STATE_KEYS_M10) \
             or not isinstance(state["findings"], list) or not all(isinstance(f, dict) and "id" in f for f in state["findings"]):
         raise Unexaminable(f"the monitor state {d}/state.json: not the monitor's shape ({', '.join(sorted(STATE_KEYS))})")
-    # A state written before captures were verified one by one: no pending
-    # acceptances, and a held capture is read again from the anchor.
-    for g in state["gateways"].values():
-        g.setdefault("pending", [])
-        for c in g["captures"]:
-            if c["examined"] == "held":
-                c["examined"] = None
+    return state
+
+
+def load_state(d: pathlib.Path) -> dict:
+    """The state, refused in M10's shape: its new members enter through
+    `migrate` alone, never through defaults here (M11 plan D9)."""
+    state = read_state(d)
+    if set(state) == STATE_KEYS_M10:
+        raise Unexaminable(f"the monitor state {d}/state.json is M10-shaped; run `sigsum-monitor migrate` first")
+    if state["version"] != STATE_VERSION or not all(set(g) == GATEWAY_KEYS for g in state["gateways"].values()):
+        raise Unexaminable(f"the monitor state {d}/state.json: not the monitor's shape (version {STATE_VERSION})")
     return state
 
 
 def save_state(d: pathlib.Path, state: dict):
-    tmp = d / "state.json.new"
+    write_json(d, "state.json", state)
+
+
+def write_json(d: pathlib.Path, name: str, value: dict):
+    tmp = d / f"{name}.new"
     with open(tmp, "w") as f:
-        f.write(json.dumps(state, indent=1, sort_keys=True) + "\n")
+        f.write(json.dumps(value, indent=1, sort_keys=True) + "\n")
         f.flush()
         os.fsync(f.fileno())
-    os.replace(tmp, d / "state.json")
+    os.replace(tmp, d / name)
     fd = os.open(d, os.O_RDONLY)
     try:
         os.fsync(fd)
@@ -442,8 +555,12 @@ def tools(a) -> str:
         seams = seams or want
         if seams != want:
             raise Unexaminable("--release-bin and --policy-bin must both be given or both left out")
-    if seams == "SEAMS=0" and (a.now is not None or a.log_url or a.policy):
-        raise Unexaminable("--now, --log-url and --policy are test seams; they need the test-seams binaries")
+    if seams == "SEAMS=0" and (a.now is not None or a.log_url or a.policy or a.inbox_uid is not None
+                               or a.spool_quota is not None or a.account_deadline is not None
+                               or a.spool_deadline is not None or a.audit_verify or a.test_hook):
+        raise Unexaminable("--now, --log-url, --policy, --inbox-uid, --spool-quota, --account-deadline, "
+                           "--spool-deadline, --audit-verify and --test-hook are test seams; they need the test-seams "
+                           "binaries")
     return seams
 
 
@@ -536,55 +653,206 @@ def examine_log(a, log_hex: str, url: str, entry: dict, policy: dict, now: int, 
     return new, found
 
 
-def cmd_run(a, d: pathlib.Path) -> int:
-    state = load_state(d)
-    check_pin(a, state["genesis_pin"])
-    causes, now = [], int(time.time()) if a.now is None else a.now
-    policy = parse_policy(a.policy_text)
-    urls = dict(policy["logs"])
-    for item in a.log_url:
-        log_hex, _, url = item.partition("=")
-        urls[log_hex] = url
+class Expired(Exception):
+    """ACCOUNT_DEADLINE passed during the log side."""
+
+
+def expire(signum, frame):
+    raise Expired()
+
+
+def add_findings(state: dict, found: list):
+    known = {f["id"] for f in state["findings"]}
+    for f in found:
+        if f["id"] not in known:
+            state["findings"].append(f)
+            known.add(f["id"])
+
+
+def account(a, d: pathlib.Path, state: dict, policy: dict, urls: dict, now: int) -> tuple:
+    """The log side: (each examined log's view, causes). Each log's entry and
+    findings go into `state` as it is examined."""
+    causes, views = [], {}
     try:
         watched = watched_keys(d, state)
         sums = accounted(a, d, state)
     except Unexaminable as e:
         # Without the accounted set no leaf can be decided: no log advances.
-        causes.append(f"accounting: {e}")
-        watched = sums = None
-    views = {}
+        return views, [("accounting", None, f"accounting: {e}")]
     for log_hex in sorted(policy["logs"]):
         entry = state["logs"].get(log_hex, {"size": 0, "root": sha256().hex(), "frontier": [], "cosigs": {}})
-        if sums is None:
-            continue
         if not urls.get(log_hex):
-            causes.append(f"log {log_hex}: no URL")
+            causes.append(("log", None, f"log {log_hex}: no URL"))
             continue
         try:
             new, found = examine_log(a, log_hex, urls[log_hex], entry, policy, now, watched, sums)
         except Unexaminable as e:
-            causes.append(f"log {log_hex}: {e}")
+            causes.append(("log", None, f"log {log_hex}: {e}"))
             continue
-        state["logs"][log_hex] = views[log_hex] = new
+        # The findings before the view: ACCOUNT_DEADLINE's alarm between the
+        # two leaves the log to be examined again, never a finding lost.
         known = {f["id"] for f in state["findings"]}
         state["findings"] += [f for f in found if f["id"] not in known]
+        state["logs"][log_hex] = views[log_hex] = new
+    return views, causes
+
+
+def cmd_run(a, d: pathlib.Path) -> int:
+    state = load_state(d)
+    check_pin(a, state["genesis_pin"])
+    now = int(time.time()) if a.now is None else a.now
+    policy = parse_policy(a.policy_text)
+    urls = dict(policy["logs"])
+    for item in a.log_url:
+        log_hex, _, url = item.partition("=")
+        urls[log_hex] = url
+    # The log side first, written before any spool work: its findings are
+    # reported whatever the spool does (S44, S52).
+    previous = signal.signal(signal.SIGALRM, expire)
+    signal.setitimer(signal.ITIMER_REAL, a.account_deadline)
+    try:
+        views, causes = account(a, d, state, policy, urls, now)
+    except Expired:
+        views, causes = {}, [("accounting", None, f"accounting: past ACCOUNT_DEADLINE ({a.account_deadline} s)")]
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+    save_state(d, state)
+    result, failed = spool_child(a, d, state, urls, views, now)
     spent = []
+    if failed:
+        causes.append(failed)
+    else:
+        for gw, r in sorted(result["gateways"].items()):
+            spent += [spool_dir(d, gw) / f for f in referenced(state["gateways"][gw]) - referenced(r["entry"])]
+            state["gateways"][gw] = r["entry"]
+            add_findings(state, r["findings"])
+            state["cleared"] += r["cleared"]
+            causes += [tuple(c) for c in r["causes"]]
     for gw in sorted(state["gateways"]):
         g = state["gateways"][gw]
-        try:
-            new, found, why = examine_gateway(d, gw, g, policy, urls, views, now)
-        except Unexaminable as e:
-            new, found, why = g, [], [str(e)]
-        kept = {c["file"] for c in new["captures"]}
-        spent += [d / "gateways" / gw / c["file"] for c in g["captures"] if c["file"] not in kept]
-        state["gateways"][gw] = new
-        causes += [f"gateway {gw}: {c}" for c in why]
-        known = {f["id"] for f in state["findings"]}
-        state["findings"] += [f for f in found if f["id"] not in known]
+        causes += [(c["code"], c["key"], f"gateway {gw}: {c['detail']}") for c in g["causes"]]
+        causes += clock(gw, g, now)
     save_state(d, state)
+    write_json(d, "status.json", status_of(state, now))
     for path in spent:
         path.unlink(missing_ok=True)
     return report(state, causes)
+
+
+def spool_child(a, d: pathlib.Path, state: dict, urls: dict, views: dict, now: int) -> tuple:
+    """(the child's result, None), or (None, the cause) when it returned no
+    whole result. The child runs in its own process group, which is killed
+    whole at the deadline: an audit-verify it started may still hold the
+    result pipe (S68, S75)."""
+    job = json.dumps({"policy": a.policy_text, "urls": urls, "views": views, "now": now,
+                      "audit_verify": a.audit_verify, "hook": a.test_hook}).encode()
+    try:
+        p = subprocess.Popen([sys.executable, "-I", "-B", str(pathlib.Path(__file__).resolve()), "spool-child",
+                              "--state", str(d)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, start_new_session=True)
+    except OSError as e:
+        return None, ("other", None, f"spool verification: {e}")
+    try:
+        out, err = p.communicate(job, timeout=a.spool_deadline)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        p.wait()
+        for pipe in (p.stdin, p.stdout, p.stderr):
+            pipe.close()
+        return None, ("spool-timeout", None, f"spool verification: past SPOOL_DEADLINE ({a.spool_deadline} s); the "
+                                             "spool and its state are as they were")
+    if p.returncode != 0:
+        why = err.decode(errors="replace").strip()[-300:]
+        return None, ("other", None, f"spool verification: the child exited {p.returncode}" + (f": {why}" if why else ""))
+    try:
+        return child_result(out, state), None
+    except Unexaminable as e:
+        return None, ("other", None, f"spool verification: {e}")
+
+
+def child_result(raw: bytes, state: dict) -> dict:
+    """The child's whole result, one entry per gateway; anything else is
+    refused, never read as "nothing to verify" (T109)."""
+    if not raw:
+        raise Unexaminable("the child exited 0 with an empty result")
+    try:
+        result = json.loads(raw)
+    except ValueError:
+        raise Unexaminable("the child's result is truncated or not JSON")
+    if not isinstance(result, dict) or set(result) != {"gateways"} or set(result["gateways"]) != set(state["gateways"]) \
+            or not all(set(r) == {"entry", "findings", "causes", "cleared"} and set(r["entry"]) == GATEWAY_KEYS
+                       and all(c[0] in CAUSES for c in r["causes"]) for r in result["gateways"].values()):
+        raise Unexaminable("the child's result is not one whole entry per gateway")
+    return result
+
+
+def cmd_spool_child(d: pathlib.Path) -> int:
+    """The spool's verification (D5): the job on stdin, the result on
+    stdout. It writes nothing else; the parent writes all state."""
+    job = json.loads(sys.stdin.buffer.read())
+    state = load_state(d)
+    policy = parse_policy(job["policy"])
+    out = {gw: examine_gateway(d, gw, state["gateways"][gw], policy, job["urls"], job["views"], job["now"],
+                               job["audit_verify"]) for gw in sorted(state["gateways"])}
+    raw = (json.dumps({"gateways": out}) + "\n").encode()
+    # Test hooks (C3): between the work and its result.
+    if job["hook"] == "hang":
+        time.sleep(3600)
+    elif job["hook"] == "crash":
+        os._exit(3)
+    elif job["hook"] == "empty":
+        os._exit(0)
+    elif job["hook"] == "truncated":
+        raw = raw[:len(raw) // 2]
+    sys.stdout.buffer.write(raw)
+    sys.stdout.buffer.flush()
+    return 0
+
+
+def clock(gw: str, g: dict, now: int) -> list:
+    """D6's causes, on the receipt time of the last verified signed
+    checkpoint: `waiting` past WAIT; `lagging` when the lines verified in
+    min(24 h, the gateway's history) fall below half the heartbeat rate
+    over that window, so a gateway warming up is held to its share."""
+    causes, base = [], g["clock"]["base"]
+    if now - base > WAIT:
+        causes.append(("waiting", None, f"gateway {gw}: no signed checkpoint verified for {now - base} s (the last "
+                                        f"received at {base}; WAIT is {WAIT} s)"))
+    window = max(0, min(LAG_WINDOW, now - g["clock"]["since"]))
+    need = window // (2 * HEARTBEAT_S)
+    lines = sum(n for t, n in g["history"] if t > now - window)
+    if lines < need:
+        causes.append(("lagging", None, f"gateway {gw}: {lines} lines verified in the last {window} s, below half the "
+                                        f"heartbeat rate ({need})"))
+    return causes
+
+
+def matched(state: dict, checksum: str) -> bool:
+    """Whether a counted rebuild attestation matched the release (D17)."""
+    return any(x.get("checksum") == checksum and x.get("verdict") == "match" for x in state["attestations"])
+
+
+def status_of(state: dict, now: int) -> dict:
+    """D8: each gateway's floor and last acceptance, and each acked
+    release's manifest sha256 and whether a counted rebuild matched it."""
+    return {"time": now,
+            "gateways": {gw: {"floor": g["floor"], "last_accepted": g["last_accepted"]}
+                         for gw, g in sorted(state["gateways"].items())},
+            "releases": {c: {**state["releases"][c], "match": "yes" if matched(state, c) else "no"} for c in state["acks"]}}
+
+
+def report(state: dict, causes: list) -> int:
+    for c in state["cleared"]:
+        print(f"cleared {c['id']} at {c['time']}: {c['reason']}")
+    for f in state["findings"]:
+        print(f"FINDING {f['id']} {f['kind']}: {f['detail']}" + (f" checksum={f['checksum']}" if "checksum" in f else ""))
+    for code, key, detail in causes:
+        print(f"CAUSE {code} {key or '-'} {detail}")
+    return 1 if state["findings"] else 2 if causes else 0
 
 
 # --- gateways --------------------------------------------------------------
@@ -666,15 +934,27 @@ NOT_RESUMED = re.compile(r"^FAIL: (the capture does not resume at the anchor|the
                          r"\S+ does not match the provisioning record)", re.M)
 
 
-def audit_verify(g: dict, capture: pathlib.Path) -> tuple:
-    """`audit-verify --events` over one capture, from the chain anchor (or
-    the record): (exit code, output)."""
+ACCEPTED_AT = re.compile(r"policy: accepted version=(\d+) slot=([AB]) lost=\d+")
+UNAVAILABLE = re.compile(r"policy: unavailable reason=(\w+) current=\S+ lost=\d+")
+FIRST_BOOT = re.compile(r"^boot 0: boot=([0-9a-f]{32}) reset=(\d+) restart=(\d+) seq=", re.M)
+
+
+def audit_module():
+    return tool_module("audit_verify", AUDIT_VERIFY)
+
+
+def audit_verify(g: dict, data: bytes, binary: str = None, fresh: bool = False) -> tuple:
+    """`audit-verify --events` over `data`, from the chain anchor (or the
+    record; for `reanchor`, `--fresh-boot` the anchor): (exit code,
+    output)."""
     with tempfile.TemporaryDirectory(prefix="sigsum-monitor-") as s:
         s = pathlib.Path(s)
         (s / "audit.pub").write_text(g["pub"] + "\n")
-        args = [sys.executable, "-B", str(AUDIT_VERIFY), "--events", "--pub", str(s / "audit.pub")]
+        (s / "capture").write_bytes(data)
+        args = [binary] if binary else [sys.executable, "-B", str(AUDIT_VERIFY)]
+        args += ["--events", "--pub", str(s / "audit.pub")]
         if g["anchor"] is not None:
-            args += ["--after", g["anchor"]]
+            args += ["--fresh-boot" if fresh else "--after", g["anchor"]]
             if g["anchor_pub"] is not None:
                 (s / "anchor.pub").write_text(g["anchor_pub"] + "\n")
                 args += ["--anchor-pub", str(s / "anchor.pub")]
@@ -682,15 +962,16 @@ def audit_verify(g: dict, capture: pathlib.Path) -> tuple:
             (s / "record").write_text(g["record"])
             args += ["--from-provisioning", str(s / "record")]
         try:
-            r = subprocess.run([*args, str(capture)], capture_output=True, text=True, timeout=TOOL_TIMEOUT)
+            r = subprocess.run([*args, str(s / "capture")], capture_output=True, text=True, timeout=TOOL_TIMEOUT)
         except (OSError, subprocess.TimeoutExpired) as e:
             raise Unexaminable(f"audit-verify: {e}")
     if r.returncode not in (0, 1):
         raise Unexaminable(f"audit-verify: {(r.stdout + r.stderr).strip()}")
-    if "the --after anchor's signature does not verify under the device key" in r.stdout:
-        raise Unexaminable("audit key changed; enrol (the stored anchor does not verify under its audit.pub)")
-    if "the --after anchor's signature does not verify" in r.stdout:
-        raise Unexaminable("audit-verify: the stored anchor's signature does not verify under the old key (--anchor-pub)")
+    if "anchor's signature does not verify under the device key" in r.stdout:
+        raise Unexaminable("audit key changed; enrol (the stored anchor does not verify under its audit.pub)", "anchor")
+    if "anchor's signature does not verify" in r.stdout:
+        raise Unexaminable("audit-verify: the stored anchor's signature does not verify under the old key (--anchor-pub)",
+                           "anchor")
     return r.returncode, r.stdout
 
 
@@ -703,7 +984,8 @@ def anchor_boot(g: dict):
 
 def judge(gw: str, acc: dict, open_boot, policy: dict, urls: dict, views: dict):
     """One acceptance: ('finding', finding), ('cause', detail), ('wait',
-    None) while its boot may still resume, or None once decided clean."""
+    None) while its boot may still resume, or None once decided clean. One
+    below the floor was reported when it was read (D8)."""
     where = acc["where"]
     if not acc["verified"]:
         if acc["boot"] == open_boot:
@@ -711,10 +993,6 @@ def judge(gw: str, acc: dict, open_boot, policy: dict, urls: dict, views: dict):
         return "cause", f"{where}: an acceptance after its boot's last signed checkpoint, and that boot ended unsigned"
     if acc["release_seq"] is None:
         return "cause", f"{where}: no release_seq line right after the acceptance"
-    if acc["release_seq"] < M10_RELEASE_SEQ:
-        return "finding", finding("downgrade", gateway=gw, detail=f"{where}: release_seq={acc['release_seq']} "
-                                                                  f"(below {M10_RELEASE_SEQ}): an image without the "
-                                                                  "proof check accepted a bundle")
     if acc["group"] is None:
         return "cause", f"{where}: its policy logged group is incomplete"
     log, size, root = acc["group"]
@@ -724,88 +1002,584 @@ def judge(gw: str, acc: dict, open_boot, policy: dict, urls: dict, views: dict):
     return verdict
 
 
-def read_capture(gw: str, out: str, receipt: int) -> list:
+def boot_of(desc: str):
+    m = re.search(r"boot=([0-9a-f]{32})", desc)
+    return m[1] if m else None
+
+
+def pending_id(gw: str, boot_id, seq: int) -> str:
+    return sha256(json.dumps(["pending", gw, boot_id, seq]).encode()).hex()[:16]
+
+
+def read_capture(gw: str, out: str, receipts: dict) -> list:
     """The acceptances in audit-verify's output, as `judge` and the state's
-    pending list take them."""
+    pending list take them, each with its line's receipt time."""
     boots = {int(i): desc for i, desc, _ in BOOT.findall(out)}
     out_accs = []
     for acc in acceptances(out):
         desc = boots.get(acc["boot"], "")
-        boot_id = re.search(r"boot=([0-9a-f]{32})", desc)
-        boot_id = boot_id[1] if boot_id else None
+        boot_id = boot_of(desc)
         group = acc["group"] and [acc["group"][0], acc["group"][1], acc["group"][2].hex()]
-        out_accs.append({"id": sha256(json.dumps(["pending", gw, boot_id, acc["seq"]]).encode()).hex()[:16],
-                         "boot": boot_id, "seq": acc["seq"], "where": f"boot {desc} seq={acc['seq']}",
-                         "release_seq": acc["release_seq"], "group": group, "verified": acc["verified"],
-                         "receipt": receipt})
+        out_accs.append({"id": pending_id(gw, boot_id, acc["seq"]), "boot": boot_id, "seq": acc["seq"],
+                         "where": f"boot {desc} seq={acc['seq']}", "release_seq": acc["release_seq"], "group": group,
+                         "verified": acc["verified"], "receipt": receipts[(acc["boot"], acc["seq"])]})
     return out_accs
 
 
-def examine_gateway(d: pathlib.Path, gw: str, g: dict, policy: dict, urls: dict, views: dict, now: int) -> tuple:
-    """(the gateway's new entry, findings, causes). Each capture, in receipt
-    order, is verified on its own from the chain anchor, which advances to
-    its `anchor:` line once audit-verify passes; its acceptances join the
-    pending ones, and every pending acceptance is judged again each run."""
-    causes, found = [], []
-    if now - g["last_received"] > WINDOW_PAST:
-        causes.append(f"no capture received for more than 24 h (the last at {g['last_received']})")
+def floor_pass(gw: str, floor: int, out: str, receipt: int) -> tuple:
+    """D8 over the verified lines of audit-verify's output, in chain order:
+    (the floor, the last acceptance or None, findings, standing causes as
+    (key, code, detail), the pending ids of acceptances below the floor)."""
+    boots = {int(i): desc for i, desc, _ in BOOT.findall(out)}
+    lines = {(int(b), int(s)): body for b, s, v, body in EVENT.findall(out) if v == "yes"}
+    last, found, standing, below = None, [], [], set()
+    for (boot, seq), body in sorted(lines.items()):
+        desc = boots.get(boot, "")
+        m = UNAVAILABLE.fullmatch(body)
+        if m and m[1] == "BelowFloor":
+            found.append(finding("below-floor", gateway=gw, detail=f"boot {desc} seq={seq}: policy refused a bundle "
+                                                                   "below its floor (BelowFloor)"))
+        elif m:
+            standing.append((f"{gw}:policy-unavailable:{boot_of(desc)}:{seq}", "policy-unavailable",
+                             f"boot {desc} seq={seq}: policy: unavailable reason={m[1]}"))
+        m = RELEASE_SEQ.fullmatch(body)
+        if not m:
+            continue
+        release_seq = int(m[1])
+        acc = ACCEPTED_AT.fullmatch(lines.get((boot, seq - 1), ""))
+        if acc:
+            ident = pending_id(gw, boot_of(desc), seq - 1)
+            if release_seq < floor:
+                below.add(ident)
+                found.append(finding("downgrade", gateway=gw, detail=f"boot {desc} seq={seq - 1}: release_seq="
+                                                                     f"{release_seq} (below {floor}): an acceptance "
+                                                                     "of a release older than one already verified"))
+            last = {"id": ident, "boot": boot_of(desc), "seq": seq - 1, "version": int(acc[1]), "slot": acc[2],
+                    "release_seq": release_seq, "receipt": receipt, "group": "pending"}
+        floor = max(floor, release_seq)
+    return floor, last, found, standing, below
+
+
+def stand(g: dict, key: str, code: str, detail: str, now: int):
+    """A standing cause: reported on every run until `clear KEY`; raised
+    again, it is counted."""
+    for c in g["causes"]:
+        if c["key"] == key:
+            c["count"] += 1
+            c["detail"] = detail
+            return
+    g["causes"].append({"key": key, "code": code, "detail": detail, "time": now, "count": 1})
+
+
+def lines_of(data: bytes, begin: int) -> list:
+    """(start, end past its LF, text without its CRs) of each whole line
+    of `data` from `begin`."""
+    out, at = [], begin
+    while (nl := data.find(b"\n", at)) >= 0:
+        out.append((at, nl + 1, data[at:nl].rstrip(b"\r")))
+        at = nl + 1
+    return out
+
+
+def line_end(data: bytes, line: bytes):
+    """The offset just past the first line of `data` that is exactly
+    `line`, CRs aside, or None."""
+    at = 0
+    while (i := data.find(line, at)) >= 0:
+        end = i + len(line)
+        while data[end:end + 1] == b"\r":
+            end += 1
+        if (i == 0 or data[i - 1:i] == b"\n") and data[end:end + 1] == b"\n":
+            return end + 1
+        at = i + 1
+    return None
+
+
+def cut(av, data: bytes, begin: int, continuation: bool):
+    """D5's cut of `data` from `begin`: (start, end, skipped), or None while
+    it holds no signed checkpoint. It ends after the last signed checkpoint
+    line. When `continuation` (the anchor's boot may go on) and the lines
+    before the first seq-0 line hold audit lines but no signed checkpoint,
+    it starts at that seq-0 line and `skipped` says so. A line is judged
+    signed here by audit-verify's own parser only; audit-verify judges the
+    cut itself."""
+    lines = lines_of(data, begin)
+    signed = [i for i, (_, _, text) in enumerate(lines) if av.parse_signed(text)]
+    if not signed:
+        return None
+    start, skipped = begin, False
+    if continuation:
+        trailers = [(i, av.TRAILER.match(text)) for i, (_, _, text) in enumerate(lines)]
+        zero = next((i for i, t in trailers if t and t["seq"] == b"0"), None)
+        if zero is not None and any(t for i, t in trailers if i < zero) and signed[0] >= zero:
+            start, skipped = lines[zero][0], True
+    return start, lines[signed[-1]][1], skipped
+
+
+def line_receipts(av, data: bytes, start: int, end: int, marks: list) -> dict:
+    """{(boot index, seq): receipt time} of each audit line of the cut, the
+    boots counted as audit-verify counts them."""
+    starts = [m[0] for m in marks]
+    out, boot, at = {}, -1, start
+    for raw in data[start:end].split(b"\n")[:-1]:
+        t = av.TRAILER.match(raw.rstrip(b"\r"))
+        if t:
+            seq = int(t["seq"])
+            if seq == 0 or boot < 0:
+                boot += 1
+            out[(boot, seq)] = marks[bisect.bisect_right(starts, at) - 1][5]
+        at += len(raw) + 1
+    return out
+
+
+def judged(gw: str, g: dict, data: bytes, marks: list, start: int, end: int, skipped: bool, binary: str = None,
+           fresh: bool = False) -> dict:
+    """audit-verify's judgement of the cut data[start:end], as an outcome
+    for `settle`."""
+    rc, out = audit_verify(g, data[start:end], binary, fresh)
+    fails = [line[6:] for line in out.splitlines() if line.startswith("FAIL: ")]
+    av = audit_module()
+    if not fresh and NOT_RESUMED.search(out):
+        return {"status": "gap", "fails": fails}
+    if rc == 1:
+        return {"status": "failed", "fails": fails, "out": out, "receipts": line_receipts(av, data, start, end, marks)}
+    anchor = next((line[8:] for line in out.splitlines() if line.startswith("anchor: ")), None)
+    if anchor is None or anchor != lines_of(data[:end], start)[-1][2].decode(errors="replace"):
+        raise Unexaminable("audit-verify passed the cut, but its anchor is not the cut's last line")
+    standing = None
+    if skipped:
+        m = FIRST_BOOT.search(out)
+        standing = f"{gw}:{m[1]}:{m[2]}:{m[3]}"
+    i = bisect.bisect_right([m[0] for m in marks], end - 1) - 1
+    return {"status": "ok", "read": position(marks, end, None), "anchor": anchor, "out": out,
+            "receipts": line_receipts(av, data, start, end, marks), "receipt": marks[i][4], "received": marks[i][5],
+            "lines": len(re.findall(r"^event boot=\d+ seq=\d+ verified=yes: ", out, re.M)), "standing": standing}
+
+
+def verify_stream(d: pathlib.Path, gw: str, g: dict, s: dict, binary: str = None) -> dict:
+    """One stream from its read position: its alignment, its cut and
+    audit-verify's judgement, as an outcome for `settle`. It writes
+    nothing."""
+    data, marks = reassemble(d, gw, s, s["read"])
+    begin = 0
+    if g["align"] is not None:
+        begin = line_end(data, g["align"].encode())
+        if begin is None:
+            return {"status": "unaligned", "held": len(data)}
+    span = cut(audit_module(), data, begin, g["anchor"] is not None)
+    if span is None:
+        return {"status": "wait", "read": position(marks, begin, s["read"])}
+    return judged(gw, g, data, marks, *span, binary)
+
+
+def settle(gw: str, g: dict, s: dict, o: dict, now: int, r: dict):
+    """Applies a stream's outcome to the copy of the gateway's entry."""
+    where = f"the spool from {s['read'][0]}:{s['read'][1]}"
+    if o["status"] == "unaligned":
+        r["causes"].append(["unaligned", None, f"gateway {gw}: its anchor line is not in {where} ({o['held']} bytes "
+                                              "held); it waits for the line, or `reanchor`"])
+    elif o["status"] == "wait":
+        # An aligned stream keeps its alignment, nothing else changes.
+        if g["align"] is not None and o["read"] != s["read"]:
+            s["read"], g["align"] = o["read"], None
+    elif o["status"] == "gap":
+        r["causes"].append(["gap", None, f"gateway {gw}: {where} does not resume at the chain anchor "
+                                        f"({'; '.join(o['fails'])}); it stays until `drop-spool` or `reanchor`"])
+    elif o["status"] == "failed":
+        # The cut stays and is read again next run: its verified part is
+        # judged now, its undecided acceptances are not kept.
+        g["spool"]["failed"] = True
+        _, _, found, _, below = floor_pass(gw, g["floor"], o["out"], g["receipts"])
+        r["findings"] += found
+        for acc in read_capture(gw, o["out"], o["receipts"]):
+            verdict = None
+            if acc["verified"] and acc["id"] not in below:
+                verdict = judge(gw, acc, None, r["policy"], r["urls"], r["views"])
+            if verdict and verdict[0] == "finding":
+                r["findings"].append(verdict[1])
+            elif verdict:
+                r["causes"].append(["pending", None, f"gateway {gw}: {verdict[1]}"])
+        r["causes"].append(["failed", None, f"gateway {gw}: {where}: audit-verify FAILED: " + "; ".join(o["fails"])])
+    else:
+        take(gw, g, s, o, now, r)
+
+
+def take(gw: str, g: dict, s: dict, o: dict, now: int, r: dict):
+    """A cut audit-verify passed: the chain anchor moves to its last signed
+    checkpoint, and its lines feed the pending acceptances, D8 and the
+    clock."""
+    floor, last, found, standing, below = floor_pass(gw, g["floor"], o["out"], o["receipt"])
     pending = {p["id"]: p for p in g["pending"]}
-    while g["captures"]:
-        c = g["captures"][0]
+    pending.update((acc["id"], acc) for acc in read_capture(gw, o["out"], o["receipts"]) if acc["id"] not in below)
+    r["findings"] += found
+    g.update(anchor=o["anchor"], record=None, anchor_pub=None, align=None, floor=floor, pending=list(pending.values()),
+             last_accepted=last or g["last_accepted"])
+    for key, code, detail in standing:
+        stand(g, key, code, detail, now)
+    if o["standing"]:
+        stand(g, o["standing"], "unverified-tail", "the anchor's boot ended with lines no signed checkpoint covers; "
+                                                   f"the cut starts at the next boot ({o['standing']})", now)
+    s["read"] = o["read"]
+    # A held generation stays while it is read: a copy of its bytes is
+    # compared, not taken on trust.
+    s["gens"] = [e for e in s["gens"] if e["gen"] >= o["read"][0]]
+    g["spool"]["failed"] = False
+    g["clock"]["base"] = max(g["clock"]["base"], o["received"])
+    g["history"] = [h for h in g["history"] if h[0] > now - LAG_WINDOW] + [[o["received"], o["lines"]]]
+
+
+def adjudicate(d: pathlib.Path, gw: str, g: dict, binary: str, now: int, r: dict):
+    """Two streams (S29, T52): the one audit-verify accepts past the point
+    where they differ is kept, whichever arrived first; both accepted is an
+    equivocation finding; otherwise the conflict stands."""
+    streams = g["spool"]["streams"]
+    fork = streams[1]["fork"]
+    outcomes, verdicts = [], []
+    for s in streams:
         try:
-            rc, out = audit_verify(g, d / "gateways" / gw / c["file"])
+            o = verify_stream(d, gw, g, s, binary)
         except Unexaminable as e:
-            causes.append(f"capture {c['file']}: {e}")
-            break
-        fails = [line[6:] for line in out.splitlines() if line.startswith("FAIL: ")]
-        if NOT_RESUMED.search(out):
-            # Not this chain's next capture: nothing of it is judged, and it
-            # stays until the custodian drops it.
-            causes.append(f"capture {c['file']} does not resume at the chain anchor ({'; '.join(fails)}); it stays "
-                          f"until `drop-capture {gw} {c['file']} --reason <text>`")
-            break
-        accs = read_capture(gw, out, c["received"])
-        if rc == 1:
-            # The capture stays and is read again next run: its verified
-            # part is judged now, its undecided acceptances are not kept.
-            for acc in accs:
-                verdict = judge(gw, acc, None, policy, urls, views) if acc["verified"] else None
-                if verdict and verdict[0] == "finding":
-                    found.append(verdict[1])
-                elif verdict:
-                    causes.append(verdict[1])
-            causes.append(f"capture {c['file']}: audit-verify FAILED: " + "; ".join(fails))
-            g = {**g, "captures": [{**c, "examined": "failed"}, *g["captures"][1:]]}
-            break
-        anchor = next((line[8:] for line in out.splitlines() if line.startswith("anchor: ")), None)
-        if anchor is None:
-            causes.append(f"capture {c['file']}: no signed checkpoint")
-            break
-        pending.update((acc["id"], acc) for acc in accs)
-        g = {**g, "anchor": anchor, "record": None, "anchor_pub": None, "captures": g["captures"][1:]}
+            if e.code != "gap":
+                raise
+            o = {"status": "gap", "fails": [str(e)]}
+        outcomes.append(o)
+        if s["behind"]:
+            verdicts.append("undecidable")
+        elif o["status"] == "ok" and o["read"] > fork:
+            verdicts.append("verified")
+        elif o["status"] in ("failed", "gap"):
+            verdicts.append("failed")
+        else:
+            verdicts.append("open")
+    for s, v in zip(streams, verdicts):
+        s["verified"] = s["verified"] or v == "verified"
+    if verdicts == ["verified", "verified"]:
+        r["findings"].append(finding("equivocation", gateway=gw, streams=[s["id"] for s in streams],
+                                     detail=f"gateway {gw}: streams {streams[0]['id']} and {streams[1]['id']} differ "
+                                            f"from {fork[0]}:{fork[1]}, and both verify under its audit key"))
+        win = 0
+    elif sorted(verdicts) == ["failed", "verified"]:
+        win = verdicts.index("verified")
+    else:
+        r["causes"].append(["conflict", streams[1]["id"],
+                            f"gateway {gw}: streams {streams[0]['id']} ({verdicts[0]}) and {streams[1]['id']} "
+                            f"({verdicts[1]}) differ from {fork[0]}:{fork[1]}; it stands until one alone verifies, "
+                            "or `clear` removes the unverified one"])
+        return
+    lose = 1 - win
+    r["cleared"].append({"id": streams[lose]["id"], "time": now, "reason": f"run: stream {streams[win]['id']} "
+                         f"verified, stream {streams[lose]['id']} {verdicts[lose]}", "stream": {"gateway": gw,
+                                                                                               "fork": fork}})
+    kept = {**streams[win], "fork": None, "behind": False, "verified": False}
+    g["spool"]["streams"] = [kept]
+    settle(gw, g, kept, outcomes[win], now, r)
+
+
+def examine_gateway(d: pathlib.Path, gw: str, g: dict, policy: dict, urls: dict, views: dict, now: int,
+                    binary: str = None) -> dict:
+    """The child's work for one gateway: {entry, findings, causes, cleared}
+    from its spool, its chain anchor and its pending acceptances. Every
+    pending acceptance is judged again each run."""
+    g = copy.deepcopy(g)
+    r = {"entry": g, "findings": [], "causes": [], "cleared": [], "policy": policy, "urls": urls, "views": views}
+    streams = g["spool"]["streams"]
+    try:
+        if len(streams) > 1:
+            adjudicate(d, gw, g, binary, now, r)
+        elif streams:
+            settle(gw, g, streams[0], verify_stream(d, gw, g, streams[0], binary), now, r)
+    except Unexaminable as e:
+        r["causes"].append([e.code, None, f"gateway {gw}: {e}"])
+    g["spool"]["examined"] = g["receipts"]
     keep = []
-    for acc in pending.values():
+    for acc in g["pending"]:
         verdict = judge(gw, acc, anchor_boot(g), policy, urls, views)
+        last = g["last_accepted"]
+        if last and last["id"] == acc["id"]:
+            last["group"] = "consistent" if verdict is None else "split-view" if verdict[0] == "finding" else "pending"
         if verdict is None:
             continue
         kind, detail = verdict
         if kind == "finding":
-            found.append(detail)
+            r["findings"].append(detail)
             continue
         keep.append(acc)
         if kind == "cause":
-            causes.append(f"{detail} (pending {acc['id']})")
-    return {**g, "pending": keep}, found, causes
+            r["causes"].append(["pending", acc["id"], f"gateway {gw}: {detail}"])
+    g["pending"] = keep
+    return {k: r[k] for k in ("entry", "findings", "causes", "cleared")}
 
 
-def report(state: dict, causes: list) -> int:
-    for c in state["cleared"]:
-        print(f"cleared {c['id']} at {c['time']}: {c['reason']}")
-    for f in state["findings"]:
-        print(f"FINDING {f['id']} {f['kind']}: {f['detail']}" + (f" checksum={f['checksum']}" if "checksum" in f else ""))
-    for c in causes:
-        print(f"NOT-EXAMINED {c}")
-    return 1 if state["findings"] else 2 if causes else 0
+# --- the spool (M11 plan D5) -----------------------------------------------
+
+
+def spool_dir(d: pathlib.Path, gw: str) -> pathlib.Path:
+    return d / "spool" / gw
+
+
+def empty_spool(examined: int) -> dict:
+    return {"streams": [], "copies": 0, "refused": 0, "failed": False, "examined": examined}
+
+
+def gen_header(gen: int, nonce: str) -> bytes:
+    return f"kozane-vm: generation gen={gen} nonce={nonce}\n".encode()
+
+
+def header_len(gen: int, nonce: str) -> int:
+    """The generation's header line (kozane-vm's rotation, D3), which is not
+    guest output; a release-2 launcher's gen 0 (nonce 0) has none."""
+    return 0 if nonce == ZERO_NONCE else len(gen_header(gen, nonce))
+
+
+def gen_end(e: dict) -> int:
+    return e["pieces"][-1]["offset"] + e["pieces"][-1]["length"] if e["pieces"] else e["start"]
+
+
+def referenced(g: dict) -> set:
+    return {p["file"] for s in g["spool"]["streams"] for e in s["gens"] for p in e["pieces"]}
+
+
+def piece_bytes(d: pathlib.Path, gw: str, p: dict) -> bytes:
+    try:
+        with open(spool_dir(d, gw) / p["file"], "rb") as f:
+            f.seek(p["at"])
+            data = f.read(p["length"])
+    except OSError as e:
+        raise Unexaminable(f"the spool: {e}")
+    if len(data) != p["length"]:
+        raise Unexaminable(f"the spool file {p['file']} is shorter than its piece")
+    return data
+
+
+def held(d: pathlib.Path, gw: str, e: dict, lo: int, hi: int) -> bytes:
+    """The bytes [lo, hi) of a generation the stream holds."""
+    out = b""
+    for p in e["pieces"]:
+        a, b = max(lo, p["offset"]), min(hi, p["offset"] + p["length"])
+        if a < b:
+            out += piece_bytes(d, gw, p)[a - p["offset"]:b - p["offset"]]
+    return out
+
+
+def reassemble(d: pathlib.Path, gw: str, s: dict, frm: list) -> tuple:
+    """The stream's bytes from position `frm` on, each generation's header
+    line left out, and their marks: (start in the bytes, gen, offset,
+    length, receipt index, receipt time) per piece. A hole is a gap."""
+    data, marks, prev = bytearray(), [], None
+    for e in s["gens"]:
+        if e["gen"] < frm[0]:
+            continue
+        lo = max(frm[1] if e["gen"] == frm[0] else 0, header_len(e["gen"], e["nonce"]))
+        if e["start"] > lo or (prev is not None and e["gen"] != prev + 1):
+            raise Unexaminable(f"the spool has a hole before generation {e['gen']} offset {e['start']}", "gap")
+        prev = e["gen"]
+        for p in e["pieces"]:
+            end = p["offset"] + p["length"]
+            a = max(lo, p["offset"])
+            if a < end:
+                marks.append((len(data), e["gen"], a, end - a, p["receipt"], p["received"]))
+                data += piece_bytes(d, gw, p)[a - p["offset"]:]
+    return bytes(data), marks
+
+
+def position(marks: list, at: int, default: list) -> list:
+    """The stream position [gen, offset] of byte `at` of the reassembled
+    bytes; at their end, the end of the last piece."""
+    for start, gen, off, n, _, _ in marks:
+        if at < start + n:
+            return [gen, off + at - start]
+    if not marks:
+        return default
+    _, gen, off, n, _, _ = marks[-1]
+    return [gen, off + n]
+
+
+def fit(d: pathlib.Path, gw: str, s: dict, gen: int, nonce: str, offset: int, body: bytes) -> tuple:
+    """How a segment fits a stream: ("dup",) for bytes it holds, ("append",
+    offset, bytes) for what continues it (offset 0 of the next generation
+    included), ("conflict", [gen, offset] where they differ) or ("hole",
+    why)."""
+    last = s["gens"][-1]
+    if gen == last["gen"] + 1:
+        return ("append", 0, body) if offset == 0 else ("hole", f"generation {gen} starts at offset {offset}, not 0")
+    if gen > last["gen"]:
+        return "hole", f"generation {gen} follows generation {last['gen']}"
+    if gen < last["gen"]:
+        return "conflict", [gen, offset]
+    if nonce != last["nonce"]:
+        return "conflict", [gen, 0]
+    start, end = last["start"], gen_end(last)
+    if offset > end:
+        return "hole", f"offset {offset} of generation {gen} is past the {end} bytes held"
+    lo, hi = max(offset, start), min(offset + len(body), end)
+    if lo < hi:
+        have, new = held(d, gw, last, lo, hi), body[lo - offset:hi - offset]
+        if have != new:
+            return "conflict", [gen, lo + next(i for i, (x, y) in enumerate(zip(have, new)) if x != y)]
+    if offset + len(body) <= end:
+        return ("dup",)
+    return "append", end, body[end - offset:]
+
+
+def append(s: dict, gen: int, nonce: str, piece: dict):
+    if gen == s["gens"][-1]["gen"]:
+        s["gens"][-1]["pieces"].append(piece)
+    else:
+        s["gens"].append({"gen": gen, "nonce": nonce, "start": piece["offset"], "pieces": [piece]})
+
+
+def candidate(s: dict, gen: int, nonce: str, piece: dict) -> list:
+    """A candidate stream's generations: `s`'s up to the conflicting piece,
+    then the piece."""
+    gens = []
+    for e in s["gens"]:
+        if e["gen"] > gen or (e["gen"] == gen and e["nonce"] != nonce):
+            break
+        if e["gen"] == gen:
+            kept = [{**p, "length": min(p["length"], piece["offset"] - p["offset"])} for p in e["pieces"]
+                    if p["offset"] < piece["offset"]]
+            return gens + [{**e, "start": e["start"] if kept else piece["offset"], "pieces": kept + [piece]}]
+        gens.append(e)
+    return gens + [{"gen": gen, "nonce": nonce, "start": piece["offset"], "pieces": [piece]}]
+
+
+def store(d: pathlib.Path, gw: str, data: bytes) -> str:
+    """Spooled bytes, named by their digest, durable before state.json
+    names them."""
+    name = sha256(data).hex() + ".seg"
+    target = spool_dir(d, gw) / name
+    if not target.exists():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(".new")
+        with open(tmp, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, target)
+        fd = os.open(target.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    return name
+
+
+def spool_size(d: pathlib.Path, gw: str, g: dict) -> int:
+    try:
+        return sum((spool_dir(d, gw) / f).stat().st_size for f in referenced(g))
+    except OSError as e:
+        raise Unexaminable(f"the spool: {e}")
+
+
+def read_inbox(path: str, uid: int) -> bytes:
+    """A segment file of the inbox (S34): opened without following a link,
+    regular, owned by the inbox account, with one link, at most
+    CAPTURE_MAX bytes."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as e:
+        raise Unexaminable(f"receive: {path}: {e.strerror}")
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise Unexaminable(f"receive: {path} is not a regular file")
+        if st.st_uid != uid:
+            raise Unexaminable(f"receive: {path} is owned by uid {st.st_uid}, not the inbox's ({uid})")
+        if st.st_nlink != 1:
+            raise Unexaminable(f"receive: {path} has {st.st_nlink} links, not 1")
+        data = f.read(CAPTURE_MAX + 1)
+    if len(data) > CAPTURE_MAX:
+        raise Unexaminable(f"receive: {path} is more than CAPTURE_MAX ({CAPTURE_MAX}) bytes")
+    return data
+
+
+def inbox_uid() -> int:
+    try:
+        return pwd.getpwnam(INBOX_USER).pw_uid
+    except KeyError:
+        raise Unexaminable(f"receive: there is no {INBOX_USER} account")
+
+
+def cmd_receive(a, d: pathlib.Path) -> int:
+    state = load_state(d)
+    gw, path = a.args
+    g = state["gateways"].get(gw)
+    if g is None:
+        raise Unexaminable(f"receive: gateway {gw} is not enrolled")
+    data = read_inbox(path, inbox_uid() if a.inbox_uid is None else a.inbox_uid)
+    nl = data.find(b"\n", 0, SEGMENT_HEADER_MAX)
+    m = SEGMENT.fullmatch(data[:nl + 1]) if nl >= 0 else None
+    if not m:
+        raise Unexaminable(f"receive: {path} does not begin with a kozane-segment v1 header line")
+    name, gen, nonce, offset, length = m[1].decode(), int(m[2]), m[3].decode(), int(m[4]), int(m[5])
+    body = data[nl + 1:]
+    if name != gw:
+        raise Unexaminable(f"receive: the segment is gateway {name}'s, received as gateway {gw}'s")
+    if len(body) != length:
+        raise Unexaminable(f"receive: the segment says length={length} and holds {len(body)} bytes")
+    if nonce == ZERO_NONCE and gen != 0:
+        raise Unexaminable(f"receive: generation {gen} under nonce 0 (only a release-2 launcher's generation 0)")
+    if 0 < offset < header_len(gen, nonce):
+        raise Unexaminable(f"receive: offset {offset} is inside generation {gen}'s header line")
+    if offset == 0 and header_len(gen, nonce) and not body.startswith(gen_header(gen, nonce)):
+        raise Unexaminable(f"receive: generation {gen} does not begin with its header line (nonce {nonce})")
+    now = int(time.time()) if a.now is None else a.now
+    sp = g["spool"]
+    streams = sp["streams"]
+    fits = [fit(d, gw, s, gen, nonce, offset, body) for s in streams]
+    kinds = [f[0] for f in fits]
+    if streams and "append" not in kinds:
+        if "dup" in kinds:
+            sp["copies"] += 1
+            save_state(d, state)
+            print(f"sigsum-monitor: gateway {gw}: gen={gen} offset={offset} length={length} is a copy of bytes held "
+                  f"(counted: {sp['copies']})")
+            return 0
+        if "hole" in kinds:
+            raise Unexaminable(f"receive: gateway {gw}: {fits[kinds.index('hole')][1]}; the segment does not continue "
+                               "the spool")
+        if len(streams) >= CANDIDATES:
+            sp["refused"] += 1
+            stand(g, f"{gw}:conflict-flood", "conflict-flood", f"{len(streams)} streams held, the most there are; "
+                                                               f"{sp['refused']} conflicting segment(s) refused", now)
+            save_state(d, state)
+            raise Unexaminable(f"receive: gateway {gw}: a conflicting segment past {CANDIDATES} streams is refused "
+                               "(conflict-flood)")
+    new = {f[2] for f in fits if f[0] == "append"} or {body}
+    size, extra = spool_size(d, gw, g), sum(len(b) for b in new if sha256(b).hex() + ".seg" not in referenced(g))
+    if size + extra > a.spool_quota:
+        stand(g, f"{gw}:spool-quota", "spool-quota", f"a segment of {extra} new bytes refused: the spool holds {size} "
+                                                     f"of its {a.spool_quota}", now)
+        save_state(d, state)
+        raise Unexaminable(f"receive: gateway {gw}: {extra} bytes past the spool's quota ({size} of {a.spool_quota} "
+                           "held; spool-quota)")
+    g["receipts"] += 1
+
+    def piece(off: int, b: bytes) -> dict:
+        return {"file": store(d, gw, b), "at": 0, "offset": off, "length": len(b), "receipt": g["receipts"],
+                "received": now}
+
+    ident = sha256(json.dumps(["stream", gw, gen, nonce, offset, sha256(body).hex()]).encode()).hex()[:16]
+    if not streams:
+        streams.append({"id": ident, "gens": [{"gen": gen, "nonce": nonce, "start": offset,
+                                               "pieces": [piece(offset, body)]}],
+                        "read": [gen, offset], "fork": None, "behind": False, "verified": False})
+        what = f"stream {ident} begins"
+    elif "append" in kinds:
+        for s, f in zip(streams, fits):
+            if f[0] == "append":
+                append(s, gen, nonce, piece(f[1], f[2]))
+        what = "stored"
+    else:
+        # A disagreement is never decided on unverified bytes (S29): the
+        # conflicting copy is kept beside the first, and `run` decides.
+        fork, first = fits[0][1], streams[0]
+        streams.append({"id": ident, "gens": candidate(first, gen, nonce, piece(offset, body)),
+                        "read": list(first["read"]), "fork": fork, "behind": fork < first["read"], "verified": False})
+        what = f"a conflicting copy from {fork[0]}:{fork[1]}: candidate stream {ident} (conflict)"
+    save_state(d, state)
+    print(f"sigsum-monitor: gateway {gw}: gen={gen} offset={offset} length={length}: {what}")
+    return 0
 
 
 # --- the custodian's commands ----------------------------------------------
@@ -842,7 +1616,8 @@ def cmd_init(a, d: pathlib.Path) -> int:
         shutil.rmtree(tmp, ignore_errors=True)
         raise Unexaminable(f"init: {e}")
     state = {"logs": logs, "fleets": {n: {"ledger": str(pathlib.Path(l).resolve())} for n, _, l in a.fleet},
-             "gateways": {}, "acks": [], "findings": [], "cleared": [], "genesis_pin": pin.strip()}
+             "gateways": {}, "acks": [], "findings": [], "cleared": [], "genesis_pin": pin.strip(),
+             "version": STATE_VERSION, "releases": {}, "rebuilders": {}, "attestations": []}
     try:
         watched_keys(tmp, state)
         ack_principal(tmp)
@@ -863,42 +1638,6 @@ def ack_principal(d: pathlib.Path) -> str:
     if len(lines) != 1:
         raise Unexaminable("the ack allowed-signers file must name exactly one key (the owner ack key)")
     return lines[0].split()[0]
-
-
-def cmd_ack(a, d: pathlib.Path) -> int:
-    state = load_state(d)
-    sig = pathlib.Path(a.ack_sig)
-    if not sig.is_file():
-        raise Unexaminable(f"ack: {sig} is not a file")
-    # The bytes verified are the bytes acked: one private copy serves both.
-    with tempfile.TemporaryDirectory(prefix="sigsum-monitor-") as s:
-        release = pathlib.Path(s) / "release"
-        try:
-            release.mkdir()
-            for name in RELEASE_FILES:
-                shutil.copyfile(pathlib.Path(a.release) / name, release / name)
-        except OSError as e:
-            raise Unexaminable(f"ack: {e}")
-        run_tool(a.release_bin_path, ["verify", "--pub", str(d / "release-keys"), "--release", str(release)])
-        message = sha256(b"kozane-release-v1\0", (release / "manifest").read_bytes(), (release / "manifest.sig").read_bytes())
-    checksum = sha256(message)
-    keygen = shutil.which("ssh-keygen")
-    if keygen is None:
-        raise Unexaminable("ack: ssh-keygen is not on PATH")
-    try:
-        r = subprocess.run([keygen, "-Y", "verify", "-f", str(d / "ack.allowed-signers"), "-I", ack_principal(d),
-                            "-n", ACK_NAMESPACE, "-s", str(sig)], input=checksum, capture_output=True, timeout=60)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        raise Unexaminable(f"ack: ssh-keygen: {e}")
-    if r.returncode != 0:
-        raise Unexaminable(f"ack: the ack signature is not the owner ack key's over this release's checksum "
-                           f"({(r.stderr or r.stdout).decode(errors='replace').strip()})")
-    if checksum.hex() not in state["acks"]:
-        state["acks"].append(checksum.hex())
-    state["findings"] = [f for f in state["findings"] if not (f["kind"] == "unaccounted" and f.get("checksum") == checksum.hex())]
-    save_state(d, state)
-    print(f"sigsum-monitor: acked release checksum {checksum.hex()}")
-    return 0
 
 
 def tool_module(name: str, path: pathlib.Path):
@@ -948,11 +1687,6 @@ def anchor_srk(g: dict) -> str:
     return re.search(r" srk=([0-9a-f]+) ", g["anchor"])[1]
 
 
-def fresh_gateway(pub: str, fields: dict, record: str, now: int) -> dict:
-    return {"pub": pub, "anchor_pub": None, "fleet_id": fields["fleet_id"], "node": fields["node"], "anchor": None,
-            "record": record, "captures": [], "pending": [], "last_received": now}
-
-
 def signed_record(a, d: pathlib.Path, path: str, prov, what: str) -> tuple:
     """(the record's text, its fields) once its two signatures, by record
     keys pinned for its own fleet in monitor state, verify."""
@@ -988,15 +1722,70 @@ def from_anchor(line: str, pub: str, fields: dict) -> str:
     return cp.line.decode()
 
 
+def release_entry(release: pathlib.Path, now: int) -> tuple:
+    """(the release's checksum, its manifest's sha256 and commit and the ack
+    time), as `ack` and `migrate --release` record them (D9, F70)."""
+    try:
+        manifest, sig = (release / "manifest").read_bytes(), (release / "manifest.sig").read_bytes()
+    except OSError as e:
+        raise Unexaminable(f"{release}: {e}")
+    commit = re.search(rb"^commit=(\S+)$", manifest, re.M)
+    if not commit:
+        raise Unexaminable(f"{release}/manifest names no commit")
+    return sha256(sha256(b"kozane-release-v1\0", manifest, sig)), {"manifest_sha256": sha256(manifest).hex(), "commit": commit[1].decode(), "time": now}
+
+
+def cmd_ack(a, d: pathlib.Path) -> int:
+    state = load_state(d)
+    sig = pathlib.Path(a.ack_sig)
+    if not sig.is_file():
+        raise Unexaminable(f"ack: {sig} is not a file")
+    now = int(time.time()) if a.now is None else a.now
+    # The bytes verified are the bytes acked: one private copy serves both.
+    with tempfile.TemporaryDirectory(prefix="sigsum-monitor-") as s:
+        release = pathlib.Path(s) / "release"
+        try:
+            release.mkdir()
+            for name in RELEASE_FILES:
+                shutil.copyfile(pathlib.Path(a.release) / name, release / name)
+        except OSError as e:
+            raise Unexaminable(f"ack: {e}")
+        run_tool(a.release_bin_path, ["verify", "--pub", str(d / "release-keys"), "--release", str(release)])
+        checksum, entry = release_entry(release, now)
+    keygen = shutil.which("ssh-keygen")
+    if keygen is None:
+        raise Unexaminable("ack: ssh-keygen is not on PATH")
+    try:
+        r = subprocess.run([keygen, "-Y", "verify", "-f", str(d / "ack.allowed-signers"), "-I", ack_principal(d),
+                            "-n", ACK_NAMESPACE, "-s", str(sig)], input=checksum, capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Unexaminable(f"ack: ssh-keygen: {e}")
+    if r.returncode != 0:
+        raise Unexaminable(f"ack: the ack signature is not the owner ack key's over this release's checksum "
+                           f"({(r.stderr or r.stdout).decode(errors='replace').strip()})")
+    if checksum.hex() not in state["acks"]:
+        state["acks"].append(checksum.hex())
+        state["releases"][checksum.hex()] = entry
+    state["findings"] = [f for f in state["findings"] if not (f["kind"] == "unaccounted" and f.get("checksum") == checksum.hex())]
+    save_state(d, state)
+    print(f"sigsum-monitor: acked release checksum {checksum.hex()}")
+    return 0
+
+
+def fresh_gateway(pub: str, fields: dict, record: str, now: int) -> dict:
+    return {"pub": pub, "anchor_pub": None, "fleet_id": fields["fleet_id"], "node": fields["node"], "anchor": None,
+            "record": record, "pending": [], "spool": empty_spool(0), "floor": M10_RELEASE_SEQ, "last_accepted": None,
+            "causes": [], "receipts": 0, "clock": {"base": now, "since": now}, "history": [], "align": None}
+
+
 def reprovision(a, d: pathlib.Path, gw: str, g: dict, prov) -> tuple:
     """The record's fields once its two signatures, by record keys of its
     fleet in monitor state, verify and it names this gateway's fleet and
     node, a new SRK and reset 0; and the findings the re-anchoring leaves."""
-    # A run examines captures in order up to the first FAILED one; the
-    # ones behind it cannot be until it goes.
-    if g["captures"] and g["captures"][0]["examined"] is None:
-        raise Unexaminable(f"enrol --reprovision: capture {g['captures'][0]['file']} since the anchor not examined; "
-                           "run first (a capture that does not resume at the anchor is removed with drop-capture)")
+    # The spool goes: every segment in it must have been run first.
+    if g["receipts"] > g["spool"]["examined"]:
+        raise Unexaminable("enrol --reprovision: segments received since the last run are not examined; run first "
+                           "(a spool that does not resume at the anchor is moved past with drop-spool)")
     record, fields = signed_record(a, d, a.reprovision, prov, "--reprovision")
     if (fields["fleet_id"], fields["node"]) != (g["fleet_id"], g["node"]):
         raise Unexaminable(f"enrol --reprovision: the record is for fleet {fields['fleet_id']} node {fields['node']}, "
@@ -1009,14 +1798,21 @@ def reprovision(a, d: pathlib.Path, gw: str, g: dict, prov) -> tuple:
     found = [finding("discontinuity", gateway=gw, srk=fields["srk_name"],
                      detail=f"gateway {gw} re-provisioned (srk {fields['srk_name']}): no chain spans the TPM2_Clear, "
                             "the old TPM's boots after the anchor are unbounded")]
-    found += [finding("failed-capture", gateway=gw, capture=c["file"],
-                      detail=f"gateway {gw}: capture {c['file']} failed audit-verify before the re-provisioning")
-              for c in g["captures"] if c["examined"] == "failed"]
-    found += [finding("unexamined-capture", gateway=gw, capture=c["file"],
-                      detail=f"gateway {gw}: capture {c['file']}, behind a FAILED capture, was never examined before "
-                             "the re-provisioning")
-              for c in g["captures"] if c["examined"] is None]
+    if g["spool"]["failed"]:
+        found.append(finding("failed-spool", gateway=gw, srk=fields["srk_name"],
+                             detail=f"gateway {gw}: its spool failed audit-verify before the re-provisioning"))
     return record, fields, found
+
+
+def signed_past_anchor(d: pathlib.Path, gw: str, g: dict) -> bool:
+    """Whether the spool holds a signed checkpoint line past the anchor."""
+    av = audit_module()
+    for s in g["spool"]["streams"]:
+        data, _ = reassemble(d, gw, s, s["read"])
+        begin = line_end(data, g["align"].encode()) if g["align"] is not None else 0
+        if any(av.parse_signed(text) for _, _, text in lines_of(data, begin or 0)):
+            return True
+    return False
 
 
 def cmd_enrol(a, d: pathlib.Path) -> int:
@@ -1028,7 +1824,7 @@ def cmd_enrol(a, d: pathlib.Path) -> int:
         raise Unexaminable("enrol needs --pub and one of --from-provisioning, --rotate, --reprovision")
     if a.from_anchor is not None and not a.from_provisioning:
         raise Unexaminable("enrol --from-anchor goes with --from-provisioning (the node's record)")
-    pub, g, found, discarded = audit_pub(a.pub), state["gateways"].get(gw), [], []
+    pub, g, found, discarded = audit_pub(a.pub), state["gateways"].get(gw), [], set()
     now = int(time.time()) if a.now is None else a.now
     if a.from_provisioning:
         if g is not None:
@@ -1036,56 +1832,33 @@ def cmd_enrol(a, d: pathlib.Path) -> int:
         record, fields = signed_record(a, d, a.from_provisioning, provision_module(), "--from-provisioning")
         g = fresh_gateway(pub, fields, record, now)
         if a.from_anchor is not None:
-            g = {**g, "anchor": from_anchor(a.from_anchor, pub, fields), "record": None}
+            # The spool starts wherever the shipper does: it is read from
+            # just past the anchor line.
+            line = from_anchor(a.from_anchor, pub, fields)
+            g = {**g, "anchor": line, "record": None, "align": line}
     elif g is None:
         raise Unexaminable(f"enrol: gateway {gw} is not enrolled")
     elif a.rotate:
         if g["anchor"] is None:
-            raise Unexaminable(f"enrol --rotate: gateway {gw} has no anchor line yet (its first capture is not examined)")
-        if g["captures"]:
-            raise Unexaminable(f"enrol --rotate: the anchor is not current ({len(g['captures'])} capture(s) since it)")
+            raise Unexaminable(f"enrol --rotate: gateway {gw} has no anchor line yet (nothing verified since its record)")
+        if signed_past_anchor(d, gw, g):
+            raise Unexaminable(f"enrol --rotate: the spool holds a signed checkpoint past the anchor; run first (the "
+                               "anchor is not current)")
         g = {**g, "pub": pub, "anchor_pub": g["anchor_pub"] or g["pub"]}
     else:
         record, fields, found = reprovision(a, d, gw, g, provision_module())
-        discarded = [d / "gateways" / gw / c["file"] for c in g["captures"]]
-        # The old TPM's undecided acceptances stay to be judged or cleared.
-        g = {**fresh_gateway(pub, fields, record, now), "pending": g["pending"]}
+        discarded = referenced(g)
+        # The old TPM's undecided acceptances stay to be judged or cleared,
+        # and the floor, the standing causes and the clock go on.
+        fresh = fresh_gateway(pub, fields, record, now)
+        g = {**g, **{k: fresh[k] for k in ("pub", "anchor_pub", "anchor", "record", "align")},
+             "spool": empty_spool(g["receipts"])}
     state["gateways"][gw] = g
-    known = {f["id"] for f in state["findings"]}
-    state["findings"] += [f for f in found if f["id"] not in known]
+    add_findings(state, found)
     save_state(d, state)
-    for path in discarded:
-        path.unlink(missing_ok=True)
+    for name in discarded:
+        (spool_dir(d, gw) / name).unlink(missing_ok=True)
     print(f"sigsum-monitor: enrolled gateway {gw}" + "".join(f"\nFINDING {f['id']} {f['kind']}: {f['detail']}" for f in found))
-    return 0
-
-
-def cmd_receive(a, d: pathlib.Path) -> int:
-    state = load_state(d)
-    gw, path = a.args
-    g = state["gateways"].get(gw)
-    if g is None:
-        raise Unexaminable(f"receive: gateway {gw} is not enrolled")
-    try:
-        with open(path, "rb") as f:
-            data = f.read(CAPTURE_MAX + 1)
-    except OSError as e:
-        raise Unexaminable(f"receive: {e}")
-    if len(data) > CAPTURE_MAX:
-        raise Unexaminable(f"receive: {path} is more than {CAPTURE_MAX} bytes")
-    name = sha256(data).hex() + ".cap"
-    if any(c["file"] == name for c in g["captures"]):
-        raise Unexaminable(f"receive: {path} was already received since the anchor")
-    now = int(time.time()) if a.now is None else a.now
-    target = d / "gateways" / gw / name
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_suffix(".new")
-    tmp.write_bytes(data)
-    os.replace(tmp, target)
-    g["captures"].append({"file": name, "received": now, "examined": None})
-    g["last_received"] = now
-    save_state(d, state)
-    print(f"sigsum-monitor: received {name} for gateway {gw}")
     return 0
 
 
@@ -1093,25 +1866,183 @@ def cmd_clear(a, d: pathlib.Path) -> int:
     state = load_state(d)
     if not a.reason or not a.reason.strip():
         raise Unexaminable("clear needs a non-empty --reason")
-    match = [f for f in state["findings"] if f["id"] == a.finding]
+    key = a.finding
+    match = [f for f in state["findings"] if f["id"] == key]
     # An acceptance pending for good (its boot ended unsigned, a signed
-    # one without its lines) is cleared the same way, by its id.
-    held = [(gw, p) for gw, g in state["gateways"].items() for p in g["pending"] if p["id"] == a.finding]
-    if not match and not held:
-        raise Unexaminable(f"clear: no finding {a.finding}")
-    state["findings"] = [f for f in state["findings"] if f["id"] != a.finding]
+    # one without its lines) is cleared the same way, by its id; a standing
+    # cause by its exact key; a conflict by its unverified stream's id.
+    held = [(gw, p) for gw, g in state["gateways"].items() for p in g["pending"] if p["id"] == key]
+    standing = [(gw, c) for gw, g in state["gateways"].items() for c in g["causes"] if c["key"] == key]
+    streams = [(gw, s) for gw, g in state["gateways"].items() if len(g["spool"]["streams"]) > 1
+               for s in g["spool"]["streams"] if s["id"] == key]
+    if not (match or held or standing or streams):
+        raise Unexaminable(f"clear: no finding {key} (nor a pending acceptance, standing cause or conflict stream)")
+    spent = []
+    if streams:
+        gw, s = streams[0]
+        if s["verified"]:
+            raise Unexaminable(f"clear: stream {key} of gateway {gw} verified past the conflict; only an unverified "
+                               "stream is cleared")
+        g = state["gateways"][gw]
+        before = referenced(g)
+        g["spool"]["streams"] = [x for x in g["spool"]["streams"] if x["id"] != key]
+        g["spool"]["streams"][0].update(fork=None, behind=False, verified=False)
+        spent = [spool_dir(d, gw) / f for f in before - referenced(g)]
+    state["findings"] = [f for f in state["findings"] if f["id"] != key]
     for g in state["gateways"].values():
-        g["pending"] = [p for p in g["pending"] if p["id"] != a.finding]
+        g["pending"] = [p for p in g["pending"] if p["id"] != key]
+        g["causes"] = [c for c in g["causes"] if c["key"] != key]
     now = int(time.time()) if a.now is None else a.now
-    entry = {"finding": match[0]} if match else {"pending": {"gateway": held[0][0], **held[0][1]}}
-    state["cleared"].append({"id": a.finding, "time": now, "reason": a.reason.strip(), **entry})
+    entry = ({"finding": match[0]} if match else {"pending": {"gateway": held[0][0], **held[0][1]}} if held
+             else {"cause": {"gateway": standing[0][0], **standing[0][1]}} if standing
+             else {"stream": {"gateway": streams[0][0], "id": key, "fork": streams[0][1]["fork"]}})
+    state["cleared"].append({"id": key, "time": now, "reason": a.reason.strip(), **entry})
     save_state(d, state)
-    print(f"sigsum-monitor: cleared {a.finding}")
+    for path in spent:
+        path.unlink(missing_ok=True)
+    print(f"sigsum-monitor: cleared {key}")
+    return 0
+
+
+def spool_position(d: pathlib.Path, gw: str, g: dict, text: str, what: str) -> tuple:
+    """(the stream, [gen, offset]) of `--to GEN:OFFSET`: a line start of the
+    gateway's one stream, at or past its read position."""
+    m = re.fullmatch(r"(0|[1-9][0-9]{0,17}):(0|[1-9][0-9]{0,17})", text or "")
+    if not m:
+        raise Unexaminable(f"{what} needs --to GEN:OFFSET")
+    to = [int(m[1]), int(m[2])]
+    streams = g["spool"]["streams"]
+    if len(streams) != 1:
+        raise Unexaminable(f"{what}: gateway {gw} has {len(streams)} spool streams, not one (clear a conflict first)")
+    s = streams[0]
+    e = next((e for e in s["gens"] if e["gen"] == to[0]), None)
+    lo = header_len(e["gen"], e["nonce"]) if e else 0
+    if e is None or to < s["read"] or not max(e["start"], lo) <= to[1] <= gen_end(e):
+        raise Unexaminable(f"{what}: --to {text} is not in gateway {gw}'s spool at or past its read position "
+                           f"{s['read'][0]}:{s['read'][1]}")
+    if to != s["read"] and to[1] != lo and held(d, gw, e, to[1] - 1, to[1]) != b"\n":
+        raise Unexaminable(f"{what}: --to {text} is not at the start of a line")
+    return s, to
+
+
+def cmd_drop_spool(a, d: pathlib.Path) -> int:
+    state = load_state(d)
+    if not (a.reason or "").strip():
+        raise Unexaminable("drop-spool needs a non-empty --reason")
+    gw = a.args[0]
+    g = state["gateways"].get(gw)
+    if g is None:
+        raise Unexaminable(f"drop-spool: gateway {gw} is not enrolled")
+    s, to = spool_position(d, gw, g, a.to, "drop-spool")
+    before, was = referenced(g), s["read"]
+    s["read"] = to
+    s["gens"] = [e for e in s["gens"] if e["gen"] >= to[0]]
+    g["spool"]["failed"] = False
+    now = int(time.time()) if a.now is None else a.now
+    state["cleared"] += [{"id": f"{gw}@{to[0]}:{to[1]}", "time": now, "reason": a.reason.strip(),
+                          "drop-spool": {"gateway": gw, "from": was, "to": to}}]
+    save_state(d, state)
+    for name in before - referenced(g):
+        (spool_dir(d, gw) / name).unlink(missing_ok=True)
+    print(f"sigsum-monitor: gateway {gw}'s spool is read from {to[0]}:{to[1]} (was {was[0]}:{was[1]})")
+    return 0
+
+
+def cmd_reanchor(a, d: pathlib.Path) -> int:
+    """F39: the recovery from a gap, at a boot that starts at --to."""
+    state = load_state(d)
+    if not (a.reason or "").strip():
+        raise Unexaminable("reanchor needs a non-empty --reason")
+    gw = a.args[0]
+    g = state["gateways"].get(gw)
+    if g is None:
+        raise Unexaminable(f"reanchor: gateway {gw} is not enrolled")
+    if g["anchor"] is None:
+        raise Unexaminable(f"reanchor: gateway {gw} has no anchor line yet (nothing verified since its record)")
+    s, to = spool_position(d, gw, g, a.to, "reanchor")
+    data, marks = reassemble(d, gw, s, to)
+    span = cut(audit_module(), data, 0, False)
+    if span is None:
+        raise Unexaminable(f"reanchor: the spool from {a.to} holds no signed checkpoint yet")
+    o = judged(gw, g, data, marks, *span, None, fresh=True)
+    if o["status"] != "ok":
+        raise Unexaminable(f"reanchor: audit-verify --fresh-boot refused the boot at {a.to}: " + "; ".join(o["fails"]))
+    now = int(time.time()) if a.now is None else a.now
+    boot = FIRST_BOOT.search(o["out"])
+    r, before = {"findings": [], "causes": [], "cleared": []}, referenced(g)
+    take(gw, g, s, o, now, r)
+    add_findings(state, r["findings"] + [finding("discontinuity", gateway=gw, at=a.to, detail=f"gateway {gw} "
+                                                 f"re-anchored at {a.to} (boot={boot[1]} reset={boot[2]} restart="
+                                                 f"{boot[3]}): {a.reason.strip()}")])
+    save_state(d, state)
+    for name in before - referenced(g):
+        (spool_dir(d, gw) / name).unlink(missing_ok=True)
+    print(f"sigsum-monitor: gateway {gw} re-anchored at {a.to}")
+    return 0
+
+
+def cmd_migrate(a, d: pathlib.Path) -> int:
+    """D9: M10's state into this one's; the only way new members enter."""
+    state = read_state(d)
+    if set(state) == STATE_KEYS:
+        print(f"sigsum-monitor: the monitor state {d} is already migrated; nothing changed")
+        return 0
+    now = int(time.time()) if a.now is None else a.now
+    # M10's own fix-ups, moved here from load_state: a state written before
+    # captures were verified one by one has no pending acceptances, and a
+    # held capture is read again from the anchor.
+    for g in state["gateways"].values():
+        g.setdefault("pending", [])
+        for c in g["captures"]:
+            if c["examined"] == "held":
+                c["examined"] = None
+    held_captures = [f"{gw}/{c['file']}" for gw, g in sorted(state["gateways"].items()) for c in g["captures"]]
+    if held_captures:
+        raise Unexaminable(f"migrate: M10 captures are held ({', '.join(held_captures)}); the spool cannot place "
+                           "them by generation and offset: drop-capture each, with a reason, first")
+    releases = {}
+    for path in a.release or []:
+        checksum, entry = release_entry(pathlib.Path(path), now)
+        if checksum.hex() not in state["acks"]:
+            raise Unexaminable(f"migrate: {path} (checksum {checksum.hex()}) matches no ack")
+        releases[checksum.hex()] = entry
+    missing = [c for c in state["acks"] if c not in releases]
+    if missing:
+        raise Unexaminable(f"migrate: acked checksum(s) {', '.join(missing)} have no --release directory")
+    gateways = {}
+    for gw, g in sorted(state["gateways"].items()):
+        new = {k: v for k, v in g.items() if k not in ("captures", "last_received")}
+        new.update(spool=empty_spool(0), floor=M10_RELEASE_SEQ, last_accepted=None, causes=[], receipts=0,
+                   clock={"base": now, "since": now}, history=[], align=g["anchor"])
+        if set(new) != GATEWAY_KEYS:
+            raise Unexaminable(f"migrate: gateway {gw} is not in M10's shape")
+        gateways[gw] = new
+    save_state(d, {**state, "gateways": gateways, "version": STATE_VERSION, "releases": releases, "rebuilders": {},
+                   "attestations": []})
+    print(f"sigsum-monitor: migrated {d}: {len(gateways)} gateway(s), {len(releases)} acked release(s)")
+    return 0
+
+
+def cmd_status(a, d: pathlib.Path) -> int:
+    state = load_state(d)
+    gw = a.args[0]
+    g = state["gateways"].get(gw)
+    if g is None:
+        raise Unexaminable(f"status: gateway {gw} is not enrolled")
+    last = g["last_accepted"]
+    print(f"gateway {gw}: floor={g['floor']}")
+    print("last_accepted: " + (" ".join(f"{k}={last[k]}" for k in ("boot", "seq", "version", "slot", "release_seq",
+                                                                    "receipt", "group")) if last else "none"))
+    for checksum, r in status_of(state, 0)["releases"].items():
+        print(f"release {checksum}: manifest_sha256={r['manifest_sha256']} match={r['match']}")
     return 0
 
 
 def cmd_drop_capture(a, d: pathlib.Path) -> int:
-    state = load_state(d)
+    """M10's command, for an M10-shaped state before `migrate`."""
+    state = read_state(d)
+    if set(state) != STATE_KEYS_M10:
+        raise Unexaminable("drop-capture: the state is migrated; a spool is moved with drop-spool")
     if not (a.reason or "").strip():
         raise Unexaminable("drop-capture needs a non-empty --reason")
     gw, name = a.args
@@ -1132,7 +2063,8 @@ def cmd_drop_capture(a, d: pathlib.Path) -> int:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="sigsum-monitor", description=__doc__.split("\n\n")[0])
-    ap.add_argument("command", choices=["init", "enrol", "receive", "run", "ack", "clear", "drop-capture"])
+    ap.add_argument("command", choices=["init", "enrol", "receive", "run", "status", "ack", "clear", "drop-spool",
+                                        "reanchor", "migrate", "drop-capture", "spool-child"])
     ap.add_argument("args", nargs="*")
     ap.add_argument("--state", required=True)
     ap.add_argument("--release-keys")
@@ -1148,38 +2080,47 @@ def main(argv=None) -> int:
     ap.add_argument("--reprovision")
     ap.add_argument("--record-sigs", nargs="+")
     ap.add_argument("--reason")
+    ap.add_argument("--to")
+    ap.add_argument("--release", nargs="+")
     ap.add_argument("--release-bin")
     ap.add_argument("--policy-bin")
     ap.add_argument("--now", type=int)
     ap.add_argument("--log-url", action="append", default=[])
     ap.add_argument("--policy")
+    ap.add_argument("--inbox-uid", type=int)
+    ap.add_argument("--spool-quota", type=int)
+    ap.add_argument("--account-deadline", type=float)
+    ap.add_argument("--spool-deadline", type=float)
+    ap.add_argument("--audit-verify")
+    ap.add_argument("--test-hook", choices=HOOKS)
     a = ap.parse_args(argv)
     d = pathlib.Path(a.state)
-    want = {"init": 0, "enrol": 1, "receive": 2, "run": 0, "ack": 2, "clear": 1, "drop-capture": 2}[a.command]
+    want = {"init": 0, "enrol": 1, "receive": 2, "run": 0, "status": 1, "ack": 2, "clear": 1, "drop-spool": 1,
+            "reanchor": 1, "migrate": 0, "drop-capture": 2, "spool-child": 0}[a.command]
     try:
         if len(a.args) != want:
             raise Unexaminable(f"{a.command} takes {want} positional arguments")
+        if a.command == "spool-child":
+            # `run`'s own child: its job, seams included, comes from `run`.
+            return cmd_spool_child(d)
         seams = tools(a)
         a.release_bin_path = a.release_bin or str(RELEASE_BIN)
         a.policy_bin_path = a.policy_bin or str(POLICY_BIN)
         a.policy_text = pathlib.Path(a.policy or POLICIES[seams]).read_text()
+        a.spool_quota = SPOOL_QUOTA if a.spool_quota is None else a.spool_quota
+        a.account_deadline = ACCOUNT_DEADLINE if a.account_deadline is None else a.account_deadline
+        a.spool_deadline = SPOOL_DEADLINE if a.spool_deadline is None else a.spool_deadline
         if a.command == "init":
             if not (a.release_keys and a.ack_signers and a.record_keys and a.roster_sha256):
                 raise Unexaminable("init needs --release-keys, --ack-signers, --record-keys and --roster-sha256")
             return cmd_init(a, d)
-        if a.command == "enrol":
-            return cmd_enrol(a, d)
-        if a.command == "receive":
-            return cmd_receive(a, d)
-        if a.command == "run":
-            return cmd_run(a, d)
         if a.command == "ack":
             a.release, a.ack_sig = a.args
-            return cmd_ack(a, d)
-        if a.command == "drop-capture":
-            return cmd_drop_capture(a, d)
-        a.finding = a.args[0]
-        return cmd_clear(a, d)
+        if a.command == "clear":
+            a.finding = a.args[0]
+        return {"enrol": cmd_enrol, "receive": cmd_receive, "run": cmd_run, "status": cmd_status, "ack": cmd_ack,
+                "clear": cmd_clear, "drop-spool": cmd_drop_spool, "reanchor": cmd_reanchor, "migrate": cmd_migrate,
+                "drop-capture": cmd_drop_capture}[a.command](a, d)
     except Unexaminable as e:
         print(f"sigsum-monitor: {e}", file=sys.stderr)
         return 2

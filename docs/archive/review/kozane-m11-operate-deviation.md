@@ -113,3 +113,75 @@ Each is fixed in Phase 2 by the slice named; none is deferred.
   YubiKey-signed list (1244ae0). The old key is not restored: restoring it
   would also badge tags the session makes with it. C11's README edit says
   so.
+- **The monitor state's names (slice 3):** the plan names none. Top level
+  gains `version` (2), `releases`, `rebuilders`, `attestations`; each
+  gateway gains `spool {streams, copies, refused, failed, examined}`,
+  `floor` (seeded 2), `last_accepted`, `causes` (standing), `receipts`,
+  `clock {base, since}`, `history` (24 h) and `align`, and loses
+  `captures` and `last_received`. Each run writes `DIR/status.json`. A
+  state with no `version` is M10-shaped: every command but `migrate` and
+  `drop-capture` refuses it, and `migrate` refuses while M10 captures are
+  held (their bytes have no generation and offset).
+- **K and the quota (slice 3):** `CANDIDATES = 2` streams in all (the
+  first copy and the first conflicting one). The quota is per gateway,
+  `4 × CAPTURE_MAX`. A hole (an offset past the bytes held, a skipped
+  generation) is refused at `receive`, neither stored nor a candidate.
+- **Cause codes (slice 3, for slice 4):** `CAUSES` = accounting, log,
+  pending, anchor, failed, gap, unaligned, unverified-tail, conflict,
+  conflict-flood, spool-quota, spool-timeout, waiting, lagging,
+  policy-unavailable, other; each printed `CAUSE <code> <key|-> <detail>`,
+  the key being what `clear` takes (exact match), `-` for a cause that
+  goes by itself. `unrebuilt` and `mismatch` come with slice 6. Standing
+  keys: `GW:BOOT:RESET:RESTART` (unverified-tail), `GW:conflict-flood`,
+  `GW:spool-quota`, `GW:policy-unavailable:BOOT:SEQ`.
+- **Budgets and the clock (slice 3):** `ACCOUNT_DEADLINE` 900 s,
+  `SPOOL_DEADLINE` 1800 s. `WAIT = 4 × HEARTBEAT_S × CHECKPOINT_EVERY`
+  (`now − base > WAIT`); lagging over `min(24 h, now − since)` needs
+  `window // (2 × HEARTBEAT_S)` verified events, the closing checkpoint
+  excluded. `base` is the receipt time of the segment holding the cut's
+  last byte; `since` the enrol or migrate time.
+- **The child (slice 3):** `sigsum-monitor spool-child` in its own
+  session, the job as JSON on stdin, the whole result on stdout; it
+  writes nothing. The parent kills the process group at the deadline
+  (spool-timeout) and refuses a non-zero exit, an empty, truncated or
+  partial result (other); it writes all state and deletes unreferenced
+  spool files after the save.
+- **A conflict (slice 3):** a stream is verified when audit-verify passes
+  and its cut is past the fork. One verified, the other failed: the
+  verified one is kept, whichever came first; both: equivocation, the
+  first kept; anything else stands as `conflict` until decided or
+  cleared. The cut ends at the last signed checkpoint line (judged by
+  audit-verify's own parser); an unsigned tail with a later boot raises
+  `unverified-tail` and the cut starts at that boot's seq 0. A line cut
+  at rotation reads as `failed` (T82), which settles slice 1's deferred
+  "audit-verify passes across the rotation".
+- **Retention, receipts, downgrade (slice 3):** the read generation's
+  bytes are kept to compare a re-sent copy; earlier ones go once read
+  past. `last_accepted.receipt` is the receipt of the cut's last segment;
+  the split-view race uses the acceptance line's own receipt time. A
+  downgrade is judged against the floor in chain order when read and is
+  not kept pending.
+- **Custodian commands (slice 3):** reprovision refuses while
+  `receipts > spool.examined` and keeps floor, last acceptance, causes
+  and clock; `failed-spool` replaces `failed-capture` and
+  `unexamined-capture`. `drop-spool` and `reanchor` refuse during a
+  conflict, `--to` must be a line start at or past the read position, and
+  `reanchor` refuses a gateway with no anchor line. `enrol --from-anchor`
+  also sets `align`. `match` in status is "yes" only for an attestation
+  `{checksum, verdict: "match"}`, a guess at slice 6's format.
+- **Seams (slice 3):** `--inbox-uid`, `--spool-quota`,
+  `--account-deadline`, `--spool-deadline`, `--audit-verify`,
+  `--test-hook {hang,crash,empty,truncated}`, SEAMS=1 only; a case shows
+  the shipped builds refuse them.
+- **Not in slice 3:** replay (T56) needs recorded log responses and a
+  replay mode in `fetch`; deferred. There is no lock between concurrent
+  commands (as in M10): the tick runs `receive` and `run` in turn.
+- **The log side's order (slice 3, review):** `account` advanced a log's
+  view before adding its findings, so ACCOUNT_DEADLINE's alarm between
+  the two would lose a finding for good. The findings are written first.
+- **Red-proofs repointed (slice 3):** `monitor-chain-per-capture` and
+  `monitor-downgrade-order` go with the code they guarded (the floor's
+  downgrade is `monitor-floor-downgrade`); `monitor-global-freeze` now
+  freezes the log views in `run`, since the logs are saved before the
+  spool; `monitor-anchor-new-key` had broken with slice 3a's shared
+  anchor parse and is re-anchored there.

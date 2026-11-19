@@ -118,16 +118,25 @@ SHIP_KNOWN_HOSTS = f"{ETC}/ship/known_hosts"
 SHIP_STATE = f"{VAR}/ship/state"
 
 
-def capture_const(name: str) -> int:
+def layout_const(module: str, name: str) -> int:
     """`pub const NAME: u64 = <n>;` or `= <a> << <b>;` in crates/layout's
-    capture module."""
+    `module`."""
     text = LAYOUT_SRC.read_text()
-    body = text.split("pub mod capture {", 1)[1].split("\n}\n", 1)[0]
+    body = text.split(f"pub mod {module} {{", 1)[1].split("\n}\n", 1)[0]
     m = re.findall(rf"^    pub const {name}: u64 = (\d+)(?: << (\d+))?;$", body, re.M)
     if len(m) != 1:
-        raise ValueError(f"{LAYOUT_SRC}: no single u64 {name} in the capture module")
+        raise ValueError(f"{LAYOUT_SRC}: no single u64 {name} in the {module} module")
     value, shift = m[0]
     return int(value) << int(shift or 0)
+
+
+def capture_const(name: str) -> int:
+    return layout_const("capture", name)
+
+
+def audit_const(name: str) -> int:
+    """HEARTBEAT_S and CHECKPOINT_EVERY: the monitor's clock (M11 plan D6)."""
+    return layout_const("audit", name)
 
 
 class Seam:
