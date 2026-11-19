@@ -589,6 +589,49 @@ def case_envelope_shipped_mksecrets(d):
         and called.startswith(f"check-envelope --kind key --envelope {env_file} --pcrs "), out + out2 + called
 
 
+def rebuild_check(d, domain=b"kozane-rebuild-v1\0", cosigners="0,1,2", submitter="0", key=None, flip_at=None):
+    """M11 plan D17: `check-rebuild-proof` over an attestation and its raw
+    signature, the proof a test-log proof for `domain`'s message."""
+    att, sig = b"kozane-rebuild-v1\nresult=match\n", bytes(range(64))
+    message = hashlib.sha256(domain + att + sig).hexdigest()
+    (d / "attestation").write_bytes(att if flip_at is None else att[:flip_at] + b"X" + att[flip_at + 1:])
+    (d / "attestation.sig").write_bytes(sig)
+    (d / "rebuild.proof").write_bytes(testlog("proof", "--message", message, "--cosigners", cosigners, "--submitter", submitter))
+    (d / "submitter.pub").write_bytes(key or SUBMITTER)
+    return run(SEAMS_BIN, "check-rebuild-proof", "--submitter", str(d / "submitter.pub"), "--attestation",
+               str(d / "attestation"), "--sig", str(d / "attestation.sig"), "--proof", str(d / "rebuild.proof"))
+
+
+def case_rebuild_proof(d):
+    rc, out = rebuild_check(d)
+    return rc == 0 and "the rebuild proof verifies" in out, out
+
+
+def case_rebuild_proof_release_domain(d):
+    rc, out = rebuild_check(d, domain=b"kozane-release-v1\0")
+    return rc == 1 and "the Sigsum proof is refused" in out, out
+
+
+def case_rebuild_proof_other_submitter(d):
+    rc, out = rebuild_check(d, key=OTHER_SUBMITTER)
+    return rc == 1 and "the Sigsum proof is refused" in out, out
+
+
+def case_rebuild_proof_below_quorum(d):
+    rc, out = rebuild_check(d, cosigners="0")
+    return rc == 1 and "the Sigsum proof is refused" in out, out
+
+
+def case_rebuild_proof_other_attestation(d):
+    rc, out = rebuild_check(d, flip_at=20)
+    return rc == 1 and "the Sigsum proof is refused" in out, out
+
+
+def case_rebuild_proof_placeholder(d):
+    rc, out = rebuild_check(d, key=(ROOT / "config/placeholder-submitter.pub").read_bytes())
+    return rc == 1 and "all zero (the placeholder)" in out, out
+
+
 CASES = [
     ("a release made and verified with its own key", case_allow),
     ("--envelope runs the built mksecrets, never cargo", case_envelope_shipped_mksecrets),
@@ -637,6 +680,13 @@ CASES = [
     ("the shipped verifier refuses a seams=1 release", case_shipped_refuses_seams_release),
     ("--release-bin refuses the shipped build", case_release_bin_shipped),
     ("RELEASE_BIN refuses a seams build", case_default_bin_seams),
+    # M11 plan D17: a rebuild attestation's proof.
+    ("check-rebuild-proof accepts a rebuild message's proof", case_rebuild_proof),
+    ("check-rebuild-proof refuses a release message's proof over the same bytes", case_rebuild_proof_release_domain),
+    ("check-rebuild-proof refuses a proof under another submitter", case_rebuild_proof_other_submitter),
+    ("check-rebuild-proof refuses a proof below the quorum", case_rebuild_proof_below_quorum),
+    ("check-rebuild-proof refuses another attestation's proof", case_rebuild_proof_other_attestation),
+    ("check-rebuild-proof refuses the placeholder submitter key", case_rebuild_proof_placeholder),
 ]
 
 

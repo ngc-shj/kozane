@@ -7,6 +7,8 @@
 //!   release check-image --image <file> --submitter <file>
 //!   release trust-blob --submitter <file>          (the expected blob, hex)
 //!   release check-proof --pub <dir> --release <dir> --proof <file> --out <file>
+//!   release check-rebuild-sig --pub <file> --attestation <file> --sig <file>
+//!   release check-rebuild-proof --submitter <file> --attestation <file> --sig <file> --proof <file>
 //!   release --build-info                           (SEAMS=0, or 1 in a test-seams build)
 //!
 //! `verify` is `verify_release` over a release directory (M10 plan C5):
@@ -16,6 +18,9 @@
 //! given submitter key. `check-proof` checks a Sigsum proof for a signed
 //! release with C1 and writes its canonical form (the policy's witnesses'
 //! cosignatures alone) to a new `--out`, for `release.py attach-proof`.
+//! `check-rebuild-sig` and `check-rebuild-proof` are M11 plan D16-D17's: an
+//! attestation's raw Ed25519 signature under its rebuilder's key, and its
+//! Sigsum proof under the rebuilder's submitter key.
 //!
 //! Keys are dev keys (owner decision, residual RM5-1): `keygen` refuses a
 //! directory under any `--forbid` root (the Makefile passes the repo, build/
@@ -127,6 +132,19 @@ fn load_submitter(dir: &Path) -> Result<[u8; 32], String> {
     release::parse_submitter(&read_bounded(&dir.join(SUBMITTER_FILE), KEY_FILE_MAX)?)
 }
 
+/// `--proof` in the canonical form (the policy's witness order) and its
+/// verdict for `message` under `submitter` and this build's trust policy.
+fn canonical_proof(args: &[String], message: &[u8; 32], submitter: &[u8; 32]) -> Result<(Vec<u8>, sigsum_wire::Accepted), String> {
+    let proof = read_bounded(Path::new(&arg(args, "--proof")?), release::PROOF_MAX)?;
+    let policy = release::trust_policy()?;
+    let parsed = sigsum_wire::proof::Proof::parse(&proof).map_err(|r| format!("the Sigsum proof is refused: {r:?}"))?;
+    let mut canonical = vec![0u8; sigsum_wire::PROOF_MAX];
+    let n = parsed.canonical(&policy).render(&mut canonical).ok_or("the canonical proof does not fit PROOF_MAX")?;
+    canonical.truncate(n);
+    let accepted = sigsum_wire::verify(&canonical, message, submitter, &policy).map_err(|r| format!("the Sigsum proof is refused: {r:?}"))?;
+    Ok((canonical, accepted))
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("--build-info") => {
@@ -168,16 +186,32 @@ fn run(args: &[String]) -> Result<(), String> {
             let (m, s) = (read_release_file(&rel, "manifest", MANIFEST_MAX)?, read_release_file(&rel, "manifest.sig", MANIFEST_MAX)?);
             manifest::parse(&m).map_err(|e| e.to_string())?;
             sig::verify(&keys, &m, &s).map_err(|e| e.to_string())?;
-            let proof = read_bounded(Path::new(&arg(args, "--proof")?), release::PROOF_MAX)?;
-            let policy = release::trust_policy()?;
-            let parsed = sigsum_wire::proof::Proof::parse(&proof).map_err(|r| format!("the Sigsum proof is refused: {r:?}"))?;
-            let mut canonical = vec![0u8; sigsum_wire::PROOF_MAX];
-            let n = parsed.canonical(&policy).render(&mut canonical).ok_or("the canonical proof does not fit PROOF_MAX")?;
-            canonical.truncate(n);
-            let accepted = sigsum_wire::verify(&canonical, &sigsum_wire::release_message(&m, &s), &submitter, &policy)
-                .map_err(|r| format!("the Sigsum proof is refused: {r:?}"))?;
+            let (canonical, accepted) = canonical_proof(args, &sigsum_wire::release_message(&m, &s), &submitter)?;
             write_new(Path::new(&arg(args, "--out")?), &canonical, 0o644)?;
             println!("release: the Sigsum proof verifies; log={} size={} root={}", accepted.log, accepted.size, sig::hex(&accepted.root));
+            Ok(())
+        }
+        // M11 plan D16, T63: what `sigsum-submit --rebuild` checks before it
+        // logs an attestation.
+        Some("check-rebuild-sig") => {
+            let key = read_bounded(Path::new(&arg(args, "--pub")?), KEY_FILE_MAX)?;
+            let att = read_bounded(Path::new(&arg(args, "--attestation")?), release::ATTESTATION_MAX)?;
+            let s = read_bounded(Path::new(&arg(args, "--sig")?), 64)?;
+            release::check_rebuild_sig(&key, &att, &s)?;
+            println!("release: the attestation's signature verifies");
+            Ok(())
+        }
+        // M11 plan D17: an attestation's Sigsum proof under its rebuilder's
+        // submitter key, over D16's rebuild message.
+        Some("check-rebuild-proof") => {
+            let submitter = release::parse_submitter(&read_bounded(Path::new(&arg(args, "--submitter")?), KEY_FILE_MAX)?)?;
+            if submitter == [0; 32] {
+                return Err("the submitter key is all zero (the placeholder): no rebuild proof verifies under it".into());
+            }
+            let att = read_bounded(Path::new(&arg(args, "--attestation")?), release::ATTESTATION_MAX)?;
+            let s = read_bounded(Path::new(&arg(args, "--sig")?), 64)?;
+            let (_, accepted) = canonical_proof(args, &sigsum_wire::rebuild_message(&att, &s), &submitter)?;
+            println!("release: the rebuild proof verifies; log={} size={} root={}", accepted.log, accepted.size, sig::hex(&accepted.root));
             Ok(())
         }
         Some("keygen") => keygen(args),
@@ -212,7 +246,7 @@ fn run(args: &[String]) -> Result<(), String> {
             println!("release: both signatures, the media, the trust blob and the Sigsum proof verify");
             Ok(())
         }
-        _ => Err("usage: release keygen|render|sign|verify|check-image|trust-blob|check-sig|check-proof|--build-info ...".into()),
+        _ => Err("usage: release keygen|render|sign|verify|check-image|trust-blob|check-sig|check-proof|check-rebuild-sig|check-rebuild-proof|--build-info ...".into()),
     }
 }
 

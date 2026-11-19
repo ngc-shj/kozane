@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Submits a bundle or a release to the public Sigsum log (M10 plan C4, D2,
-D4): computes D2's message, signs it with the submitter key and has
+"""Submits a bundle, a release or a rebuild attestation to the public Sigsum
+log (M10 plan C4, D2, D4; M11 plan D16): computes the item's message, signs it with the submitter key and has
 sigsum-go's `sigsum-submit` log it and collect a proof that satisfies the
 vendored trust policy. Run by the submitter key's custodian, on that key's
 host (D4); never inside `make check` (VE29: it needs the network and the
@@ -9,10 +9,15 @@ owner's DNS token).
 Usage:
   sigsum-submit --bundle LEDGER VERSION --keys-pub DIR --out PROOF [--config FILE]
   sigsum-submit --release DIR --keys-pub DIR --out PROOF [--config FILE]
+  sigsum-submit --rebuild DIR --keys-pub FILE --out PROOF [--config FILE]
 
 Before anything is logged, a bundle's ledger is verified (`policy
 log-message` runs the chain check) and a release's manifest and both
 signatures are (`release check-sig` under the release keys in --keys-pub).
+A rebuild's DIR holds `attestation` and `attestation.sig`; the signature is
+checked under the rebuilder's key, the OpenSSH line in --keys-pub (`release
+check-rebuild-sig`, T63), and the config names that rebuilder's own
+submitter key (F43).
 The tools are the shipped builds (SEAMS=0); the fixtures' stand-ins
 (--policy-bin, --release-bin, KOZANE_SIGSUM_SUBMIT) are accepted only
 together, and only when the stand-in tools report SEAMS=1.
@@ -153,11 +158,32 @@ def release_message(a) -> str:
     return hashlib.sha256(b"kozane-release-v1\0" + b"".join(parts)).hexdigest()
 
 
+def rebuild_message(a) -> str:
+    """M11 plan D16's message: SHA-256("kozane-rebuild-v1\\0" ‖ attestation ‖
+    attestation.sig), after `release check-rebuild-sig` accepts the pair
+    under the rebuilder's key. Copied first, as a release's pair is."""
+    d = pathlib.Path(a.rebuild)
+    with tempfile.TemporaryDirectory() as tmp:
+        t = pathlib.Path(tmp)
+        try:
+            parts = [(d / "attestation").read_bytes(), (d / "attestation.sig").read_bytes()]
+        except OSError as e:
+            raise Refused(f"sigsum-submit: the rebuild {d}: {e}")
+        (t / "attestation").write_bytes(parts[0])
+        (t / "attestation.sig").write_bytes(parts[1])
+        r = run([a.release_bin, "check-rebuild-sig", "--pub", a.keys_pub, "--attestation", t / "attestation",
+                 "--sig", t / "attestation.sig"], capture_output=True)
+    if r.returncode != 0:
+        raise Refused(f"sigsum-submit: release check-rebuild-sig: {(r.stderr or r.stdout).strip()}")
+    return hashlib.sha256(b"kozane-rebuild-v1\0" + b"".join(parts)).hexdigest()
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="sigsum-submit", description=__doc__.split("\n\n")[0])
     what = ap.add_mutually_exclusive_group(required=True)
     what.add_argument("--bundle", nargs=2, metavar=("LEDGER", "VERSION"))
     what.add_argument("--release", metavar="DIR")
+    what.add_argument("--rebuild", metavar="DIR")
     ap.add_argument("--keys-pub")
     ap.add_argument("--out", required=True)
     ap.add_argument("--config", default=str(CONFIG))
@@ -166,12 +192,13 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     try:
         if not a.keys_pub:
-            raise Refused("sigsum-submit: --keys-pub is required (the ledger or the release is verified first)")
+            raise Refused("sigsum-submit: --keys-pub is required (the ledger, the release or the attestation is "
+                          "verified first)")
         if os.path.lexists(a.out):
             raise Refused(f"sigsum-submit: {a.out} already exists")
         key, domain, pin = load_config(pathlib.Path(a.config))
         submit = tools(a, pin)
-        message = bundle_message(a) if a.bundle else release_message(a)
+        message = bundle_message(a) if a.bundle else release_message(a) if a.release else rebuild_message(a)
         cmd = [submit, "--raw-hash", "-k", str(key), "-a", str(key), "-d", domain, "-p", str(POLICY_FILE),
                "-o", a.out]
         # No timeout: sigsum-submit waits for the log and its witnesses.

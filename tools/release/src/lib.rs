@@ -128,3 +128,28 @@ pub fn verify_release(keys: &sig::VerifyingKeys, submitter: &[u8; 32], r: &Relea
         .map_err(|e| format!("the Sigsum proof is refused: {e:?}"))?;
     Ok(fields)
 }
+
+/// A rebuild attestation's first line (M11 plan D16).
+pub const REBUILD_DOMAIN_LINE: &[u8] = b"kozane-rebuild-v1\n";
+/// A rebuild attestation's bound: a handful of `key=value` lines.
+pub const ATTESTATION_MAX: u64 = 4 << 10;
+
+/// A rebuild attestation's signature (M11 plan D16, T63): the domain line
+/// first, then raw 64-byte Ed25519 over the attestation's bytes under the
+/// rebuilder's OpenSSH key, the key and R each a sound point as sigsum-go
+/// requires of a leaf signature.
+pub fn check_rebuild_sig(key_line: &[u8], attestation: &[u8], sig: &[u8]) -> Result<(), String> {
+    let key = sigsum_wire::ssh::parse_openssh_ed25519(key_line).ok_or("the rebuilder key is not an OpenSSH ssh-ed25519 public key line")?;
+    if !sigsum_wire::key_is_sound(&key) {
+        return Err("the rebuilder key is not a sound Ed25519 key".into());
+    }
+    if !attestation.starts_with(REBUILD_DOMAIN_LINE) {
+        return Err("the attestation does not begin with the kozane-rebuild-v1 line".into());
+    }
+    let sig: &[u8; 64] = sig.try_into().map_err(|_| format!("the attestation signature is {} bytes, not 64", sig.len()))?;
+    let sound_r = sig.first_chunk::<32>().is_some_and(sigsum_wire::key_is_sound);
+    if !sound_r || libcrux_ed25519::verify(attestation, &key, sig).is_err() {
+        return Err("the attestation signature does not verify under the rebuilder key".into());
+    }
+    Ok(())
+}

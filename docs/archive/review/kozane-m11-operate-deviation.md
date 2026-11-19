@@ -185,3 +185,33 @@ Each is fixed in Phase 2 by the slice named; none is deferred.
   freezes the log views in `run`, since the logs are saved before the
   spool; `monitor-anchor-new-key` had broken with slice 3a's shared
   anchor parse and is re-anchored there.
+- **The rebuild message (slice 5):** `sigsum_wire::rebuild_message(attestation,
+  signature)` = `SHA-256("kozane-rebuild-v1\0" ‖ attestation ‖ sig)`, the
+  sig its raw 64 bytes. C7's "law" is a unit test, not a tools/laws
+  system: over every split of the same bytes, the bundle, release and
+  rebuild messages are pairwise distinct.
+- **The attestation's signature check (slice 5):** the plan names only
+  `check-rebuild-proof`. T63 needs the signature checked before
+  `sigsum-submit --rebuild` logs anything, and sigsum-submit holds no
+  Ed25519 code, so `release check-rebuild-sig --pub FILE --attestation
+  --sig` does it: the rebuilder key is an OpenSSH `ssh-ed25519` line, the
+  key and R must be sound points (as a leaf signature's are), the domain
+  line must come first, the sig must be 64 bytes. An attestation is
+  bounded to 4 KiB (`ATTESTATION_MAX`).
+- **`check-rebuild-proof`'s shape (slice 5):** `--submitter FILE
+  --attestation --sig --proof`, the proof canonicalised as `check-proof`
+  does (one shared helper) and verified over the rebuild message under
+  the compiled-in trust policy; it writes nothing, and refuses the
+  all-zero placeholder submitter. It does not check the attestation's
+  signature: the monitor does that under the enrolled key (D17).
+- **`sigsum-submit --rebuild DIR --keys-pub FILE` (slice 5):** DIR holds
+  `attestation` and `attestation.sig`; `--keys-pub` is the rebuilder's
+  signing key line; the config names the rebuilder's own submitter key
+  (F43). Both files are copied before the check, as a release's are.
+- **C7's cross-check (slice 5):** made through `release
+  check-rebuild-proof` (which is `sigsum_wire::verify`, the code
+  `sigsum-wire-check` wraps) rather than `sigsum-wire-check` itself: the
+  submit suite takes the message the Python producer logged, has the test
+  log prove it, and requires the real test-seams verifier to accept the
+  proof over the attestation. The Python consumer (the monitor's
+  `receive-attestation`) joins this in slice 6.

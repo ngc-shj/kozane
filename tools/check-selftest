@@ -237,6 +237,8 @@ CASES_FOR_GATE = {
              # M11 plan C1: the shipper's controls and install-ship's guards.
              "capture-ship-ack-ignored", "capture-ship-ack-sha", "capture-ship-shrink", "capture-ship-rename-race",
              "capture-ship-owner", "install-ship-fingerprint", "install-ship-logrotate", "install-ship-pin",
+             # M11 plan D16, D17: the rebuild attestation's checks.
+             "rebuild-sig-unchecked", "rebuild-domain-line", "rebuild-proof-domain", "rebuild-proof-placeholder",
              # M11 plan D5: audit-verify --fresh-boot, reanchor's mode.
              "audit-verify-fresh-srk", "audit-verify-fresh-reset", "audit-verify-fresh-seq0",
              "pins-shipped-after-suites", "release-file-truncated", "policy-tool-key-only-with-proofs", "policy-tool-proof-replaced", "audit-verify-logged-interleave",
@@ -312,7 +314,7 @@ CASES_FOR_GATE = {
     "lint": {"lint"},
     "audit": {"audit"},
     "lint-pds": {"lint-pds", "tls-audit-names"},
-    "unit": {"unit", "c1-too-long", "c1-unsound-submitter", "c1-decimal-2-63", "d2-bundle-domain", "d2-release-domain", "mksecrets-spans",
+    "unit": {"unit", "c1-too-long", "c1-unsound-submitter", "c1-decimal-2-63", "d2-bundle-domain", "d2-release-domain", "rebuild-domain", "mksecrets-spans",
              # M10 plan OWN: the owner's proofs under the production policy.
              "own-c1-leaf-signature", "own-c1-quorum", "own-proof-missing",
              # M10 plan C2, C3: the trailer, the log page, `[transparency]`.
@@ -345,7 +347,7 @@ CASES_FOR_GATE = {
     "ct-shape": {"ct-shape", "ct-identity", "verus-erasure", "tls-identity", "stage-run-init", "stage-callee-boot-stop"},
     # M9 plan C7, I7.2 (deviation D-16): the initiator's residue cases.
     # M10 plan C7: the differential oracle and the test log's own checks.
-    "transparency": {"transparency-r-check", "transparency-sigsum-version", "transparency-test-policy",
+    "transparency": {"rebuild-domain-python", "submit-rebuild-unchecked", "transparency-r-check", "transparency-sigsum-version", "transparency-test-policy",
                      # Review T1: one per C1 check the oracle reaches.
                      "c1-subgroup-counted", "c1-all-threshold", "submit-release-unchecked", "submit-seams-partial", "submit-release-copy", "c1-unknown-log", "c1-submitter-mismatch", "c1-leaf-signature", "c1-tree-head-signature", "c1-bad-cosignature-counted", "c1-unknown-witness-counted", "c1-quorum", "c1-index-range", "c1-root", "c1-small-order-key", "c1-duplicate-cosignature", "c1-too-many-nodes", "c1-uppercase-hex", "c1-path-length",
                      "transparency-submit-inside-repo",
@@ -2865,6 +2867,32 @@ CASES = {
     "d2-release-domain": (["unit"], lambda t: edit(t, "crates/sigsum-wire/src/lib.rs", '    sha256(&[b"kozane-release-v1\\0", manifest, signature])\n',
         '    sha256(&[b"kozane-release-v2\\0", manifest, signature])\n'),
         "---- tests::the_d2_messages_match_their_known_answers stdout ----"),
+    # M11 plan D16, C7: the rebuild domain, on each side of the cross-check.
+    "rebuild-domain": (["unit"], lambda t: edit(t, "crates/sigsum-wire/src/lib.rs", '    sha256(&[b"kozane-rebuild-v1\\0", attestation, signature])\n',
+        '    sha256(&[b"kozane-rebuild-v2\\0", attestation, signature])\n'),
+        "---- tests::the_rebuild_message_matches_its_known_answers stdout ----"),
+    "rebuild-domain-python": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-submit", '    return hashlib.sha256(b"kozane-rebuild-v1\\0" + b"".join(parts)).hexdigest()\n',
+        '    return hashlib.sha256(b"kozane-rebuild-v2\\0" + b"".join(parts)).hexdigest()\n'),
+        "FAIL allow: the logged rebuild message is the one release check-rebuild-proof verifies (C7)"),
+    "submit-rebuild-unchecked": (["transparency"], lambda t: edit(
+        t, "tools/sigsum-submit", '    if r.returncode != 0:\n        raise Refused(f"sigsum-submit: release check-rebuild-sig:',
+        '    if False:\n        raise Refused(f"sigsum-submit: release check-rebuild-sig:'),
+        "FAIL deny: the real check-rebuild-sig under another rebuilder's key (T63)"),
+    "rebuild-sig-unchecked": (["pins"], lambda t: edit(
+        t, "tools/release/src/lib.rs", "    if !sound_r || libcrux_ed25519::verify(attestation, &key, sig).is_err() {\n",
+        "    if !sound_r {\n"),
+        "---- tests::a_rebuild_attestation_with_one_byte_flipped_is_refused stdout ----"),
+    "rebuild-domain-line": (["pins"], lambda t: edit(
+        t, "tools/release/src/lib.rs", "    if !attestation.starts_with(REBUILD_DOMAIN_LINE) {\n", "    if false {\n"),
+        "---- tests::a_rebuild_attestation_without_its_domain_line_first_is_refused stdout ----"),
+    "rebuild-proof-domain": (["pins"], lambda t: edit(
+        t, "tools/release/src/main.rs", "&sigsum_wire::rebuild_message(&att, &s)", "&sigsum_wire::release_message(&att, &s)"),
+        "FAIL check-rebuild-proof accepts a rebuild message's proof"),
+    "rebuild-proof-placeholder": (["pins"], lambda t: edit(
+        t, "tools/release/src/main.rs", '            if submitter == [0; 32] {\n                return Err("the submitter key is all zero (the placeholder): no rebuild',
+        '            if false {\n                return Err("the submitter key is all zero (the placeholder): no rebuild'),
+        "FAIL check-rebuild-proof refuses the placeholder submitter key"),
     "c1-path-length": (["transparency"], lambda t: (
         edit(t, "crates/sigsum-wire/src/merkle.rs", "    if path.len() != want {\n        return None;\n    }\n", "    let _ = want;\n"),
         edit(t, "crates/sigsum-wire/src/merkle.rs", "    nodes.next().is_none().then_some(r)\n", "    Some(r)\n")),

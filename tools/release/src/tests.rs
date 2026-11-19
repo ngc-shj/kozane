@@ -474,3 +474,67 @@ fn a_blob_without_its_magic_does_not_decode() {
     blob[0] = b'X';
     assert!(sigsum_wire::blob::decode(&blob).is_err());
 }
+
+/// An OpenSSH `ssh-ed25519` line for `key`, as `ssh-keygen` writes it.
+fn openssh_line(key: &[u8; 32]) -> Vec<u8> {
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let wire = [b"\0\0\0\x0bssh-ed25519\0\0\0\x20".as_slice(), key].concat();
+    let mut line = b"ssh-ed25519 ".to_vec();
+    for chunk in wire.chunks(3) {
+        let n = u32::from(chunk[0]) << 16 | u32::from(chunk[1]) << 8 | u32::from(chunk[2]);
+        line.extend([18, 12, 6, 0].map(|s| B64[(n >> s & 63) as usize]));
+    }
+    line.extend(b" rebuilder\n");
+    line
+}
+
+/// A rebuilder's key line, an attestation and its raw signature (M11 plan D16).
+fn attested(sk: &[u8; 32], attestation: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let mut pk = [0u8; 32];
+    libcrux_ed25519::secret_to_public(&mut pk, sk);
+    (openssh_line(&pk), libcrux_ed25519::sign(attestation, sk).unwrap().to_vec())
+}
+
+const ATTESTATION: &[u8] = b"kozane-rebuild-v1\nmanifest_sha256=00\ncommit=0123\nresult=match\n";
+
+#[test]
+fn a_rebuild_attestation_under_its_rebuilders_key_verifies() {
+    let (key, s) = attested(&[7; 32], ATTESTATION);
+    assert_eq!(crate::check_rebuild_sig(&key, ATTESTATION, &s), Ok(()));
+}
+
+#[test]
+fn a_rebuild_attestation_with_one_byte_flipped_is_refused() {
+    let (key, s) = attested(&[7; 32], ATTESTATION);
+    let mut att = ATTESTATION.to_vec();
+    att[30] ^= 1;
+    assert_eq!(crate::check_rebuild_sig(&key, &att, &s), Err("the attestation signature does not verify under the rebuilder key".into()));
+}
+
+#[test]
+fn a_rebuild_attestation_under_another_key_is_refused() {
+    let (_, s) = attested(&[7; 32], ATTESTATION);
+    let (other, _) = attested(&[9; 32], ATTESTATION);
+    assert_eq!(crate::check_rebuild_sig(&other, ATTESTATION, &s), Err("the attestation signature does not verify under the rebuilder key".into()));
+}
+
+#[test]
+fn a_rebuild_attestation_without_its_domain_line_first_is_refused() {
+    let att = b"manifest_sha256=00\nkozane-rebuild-v1\n";
+    let (key, s) = attested(&[7; 32], att);
+    assert_eq!(crate::check_rebuild_sig(&key, att, &s), Err("the attestation does not begin with the kozane-rebuild-v1 line".into()));
+}
+
+#[test]
+fn a_rebuild_signature_not_64_bytes_is_refused() {
+    let (key, s) = attested(&[7; 32], ATTESTATION);
+    assert_eq!(crate::check_rebuild_sig(&key, ATTESTATION, &s[..63]), Err("the attestation signature is 63 bytes, not 64".into()));
+}
+
+#[test]
+fn a_small_order_rebuilder_key_is_refused() {
+    let mut identity = [0u8; 32];
+    identity[0] = 1;
+    let (_, s) = attested(&[7; 32], ATTESTATION);
+    assert_eq!(crate::check_rebuild_sig(&openssh_line(&identity), ATTESTATION, &s), Err("the rebuilder key is not a sound Ed25519 key".into()));
+}

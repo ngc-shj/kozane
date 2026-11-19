@@ -128,6 +128,14 @@ pub fn release_message(manifest: &[u8], signature: &[u8]) -> [u8; 32] {
     sha256(&[b"kozane-release-v1\0", manifest, signature])
 }
 
+/// The Sigsum message for a rebuild attestation (M11 plan D16):
+/// `SHA-256("kozane-rebuild-v1" ‖ 0x00 ‖ attestation ‖ signature)`, the
+/// signature being its raw 64 bytes. A third domain string, so no
+/// attestation's message equals a bundle's or a release's.
+pub fn rebuild_message(attestation: &[u8], signature: &[u8]) -> [u8; 32] {
+    sha256(&[b"kozane-rebuild-v1\0", attestation, signature])
+}
+
 /// The encodings of the eight small-order points of edwards25519, plus the
 /// two non-canonical sign-bit forms of y = ±1 (x = 0).
 const SMALL_ORDER: [[u8; 32]; 10] = [

@@ -13,7 +13,7 @@ use crate::blob::{self, BlobError};
 use crate::policy::{self, PolicyError, Quorum};
 use crate::proof::Cosignature;
 use crate::{
-    Accepted, COSIG_MAX, L_MAX, MAX_NODES, PROOF_MAX, Policy, Proof, Reject, bundle_message, checkpoint, key_is_sound, release_message, sha256, verify,
+    Accepted, COSIG_MAX, L_MAX, MAX_NODES, PROOF_MAX, Policy, Proof, Reject, bundle_message, checkpoint, key_is_sound, rebuild_message, release_message, sha256, verify,
 };
 
 struct Key {
@@ -636,6 +636,25 @@ fn the_d2_messages_match_their_known_answers() {
     assert_eq!(hex(&release_message(b"manifest", b"sig")), "182625789ceb121207f0462df9122976613192dd66ce7dfad689a79d5529fd0b");
     assert_eq!(hex(&release_message(b"abc", b"")), "0a8123d572006184d06830788576257d74d4d0d4ef8b013c192381b29f971b24");
     assert_ne!(bundle_message(b"abc"), release_message(b"abc", b""));
+}
+
+/// M11 plan D16's message, known answers computed apart (Python's hashlib).
+#[test]
+fn the_rebuild_message_matches_its_known_answers() {
+    assert_eq!(hex(&rebuild_message(b"manifest", b"sig")), "57379172df374c89e4b7330444d5c98cf89e783b31dc1dd2a9710ceb364b6a4b");
+    assert_eq!(hex(&rebuild_message(b"abc", b"")), "13f02aadc01d91e5b322822a3c15e5a2954a6a2da6a324d081b8fac7c3a245fb");
+}
+
+/// M11 plan C7's law: the three domains give three messages for the same
+/// bytes, however they are split between the two parts.
+#[test]
+fn the_three_domains_give_distinct_messages_for_the_same_bytes() {
+    let bytes: &[u8] = b"kozane-rebuild-v1\nmanifest_sha256=00\n";
+    for at in 0..=bytes.len() {
+        let (x, y) = bytes.split_at(at);
+        let (b, r, a) = (bundle_message(bytes), release_message(x, y), rebuild_message(x, y));
+        assert!(b != r && r != a && b != a, "split at {at}");
+    }
 }
 
 /// The submitter key file: P3's published age key parses to its bytes; a

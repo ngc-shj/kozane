@@ -16,8 +16,15 @@ import subprocess
 import sys
 import tempfile
 
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 TOOL = ROOT / "tools/sigsum-submit"
+# M11 plan C7: the real verifier, test-seams build (the test log's policy).
+RELEASE_SEAMS = ROOT / "build/release-seams/target/release/release"
+TESTLOG = [sys.executable, "-B", str(ROOT / "tools/sigsum-testlog")]
+ATTESTATION = b"kozane-rebuild-v1\nmanifest_sha256=" + b"cd" * 32 + b"\ncommit=" + b"0123456789" * 4 + b"\nresult=match\n"
 MESSAGE = "ab" * 32
 PIN = "5a" * 32
 
@@ -44,7 +51,18 @@ class Run:
         self.release.mkdir()
         (self.release / "manifest").write_bytes(b"manifest\n")
         (self.release / "manifest.sig").write_bytes(b"sig\n")
+        self.rebuild = d / "rebuild"
+        self.rebuild.mkdir()
+        self.rebuilder = Ed25519PrivateKey.generate()
+        self.rebuilder_pub = self.rebuilder_line(d / "rebuilder.pub", self.rebuilder)
+        (self.rebuild / "attestation").write_bytes(ATTESTATION)
+        (self.rebuild / "attestation.sig").write_bytes(self.rebuilder.sign(ATTESTATION))
         self.n = 0
+
+    @staticmethod
+    def rebuilder_line(path: pathlib.Path, key: Ed25519PrivateKey) -> pathlib.Path:
+        path.write_bytes(key.public_key().public_bytes(Encoding.OpenSSH, PublicFormat.OpenSSH) + b"\n")
+        return path
 
     def stub_policy(self, body: str, seams: str = "SEAMS=1", pin: str = PIN):
         stub(self.d / "policy", f"print({seams!r}) or sys.exit(0) if sys.argv[1] == '--build-info' else None\n"
@@ -74,6 +92,13 @@ class Run:
                            capture_output=True, text=True, env=env)
         called = json.loads(self.record.read_text()) if self.record.exists() else None
         return r.returncode, r.stdout + r.stderr, called, out
+
+
+def testlog(*args) -> bytes:
+    r = subprocess.run([*TESTLOG, *args], capture_output=True)
+    if r.returncode:
+        raise SystemExit(f"sigsum-testlog {args[0]} failed: {r.stderr.decode()}")
+    return r.stdout
 
 
 def cases(run: Run) -> list:
@@ -190,6 +215,45 @@ def cases(run: Run) -> list:
     rc, text, called, _ = run.submit("--release", run.release, "--keys-pub", run.d / "keys", config=other_pin, seams=())
     out.append(("deny: the shipped build's genesis pin is not genesis_pin", rc != 0 and called is None
                 and f"carries genesis pin {'0' * 64}" in text and "release check-sig" not in text, text, called))
+
+    rebuild = ("--rebuild", run.rebuild, "--keys-pub", run.rebuilder_pub)
+    # M11 plan C7: through the real test-seams verifier, the message logged
+    # is the one `release check-rebuild-proof` checks a proof against; under
+    # another rebuilder's key nothing is logged.
+    run.stub_release(f"import os\nos.execv({str(RELEASE_SEAMS)!r}, [{str(RELEASE_SEAMS)!r}] + sys.argv[1:])\n")
+    other = run.rebuilder_line(run.d / "other-rebuilder.pub", Ed25519PrivateKey.generate())
+    rc, text, called, _ = run.submit("--rebuild", run.rebuild, "--keys-pub", other)
+    out.append(("deny: the real check-rebuild-sig under another rebuilder's key (T63)", rc != 0 and called is None
+                and "does not verify under the rebuilder key" in text, text, called))
+    rc, text, called, _ = run.submit(*rebuild)
+    checked = None
+    if rc == 0 and called:
+        (run.d / "testlog.pub").write_bytes(testlog("submitter", "--ssh"))
+        (run.d / "rebuild.proof").write_bytes(testlog("proof", "--message", called["stdin"].strip(), "--cosigners", "0,1,2",
+                                                      "--submitter", "0"))
+        checked = subprocess.run([str(RELEASE_SEAMS), "check-rebuild-proof", "--submitter", str(run.d / "testlog.pub"),
+                                  "--attestation", str(run.rebuild / "attestation"),
+                                  "--sig", str(run.rebuild / "attestation.sig"), "--proof", str(run.d / "rebuild.proof")],
+                                 capture_output=True, text=True)
+        text += checked.stdout + checked.stderr
+    out.append(("allow: the logged rebuild message is the one release check-rebuild-proof verifies (C7)", rc == 0
+                and checked is not None and checked.returncode == 0 and "the rebuild proof verifies" in checked.stdout,
+                text, called))
+    # M11 plan D16, T63: the same with a stand-in verifier.
+    want = hashlib.sha256(b"kozane-rebuild-v1\0" + ATTESTATION + (run.rebuild / "attestation.sig").read_bytes()).hexdigest()
+    run.stub_release("sys.exit(0) if sys.argv[1] == 'check-rebuild-sig' else sys.exit(2)\n")
+    rc, text, called, _ = run.submit(*rebuild)
+    out.append(("allow: a rebuild attestation's D16 message", rc == 0 and called and called["stdin"] == want + "\n",
+                text, called))
+    rc, text, called, _ = run.submit("--rebuild", run.rebuild)
+    out.append(("deny: a rebuild without --keys-pub", rc != 0 and called is None and "--keys-pub is required" in text,
+                text, called))
+    run.stub_release("sys.stderr.write('release: the attestation signature does not verify'); sys.exit(1)\n")
+    rc, text, called, _ = run.submit(*rebuild)
+    out.append(("deny: a rebuild attestation whose signature check-rebuild-sig refuses (T63)", rc != 0 and called is None
+                and "release check-rebuild-sig: release: the attestation signature" in text, text, called))
+
+    run.stub_release("sys.exit(0) if sys.argv[1] == 'check-sig' else sys.exit(2)\n")
 
     stub(run.d / "sigsum-submit", "sys.exit(3)\n")
     rc, text, called, _ = run.submit("--release", run.release, "--keys-pub", run.d / "keys")
