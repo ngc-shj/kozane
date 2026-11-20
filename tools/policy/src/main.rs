@@ -845,6 +845,9 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
         let accepted = transparency::check(&slot, split.proof(), &submitter, &transparency::trust_policy()?).map_err(|e| format!("verify: {e}"))?;
         println!("policy: both signatures verify; version={} min_release={} peer_count={}", header.version, header.min_release, header.peer_count);
         println!("policy: the Sigsum proof verifies; log={} size={} root={}", accepted.log, accepted.size, hex(&accepted.root));
+        // M11 plan D13 (F69): host-setup write-slot chains a slot to the
+        // one last accepted from these, never from its own wire reader.
+        println!("policy: prev_sha256={} body_sha256={}", hex(&header.prev_sha256), hex(&head_body_sha256(&slot)?));
         return Ok(());
     }
     if let Some(dir) = arg_opt(args, "--ledger") {

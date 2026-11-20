@@ -344,7 +344,7 @@ rp-residue: | $(counts)
 # v1.0.0, each against its own expected verdicts) and the test log's tests.
 # policy-tool: sigsum-submit's and the monitor's default-path cases run the
 # shipped policy build, which a fresh tree does not have yet.
-transparency: release-tool release-seams policy-tool mksecrets-tool | $(counts)
+transparency: release-tool release-seams policy-tool mksecrets-tool host-launcher | $(counts)
 	@# M10 Phase 4 C6, T23: a pin one digit short fails the compile (the
 	@# const check in tools/policy), in its own persistent target directory.
 	! KOZANE_POLICY_GENESIS_PIN=000000000000000000000000000000000000000000000000000000000000000 cargo check --locked --manifest-path tools/policy/Cargo.toml \
@@ -432,7 +432,7 @@ laws: | $(counts)
 	cargo run --locked -q -p laws -- check --system $(system) --policy $(policy) --search-path $(BUILD) --no-elf-check
 	echo "LAWS-SYSTEMS 1" > $(counts)/laws
 
-pins: release-tool release-seams policy-tool policy-seams mksecrets-tool | $(counts)
+pins: release-tool release-seams policy-tool policy-seams mksecrets-tool host-launcher | $(counts)
 	tools/check-pins > $(counts)/pins.log || { cat $(counts)/pins.log; exit 1; }
 	# M7 plan C8: what the supervisor's source may name (RM7-5).
 	cargo run --locked -q -p supervisor-allowlist -- crates/pds/supervisor/src >> $(counts)/pins.log \
@@ -710,6 +710,23 @@ kzc-seams:
 	cd client && cargo build --locked -p kozane-client-cli --features test-seams --bins --target-dir $(client_target)
 vm-seams: host-launcher
 	cd host && cargo build --locked -p kozane-vm --features test-seams --target-dir $(host_target)
+
+# M11 plan D11 (F97, T118): what `host-setup upgrade` and `write-slot` use
+# under a rehearsal prefix, built by `host-setup build` at the commit it
+# records, in one target directory of its own: the seams launcher, the
+# seams release verifier and the seams policy tool (the test log's trust
+# policy; `verify --slot` reads no genesis pin). Never shipped.
+host_seams_target := $(abspath $(BUILD))/host-seams/target
+.PHONY: host-seams
+host-seams:
+	python3 -c "import sys; sys.path.insert(0, 'tools'); import vm; vm.render_launcher_args()"
+	cd host && cargo build --locked --release -p kozane-vm --features test-seams --target-dir $(host_seams_target)
+	cargo build --locked --release --manifest-path tools/release/Cargo.toml --features test-seams \
+		--target-dir $(host_seams_target)
+	env -u KOZANE_POLICY_GENESIS_PIN cargo build --locked --release --manifest-path tools/policy/Cargo.toml \
+		--features test-seams --target-dir $(host_seams_target)
+	for b in kozane-vm release policy; do $(host_seams_target)/release/$$b --build-info | head -n 1 | grep -qx 'SEAMS=1' \
+		|| { echo "host-seams: $$b is not the seams build"; exit 1; }; done
 
 # M5 plan C4: the MIR each PD ships from a verified crate equals the MIR the
 # proof configuration compiles (tools/mir-gate).

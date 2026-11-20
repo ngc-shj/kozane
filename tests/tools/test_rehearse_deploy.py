@@ -1,37 +1,49 @@
-"""tools/rehearse-deploy (M10 deploy plan C8, D10, N3, T24, T26).
+"""tools/rehearse-deploy (M10 deploy plan C8, D10, N3, T24, T26; M11 plan
+C8, D10, D11, F93, F99-F102, T51, T122).
 
-The rehearsal itself is the owner's, on gx10 and the WSL2 client host
-(VE31, VE34); what runs here is everything that judges it:
+The rehearsal itself runs on gx10 as root, with QEMU, after the owner
+stops production; what runs here is everything that judges it:
 
 - each assertion on recorded transcripts, passing and failing (T24). The
   transcripts are SYNTHETIC, shaped like the real ones: the console's
   "\\r\\r\\n" ends, the ` seq=<n>` trailer audit prints on every line, ready
   lines included (crates/pds/audit), other PDs' ready lines landing
-  mid-line (tests/integration/run.py), curl's `-w` trailer, the S1 probe's
-  lines, the restart's boot IDs and unit states, nv's output;
+  mid-line (tests/integration/run.py), the S1 probe's lines, nv's output,
+  and the M11 legs' transcripts in the forms the phases write them:
+  release.py verify's (N's and X's), host-setup upgrade's and write-slot's
+  lines, the console log's counter and sidecars, retire-package's
+  refusals, pin-firmware's refusal, migrate's runs, the monitor's status
+  export, `git worktree list --porcelain`;
+- N's pins (T122): an artifact with one byte changed, or missing, refused;
+- the test log: the stand-in's proofs and the files the monitor reads are
+  one log (each proof's root is that log's at its size);
+- the monitor's feed: capture-ship's own code over a prefix, every console
+  byte handed to `sigsum-monitor receive` once, a refusal stopping it;
+- the test signer (T51): the prefix's allowed_signers and ship.conf as
+  write-slot and retire-package read them, an export it signed verifying
+  under hostspec's check and one signed by another key refused;
 - the console verdict: the whole derived view judged, only the policy
   lines kept;
 - the production inventory (N3) on a fake root: unchanged allows; a
   changed byte (mtime kept), mode, mtime, a new file and a removed one
   each deny;
 - the manifest: each item appended before its object, production paths,
-  foreign units, client units outside a client manifest and unsafe
-  prefixes refused; client-setup's own state and units (F9);
+  foreign units (a client unit among them) and unsafe prefixes refused;
 - the log (S2): made new under root-only parents, and every later phase
   refusing a log or file that is not root's, is writable by others or is
   a link, and an edited prefix or work path;
-- the verdict behind REHEARSAL-OK, the REHEARSAL-OK commit and the C9
-  evidence block's parser and its ties to a fixture release (a manifest
-  with tools/release's keys, its proof), the bundle's proof and the
-  rehearsal log (T26), host-check's fields in its real output shape;
+- the verdict behind REHEARSAL-OK (every gateway check and every leg's,
+  no client check, F100), the REHEARSAL-OK commit and the C9 evidence
+  block's parser and its ties to a fixture release (a manifest with
+  tools/release's keys, its proof), the bundle's proof and the rehearsal
+  log (T26), host-check's fields in its real output shape;
 - the CLI under the hostspec seam in tests/tools/test_host_setup.py's
   World (a throwaway committed tree and a fake host on PATH): prepare
   refuses while kozane-vm.service or the provisioning swtpm is active and
-  creates nothing; client-keys refuses over existing client state;
-  teardown removes the manifest's items through host-setup, and host-check
-  clean, the inventory and git status pass, or the inventory denies;
-  finish reads the client's results only through safecopy; the seam is
-  refused as root (simulated euid 0).
+  creates nothing; teardown removes the manifest's items through
+  host-setup, prunes N's worktree, and host-check clean, the inventory and
+  git status pass, or the inventory denies; finish needs every leg's
+  check; the seam is refused as root (simulated euid 0).
 
 Usage: python3 -B tests/tools/test_rehearse_deploy.py
 Prints "REHEARSE-CASES <n>" and exits non-zero on any mismatch.
@@ -69,7 +81,6 @@ RD = load_rehearse(ROOT / "tools/rehearse-deploy")
 
 COMMIT = "1" * 40
 FIRMWARE = "c" * 64
-BOOT_A, BOOT_B = "0b6b9a3e-6f0e-4c1e-9d55-2f3c1a7e8b01", "7c2d4e5f-1a2b-4c3d-8e9f-0a1b2c3d4e5f"
 NAME = "000b" + "ab" * 32
 
 # SYNTHETIC console text: QEMU's line ends, audit's trailer on every line
@@ -78,12 +89,9 @@ NAME = "000b" + "ab" * 32
 CONSOLE_OK = ("hs: ready seq=3\r\r\npolicy: accepted versaudit: ready seq=1\r\r\nion=0 slot=A lost=0 seq=41\r\r\n"
               "policy: release_seq=2 lost=0 seq=42\r\r\npolicy: ready seq=43\r\r\n")
 HALTED = "audit: src=tls Halted reason=3 lost=0 seq=44\r\r\n"
-CURL_OK = "kozane backend\n\ncurl: http=200\n"
 SOCK = "/opt/kozane-rehearsal/run/kozane-swtpm/tpm.sock"
 PROBE_OK = (f"socket path={SOCK} exists=yes\nprobe uid=1000 path={SOCK} result=EACCES\n"
             f"socket path={SOCK}.ctrl exists=yes\nprobe uid=1000 path={SOCK}.ctrl result=EACCES\n")
-RESTART_OK = (f"boot_id_before={BOOT_A}\nboot_id_after={BOOT_B}\nunit kozane-psk.service=active\n"
-              "unit kozane-net.service=active\n")
 REPROVISION_OK = ("nv_without_delete_keys_exit=1\nnv_without_delete_keys=provision: NV index 0x1500016 already exists; "
                   "deleting it needs both operators' delete authorizations (--delete-keys)\n"
                   f"nv_with_delete_keys_exit=0\nnv_ctr_name={NAME}\nnv_base_name={NAME}\nreset_at_provision=0\n")
@@ -91,6 +99,40 @@ SEAMS0_OK = ("nodehost_package_exit=0\ncheck_image_exit=0\nverify_package_node_e
              f"manifest_seams=0\nmanifest_commit={COMMIT}\n")
 PIN_OK = f"kozane-vm: pinned firmware {FIRMWARE} from release_seq 2\n"
 CLEAN_OK = "root=/\nok CL-paths\nok CL-prefix\nok CL-units\nok CL-processes\nchecks=4\n"
+
+# SYNTHETIC M11 leg transcripts, in the forms the phases write them.
+N_VERIFY_OK = ("n_verify_exit=0\nn_verify=release.py: verified release_seq=2\nn_envelopes_exit=0\nn_envelopes=\n"
+               "x_verify_exit=1\nx_verify=release.py: release_seq: crates/release-seq says 3, the signed manifest says 2\n")
+PREFIX_ = "/opt/kozane-rehearsal"
+UPGRADE_OK = (f"host-setup: commit {COMMIT}\n"
+              f"host-setup: --prefix {PREFIX_}: the gate passed (the seams launcher already at the prefix)\n"
+              "host-setup: release-pub ed25519.pub sha256 " + "d" * 64 + "\n"
+              f"kozane-vm: pinned firmware {FIRMWARE} from release_seq 3\n"
+              f"host-setup: installed the seams launcher at {PREFIX_}{H.LAUNCHER}\n"
+              "host-setup: started kozane-rehearsal-vm.service on the prefix's launcher\n")
+GENERATIONS_OK = f"counter=1\nsidecars=0,1\nside0_nonce={'0' * 32}\n"
+RETIRE_AT_2 = ("nodehost: the status export shows gateway gw1 last accepted under release_seq 2, not this tree's 3; "
+               "the package set aside is kept\n")
+RETIRE_UNMATCHED = (f"nodehost: the status export holds no release of commit {COMMIT} with a counted rebuild match; "
+                    "the package set aside is kept\n")
+PIN_REFUSAL_OK = ("pin_exit=1\npin_text=kozane-vm: pin-firmware: refused: release_seq 2 is below the pinned 3\n"
+                  f"pin_sha256_before={'e' * 64}\npin_sha256_after={'e' * 64}\n")
+WRITE_SLOT_OK = (f"host-setup: --prefix {PREFIX_}: the gate passed (the seams launcher already at the prefix)\n"
+                 "host-setup: gateway gw1 last accepted version 0 in slot A (body " + "a" * 64 + "); v1.slot is version "
+                 "1, prev " + "a" * 64 + "\n"
+                 f"host-setup: wrote version 1 into {PREFIX_}/var/lib/kozane/node/slot-b.bin\n"
+                 "host-setup: started kozane-rehearsal-vm.service on the prefix's launcher\n")
+MIGRATE_OK = ("m10_state=yes\nm10_run_exit=0\nrun_before_exit=2\nrun_before=sigsum-monitor: the monitor state "
+              "/w/m10-copy/state.json is M10-shaped; run `sigsum-monitor migrate` first\nmigrate_exit=0\n"
+              "migrated_changed=yes\nsecond_migrate_exit=0\nsecond_changed=no\nrun_after_exit=1\nrun_after=\nfloor=2\n")
+
+
+def status_export(release_seq=2, version=0, slot="A", gateway="gw1") -> str:
+    """SYNTHETIC: sigsum-monitor's status.json (status_of's shape)."""
+    last = {"boot": 1, "seq": 40, "version": version, "slot": slot, "release_seq": release_seq, "receipt": 1,
+            "group": "g"}
+    return json.dumps({"time": 1_700_000_000, "gateways": {gateway: {"floor": release_seq, "last_accepted": last}},
+                       "releases": {}})
 
 
 def fails(fn, *args) -> str | None:
@@ -122,11 +164,6 @@ def assertion_cases() -> list:
         why = fails(fn, *args)
         out.append((f"deny: {name}", why is not None and needle in why, why or "passed"))
 
-    allow("curl: the backend's body through the tunnel", RD.assert_curl, CURL_OK)
-    deny("curl: another body", "not the backend's", RD.assert_curl, "kozane backenD\n\ncurl: http=200\n")
-    deny("curl: HTTP 502", "not the backend's", RD.assert_curl, "kozane backend\n\ncurl: http=502\n")
-    deny("curl: a timeout", "not the backend's", RD.assert_curl, "curl exited 28: Connection timed out\n")
-
     allow("console: v0 from slot A and the release_seq, with trailers on every line and an interleaved ready line",
           RD.assert_console, CONSOLE_OK, "2")
     deny("console: no accepted line", "accepted version=0", RD.assert_console,
@@ -156,15 +193,6 @@ def assertion_cases() -> list:
     deny("swtpm: the probe ran as root", "ran as root", RD.assert_swtpm_eacces, PROBE_OK.replace("uid=1000", "uid=0"))
     deny("swtpm: no control-socket probe", "no probe of the control socket", RD.assert_swtpm_eacces,
          "\n".join(PROBE_OK.splitlines()[:2]) + "\n")
-
-    allow("restart: another boot ID and both units active (scenario 4)", RD.assert_restart, RESTART_OK)
-    deny("restart: the same boot ID", "did not restart", RD.assert_restart, RESTART_OK.replace(BOOT_B, BOOT_A))
-    deny("restart: kozane-net.service failed", "kozane-net.service", RD.assert_restart,
-         RESTART_OK.replace("kozane-net.service=active", "kozane-net.service=failed"))
-    deny("restart: no boot ID after", "not both boot IDs", RD.assert_restart,
-         RESTART_OK.replace(f"boot_id_after={BOOT_B}", "boot_id_after="))
-    deny("restart: a boot ID that is no UUID", "not both boot IDs", RD.assert_restart,
-         RESTART_OK.replace(f"boot_id_after={BOOT_B}", "boot_id_after=not-a-boot-id"))
 
     allow("reprovision: refused without the delete keys, done with them (scenario 3)", RD.assert_reprovision,
           REPROVISION_OK)
@@ -198,35 +226,150 @@ def assertion_cases() -> list:
     return out
 
 
+def leg_cases() -> list:
+    """M11 plan C8's legs 1, 2 and 6 on their transcripts, each allow paired
+    with the denies that keep REHEARSAL-OK from printing."""
+    out = []
+
+    def allow(name, fn, *args):
+        why = fails(fn, *args)
+        out.append((f"allow: {name}", why is None, why or ""))
+
+    def deny(name, needle, fn, *args):
+        why = fails(fn, *args)
+        out.append((f"deny: {name}", why is not None and needle in why, why or "passed"))
+
+    allow("console: version 1 from slot B under release_seq 3 (the floor, D13)", RD.assert_console,
+          CONSOLE_OK.replace("ion=0 slot=A", "ion=1 slot=B").replace("release_seq=2", "release_seq=3"), "3", "1", "B")
+    deny("console: the floor's version from slot A", "accepted version=1 slot=B", RD.assert_console,
+         CONSOLE_OK.replace("ion=0 slot=A", "ion=1 slot=A").replace("release_seq=2", "release_seq=3"), "3", "1", "B")
+
+    allow("n-verify: v0.3.0's verify accepts N, X's refuses it on its release_seq (F99)", RD.assert_n_verify,
+          N_VERIFY_OK)
+    deny("n-verify: v0.3.0's verify refused N", "n verify exited '1'", RD.assert_n_verify,
+         N_VERIFY_OK.replace("n_verify_exit=0", "n_verify_exit=1"))
+    deny("n-verify: an envelope refused", "n envelopes exited '1'", RD.assert_n_verify,
+         N_VERIFY_OK.replace("n_envelopes_exit=0", "n_envelopes_exit=1"))
+    deny("n-verify: X's verify accepted N", "it must refuse N", RD.assert_n_verify,
+         N_VERIFY_OK.replace("x_verify_exit=1", "x_verify_exit=0"))
+    deny("n-verify: X's verify refused N for another reason", "for another reason than its release_seq",
+         RD.assert_n_verify, N_VERIFY_OK.replace("release_seq: crates/release-seq says 3, the signed manifest says 2",
+                                                 "signature: the manifest's signature does not verify"))
+
+    allow("status: the export's last acceptance", RD.assert_status, status_export(3, 1, "B"), "gw1", 3, 1, "B")
+    for name, export, needle in (("another release_seq", status_export(2, 1, "B"), "'release_seq': 2"),
+                                 ("another version", status_export(3, 0, "B"), "'version': 0"),
+                                 ("another slot", status_export(3, 1, "A"), "'slot': 'A'"),
+                                 ("another gateway", status_export(3, 1, "B", gateway="gw2"), "no last acceptance for gw1"),
+                                 ("not JSON", "status", "no last acceptance for gw1")):
+        deny(f"status: {name}", needle, RD.assert_status, export, "gw1", 3, 1, "B")
+
+    allow("upgrade: the gate, the seams launcher, the rehearsal unit, in order (D11, F102)", RD.assert_upgrade,
+          UPGRADE_OK, 0, PREFIX_)
+    deny("upgrade: exit 1", "exited 1", RD.assert_upgrade, UPGRADE_OK, 1, PREFIX_)
+    deny("upgrade: no gate line", "the gate passed", RD.assert_upgrade,
+         UPGRADE_OK.replace("the gate passed", "the gate"), 0, PREFIX_)
+    deny("upgrade: the launcher installed before the gate", "out of order", RD.assert_upgrade,
+         "\n".join([UPGRADE_OK.splitlines()[4], *UPGRADE_OK.splitlines()[:4], *UPGRADE_OK.splitlines()[5:]]) + "\n", 0,
+         PREFIX_)
+    deny("upgrade: production's unit started", "started kozane-vm.service", RD.assert_upgrade,
+         UPGRADE_OK + "+ systemctl restart kozane-vm.service\n", 0, PREFIX_)
+
+    allow("generations: gen 0 (nonce 0) and gen 1 after the seeded start (D3)", RD.assert_generations, GENERATIONS_OK)
+    deny("generations: the counter still the seed", "not past the seed", RD.assert_generations,
+         GENERATIONS_OK.replace("counter=1", "counter=0"))
+    deny("generations: no gen 1", "not gen 0 and gen 1", RD.assert_generations,
+         GENERATIONS_OK.replace("sidecars=0,1", "sidecars=0"))
+    deny("generations: gen 0 under another nonce", "not release 2's zero nonce", RD.assert_generations,
+         GENERATIONS_OK.replace("0" * 32, "1" * 32))
+
+    needle = "last accepted under release_seq 2, not this tree's 3"
+    allow("retire-package: refused at release_seq 2, the package kept", RD.assert_refused, RETIRE_AT_2, 1, needle,
+          True)
+    deny("retire-package: exit 0", "exited 0", RD.assert_refused, "nodehost: retired pkg.old\n", 0, needle, True)
+    deny("retire-package: refused for another reason", "another reason", RD.assert_refused, RETIRE_UNMATCHED, 1,
+         needle, True)
+    deny("retire-package: a refusal that changed the package set aside", "changed what it guards", RD.assert_refused,
+         RETIRE_AT_2, 1, needle, False)
+
+    allow("pin-refuses-n: refused below the pinned release_seq, the pin unchanged", RD.assert_pin_refuses,
+          PIN_REFUSAL_OK)
+    deny("pin-refuses-n: N pinned", "it must refuse", RD.assert_pin_refuses,
+         PIN_REFUSAL_OK.replace("pin_exit=1", "pin_exit=0"))
+    deny("pin-refuses-n: refused for another reason", "another reason", RD.assert_pin_refuses,
+         PIN_REFUSAL_OK.replace("release_seq 2 is below the pinned 3", "the release's u-boot.bin differs"))
+    deny("pin-refuses-n: the pin changed", "the pin's sha256 went", RD.assert_pin_refuses,
+         PIN_REFUSAL_OK.replace(f"pin_sha256_after={'e' * 64}", f"pin_sha256_after={'f' * 64}"))
+
+    allow("write-slot: version 1 into slot B under the prefix, the unit restarted (D13)", RD.assert_write_slot,
+          WRITE_SLOT_OK, 0, PREFIX_, 1, "slot-b.bin")
+    deny("write-slot: exit 1", "exited 1", RD.assert_write_slot, WRITE_SLOT_OK, 1, PREFIX_, 1, "slot-b.bin")
+    deny("write-slot: into the slot last accepted", "into /opt/kozane-rehearsal/var/lib/kozane/node/slot-b.bin",
+         RD.assert_write_slot, WRITE_SLOT_OK.replace("slot-b.bin", "slot-a.bin"), 0, PREFIX_, 1, "slot-b.bin")
+
+    allow("migrate: refused before, changed once, a no-op twice, floor 2 (D9)", RD.assert_migrate, MIGRATE_OK)
+    for name, old, new, needle in (
+            ("no M10-shaped state", "m10_state=yes", "m10_state=no", "not M10-shaped"),
+            ("run before migrate passed", "run_before_exit=2", "run_before_exit=0", "run before migrate exited '0'"),
+            ("migrate failed", "migrate_exit=0\nmigrated", "migrate_exit=2\nmigrated", "migrate exited '2'"),
+            ("the second migrate changed the state", "second_changed=no", "second_changed=yes", "changed='yes'"),
+            ("run after migrate exited 2", "run_after_exit=1", "run_after_exit=2", "run after migrate exited '2'"),
+            ("floor 3", "floor=2", "floor=3", "not the seeded 2")):
+        deny(f"migrate: {name}", needle, RD.assert_migrate, MIGRATE_OK.replace(old, new))
+
+    wt = "/opt/kozane-rehearsal/work"
+    listing = f"worktree /srv/kozane\nHEAD {COMMIT}\nbranch refs/heads/main\n\n"
+    allow("worktree-pruned: only X's tree listed (F101)", RD.assert_worktree_pruned, listing, wt)
+    deny("worktree-pruned: N's worktree still listed", f"{wt}/n", RD.assert_worktree_pruned,
+         listing + f"worktree {wt}/n\nHEAD {RD.N_COMMIT}\ndetached\nprunable gitdir file points to non-existent location\n",
+         wt)
+    return out
+
+
+def pin_cases(base: pathlib.Path) -> list:
+    """T122: N's artifacts' sha256, pinned in the run state, checked before
+    anything is installed."""
+    work = base / "pins"
+    names = ["n/build/release-seams/target/release/release", "h/n-release/release/manifest", "node/pkg/node.sec"]
+    for name in names:
+        (work / name).parent.mkdir(parents=True, exist_ok=True)
+        (work / name).write_bytes(b"SYNTHETIC " + name.encode())
+    pins = RD.sha256s(work, names)
+    out = []
+    why = fails(RD.assert_pins, pins, RD.sha256s(work, pins))
+    out.append(("allow: N's pins, unchanged", why is None, why or ""))
+    data = (work / names[1]).read_bytes()
+    (work / names[1]).write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+    why = fails(RD.assert_pins, pins, RD.sha256s(work, pins))
+    out.append(("deny: an N artifact with one byte changed is refused before install (T122)",
+                why is not None and f"{names[1]} has sha256" in why, why or "passed"))
+    (work / names[1]).unlink()
+    why = fails(RD.assert_pins, pins, RD.sha256s(work, pins))
+    out.append(("deny: a pinned N artifact missing", why is not None and f"{names[1]} is missing" in why, why or "passed"))
+    why = fails(RD.assert_pins, {}, {})
+    out.append(("deny: nothing pinned", why is not None and "no N artifact is pinned" in why, why or "passed"))
+    return out
+
+
 def client_python_cases() -> list:
     """The client host's Python may be 3.10 (Ubuntu 22.04's, what sudo
-    runs): rehearse-deploy, and host-setup and client-setup it loads, must
-    load and parse a client phase without tomllib (3.11)."""
-    code = ("import sys, importlib.machinery, importlib.util\n"
-            "sys.modules['tomllib'] = None\n"
-            "loader = importlib.machinery.SourceFileLoader('rd', sys.argv[1])\n"
-            "mod = importlib.util.module_from_spec(importlib.util.spec_from_loader('rd', loader))\n"
-            "loader.exec_module(mod)\n"
-            "print('loaded')\n")
-    r = subprocess.run([sys.executable, "-B", "-c", code, str(ROOT / "tools/rehearse-deploy")],
-                       capture_output=True, text=True)
-    out = [("client python: rehearse-deploy loads without tomllib", r.returncode == 0 and r.stdout == "loaded\n",
-            r.stdout + r.stderr)]
+    runs): the tools client-setup runs there use no Python 3.11 API. M11's
+    rehearse-deploy runs on the gateway host alone (F100)."""
     # What 3.10 lacks and the dev image's Python has, so no run here finds
     # it: shutil.rmtree's dir_fd (3.11) failed the owner's client teardown.
     # A top-level tomllib import only: a gateway-only function may take it.
-    used = [f"{name}:{n}" for name in ("rehearse-deploy", "client-setup", "hostspec.py", "safecopy.py", "handoff.py")
+    used = [f"{name}:{n}" for name in ("client-setup", "hostspec.py", "safecopy.py", "handoff.py")
             for n, line in enumerate((ROOT / "tools" / name).read_text().splitlines(), 1)
             if re.search(r"shutil\.rmtree\([^)]*dir_fd|^import tomllib\b|datetime\.UTC\b|hashlib\.file_digest", line)
             and not line.lstrip().startswith("#")]
-    out.append(("client python: no Python 3.11 API in a client-side tool", used == [], " ".join(used)))
-    return out
+    return [("client python: no Python 3.11 API in a client-side tool", used == [], " ".join(used))]
 
 
 def dev_step_cases() -> list:
     """A dev-image step runs as root on the image's toolchain, fetching
-    none, in the work directory; its seams build runs from the tree,
-    where rust-toolchain.toml names the toolchain."""
+    none, in the work directory, with this tree's .git at its own path
+    (N's worktree points there, F101); each seams build runs from its own
+    tree, where rust-toolchain.toml names the toolchain."""
     seen = []
 
     class Host:
@@ -242,10 +385,22 @@ def dev_step_cases() -> list:
     out = [("dev step: root on the image's toolchain, none fetched",
             "--user 0:0 --network host --env RUSTUP_HOME=/home/dev/.rustup --env CARGO_HOME=/home/dev/.cargo "
             "--env RUSTUP_AUTO_INSTALL=0 " in argv and "-w /opt/kozane-rehearsal/work " in argv, argv)]
+    out.append(("dev step: this tree's .git mounted at its own path, for N's worktree (F101)",
+                f"--mount type=bind,src={RD.ROOT}/.git,dst={RD.ROOT}/.git " in argv, argv))
     src = (ROOT / "tools/rehearse-deploy").read_text()
-    call = src[src.index('sh(["cargo", "build"'):]
+    call = src[src.index('    sh(["cargo", "build"'):]
     out.append(("dev step: the seams cargo build runs from the tree",
-                call[:call.index("\n            if sh(")].rstrip().endswith("cwd=ROOT)"), call[:400]))
+                call[:call.index("\n    if sh(")].rstrip().endswith("cwd=tree)"), call[:400]))
+    # The scripts rehearse-deploy writes or runs as text compile.
+    for name, text in (("the sigsum-submit stand-in", RD.STANDIN.format(rd="/work/tools/rehearse-deploy",
+                                                                         entries="/w/testlog/entries.json")),
+                       ("N's package step", RD.N_PACKAGE)):
+        try:
+            compile(text, name, "exec")
+            why = ""
+        except SyntaxError as e:
+            why = str(e)
+        out.append((f"dev step: {name} compiles", why == "", why))
     return out
 
 
@@ -339,7 +494,7 @@ def manifest_cases(base: pathlib.Path) -> list:
             ("a production path", "path", "/var/lib/kozane/node/slot-a.bin", "touches the production path"),
             ("a path above production", "path", "/etc", "touches the production path"),
             ("the production unit", "unit", "kozane-vm.service", "is not a rehearsal unit"),
-            ("a client unit in a gateway manifest", "unit", "kozane-psk.service", "a client unit, in a gateway manifest"),
+            ("a client unit", "unit", "kozane-psk.service", "is not a rehearsal unit"),
             ("a relative path", "path", "srv/x", "not a plain absolute path")):
         text = path.read_text()
         try:
@@ -348,22 +503,6 @@ def manifest_cases(base: pathlib.Path) -> list:
         except (RD.Refused, ValueError) as e:
             got = str(e)
         out.append((f"deny: manifest item {name}", needle in got and path.read_text() == text, got))
-    cpath = base / "client-manifest"
-    cm = RD.Manifest.create(cpath, "/opt/kozane-rehearsal", client=True)
-    for s in RD.CLIENT_STATE:
-        cm.add("path", s)
-    for u in RD.CLIENT_UNITS:
-        cm.add("unit", u)
-    parsed = H.parse_manifest(cpath.read_text())
-    out.append(("allow: a client manifest lists the client state and units",
-                parsed["paths"] == list(RD.CLIENT_STATE) and parsed["units"] == list(RD.CLIENT_UNITS), cpath.read_text()))
-    try:
-        cm.add("path", "/etc/kozane/vm.conf")
-        got = "added"
-    except RD.Refused as e:
-        got = str(e)
-    out.append(("deny: a client manifest item in /etc/kozane that is no client state", "touches the production path" in got,
-                got))
     try:
         m.add("path", "/etc/kozane/client.conf")
         got = "added"
@@ -384,38 +523,6 @@ def manifest_cases(base: pathlib.Path) -> list:
     return out
 
 
-def client_setup_constants_cases(base: pathlib.Path) -> list:
-    """F9: rehearse-deploy takes the client's state and units from
-    client-setup itself, so a unit added there alone reaches the
-    refusal over a configured client and the client manifest."""
-    out = []
-    t = base / "f9-tree"
-    (t / "tools").mkdir(parents=True)
-    for name in ("rehearse-deploy", "host-setup", "client-setup", "handoff.py"):
-        shutil.copy2(ROOT / "tools" / name, t / "tools" / name)
-    cs = t / "tools/client-setup"
-    text = cs.read_text()
-    old = 'UNITS = ("kozane-psk.service", "kozane-net.service")\n'
-    cs.write_text(text.replace(old, 'UNITS = ("kozane-psk.service", "kozane-net.service", "kozane-extra.service")\n'))
-    rd = load_rehearse(t / "tools/rehearse-deploy")
-    (base / "f9-root").mkdir()
-    seam = H.Seam(str(base / "f9-root"), os.getuid())
-
-    def fake_run(enabled: set):
-        host = type("Host", (), {"rc": staticmethod(lambda cmd: (0, "enabled") if cmd[-1] in enabled
-                                                    else (1, "disabled"))})()
-        return type("Run", (), {"seam": seam, "host": host})()
-    got = refusal(rd.refuse_client_state, fake_run({"kozane-extra.service"}), refused=rd.Refused)
-    out.append(("deny: a unit added only in client-setup reaches the refusal over a configured client",
-                old in text and "kozane-extra.service enabled" in got, got))
-    got = refusal(rd.refuse_client_state, fake_run(set()), refused=rd.Refused)
-    out.append(("allow: no client unit enabled or active", got == "", got))
-    cm = rd.Manifest.create(base / "f9-manifest", "/opt/kozane-rehearsal", client=True)
-    got = refusal(cm.add, "unit", "kozane-extra.service", refused=rd.Refused)
-    out.append(("allow: a unit added only in client-setup is a client manifest's item", got == "", got))
-    return out
-
-
 # ---------------------------------------------------------------- the log (S2)
 
 
@@ -424,8 +531,7 @@ def ns(root: pathlib.Path, log: pathlib.Path, uid: int = None) -> argparse.Names
 
 
 PREFIX = "/opt/kozane-rehearsal"
-LATER = {"gateway": ("gateway", "reprovision", "seams0", "teardown", "finish"),
-         "client": ("client", "resume", "client-teardown")}
+LATER = {"gateway": ("gateway", "upgrade", "fence", "migrate", "reprovision", "seams0", "teardown", "finish")}
 
 
 def log_cases(base: pathlib.Path) -> list:
@@ -443,25 +549,16 @@ def log_cases(base: pathlib.Path) -> list:
         run.write("results.txt", "ok pin-firmware\n", append=True)
         return log
 
-    def client_log(name: str) -> pathlib.Path:
-        log = logs / name
-        RD.Run(ns(root, log), "client-keys").start(PREFIX, {"prefix": PREFIX})
-        return log
-
     def load(log: pathlib.Path, phase: str = "teardown", uid: int = None) -> str:
         return refusal(RD.Run, ns(root, log, uid), phase)
 
     log = gateway_log("gw")
-    st = {p: os.lstat(log / p) for p in ("", "inbox", "outbox", "state.json", "manifest", "inventory-before.json")}
+    st = {p: os.lstat(log / p) for p in ("", "state.json", "manifest", "inventory-before.json")}
     shape = all(s.st_uid == os.getuid() for s in st.values()) \
-        and [st[p].st_mode & 0o7777 for p in st] == [0o755, 0o755, 0o755, 0o644, 0o644, 0o644]
+        and [st[p].st_mode & 0o7777 for p in st] == [0o755, 0o644, 0o644, 0o644]
     got = [f"{phase}: {why}" for phase in LATER["gateway"] if (why := load(log, phase))]
     out.append(("allow: an untouched gateway log passes every later gateway phase's guards", shape and got == [],
                 repr(got)))
-    clog = client_log("cl")
-    got = [f"{phase}: {why}" for phase in LATER["client"] if (why := load(clog, phase))]
-    out.append(("allow: an untouched client log passes every later client phase's guards", got == [], repr(got)))
-
     got = refusal(RD.Run, ns(root, log), "prepare")
     out.append(("deny: prepare over an existing log", "exists; each rehearsal makes its own new log directory" in got,
                 got))
@@ -510,16 +607,24 @@ def log_cases(base: pathlib.Path) -> list:
 
 def verdict_cases() -> list:
     out = []
-    gw = "".join(f"ok {c}\n" for c in RD.GATEWAY_CHECKS)
-    cl = "".join(f"ok {c}\n" for c in RD.CLIENT_CHECKS)
-    out.append(("allow: verdict with every check ok on both hosts", RD.verdict(gw, cl) == [], str(RD.verdict(gw, cl))))
-    for name, g, c, needle in (
-            ("a gateway check missing", gw.replace("ok reprovision\n", ""), cl, "gateway: reprovision never ran"),
-            ("a client check missing", gw, cl.replace("ok restart\n", ""), "client: restart never ran"),
-            ("no client results", gw, "", "client: curl never ran"),
-            ("a failure then a pass", gw + "FAIL console: x\n", cl, "gateway: console failed"),
-            ("a malformed line", gw, cl + "maybe curl\n", "results line")):
-        got = RD.verdict(g, c)
+    gw = "".join(f"ok {c}\n" for c in RD.REQUIRED_CHECKS)
+    out.append(("allow: verdict with every gateway and leg check ok", RD.verdict(gw) == [], str(RD.verdict(gw))))
+    out.append(("allow: the verdict needs M10's gateway checks, every leg's and the worktree prune, no client check "
+                "(F100)", set(RD.GATEWAY_CHECKS) <= set(RD.REQUIRED_CHECKS) and set(RD.TEARDOWN_CHECKS) <= set(RD.REQUIRED_CHECKS)
+                and sorted(RD.LEG_CHECKS) == list(range(1, 8))
+                and all(set(c) <= set(RD.REQUIRED_CHECKS) for c in RD.LEG_CHECKS.values())
+                and not {"curl", "restart", "curl-after-restart", "client-clean"} & set(RD.REQUIRED_CHECKS),
+                repr(RD.REQUIRED_CHECKS)))
+    for name, g, needle in (
+            ("a gateway check missing", gw.replace("ok reprovision\n", ""), "gateway: reprovision never ran"),
+            ("a leg's check missing", gw.replace("ok retire-unmatched\n", ""), "gateway: retire-unmatched never ran"),
+            ("leg 3 never run", gw.replace("ok rebuild-attested\n", "").replace("ok retire-at-3\n", ""),
+             "gateway: rebuild-attested never ran"),
+            ("the worktree never pruned", gw.replace("ok worktree-pruned\n", ""), "gateway: worktree-pruned never ran"),
+            ("no results", "", "gateway: pin-firmware never ran"),
+            ("a failure then a pass", gw + "FAIL console: x\n", "gateway: console failed"),
+            ("a malformed line", gw + "maybe curl\n", "results line")):
+        got = RD.verdict(g)
         out.append((f"deny: verdict with {name}", any(needle in p for p in got), str(got)))
     log = f"... \nREHEARSAL-OK {COMMIT}\n"
     out.append(("allow: REHEARSAL-OK commit", fails(RD.rehearsal_ok_commit, log) is None
@@ -815,15 +920,163 @@ def evidence_cases(base: pathlib.Path) -> list:
     return out
 
 
+# ---------------------------------------------------------------- the test log, the feed, the test signer
+
+
+def testlog_cases(base: pathlib.Path) -> list:
+    """The stand-in's proofs and the files the monitor reads are one log:
+    each proof is its message's at the log's size when it was logged, under
+    that size's root, and the dev step's get-tree-head is the whole log's."""
+    t = RD.load("sigsum-testlog")
+    work = base / "testlog-work"
+    (work / "testlog").mkdir(parents=True)
+    entries = work / "testlog/entries.json"
+    entries.write_text("[]")
+    messages = [hashlib.sha256(bytes([i])).hexdigest() for i in range(3)]
+    proofs = []
+    for i, m in enumerate(messages):
+        RD.standin(entries, work / f"proof-{i}", m + "\n")
+        proofs.append((work / f"proof-{i}").read_text())
+    out = [("allow: the stand-in logs each message once, in order", json.loads(entries.read_text()) == messages,
+            entries.read_text())]
+    leaves = [t.leaf_hash(bytes.fromhex(m)) for m in messages]
+    problems = []
+    for i, text in enumerate(proofs):
+        size = int(re.search(r"^size=(\d+)$", text, re.M)[1])
+        root = bytes.fromhex(re.search(r"^root_hash=([0-9a-f]{64})$", text, re.M)[1])
+        path = [bytes.fromhex(h) for h in re.findall(r"^node_hash=([0-9a-f]{64})$", text, re.M)]
+        index = RD.proof_leaf_index(text)
+        if size != i + 1 or index != i or root != t.mth(leaves[:size]) \
+                or t.root_from_path(leaves[i], index, size, path) != root:
+            problems.append(f"proof {i}: size={size} index={index}")
+    out.append(("allow: each proof is its message's, at the log's size then, under that size's root",
+                problems == [], "; ".join(problems)))
+    rc = RD.dev_main("log-api", {"work": str(work), "now": t.TIME})
+    head = (work / "testlog/api/get-tree-head").read_text() if rc == 0 else ""
+    out.append(("allow: the files the monitor reads hold the same log, every leaf",
+                f"size=3\nroot_hash={t.mth(leaves).hex()}\n" in head
+                and len((work / "testlog/api/get-leaves/0/3").read_text().splitlines()) == 3, head))
+    got = refusal(RD.standin, entries, work / "proof-short", "ab" * 31)
+    out.append(("deny: a stand-in message that is no SHA-256", "is 31 bytes, not 32" in got
+                and json.loads(entries.read_text()) == messages, got))
+    return out
+
+
+def feed_cases(base: pathlib.Path) -> list:
+    """feed(): tools/capture-ship's own code over the prefix's console,
+    each segment handed to `sigsum-monitor receive` (stubbed here) once:
+    the bytes received, headers stripped, are the generations' bytes, gen 0
+    to its end and gen 1 to its last newline; a receive that fails stops
+    the feed."""
+    root = base / "feed-root"
+    seam = H.Seam(str(root), os.getuid())
+    top = root / PREFIX.lstrip("/")
+    logs = top / H.LOG_DIR.lstrip("/")
+    logs.mkdir(parents=True)
+    (top / "etc/kozane").mkdir(parents=True)
+    (top / "var/lib/kozane/ship").mkdir(parents=True, mode=0o700)
+    conf = top / H.SHIP_CONF.lstrip("/")
+    conf.write_text("".join(f"{k}={RD.SHIP_CONF[k]}\n" for k in H.SHIP_CONF_KEYS))
+    gens = {0: b"policy: accepted version=0 slot=A lost=0 seq=1\r\r\naudit: x seq=2\r\r\n",
+            1: b"kozane-vm: generation gen=1 nonce=" + b"1" * 32 + b"\npolicy: release_seq=3 lost=0 seq=0\r\r\npartial"}
+    files = {"console.log.0": gens[0], "console.side.0": f"gen=0\nnonce={'0' * 32}\n".encode(),
+             "console.log": gens[1], "console.side.1": f"gen=1\nnonce={'1' * 32}\n".encode(), "console.gen": b"gen=1\n"}
+    for name, data in files.items():
+        (logs / name).write_bytes(data)
+    for p in [conf, *logs.iterdir()]:
+        p.chmod(0o600)
+    work = base / "feed-work"
+    (work / "monitor").mkdir(parents=True)
+    host = type("Host", (), {"p": staticmethod(seam.p)})()
+    run = type("Run", (), {"state": {"work": str(work), "prefix": PREFIX}, "host": host, "seam": seam})()
+    received, codes = [], [0]
+
+    def stub(run_, *args, **kw):
+        received.append(pathlib.Path(args[2]).read_bytes() if args[0] == "receive" else b"")
+        return subprocess.CompletedProcess(args, codes[0], "stored\n", "")
+    real = RD.monitor
+    RD.monitor = stub
+    try:
+        got = refusal(RD.feed, run)
+        segments = list(received)
+        codes[0] = 1
+        (logs / "console.log").write_bytes(gens[1] + b" more\n")
+        refused = refusal(RD.feed, run)
+    finally:
+        RD.monitor = real
+    streams = {}
+    for seg in segments:
+        head, _, data = seg.partition(b"\n")
+        m = re.fullmatch(rb"kozane-segment v1 gateway=gw1 gen=(\d+) nonce=([0-9a-f]{32}) offset=(\d+) length=(\d+)", head)
+        if m and int(m[3]) == len(streams.get(int(m[1]), b"")) and int(m[4]) == len(data):
+            streams[int(m[1])] = streams.get(int(m[1]), b"") + data
+        else:
+            streams.setdefault("bad", []).append(head)
+    want = {0: gens[0], 1: gens[1][:gens[1].rfind(b"\n") + 1]}
+    return [("allow: feed hands every console byte to the monitor once, by generation and offset",
+             got == "" and streams == want and not (logs / "console.log.0").exists(), f"{got} {streams!r}"),
+            ("deny: feed stops when the monitor stores no segment", "the monitor stored no segment" in refused, refused)]
+
+
+def trust_cases(base: pathlib.Path) -> list:
+    """T51: the test signer as the prefix's allowed_signers and ship.conf
+    as write-slot and retire-package read them past their gate (hostspec's
+    read_root_only, host-setup's ship_gateway); an export it signed
+    verifies under hostspec's check, one signed by another key or under
+    another namespace does not."""
+    root = base / "trust-root"
+    seam = H.Seam(str(root), os.getuid())
+    top = root / PREFIX.lstrip("/")
+    (top / "etc/kozane").mkdir(parents=True)
+    (top / "var/lib/kozane").mkdir(parents=True)
+    work = top / "work"
+    work.mkdir(mode=0o700)
+    (base / "trust-logs").mkdir(mode=0o755)
+    run = RD.Run(ns(root, base / "trust-logs/log"), "prepare")
+    run.start(PREFIX, {"prefix": PREFIX, "commit": COMMIT, "work": str(work)}, {})
+    out = []
+    try:
+        RD.install_trust(run)
+        signers = H.read_root_only(top / H.ALLOWED_SIGNERS.lstrip("/"), seam, "test")
+        gateway = RD.HS.ship_gateway(run.host, PREFIX)
+        got = ""
+    except (RD.Refused, H.GateError) as e:
+        signers, gateway, got = b"", "", str(e)
+    out.append(("allow: the prefix's allowed_signers and ship.conf, root's, read as the gate reads them",
+                got == "" and gateway == "gw1"
+                and signers.startswith(f'{H.EVIDENCE_PRINCIPAL} namespaces="{H.EVIDENCE_NAMESPACE}" ssh-ed25519 '.encode()),
+                got + signers.decode(errors="replace")))
+    (work / "monitor/state").mkdir(parents=True)
+    (work / "monitor/state/status.json").write_text(status_export(3, 0, "A"))
+
+    def verified(path) -> str:
+        try:
+            return str(H.verified_status(path, signers, "gw1", None, "test")["last_accepted"]["release_seq"])
+        except H.GateError as e:
+            return str(e)
+    export = RD.export(run, "x") if got == "" else work / "absent"
+    out.append(("allow: an export the test signer signed verifies under kozane-evidence", verified(export) == "3",
+                verified(export)))
+    other = base / "trust-other"
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(other)], check=True)
+    for name, key, namespace in (("another key", other, H.EVIDENCE_NAMESPACE),
+                                 ("another namespace", work / "signer/id", "git")):
+        (export.with_name("x.json.sig")).unlink(missing_ok=True)
+        subprocess.run(["ssh-keygen", "-Y", "sign", "-f", str(key), "-n", namespace, str(export)], check=True,
+                       capture_output=True)
+        why = verified(export)
+        out.append((f"deny: an export signed under {name}", f"is not signed by {H.EVIDENCE_PRINCIPAL}" in why, why))
+    return out
+
+
 # ---------------------------------------------------------------- the CLI under the seam
 
 
 class World(THS.World):
-    """test_host_setup's World, its tree also holding rehearse-deploy and
-    the client-setup it reads its client constants from."""
+    """test_host_setup's World, its tree also holding rehearse-deploy."""
 
     def make_tree(self):
-        for rel in ("tools/rehearse-deploy", "tools/client-setup", "tools/handoff.py"):
+        for rel in ("tools/rehearse-deploy", "tools/handoff.py"):
             (self.tree / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / rel, self.tree / rel)
         super().make_tree()
@@ -863,7 +1116,7 @@ def guard_cases(base: pathlib.Path) -> list:
     # user can write could swap it for a link.
     (w.root / "srv").mkdir(mode=0o755, exist_ok=True)
     (w.root / "srv").chmod(0o777)
-    for phase, extra in (("prepare", ["--expect-commit", w.commit, "--template", w.gateway_toml]), ("client-keys", [])):
+    for phase, extra in (("prepare", ["--expect-commit", w.commit, "--template", w.gateway_toml]),):
         log = base / f"log-srv-{phase}"
         rc, text = w.rehearse(phase, "--log", log, *extra, "--prefix", "/srv/kozane-rehearsal")
         out.append((f"deny: {phase} with a prefix under a directory others can write", rc == 1
@@ -886,12 +1139,16 @@ def guard_cases(base: pathlib.Path) -> list:
         os.environ["PATH"] = path
     out.append(("allow: the guard with production inactive", got == "", got))
 
-    (w.root / "etc/kozane").mkdir(parents=True)
-    (w.root / "etc/kozane/client.conf").write_text("SYNTHETIC\n")
-    rc, text = w.rehearse("client-keys", "--log", base / "log-client")
-    out.append(("deny: client-keys over an existing client.conf", rc == 1
-                and "already holds /etc/kozane/client.conf" in text and not (base / "log-client").exists()
-                and not any(c.startswith(("useradd", "groupadd", "kzc")) for c in w.calls()), text))
+    # upgrade and write-slot use `host-setup build`'s seams builds: prepare
+    # refuses before anything when they are another commit's.
+    built = w.tree / "build/host-setup/commit"
+    built.write_text("0" * 40 + "\n")
+    rc, text = w.rehearse("prepare", "--log", base / "log-build", "--expect-commit", w.commit, "--template",
+                          w.gateway_toml)
+    built.write_text(w.commit + "\n")
+    out.append(("deny: prepare without `host-setup build` at X", rc == 1
+                and f"the binaries were built at {'0' * 40}, not {w.commit}" in text
+                and not (base / "log-build").exists() and not (w.root / "opt/kozane-rehearsal").exists(), text))
     return out
 
 
@@ -961,6 +1218,13 @@ def seam_root_cases(base: pathlib.Path) -> list:
     return out
 
 
+def in_tree(w, *args) -> str:
+    """git in the World's tree, whatever GIT_* the caller has set."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    return subprocess.run(["git", "-C", str(w.tree), *args], check=True, env=env, capture_output=True,
+                          text=True).stdout
+
+
 def teardown_cases(base: pathlib.Path) -> list:
     out = []
     (base / "teardown").mkdir(mode=0o755)
@@ -973,7 +1237,8 @@ def teardown_cases(base: pathlib.Path) -> list:
     def staged(name: str) -> pathlib.Path:
         """A gateway log as prepare leaves it (Run.start, S2), with the items
         prepare and gateway add (T8): the build in the tree (the World tree's
-        REHEARSAL_BUILD) and both transient units."""
+        REHEARSAL_BUILD), both transient units and N's worktree in the work
+        directory (F101)."""
         log = base / name
         run = RD.Run(ns(w.root, log), "prepare")
         m = run.start(PREFIX, {"prefix": PREFIX, "commit": w.commit, "work": str(seam.p(f"{PREFIX}/work"))},
@@ -984,38 +1249,32 @@ def teardown_cases(base: pathlib.Path) -> list:
         (w.root / "opt/kozane-rehearsal/work").mkdir(parents=True)
         (w.root / "opt/kozane-rehearsal/etc/kozane").mkdir(parents=True)
         (w.tree / "build/rehearsal/policy-seams").mkdir(parents=True, exist_ok=True)
+        # --force: an earlier staged log registered the same path (its prefix gone).
+        in_tree(w, "worktree", "add", "--force", "--detach", str(w.root / "opt/kozane-rehearsal/work/n"), w.commit)
         return log
 
     log = staged("log-ok")
     rc, text = w.rehearse("teardown", "--log", log)
     res = (log / "results.txt").read_text() if (log / "results.txt").exists() else ""
     out.append(("allow: teardown removes every item and the prefix; host-check clean, inventory, git status ok",
-                rc == 0 and res == "ok host-clean\nok inventory\nok git-clean\n"
+                rc == 0 and res == "ok worktree-pruned\nok host-clean\nok inventory\nok git-clean\n"
                 and not (w.root / "opt/kozane-rehearsal").exists() and not (w.tree / "build/rehearsal").exists()
+                and "opt/kozane-rehearsal" not in in_tree(w, "worktree", "list", "--porcelain")
                 and f"systemctl stop {RD.VM_UNIT}" in w.calls() and f"systemctl stop {RD.SWTPM_UNIT}" in w.calls(),
                 text + res))
 
-    (log / "inbox/client").mkdir()
-    (log / "inbox/client/results.txt").write_text("".join(f"ok {c}\n" for c in RD.CLIENT_CHECKS))
     with open(log / "results.txt", "a") as f:
-        f.write("".join(f"ok {c}\n" for c in RD.GATEWAY_CHECKS))
+        f.write("".join(f"ok {c}\n" for c in RD.REQUIRED_CHECKS if c not in ("worktree-pruned", "host-clean",
+                                                                         "inventory", "git-clean")))
     rc, text = w.rehearse("finish", "--log", log)
-    out.append(("allow: finish prints REHEARSAL-OK and the commit", rc == 0 and text.strip() == f"REHEARSAL-OK {w.commit}"
+    out.append(("allow: finish prints REHEARSAL-OK and the commit, no client results read (F100)",
+                rc == 0 and text.strip() == f"REHEARSAL-OK {w.commit}"
                 and (log / "rehearsal-ok").read_text() == f"REHEARSAL-OK {w.commit}\n", text))
-    (log / "inbox/client/results.txt").write_text("ok curl\nFAIL restart: the boot ID is unchanged\n")
+    with open(log / "results.txt", "a") as f:
+        f.write("FAIL status-n1: the status export shows gw1 last accepted under release_seq 2\n")
     rc, text = w.rehearse("finish", "--log", log)
-    out.append(("deny: finish with a client check failed", rc == 1 and "client: restart failed" in text
+    out.append(("deny: finish with a leg's check failed", rc == 1 and "gateway: status-n1 failed" in text
                 and "REHEARSAL-OK " not in text, text))
-    # inbox/ is the invoking user's: a link there to all-ok results is
-    # refused by safecopy, never followed.
-    shutil.rmtree(log / "inbox/client")
-    elsewhere = base / "elsewhere"
-    elsewhere.mkdir()
-    (elsewhere / "results.txt").write_text("".join(f"ok {c}\n" for c in RD.CLIENT_CHECKS))
-    (log / "inbox/client").symlink_to(elsewhere)
-    rc, text = w.rehearse("finish", "--log", log)
-    out.append(("deny: finish with inbox/client a link", rc == 1
-                and f"{log}/inbox/client: Too many levels of symbolic links" in text and "REHEARSAL-OK " not in text, text))
 
     log = staged("log-changed")
     conf = w.root / "etc/kozane/host.conf"
@@ -1033,13 +1292,17 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="rehearse-") as d:
         base = pathlib.Path(d)
         results += assertion_cases()
+        results += leg_cases()
+        results += pin_cases(base)
         results += client_python_cases()
         results += dev_step_cases()
         results += console_verdict_cases()
         results += inventory_cases(base)
         results += manifest_cases(base)
-        results += client_setup_constants_cases(base)
         results += log_cases(base)
+        results += testlog_cases(base)
+        results += feed_cases(base)
+        results += trust_cases(base)
         results += verdict_cases()
         results += evidence_cases(base)
         results += own_cases(base)

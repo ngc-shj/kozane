@@ -44,6 +44,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT / "tests/tools"))
 import hostspec as H  # noqa: E402
+import gate_fixture as GF  # noqa: E402
 import test_host_check as THC  # noqa: E402
 
 UPLINK, CPUSET, HOST_ADDR = THC.UPLINK, THC.CPUSET, THC.HOST_ADDR
@@ -236,7 +237,8 @@ elif name == "systemd-run":
         sys.exit(0)
     state.setdefault("units", {})[unit] = {"ActiveState": "active", "InvocationID": secrets.token_hex(16),
                                            "argv": argv}
-    pathlib.Path(argv[-2], "tpm.sock").write_bytes(b"")
+    if "swtpm" in unit:
+        pathlib.Path(argv[-2], "tpm.sock").write_bytes(b"")
     save()
 elif name == "kozane-vm":
     if argv == ["--build-info"]:
@@ -313,16 +315,34 @@ import json, os, sys
 conf = json.load(open(__CONF__))
 with open(conf["log"], "a") as f:
     f.write("release.py " + " ".join(sys.argv[1:]).replace(conf["root"], "$ROOT").replace(conf["base"], "$BASE") + "\n")
-sys.exit(1 if os.environ.get("HS_VERIFY_FAIL") else 0)
+sys.exit(1 if os.environ.get("HS_VERIFY_FAIL") or (os.environ.get("HS_VERIFY_ENVELOPE_FAIL") and "--envelope" in sys.argv)
+         else 0)
 '''
 
-POLICY = f'''#!/bin/sh
-case "$1" in
---build-info) echo SEAMS=0 ;;
---genesis-pin) echo {PIN} ;;
-*) exit 2 ;;
-esac
+# The policy tool: `verify --slot F` over a SYNTHETIC slot file
+# (`version=`, `prev=`, `body=` lines; `refused` anywhere refuses), printing
+# what the real tool prints (M11 plan F69).
+POLICY_TOOL = r'''#!/usr/bin/env python3
+import sys
+a = sys.argv[1:]
+if a == ["--build-info"]:
+    print(__SEAMS__)
+elif a == ["--genesis-pin"]:
+    print(__PIN__)
+elif a[:1] == ["verify"] and "--slot" in a:
+    text = open(a[a.index("--slot") + 1]).read()
+    if "refused" in text:
+        sys.exit("policy: verify: the slot is refused (as told)")
+    f = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+    print(f"policy: both signatures verify; version={f['version']} min_release=0 peer_count=1")
+    print("policy: the Sigsum proof verifies; log=0 size=1 root=00")
+    print(f"policy: prev_sha256={f['prev']} body_sha256={f['body']}")
+else:
+    sys.exit(2)
 '''
+POLICY = POLICY_TOOL.replace("__SEAMS__", repr("SEAMS=0")).replace("__PIN__", repr(PIN))
+POLICY_SEAMS = POLICY_TOOL.replace("__SEAMS__", repr("SEAMS=1")).replace("__PIN__", repr("00" * 32))
+RELEASE_TOOL = "#!/bin/sh\n[ \"$1\" = --build-info ] && echo __SEAMS__\n"
 
 # A call is read-only when it starts with one of these (deploy plan C2:
 # --dry-run runs no changing command).
@@ -400,6 +420,15 @@ class World:
         # What a later build reuses from the target tree (round 2 N4).
         (policy.parent / "deps").mkdir()
         (policy.parent / "deps/libpolicy-SYNTHETIC.rlib").write_text("SYNTHETIC\n")
+        # The shipped release tool, and `make host-seams`' three seams
+        # builds (M11 plan F97), each a stand-in reporting its build.
+        for rel, text in (("build/release/target/release/release", RELEASE_TOOL.replace("__SEAMS__", "SEAMS=0")),
+                          ("build/host-seams/target/release/kozane-vm", GF.launcher().decode()),
+                          ("build/host-seams/target/release/release", RELEASE_TOOL.replace("__SEAMS__", "SEAMS=1")),
+                          ("build/host-seams/target/release/policy", POLICY_SEAMS)):
+            (t / rel).parent.mkdir(parents=True, exist_ok=True)
+            (t / rel).write_text(text)
+            (t / rel).chmod(0o755)
         (t / "build/host-setup").mkdir()
         (t / "build/host-setup/commit").write_text(self.commit + "\n")
         for p in [t, *t.rglob("*")]:
@@ -816,6 +845,8 @@ def case_tree_guards(base) -> list:
     for name, path, mode in (("tools/ world-writable", w.tree / "tools", 0o777),
                              (".git/config group-writable", w.tree / ".git/config", 0o664),
                              ("a built binary writable", w.tree / "build/policy/target/release/policy", 0o777),
+                             ("a seams build writable (M11 T118)", w.tree / "build/host-seams/target/release/kozane-vm",
+                              0o777),
                              ("a crate source group-writable (S6)", w.tree / "crates/limits/src/lib.rs", 0o664),
                              ("Cargo.lock group-writable (S6)", w.tree / "Cargo.lock", 0o664),
                              (".cargo/config.toml group-writable (round 2 N4)", w.tree / ".cargo/config.toml", 0o664),
@@ -1341,6 +1372,339 @@ def ed25519_pub(seed: int) -> tuple:
     return f"ssh-ed25519 {base64.b64encode(blob).decode()} root@synthetic\n", fp
 
 
+# ---------------------------------------------------------------- M11 plan C4, C5: upgrade, write-slot, the gate
+
+REHEARSAL_UNIT = H.REHEARSAL_VM_UNIT
+SHIP = {"gateway": "gw1", "island": "192.0.2.7", "island_port": "22", "hop_user": "kozane-hop",
+        "inbox_user": "kozane-inbox", "inbox_port": "3843"}
+
+
+def set_release(w: World, seq: int, launcher: bytes = None):
+    """The hand-off's release at `seq`, its kozane-vm `launcher` (the fake
+    host's by default), the manifest's sha256 following it."""
+    rel = w.handoff / "release"
+    if launcher is not None:
+        (rel / "kozane-vm").write_bytes(launcher)
+    with open(rel / "kozane-vm", "a") as f:
+        f.write(f"# release {seq}\n")
+    sha = hashlib.sha256((rel / "kozane-vm").read_bytes()).hexdigest()
+    (rel / "manifest").write_text(f"commit={w.commit}\nkozane_vm_sha256={sha}\nrelease_seq={seq}\n")
+
+
+def host_conf_file(w: World):
+    GF.put(w.root, H.HOST_CONF, f"cpuset={CPUSET}\noutside_host_address=none\nuplink={UPLINK}\n".encode())
+
+
+def prefix_world(base, name: str, launcher="marker") -> World:
+    """A rehearsal's prefix as rehearse-deploy leaves it before `upgrade`:
+    release N (release_seq 2) pinned and running from v0.3.0's seams
+    launcher (`launcher`: "marker" for a marker-writing seams launcher,
+    None for none, else its bytes), a headerless console.log and no
+    counter; the hand-off holds N+1 (release_seq 3)."""
+    w = fresh(base, name)
+    host_conf_file(w)
+    p = lambda fixed: H.prefixed(GF.PREFIX, fixed)
+    GF.put(w.root, p(f"{H.PROVISIONED}/slot-a.bin"), b"SYNTHETIC rehearsal slot\n")
+    w.p(p(H.NODE)).mkdir(parents=True)
+    GF.put(w.root, p(f"{H.LOG_DIR}/console.log"), b"release 2 line\n", 0o600)
+    GF.put(w.root, p(H.PIN), b"boot_desc_sha256=00\nfirmware_sha256=00\nloader_img_sha256=00\nrelease_seq=2\n", 0o600)
+    GF.place_launcher(w.root, GF.launcher(marker=w.base / "marker") if launcher == "marker" else launcher)
+    set_release(w, 3)
+    return w
+
+
+def upgrade(w: World, *extra, prefix: str = GF.PREFIX, **env) -> tuple:
+    return w.setup("upgrade", w.handoff, "--package", w.package, "--expect-release-pub-sha256", w.pub_sums,
+                   *(["--prefix", prefix] if prefix else []), *extra, **env)
+
+
+def ran_prefix_launcher(w: World) -> bool:
+    return (w.base / "marker").exists()
+
+
+def upgraded(w: World, rc: int) -> bool:
+    """The good install under the prefix: X's seams launcher in place, N+1
+    pinned, the counter seeded with console.log present, and the
+    rehearsal's own unit restarted, never kozane-vm.service."""
+    p = lambda fixed: w.p(H.prefixed(GF.PREFIX, fixed))
+    calls = w.calls()
+    return (rc == 0 and p(H.LAUNCHER).read_bytes() == (w.tree / "build/host-seams/target/release/kozane-vm").read_bytes()
+            and "release_seq=3" in p(H.PIN).read_text()
+            and p("/var/log/kozane/console.gen").read_bytes() == b"gen=0\nconsole_log=present\n"
+            and f"systemctl stop {REHEARSAL_UNIT}" in calls
+            and any(c.startswith(f"systemd-run --unit={REHEARSAL_UNIT} ") for c in calls)
+            and not any(H.UNIT in c.split() for c in calls)
+            and all("--release-bin $BASE/tree/build/host-seams/target/release/release" in c
+                    for c in calls if c.startswith("release.py verify")))
+
+
+def case_upgrade(base) -> list:
+    """C4: upgrade in production (seeds the counter, keeps one, restarts
+    kozane-vm.service) and under the prefix (T116), each deny paired with
+    the good install."""
+    out = []
+    w = fresh(base, "up-prod")
+    steps = full(w)
+    counter = w.p("/var/log/kozane/console.gen")
+    counter.unlink()
+    GF.put(w.root, H.LOG_DIR + "/console.log", b"release 2 line\n", 0o600)
+    set_release(w, 2)
+    w.log.unlink(missing_ok=True)
+    rc, text = upgrade(w, prefix="")
+    out.append(("upgrade: from a release-2 launcher (no counter) seeds gen 0, pins, restarts kozane-vm.service",
+                all(r == 0 for _, r, _ in steps) and rc == 0 and counter.read_bytes() == b"gen=0\nconsole_log=present\n"
+                and f"systemctl restart {H.UNIT}" in w.calls() and "release_seq=2" in w.p(H.PIN).read_text()
+                and not any(REHEARSAL_UNIT in c for c in w.calls()), text))
+    counter.write_bytes(b"gen=4\n")
+    rc, text = upgrade(w, prefix="")
+    out.append(("upgrade: a counter at gen k is left at k (T60)",
+                rc == 0 and counter.read_bytes() == b"gen=4\n" and "kept the existing" in text, text))
+
+    w = prefix_world(base, "up-prefix")
+    rc, text = upgrade(w)
+    out.append(("upgrade allow: under the prefix past the gate: the seams launcher installed, N+1 pinned, the "
+                "counter seeded, the rehearsal's unit restarted (T116, F102)", upgraded(w, rc), text + "\n".join(w.calls())))
+
+    # T116: each refusal leaves the prefix as it was; each is paired with
+    # the good install above.
+    for name, setup, env, needle in (
+            ("an envelope the test-policy verifier refuses", None, {"HS_VERIFY_ENVELOPE_FAIL": "1"},
+             "release.py verify exited 1"),
+            ("a release kozane-vm with the wrong sha256", "sha", {}, "its manifest says"),
+            ("a release kozane-vm reporting SEAMS=1", "seams", {}, "not SEAMS=0"),
+            ("no counter but a console.log.*", "renamed", {}, "holds console.log.0 but no console.gen"),
+            ("no counter but a sidecar", "sidecar", {}, "holds console.side.0 but no console.gen")):
+        w = prefix_world(base, f"up-deny-{setup or 'envelope'}")
+        if setup == "sha":
+            (w.handoff / "release/manifest").write_text(f"commit={w.commit}\nkozane_vm_sha256={'1' * 64}\nrelease_seq=3\n")
+        elif setup == "seams":
+            set_release(w, 3, GF.launcher())
+        elif setup == "renamed":
+            GF.put(w.root, H.prefixed(GF.PREFIX, f"{H.LOG_DIR}/console.log.0"), b"x\n", 0o600)
+        elif setup == "sidecar":
+            GF.put(w.root, H.prefixed(GF.PREFIX, f"{H.LOG_DIR}/console.side.0"), side(0), 0o600)
+        before = GF.snapshot(w.p(GF.PREFIX))
+        rc, text = upgrade(w, **env)
+        out.append((f"upgrade deny T116: {name}: refused, the prefix byte-identical, no unit touched",
+                    rc == 1 and needle in text and GF.snapshot(w.p(GF.PREFIX)) == before
+                    and not any(c.startswith(("systemctl", "systemd-run")) for c in w.calls()), text))
+
+    # T118: the seams builds are this commit's.
+    w = prefix_world(base, "up-stale")
+    (w.tree / "build/host-setup/commit").write_text("0" * 40 + "\n")
+    before = GF.snapshot(w.p(GF.PREFIX))
+    rc, text = upgrade(w)
+    out.append(("upgrade deny T118: build/host-seams built at another commit is refused, the prefix unchanged",
+                rc == 1 and "the binaries were built at 0000" in text and GF.snapshot(w.p(GF.PREFIX)) == before, text))
+    (w.tree / "build/host-setup/commit").write_text(w.commit + "\n")
+    rc, text = upgrade(w)
+    out.append(("upgrade allow T118: after a fresh build the same upgrade installs", upgraded(w, rc), text))
+    return out
+
+
+def case_build_seams(base) -> list:
+    """T118: `build` checks what it put in build/host-seams before it
+    records the commit."""
+    out = []
+    w = fresh(base, "build-seams")
+    stamp = w.tree / "build/host-setup/commit"
+    stamp.write_text("0" * 40 + "\n")
+    rc, text = w.setup("build", "--pin-file", w.pin_file)
+    out.append(("build allow T118: three SEAMS=1 artifacts in build/host-seams; the commit recorded",
+                rc == 0 and stamp.read_text() == w.commit + "\n" and "host-seams" in "\n".join(w.calls()), text))
+    stamp.write_text("0" * 40 + "\n")
+    seams = w.tree / "build/host-seams/target/release/kozane-vm"
+    seams.write_bytes(GF.launcher("SEAMS=0"))
+    rc, text = w.setup("build", "--pin-file", w.pin_file)
+    out.append(("build deny T118: a SEAMS=0 artifact in build/host-seams fails the build; the commit is not recorded",
+                rc == 1 and "not SEAMS=1" in text and stamp.read_text() == "0" * 40 + "\n", text))
+    return out
+
+
+def gate_cases(base, tool: str, run, target, world) -> list:
+    """C4's gate cases for `tool`: `world(name, launcher)` makes a world
+    whose prefix holds `launcher`; `run(w)` runs the tool under the prefix;
+    `target(w)` is what it writes. Every deny leaves `target` and the
+    prefix byte-identical; a launcher at a path that fails is never run."""
+    out = []
+    for name, launcher, setup, needle in (
+            ("the real release build (SEAMS=0)", GF.release_launcher(), None, "not SEAMS=1"),
+            ("an absent launcher", None, None, "is absent"),
+            ("a launcher exiting non-zero", GF.launcher(code=3), None, "--build-info exited 3"),
+            ("a group-writable launcher, marker-writing", "marker", "mode", "has mode 0775"),
+            ("a group-writable directory on the way", "marker", "dir", "has mode 0775"),
+            ("a symlinked component", "marker", "link", "is a symbolic link")):
+        w = world(f"{tool}-gate-{setup or name.split()[1]}", launcher)
+        lpath = w.p(H.prefixed(GF.PREFIX, H.LAUNCHER))
+        if setup == "mode":
+            lpath.chmod(0o775)
+        elif setup == "dir":
+            lpath.parent.chmod(0o775)
+        elif setup == "link":
+            local = w.p(H.prefixed(GF.PREFIX, "/usr/local"))
+            local.rename(local.with_name("local.real"))
+            local.symlink_to("local.real")
+        before = (GF.snapshot(w.p(GF.PREFIX)), target(w))
+        rc, text = run(w)
+        out.append((f"{tool} gate deny: {name}: refused, nothing written, the launcher at a failing path never run",
+                    rc == 1 and needle in text and (GF.snapshot(w.p(GF.PREFIX)), target(w)) == before
+                    and (setup is None or not (w.base / "marker").exists()), text))
+    return out
+
+
+def case_gate(base) -> list:
+    """C4's gate for upgrade and write-slot (T70, T79, T98, T104, T111,
+    T112, S62, S78), install-release's refusal of any prefix (S79, T113,
+    T119), and a prefix overlapping CLIENT_STATE (T119)."""
+    out = []
+    out += gate_cases(base, "upgrade", upgrade, lambda w: None, lambda name, l: prefix_world(base, name, l))
+    out += gate_cases(base, "write-slot", lambda w: write_slot(w, w.base / "new.bin", w.base / "status.json",
+                                                               prefix=GF.PREFIX),
+                      lambda w: slot_bytes(w, GF.PREFIX), lambda name, l: slot_world(base, name, prefix=GF.PREFIX,
+                                                                                    launcher=l))
+
+    # T113, T119: a prefix that would pass the gate, its launcher writing
+    # a marker: install-release refuses it at its entry.
+    w = prefix_world(base, "rel-prefix")
+    before = GF.snapshot(w.p(GF.PREFIX))
+    rc, text = w.install_release("--prefix", GF.PREFIX)
+    out.append(("install-release deny S79: a gate-passing prefix is refused at the entry, the prefix unchanged, "
+                "no marker",
+                rc == 1 and "install-release takes no --prefix" in text and GF.snapshot(w.p(GF.PREFIX)) == before
+                and not ran_prefix_launcher(w) and w.calls() == [], text))
+
+    # T119: CLIENT_STATE, paired with the disjoint prefix the allow cases use.
+    w = prefix_world(base, "client-state")
+    for prefix in ("/var/lib/kozane-psk/kozane-rehearsal", "/etc/kozane/kozane-rehearsal"):
+        rc, text = upgrade(w, prefix=prefix)
+        out.append((f"upgrade deny T119: the prefix {prefix} overlaps client-setup's state",
+                    rc == 1 and ("touches the system path" in text or "touches the production path" in text)
+                    and not ran_prefix_launcher(w), text))
+
+    # T98: another uid's component, through the gate itself (the CLI's
+    # tree check refuses the whole tree first under a foreign trusted uid).
+    w = prefix_world(base, "uid")
+    try:
+        H.prefix_gate(GF.PREFIX, H.Seam(str(w.root), os.getuid() + 1), "t")
+        got = "accepted"
+    except H.GateError as e:
+        got = str(e)
+    out.append(("gate deny T98: a component owned by another uid is refused, never run",
+                f"is owned by uid {os.getuid()}" in got and not ran_prefix_launcher(w), got))
+    try:
+        H.prefix_gate(GF.PREFIX, H.Seam(str(w.root), os.getuid()), "t")
+        got = "accepted"
+    except H.GateError as e:
+        got = str(e)
+    out.append(("gate allow T98: the all-trusted path is accepted and its seams launcher run",
+                got == "accepted" and ran_prefix_launcher(w), got))
+    return out
+
+
+def slot(version: int, prev: str, body: str) -> bytes:
+    return f"SYNTHETIC slot\nversion={version}\nprev={prev}\nbody={body}\n".encode()
+
+
+A_BODY, B_BODY = "aa" * 32, "bb" * 32
+
+
+def slot_world(base, name: str, prefix: str = "", launcher="marker") -> World:
+    """write-slot's host: slot A version 4 (body A_BODY), slot B version 3
+    (body B_BODY), install-ship's ship.conf and the owner's
+    allowed_signers, root's; under a prefix, the prefix's own and its
+    seams launcher."""
+    w = prefix_world(base, name, launcher) if prefix else fresh(base, name)
+    if not prefix:
+        host_conf_file(w)
+    w.signer = GF.Signer(w.base / "keys", "owner")
+    node = H.prefixed(prefix, H.NODE)
+    GF.put(w.root, f"{node}/slot-a.bin", slot(4, "11" * 32, A_BODY))
+    GF.put(w.root, f"{node}/slot-b.bin", slot(3, "22" * 32, B_BODY))
+    GF.put(w.root, H.prefixed(prefix, H.SHIP_CONF), H.render_kv(SHIP).encode())
+    GF.put(w.root, H.prefixed(prefix, H.ALLOWED_SIGNERS), w.signer.allowed)
+    (w.base / "fleet.toml").write_text("SYNTHETIC fleet\n")
+    (w.base / "keys-pub").mkdir()
+    (w.base / "keys-pub/ed25519.pub").write_text("SYNTHETIC\n")
+    (w.base / "new.bin").write_bytes(slot(5, A_BODY, "cc" * 32))
+    GF.export(w.base / "status.json", w.signer)
+    return w
+
+
+def slot_bytes(w: World, prefix: str = "") -> tuple:
+    node = H.prefixed(prefix, H.NODE)
+    return tuple(w.p(f"{node}/{n}").read_bytes() for n in H.SLOTS)
+
+
+def write_slot(w: World, file, status, prefix: str = "", **env) -> tuple:
+    return w.setup("write-slot", file, "--status", status, "--fleet", w.base / "fleet.toml", "--keys-pub",
+                   w.base / "keys-pub", *(["--prefix", prefix] if prefix else []), **env)
+
+
+def case_write_slot(base) -> list:
+    """C5: write-slot derives the slot from the signed export, both ways
+    (T54), and refuses every mismatch with both slots unchanged (T73)."""
+    out = []
+    w = slot_world(base, "ws-a")
+    rc, text = write_slot(w, w.base / "new.bin", w.base / "status.json")
+    a, b = slot_bytes(w)
+    out.append(("write-slot allow: an export showing slot A writes B, then restarts kozane-vm.service",
+                rc == 0 and a == slot(4, "11" * 32, A_BODY) and b == slot(5, A_BODY, "cc" * 32)
+                and f"systemctl restart {H.UNIT}" in w.calls(), text))
+    w = slot_world(base, "ws-b")
+    GF.export(w.base / "status.json", w.signer, slot="B", version=3)
+    (w.base / "new.bin").write_bytes(slot(4, B_BODY, "dd" * 32))
+    rc, text = write_slot(w, w.base / "new.bin", w.base / "status.json")
+    a, b = slot_bytes(w)
+    out.append(("write-slot allow: an export showing slot B writes A",
+                rc == 0 and a == slot(4, B_BODY, "dd" * 32) and b == slot(3, "22" * 32, B_BODY), text))
+
+    w = slot_world(base, "ws-deny")
+    other = GF.Signer(w.base / "keys", "other")
+    for name, new, status, needle in (
+            ("a version other than + 1", slot(6, A_BODY, "cc" * 32), {}, "not 5 (the last accepted + 1)"),
+            ("prev equal to the other slot's body", slot(5, B_BODY, "cc" * 32), {}, "prev_sha256 is not the body"),
+            ("a mismatched prev", slot(5, "ee" * 32, "cc" * 32), {}, "prev_sha256 is not the body"),
+            ("a file policy verify refuses", slot(5, A_BODY, "cc" * 32) + b"refused\n", {}, "policy verify refuses"),
+            ("an export signed under another namespace", None, {"namespace": "kozane-tags"}, "is not signed by"),
+            ("an export signed by another key", None, {"signer": other}, "is not signed by"),
+            ("an export for another gateway", None, {"gateway": "gw2"}, "holds no acceptance for the gateway gw1")):
+        (w.base / "deny.bin").write_bytes(new if new is not None else slot(5, A_BODY, "cc" * 32))
+        signer = status.pop("signer", w.signer)
+        GF.export(w.base / "deny.json", signer, **status)
+        before = slot_bytes(w)
+        w.log.unlink(missing_ok=True)
+        rc, text = write_slot(w, w.base / "deny.bin", w.base / "deny.json")
+        out.append((f"write-slot deny: {name}: refused, both slots unchanged, nothing restarted",
+                    rc == 1 and needle in text and slot_bytes(w) == before
+                    and not any(c.startswith("systemctl restart") for c in w.calls()), text))
+    rc, text = write_slot(w, w.base / "new.bin", w.base / "status.json")
+    out.append(("write-slot allow: the correct write on the same host (the denies' pair)", rc == 0, text))
+    GF.export(w.base / "stale.json", w.signer, time=99, version=5, slot="B")
+    (w.base / "stale.bin").write_bytes(slot(6, "cc" * 32, "ff" * 32))
+    before = slot_bytes(w)
+    rc, text = write_slot(w, w.base / "stale.bin", w.base / "stale.json")
+    out.append(("write-slot deny T54: an export older than the last one taken is refused, both slots unchanged",
+                rc == 1 and "older than the export of 100" in text and slot_bytes(w) == before, text))
+
+    w = slot_world(base, "ws-prefix", prefix=GF.PREFIX)
+    root_signer = GF.Signer(w.base / "keys", "root-owner")
+    GF.put(w.root, H.ALLOWED_SIGNERS, root_signer.allowed)
+    rc, text = write_slot(w, w.base / "new.bin", w.base / "status.json", prefix=GF.PREFIX)
+    a, b = slot_bytes(w, GF.PREFIX)
+    out.append(("write-slot allow: under the prefix past the gate, the test signer's export in the prefix's "
+                "allowed_signers, the rehearsal's unit restarted",
+                rc == 0 and b == slot(5, A_BODY, "cc" * 32) and any(c.startswith(f"systemd-run --unit={REHEARSAL_UNIT}")
+                                                                    for c in w.calls())
+                and not any(c == f"systemctl restart {H.UNIT}" for c in w.calls()), text))
+    w = slot_world(base, "ws-noprefix-test-signer")
+    GF.put(w.root, H.ALLOWED_SIGNERS, GF.Signer(w.base / "keys", "root-owner").allowed)
+    before = slot_bytes(w)
+    rc, text = write_slot(w, w.base / "new.bin", w.base / "status.json")
+    out.append(("write-slot deny S77: without a prefix the test signer's export is refused (/etc/kozane's "
+                "allowed_signers only)", rc == 1 and "is not signed by" in text and slot_bytes(w) == before, text))
+    return out
+
+
 def case_install_ship(base) -> list:
     """M11 plan C1: install-ship's writes, its fingerprint compare, the
     logrotate refusal, the pins never rewritten; the installed copy runs."""
@@ -1454,6 +1818,14 @@ def case_text(base) -> list:
     m = re.search(r"```\n(\[Unit\]\n.*?)```", md, re.S)
     unit = text.split('VM_UNIT = """', 1)[1].split('"""', 1)[0].replace("{cpuset}", "<cpuset from /etc/kozane/host.conf>")
     out = [("text: host.md's unit is install-node's", m is not None and m.group(1) == unit, unit)]
+    # M11 plan D11: the seams builds are named only in the rehearsal
+    # prefix's own section, which every prefix path reaches past its gate.
+    head = "# ---------------------------------------------------------------- the rehearsal prefix (M11 plan D11)\n"
+    before, sep, after = text.partition(head)
+    section, _, rest = after.partition("\n# ---------------------------------------------------------------- ")
+    out.append(("text: the rehearsal prefix has its own section, which names the seams builds",
+                sep != "" and "SEAMS=1" in section and "--release-bin" in section, section[:400]))
+    text = before + rest
     bad = [p for p in ("--overwrite", "/var/lib/swtpm-localca", "SEAMS=1", "--policy-bin", "--release-bin",
                        "KOZANE_SIGSUM_SUBMIT", "sigsum-testlog") if p in text]
     bad += [line for line in text.splitlines() if "swtpm.key" in line and re.search(r"\b(chmod|chown|cp)\b", line)]
@@ -1489,7 +1861,8 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="host-setup-") as d:
         base = pathlib.Path(d)
         for case in (case_empty_root, case_dry_run, case_netplan, case_reruns, case_tree_guards, case_teardown, case_provision,
-                     case_delete_keys, case_install_release, case_generations, case_install_ship, case_qemu, case_text, case_one_mksecrets):
+                     case_delete_keys, case_install_release, case_generations, case_upgrade, case_build_seams, case_gate,
+                     case_write_slot, case_install_ship, case_qemu, case_text, case_one_mksecrets):
             results += case(base)
     bad = 0
     for name, ok, text in results:

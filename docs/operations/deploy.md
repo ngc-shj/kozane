@@ -114,30 +114,27 @@ host-check install
 ## The rehearsal (before production)
 
 Rehearse the whole sequence at X before step 1: throwaway keys, the
-Sigsum test log, and a prefix of its own on the gateway host and the
-client. `tools/rehearse-deploy` prints each next command, which host runs
-it and what to copy between them. Production stays stopped throughout.
+Sigsum test log, a monitor of its own, and a prefix of its own on the
+gateway host, with release N (v0.3.0) installed, upgraded to X and fenced
+(M11 plan C8). `tools/rehearse-deploy` prints each next command. The
+client phases are not rehearsed: the client is unchanged since M10.
+Production stays stopped throughout, and `host-setup build` has run at X.
 
-On the gateway host and on the client, as root, from their root-owned
-checkouts:
+On the gateway host, as root, from its root-owned checkout:
 
 ```
 rehearse-deploy prepare --log <rehearsal log> --expect-commit X --template <NODEDIR>/gateway-template.toml
-client-setup build
-rehearse-deploy client-keys --log <client log>
 ```
 
-- Give each `--log` a path that does not exist, under parents only root
-  can write (for example `/root/<name>`).
+- Give `--log` a path that does not exist, under parents only root can
+  write (for example `/root/<name>`).
 - Follow what each phase prints. It ends with `finish`, which prints
-  `REHEARSAL-OK <commit>`; that commit must be X. Keep both logs.
-- The rehearsal removes itself (`client-teardown`, then `teardown`), and
-  checks that nothing of it is left. To check again, each must print no
-  `FAIL`:
+  `REHEARSAL-OK <commit>`; that commit must be X. Keep the log.
+- The rehearsal removes itself (`teardown`), and checks that nothing of it
+  is left. To check again, this must print no `FAIL`:
 
 ```
 host-check clean --manifest <rehearsal log>/manifest
-client-setup clean <client log>/manifest
 ```
 
 ## 1. Keys (key host)

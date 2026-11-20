@@ -12,6 +12,8 @@ Usage (every subcommand also takes --expect-commit X and --dry-run):
   host-setup provision nv     NODEDIR --expect-pin F --node N --bundle DIR [--prefix P]
              --record-sigs DIR --record-keys F --record-keys-sha256 H [--delete-keys-stdin]
   host-setup install-release HANDOFF_DIR --package PKG --expect-release-pub-sha256 F
+  host-setup upgrade HANDOFF_DIR --package PKG --expect-release-pub-sha256 F [--prefix P]
+  host-setup write-slot FILE --status EXPORT --fleet F --keys-pub DIR [--prefix P]
   host-setup reseed-gen
   host-setup install-ship --gateway NAME --island ADDR --island-port N --hop-user U --inbox-user U
              --inbox-port N --island-host-key F --island-fingerprint SHA256:B64
@@ -76,7 +78,28 @@ for its kind), slot-a.bin and a zeroed slot-b.bin, and the console log's
 generation counter when absent (M11 plan D3: `gen=0` with whether
 console.log exists, S81; an existing counter is kept, and a host with
 generations but no counter refuses before anything is written); it ends
-with `host-check start` against the same sha256 list. reseed-gen (the
+with `host-check start` against the same sha256 list. It takes no --prefix:
+one given is refused before anything else runs (M11 plan S79).
+upgrade (M11 plan D11): install-release's steps (the counter seeded, D3),
+then a restart of kozane-vm.service; health is never judged here, only by
+the monitor's status. With --prefix (the rehearsal) the prefix gate runs
+first, before any write (hostspec.prefix_gate: the path down to the
+launcher already at the prefix root's alone, then that launcher run from
+its checked descriptor and reporting the seams build); the release and
+each envelope are verified by `build`'s seams verifier, the release's own
+kozane-vm is checked (sha256, the release build) and `build`'s seams
+launcher pins and is installed in its place under the prefix, the counter
+is seeded there, and the rehearsal's transient unit is stopped and
+started again. write-slot (D13): FILE written into the slot other than the
+monitor's last accepted one, read from the owner-signed status export
+(--status EXPORT, EXPORT.sig under kozane-evidence by
+/etc/kozane/allowed_signers' owner principal, for the gateway ship.conf
+names, no older than the last export write-slot took); FILE's version is
+that acceptance's + 1, its prev_sha256 the accepted slot's body sha256
+(both printed by `policy verify`, hostspec.slot_fields), and it verifies against --fleet
+and --keys-pub; then the restart. With --prefix, the gate first (over the
+prefix's allowed_signers and ship.conf too) and the seams policy tool.
+reseed-gen (the
 owner's recovery for a start kozane-vm refuses, with kozane-vm stopped):
 a generation file without its sidecar gets one from its header, an empty
 or header-only console.log is removed, and the counter is set to the
@@ -132,7 +155,12 @@ DOCKERFILE = ROOT / "docker/Dockerfile"
 POLICY_BIN = ROOT / "build/policy/target/release/policy"
 RELEASE_BIN = ROOT / "build/release/target/release/release"
 MKSECRETS_BIN = ROOT / H.MKSECRETS_BIN_REL
+# `make host-seams` (M11 plan D11, F97): used under a rehearsal prefix only.
+HOST_SEAMS = ROOT / "build/host-seams/target/release"
+SEAMS_LAUNCHER, SEAMS_RELEASE_BIN, SEAMS_POLICY_BIN = (HOST_SEAMS / n for n in ("kozane-vm", "release", "policy"))
 BUILD_COMMIT = ROOT / "build/host-setup/commit"
+# The time of the last status export write-slot took (D13, T54).
+STATUS_SEEN = f"{H.VAR}/status-seen"
 PROVISION = ROOT / "tools/provision"
 RELEASE_PY = ROOT / "tools/release.py"
 HOST_CHECK = ROOT / "tools/host-check"
@@ -380,8 +408,9 @@ def check_tree(seam: H.Seam):
     try:
         H.check_tree(ROOT, [ROOT / "tools", ROOT / "docker", ROOT / ".git", ROOT / "build/host-setup",
                             *(ROOT / s for s in CHECKED_SOURCES),
-                            *(b.parents[1] for b in (POLICY_BIN, RELEASE_BIN, MKSECRETS_BIN))],
-                     [POLICY_BIN, RELEASE_BIN, MKSECRETS_BIN], seam, "host-setup")
+                            *(b.parents[1] for b in (POLICY_BIN, RELEASE_BIN, MKSECRETS_BIN, SEAMS_LAUNCHER))],
+                     [POLICY_BIN, RELEASE_BIN, MKSECRETS_BIN, SEAMS_LAUNCHER, SEAMS_RELEASE_BIN, SEAMS_POLICY_BIN],
+                     seam, "host-setup")
     except H.TreeError as e:
         raise Refused(str(e))
 
@@ -887,7 +916,7 @@ def cmd_build(host: Host, a, commit: str):
                  "--mount", f"type=bind,src={ROOT},dst=/work",
                  "--mount", f"type=bind,src={pin.parent},dst=/pin,readonly",
                  "--env", f"GENESIS_PIN_FILE=/pin/{pin.name}", IMAGE,
-                 "make", "-s", "-C", "/work", "policy-tool", "release-tool", "mksecrets-tool"])
+                 "make", "-s", "-C", "/work", "policy-tool", "release-tool", "mksecrets-tool", "host-seams"])
     if host.dry:
         print(f"dry-run: would record {commit} in {BUILD_COMMIT}")
         return
@@ -895,6 +924,10 @@ def cmd_build(host: Host, a, commit: str):
     info = host.ro([RELEASE_BIN, "--build-info"])
     if info != "SEAMS=0\n":
         raise Refused(f"host-setup: {RELEASE_BIN} reports {info.strip()!r}, not SEAMS=0")
+    # T118: build/host-seams holds the seams builds and nothing else, and
+    # BUILD_COMMIT below covers them as it covers the shipped ones.
+    for b in (SEAMS_LAUNCHER, SEAMS_RELEASE_BIN, SEAMS_POLICY_BIN):
+        seams_build(host, b)
     BUILD_COMMIT.parent.mkdir(mode=0o755, exist_ok=True)
     BUILD_COMMIT.write_text(commit + "\n")
     print(f"host-setup: built at {commit}")
@@ -1131,8 +1164,13 @@ def check_args(a):
             raise Refused("host-setup: --record-keys needs --record-keys-sha256 H (64 hex digits)")
         if a.delete_keys_stdin and a.step != "nv":
             raise Refused("host-setup: --delete-keys-stdin belongs to provision nv")
-    if a.cmd == "install-release" and not a.expect_release_pub_sha256:
-        raise Refused("host-setup: install-release needs --expect-release-pub-sha256 FILE (`sha256sum` of "
+    # M11 plan S79: install-release's own entry refuses a prefix, before
+    # the tree, the host or anything under the prefix is looked at.
+    if a.cmd == "install-release" and a.prefix:
+        raise Refused("host-setup: install-release takes no --prefix; a rehearsal prefix is upgrade's alone, past "
+                      "its gate")
+    if a.cmd in ("install-release", "upgrade") and not a.expect_release_pub_sha256:
+        raise Refused(f"host-setup: {a.cmd} needs --expect-release-pub-sha256 FILE (`sha256sum` of "
                       f"{', '.join(H.RELEASE_KEY_FILES)}, from the key host apart from the hand-off)")
 
 
@@ -1335,6 +1373,12 @@ def seed_generations(host: Host, seed: bytes | None, prefix: str = ""):
 
 
 def cmd_install_release(host: Host, a, commit: str):
+    install(host, a, commit)
+
+
+def install(host: Host, a, commit: str, prefix: str = ""):
+    """install-release's steps; under `prefix` (upgrade's, past its gate)
+    with the seams verifier and launcher and no host-check (F94)."""
     check_build(commit)
     src, pkg = pathlib.Path(a.handoff), pathlib.Path(a.package)
     work = pathlib.Path(tempfile.mkdtemp(prefix="kozane-install-release-"))
@@ -1357,13 +1401,14 @@ def cmd_install_release(host: Host, a, commit: str):
             if got != expected[n]:
                 raise Refused(f"host-setup: the hand-off's release-pub/{n} has sha256 {got}, "
                               f"--expect-release-pub-sha256 says {expected[n]}")
-        keys = host.p(H.RELEASE_KEYS)
+        keys = host.p(prefixed(prefix, H.RELEASE_KEYS))
         if os.path.lexists(keys):
             have = sorted(os.listdir(keys)) if keys.is_dir() and not keys.is_symlink() else None
             if have != names or any((keys / n).read_bytes() != (pub / n).read_bytes() for n in names):
                 raise Refused(f"host-setup: {H.RELEASE_KEYS} differs from the release's release-pub; a key "
                               "rotation is its own step, never an install")
-        release_py(host, "verify", "--pub", pub, "--release", rel)
+        verifier = seams_verifier(host, prefix)
+        release_py(host, "verify", "--pub", pub, "--release", rel, *verifier)
         manifest = (rel / "manifest").read_text()
         fields = dict(line.split("=", 1) for line in manifest.splitlines() if "=" in line)
         want = fields.get("kozane_vm_sha256", "")
@@ -1374,7 +1419,7 @@ def cmd_install_release(host: Host, a, commit: str):
         # pin-firmware keeps the same floor (`<` refuses, an equal seq
         # re-pins); checked here before anything is written (S4).
         seq = release_seq(manifest, "the release's manifest")
-        pin = host.p(H.PIN)
+        pin = host.p(prefixed(prefix, H.PIN))
         if os.path.lexists(pin):
             try:
                 pinned = release_seq(pin.read_text(), H.PIN)
@@ -1388,37 +1433,46 @@ def cmd_install_release(host: Host, a, commit: str):
         if info.splitlines()[:1] != ["SEAMS=0"]:
             raise Refused(f"host-setup: the release's kozane-vm reports {info.splitlines()[:1]}, not SEAMS=0")
         for name, kind in H.ENVELOPES.items():
-            release_py(host, "verify", "--pub", pub, "--release", rel, "--envelope", work / name, "--kind", kind)
-        slot_a = host.p(f"{H.PROVISIONED}/slot-a.bin")
+            release_py(host, "verify", "--pub", pub, "--release", rel, "--envelope", work / name, "--kind", kind,
+                       *verifier)
+        provisioned, node = prefixed(prefix, H.PROVISIONED), prefixed(prefix, H.NODE)
+        slot_a = host.p(f"{provisioned}/slot-a.bin")
         if not slot_a.is_file():
-            raise Refused(f"host-setup: {H.PROVISIONED}/slot-a.bin is missing; run provision nv first")
-        if not host.p(H.NODE).is_dir():
-            raise Refused(f"host-setup: {H.NODE} is missing; run install-node first")
-        seed = generation_seed(host)
+            raise Refused(f"host-setup: {provisioned}/slot-a.bin is missing; run provision nv first")
+        if not host.p(node).is_dir():
+            raise Refused(f"host-setup: {node} is missing; run install-node first")
+        seed = generation_seed(host, prefix)
+        # The release's own launcher (checked above) is what installs, or,
+        # under a prefix, `build`'s seams launcher in its place.
+        launcher = seams_launcher(host, work) if prefix else rel / "kozane-vm"
 
         # Everything checked: install. pin-firmware reads release-keys.
         if not os.path.lexists(keys):
-            host.mkdir(H.RELEASE_KEYS, 0o755)
+            host.mkdir(prefixed(prefix, H.RELEASE_KEYS), 0o755)
             for n in names:
-                host.write(f"{H.RELEASE_KEYS}/{n}", (pub / n).read_bytes(), 0o644, new=True)
+                host.write(prefixed(prefix, f"{H.RELEASE_KEYS}/{n}"), (pub / n).read_bytes(), 0o644, new=True)
         if host.dry:
-            print(f"dry-run: would run the release's kozane-vm pin-firmware, then install it as {H.LAUNCHER}")
+            what = "the seams launcher" if prefix else "the release's kozane-vm"
+            print(f"dry-run: would run {what} pin-firmware, then install it as {prefixed(prefix, H.LAUNCHER)}")
         else:
             # The only writer of the pin, run from the copy hashed above;
             # the launcher is renamed into place only once it has pinned.
-            print(host.change([rel / "kozane-vm", "pin-firmware", rel]).strip())
-        host.mkdir(str(pathlib.PurePosixPath(H.LAUNCHER).parent), 0o755)
-        host.write(H.LAUNCHER, (rel / "kozane-vm").read_bytes(), 0o755)
+            print(host.change([launcher, *root_prefix(host, prefix), "pin-firmware", rel]).strip())
+        host.mkdir(str(pathlib.PurePosixPath(prefixed(prefix, H.LAUNCHER)).parent), 0o755)
+        host.write(prefixed(prefix, H.LAUNCHER), launcher.read_bytes(), 0o755)
         for name in H.MEDIA:
-            host.write(f"{H.NODE}/{name}", (rel / name).read_bytes(), 0o644)
+            host.write(f"{node}/{name}", (rel / name).read_bytes(), 0o644)
         for name in H.ENVELOPES:
-            host.write(f"{H.NODE}/{name}", (work / name).read_bytes(), 0o644)
+            host.write(f"{node}/{name}", (work / name).read_bytes(), 0o644)
         for name, data in (("slot-a.bin", slot_a.read_bytes()), ("slot-b.bin", bytes(measure.BUNDLE_MAX))):
-            if os.path.lexists(host.p(f"{H.NODE}/{name}")):
-                print(f"host-setup: kept the existing {H.NODE}/{name}")
+            if os.path.lexists(host.p(f"{node}/{name}")):
+                print(f"host-setup: kept the existing {node}/{name}")
             else:
-                host.write(f"{H.NODE}/{name}", data, 0o644, new=True)
-        seed_generations(host, seed)
+                host.write(f"{node}/{name}", data, 0o644, new=True)
+        seed_generations(host, seed, prefix)
+        if prefix:
+            installed_seams(host, prefix, launcher)
+            return
         if host.dry:
             print("dry-run: would run host-check start")
             return
@@ -1489,6 +1543,157 @@ def cmd_reseed_gen(host: Host):
         host.remove(fixed)
     host.write(GEN_COUNTER, f"gen={high + 1}\n".encode(), 0o600)
     print(f"host-setup: reseed-gen: console.gen set to {high + 1}")
+
+
+# ---------------------------------------------------------------- upgrade, write-slot
+
+
+def restart(host: Host, prefix: str):
+    """The launcher started again on what was just installed: production's
+    unit, or under a prefix the rehearsal's transient unit, stopped and
+    started (F102). Health is never judged here (D11)."""
+    if not prefix:
+        host.change(["systemctl", "restart", H.UNIT])
+        print(f"host-setup: restarted {H.UNIT}; the monitor's status, not this host, says whether it took")
+        return
+    host.change(["systemctl", "stop", H.REHEARSAL_VM_UNIT], ok_codes=(0, 5))
+    start_rehearsal_vm(host, prefix)
+
+
+def cmd_upgrade(host: Host, a, commit: str):
+    """D11: release N+1 over N. Under a prefix the gate comes first, before
+    anything is written or run from the hand-off (S78, F98)."""
+    if a.prefix:
+        gate(host, a.prefix)
+    install(host, a, commit, a.prefix)
+    restart(host, a.prefix)
+
+
+def ship_gateway(host: Host, prefix: str) -> str:
+    """The gateway this host ships as: root's ship.conf (install-ship's)."""
+    fixed = prefixed(prefix, H.SHIP_CONF)
+    try:
+        conf = H.parse_kv(H.read_root_only(host.p(fixed), host.seam, "host-setup").decode(), H.SHIP_CONF_KEYS)
+    except (UnicodeDecodeError, ValueError) as e:
+        raise Refused(f"host-setup: {fixed}: {e}")
+    if not H.GATEWAY_NAME.fullmatch(conf["gateway"]):
+        raise Refused(f"host-setup: {fixed} names no gateway")
+    return conf["gateway"]
+
+
+def cmd_write_slot(host: Host, a, commit: str):
+    """D13: FILE into the slot other than the last accepted one, chained to
+    it and one version above it; every check before the write."""
+    prefix = a.prefix
+    if prefix:
+        gate(host, prefix, trust_files=(H.ALLOWED_SIGNERS, H.SHIP_CONF))
+    check_build(commit)
+    policy = seams_policy(host) if prefix else POLICY_BIN
+    if not prefix:
+        info = host.ro([POLICY_BIN, "--build-info"])
+        if info != "SEAMS=0\n":
+            raise Refused(f"host-setup: {POLICY_BIN} reports {info.strip()!r}, not SEAMS=0")
+    gateway = ship_gateway(host, prefix)
+    signers = H.read_root_only(host.p(prefixed(prefix, H.ALLOWED_SIGNERS)), host.seam, "host-setup")
+    seen = host.p(prefixed(prefix, STATUS_SEEN))
+    export = H.verified_status(pathlib.Path(a.status), signers, gateway, H.read_seen(seen, "host-setup"), "host-setup")
+    last = export["last_accepted"]
+    current, target = ("slot-a.bin", "slot-b.bin") if last["slot"] == "A" else ("slot-b.bin", "slot-a.bin")
+    node = prefixed(prefix, H.NODE)
+    work = pathlib.Path(tempfile.mkdtemp(prefix="kozane-write-slot-"))
+    try:
+        copy_in(pathlib.Path(a.file), work / "slot.bin")
+        copy_in(pathlib.Path(a.fleet), work / "fleet.toml")
+        copy_in(pathlib.Path(a.keys_pub), work / "keys-pub")
+        copy_in(host.p(f"{node}/{current}"), work / "current.bin")
+        new = H.slot_fields(policy, work / "slot.bin", work / "keys-pub", work / "fleet.toml")
+        cur = H.slot_fields(policy, work / "current.bin", work / "keys-pub")
+        print(f"host-setup: gateway {gateway} last accepted version {last['version']} in slot {last['slot']} "
+              f"(body {cur['body_sha256']}); {a.file} is version {new['version']}, prev {new['prev_sha256']}")
+        if new["version"] != last["version"] + 1:
+            raise Refused(f"host-setup: {a.file} is version {new['version']}, not {last['version'] + 1} (the last "
+                          "accepted + 1); nothing was written")
+        if cur["version"] != last["version"]:
+            raise Refused(f"host-setup: {node}/{current} holds version {cur['version']}, the monitor's last "
+                          f"acceptance is version {last['version']}; nothing was written")
+        if new["prev_sha256"] != cur["body_sha256"]:
+            raise Refused(f"host-setup: {a.file}'s prev_sha256 is not the body sha256 of {node}/{current}, the slot "
+                          "last accepted; nothing was written")
+        host.write(f"{node}/{target}", (work / "slot.bin").read_bytes(), 0o644)
+        host.write(prefixed(prefix, STATUS_SEEN), H.render_kv({"time": export["time"]}).encode(), 0o600)
+        print(f"host-setup: wrote version {new['version']} into {node}/{target}")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    restart(host, prefix)
+
+
+# ---------------------------------------------------------------- the rehearsal prefix (M11 plan D11)
+#
+# Everything a rehearsal prefix uses, and nothing else, lives in this
+# section: the seams builds are named nowhere outside it
+# (test_host_setup.py's text case).
+
+
+def gate(host: Host, prefix: str, trust_files=()):
+    try:
+        H.prefix_gate(prefix, host.seam, "host-setup", trust_files)
+    except H.GateError as e:
+        raise Refused(str(e))
+    print(f"host-setup: --prefix {prefix}: the gate passed (the seams launcher already at the prefix)")
+
+
+def seams_build(host: Host, path: pathlib.Path) -> pathlib.Path:
+    """`make host-seams`'s artifact, refused unless it reports SEAMS=1."""
+    try:
+        info = host.ro([path, "--build-info"])
+    except Refused as e:
+        raise Refused(f"host-setup: {path}: {e}")
+    if info.splitlines()[:1] != ["SEAMS=1"]:
+        raise Refused(f"host-setup: {path} reports {info.splitlines()[:1]}, not SEAMS=1; build/host-seams holds "
+                      "the seams builds only")
+    return path
+
+
+def seams_verifier(host: Host, prefix: str) -> list:
+    return ["--release-bin", seams_build(host, SEAMS_RELEASE_BIN)] if prefix else []
+
+
+def seams_policy(host: Host) -> pathlib.Path:
+    return seams_build(host, SEAMS_POLICY_BIN)
+
+
+def seams_launcher(host: Host, work: pathlib.Path) -> pathlib.Path:
+    """A private copy of `build`'s seams launcher, checked, then run and
+    installed from that copy."""
+    copy_in(seams_build(host, SEAMS_LAUNCHER), work / "kozane-vm-seams")
+    (work / "kozane-vm-seams").chmod(0o700)
+    return seams_build(host, work / "kozane-vm-seams")
+
+
+def root_prefix(host: Host, prefix: str) -> list:
+    return ["--root-prefix", host.p(prefix)] if prefix else []
+
+
+def installed_seams(host: Host, prefix: str, launcher: pathlib.Path):
+    """The read after the install (F94): the prefix's launcher is the
+    seams launcher's bytes. A confirmation, not the gate."""
+    if host.dry:
+        return
+    fixed = prefixed(prefix, H.LAUNCHER)
+    if host.p(fixed).read_bytes() != launcher.read_bytes():
+        raise Refused(f"host-setup: {fixed} is not the seams launcher just installed")
+    print(f"host-setup: installed the seams launcher at {fixed}")
+
+
+def start_rehearsal_vm(host: Host, prefix: str):
+    """The prefix's launcher as the rehearsal's transient unit, with the
+    production unit's limits and cores (rehearse-deploy's boot)."""
+    cpuset = host_conf(host)["cpuset"]
+    host.change(["systemd-run", f"--unit={H.REHEARSAL_VM_UNIT}", f"--slice={H.VM_SLICE}", "--collect", "--quiet",
+                 "--property=KillMode=mixed", "--property=TimeoutStopSec=30", "--property=LimitMEMLOCK=infinity",
+                 "--property=LimitCORE=0", f"--property=CPUAffinity={cpuset}", "--",
+                 host.p(prefixed(prefix, H.LAUNCHER)), *root_prefix(host, prefix)])
+    print(f"host-setup: started {H.REHEARSAL_VM_UNIT} on the prefix's launcher")
 
 
 # ---------------------------------------------------------------- install-ship
@@ -1660,8 +1865,9 @@ def cmd_teardown(host: Host, a):
         hit = H.touches_production(path)
         if hit:
             raise Refused(f"host-setup: the manifest names {path}, which touches the production path {hit}")
-    # rehearse-deploy's own rule: teardown removes the prefix whole.
-    why = H.rehearsal_prefix_problem(m["prefix"])
+    # rehearse-deploy's own rule: teardown removes the prefix whole (one
+    # `also=` set for every caller, M11 F103).
+    why = H.rehearsal_prefix_problem(m["prefix"], also=H.CLIENT_STATE)
     if why:
         raise Refused(f"host-setup: the manifest's prefix {why}")
     # Membership, every item before anything is stopped or removed.
@@ -1720,6 +1926,14 @@ def main(argv=None) -> int:
     r.add_argument("handoff")
     r.add_argument("--package", required=True)
     r.add_argument("--expect-release-pub-sha256")
+    u = sub.add_parser("upgrade")
+    u.add_argument("handoff")
+    u.add_argument("--package", required=True)
+    u.add_argument("--expect-release-pub-sha256")
+    ws = sub.add_parser("write-slot")
+    ws.add_argument("file")
+    for flag in ("--status", "--fleet", "--keys-pub"):
+        ws.add_argument(flag, required=True)
     rg = sub.add_parser("reseed-gen")
     sh = sub.add_parser("install-ship")
     for flag in ("--gateway", "--island", "--island-port", "--hop-user", "--inbox-user", "--inbox-port",
@@ -1728,9 +1942,9 @@ def main(argv=None) -> int:
     t = sub.add_parser("teardown-rehearsal")
     t.add_argument("manifest")
     t.add_argument("--confirm", required=True)
-    for q in (n, m, mi, p):
+    for q in (n, m, mi, p, r, u, ws):
         q.add_argument("--prefix", default="")
-    for q in (s, n, b, m, mi, nk, p, r, rg, sh, t):
+    for q in (s, n, b, m, mi, nk, p, r, u, ws, rg, sh, t):
         if q not in (mi, nk):
             q.add_argument("--expect-commit", required=True)
             q.add_argument("--dry-run", action="store_true")
@@ -1758,10 +1972,12 @@ def main(argv=None) -> int:
          "manufacture-tpm": lambda: cmd_manufacture(host, a),
          "provision": lambda: cmd_provision(host, a, commit),
          "install-release": lambda: cmd_install_release(host, a, commit),
+         "upgrade": lambda: cmd_upgrade(host, a, commit),
+         "write-slot": lambda: cmd_write_slot(host, a, commit),
          "reseed-gen": lambda: cmd_reseed_gen(host),
          "install-ship": lambda: cmd_install_ship(host, a),
          "teardown-rehearsal": lambda: cmd_teardown(host, a)}[a.cmd]()
-    except Refused as e:
+    except (Refused, H.GateError) as e:
         print(e, file=sys.stderr)
         return 1
     return 0

@@ -249,6 +249,19 @@ CASES_FOR_GATE = {
              "rebuild-inspect-gate", "rebuild-ct-fail", "rebuild-ct-unknown", "rebuild-fresh-volume", "rebuild-image-id",
              "rebuild-seams-gate", "rebuild-verify-sig", "rebuild-verify-manifest", "rebuild-verify-counted", "rebuild-init-inside-repo",
              "package-descriptor-only-secrets", "package-descriptor-only-equal",
+             # M11 plan D11, D13: the rehearsal prefix's gate, upgrade and write-slot.
+             "host-setup-upgrade-gate-order", "hostspec-gate-seams-report", "hostspec-gate-path-before-exec", "hostspec-gate-no-link",
+             "hostspec-gate-component-mode", "host-setup-install-release-no-prefix", "host-setup-upgrade-envelopes", "host-setup-upgrade-seams-verifier",
+             "host-setup-upgrade-release-build", "host-setup-upgrade-seed-prefix", "host-setup-upgrade-transient-unit", "host-setup-build-seams-check",
+             "host-setup-seams-tree", "host-setup-install-build-commit", "host-setup-write-slot-other", "host-setup-write-slot-version",
+             "host-setup-write-slot-prev", "hostspec-slot-policy-refusal", "hostspec-status-signature", "hostspec-status-gateway",
+             "hostspec-status-stale", "policy-verify-slot-chain-digests",
+             # M11 plan C8: the rehearsal's legs.
+             "rehearse-n-pins", "rehearse-n-verify-x", "rehearse-status", "rehearse-upgrade-order",
+             "rehearse-upgrade-production-unit", "rehearse-generations-nonce", "rehearse-refused-kept", "rehearse-pin-refuses-sha",
+             "rehearse-write-slot-target", "rehearse-migrate-second", "rehearse-worktree-prune", "rehearse-verdict-legs",
+             "rehearse-standin-one-log", "rehearse-feed-receive", "rehearse-trust-namespace", "rehearse-prepare-build",
+             "rehearse-dev-git-mount", "rehearse-console-floor",
              # M11 plan D5: audit-verify --fresh-boot, reanchor's mode.
              "audit-verify-fresh-srk", "audit-verify-fresh-reset", "audit-verify-fresh-seq0",
              "pins-shipped-after-suites", "release-file-truncated", "policy-tool-key-only-with-proofs", "policy-tool-proof-replaced", "audit-verify-logged-interleave",
@@ -280,7 +293,7 @@ CASES_FOR_GATE = {
              # Code review round 2: one per new guard.
              "host-setup-anchor-first", "host-setup-vm-active", "host-setup-cargo-tree", "host-setup-target-tree",
              "host-setup-node-form", "host-setup-record-keys-sha-form", "client-setup-teardown-manifest",
-             "client-setup-teardown-unit", "client-setup-teardown-walk", "rehearse-prefix-parents", "rehearse-client-python", "rehearse-own-gap", "rehearse-own-console-seq", "own-privacy-list", "own-privacy-redaction", "rehearse-client-rmtree", "client-setup-build-netns", "client-setup-build-seams", "client-setup-build-tops", "rehearse-dev-toolchain", "rehearse-seams-cwd", "host-setup-build-toolchain",
+             "client-setup-teardown-unit", "client-setup-teardown-walk", "rehearse-prefix-parents", "rehearse-own-gap", "rehearse-own-console-seq", "own-privacy-list", "own-privacy-redaction", "rehearse-client-rmtree", "client-setup-build-netns", "client-setup-build-seams", "client-setup-build-tops", "rehearse-dev-toolchain", "rehearse-seams-cwd", "host-setup-build-toolchain",
              "provision-seam-root", "provision-seam-root-paths", "release-envelope-mksecrets", "release-relative-paths",
              # M10 deploy plan C7: one per client-setup guard and its handoff call site.
              "client-setup-dry-run", "client-setup-overwrite", "client-setup-seams", "client-setup-handoff",
@@ -288,18 +301,17 @@ CASES_FOR_GATE = {
              "client-setup-teardown-paths", "client-setup-teardown-system", "client-setup-clean",
              "client-setup-safecopy",
              # M10 deploy plan C8: one per rehearse-deploy assertion and guard.
-             "rehearse-curl", "rehearse-console", "rehearse-pin", "rehearse-eacces", "rehearse-restart",
-             "rehearse-reprovision", "rehearse-seams0", "rehearse-host-clean", "rehearse-git-clean",
-             "rehearse-inventory", "rehearse-production-active", "rehearse-client-state", "rehearse-prefix",
+             "rehearse-console", "rehearse-pin", "rehearse-eacces", "rehearse-reprovision", "rehearse-seams0", "rehearse-host-clean", "rehearse-git-clean",
+             "rehearse-inventory", "rehearse-production-active", "rehearse-prefix",
              "rehearse-manifest-production", "rehearse-verdict", "rehearse-evidence-tie", "rehearse-evidence-sha",
              "rehearse-ok-commit",
              # Code review round 1 (batch 2).
              "rehearse-console-view", "rehearse-console-unavailable", "rehearse-console-trailer-anchor",
              "rehearse-console-verdict-view", "rehearse-console-verdict-policy", "rehearse-host-clean-rc",
-             "rehearse-host-clean-zero", "rehearse-restart-uuid", "rehearse-manifest-client-unit",
-             "rehearse-client-constants", "rehearse-log-exists", "rehearse-log-parents", "rehearse-log-owner",
+             "rehearse-host-clean-zero", "rehearse-manifest-client-unit",
+             "rehearse-log-exists", "rehearse-log-parents", "rehearse-log-owner",
              "rehearse-log-mode", "rehearse-log-nofollow", "rehearse-log-files", "rehearse-log-prefix",
-             "rehearse-log-work", "rehearse-inbox-safecopy", "rehearse-evidence-log-tie",
+             "rehearse-log-work", "rehearse-evidence-log-tie",
              "rehearse-evidence-log-line", "rehearse-evidence-firmware", "rehearse-evidence-leaf",
              "rehearse-evidence-proof-parse", "rehearse-evidence-unreadable", "rehearse-evidence-host-check-exit",
              "rehearse-seam-as-root", "client-setup-seam-as-root", "client-setup-export-nofollow",
@@ -357,7 +369,7 @@ CASES_FOR_GATE = {
     "ct-shape": {"ct-shape", "ct-identity", "verus-erasure", "tls-identity", "stage-run-init", "stage-callee-boot-stop"},
     # M9 plan C7, I7.2 (deviation D-16): the initiator's residue cases.
     # M10 plan C7: the differential oracle and the test log's own checks.
-    "transparency": {"monitor-rebuild-identity", "monitor-rebuild-acked", "monitor-rebuild-commit", "monitor-rebuild-same-submitter", "monitor-rebuild-domain", "monitor-rebuild-ct-counted", "monitor-rebuild-ct-fail-finding", "monitor-rebuild-ct-unknown", "monitor-rebuild-wire-proof", "monitor-rebuild-go-proof", "monitor-rebuild-leaf-accounted", "monitor-rebuild-unaccounted-removed", "monitor-rebuild-watched", "monitor-unrebuilt-edge", "monitor-unrebuilt-raised", "monitor-rebuild-mismatch-finding", "monitor-rebuild-mismatch-counted", "monitor-rebuilder-fingerprint", "rebuild-domain-python", "submit-rebuild-unchecked", "transparency-r-check", "transparency-sigsum-version", "transparency-test-policy",
+    "transparency": {"nodehost-retire-seq", "nodehost-retire-match", "nodehost-retire-match-commit", "nodehost-retire-current", "nodehost-retire-gate", "nodehost-retire-signature", "monitor-rebuild-identity", "monitor-rebuild-acked", "monitor-rebuild-commit", "monitor-rebuild-same-submitter", "monitor-rebuild-domain", "monitor-rebuild-ct-counted", "monitor-rebuild-ct-fail-finding", "monitor-rebuild-ct-unknown", "monitor-rebuild-wire-proof", "monitor-rebuild-go-proof", "monitor-rebuild-leaf-accounted", "monitor-rebuild-unaccounted-removed", "monitor-rebuild-watched", "monitor-unrebuilt-edge", "monitor-unrebuilt-raised", "monitor-rebuild-mismatch-finding", "monitor-rebuild-mismatch-counted", "monitor-rebuilder-fingerprint", "rebuild-domain-python", "submit-rebuild-unchecked", "transparency-r-check", "transparency-sigsum-version", "transparency-test-policy",
                      # Review T1: one per C1 check the oracle reaches.
                      "c1-subgroup-counted", "c1-all-threshold", "submit-release-unchecked", "submit-seams-partial", "submit-release-copy", "c1-unknown-log", "c1-submitter-mismatch", "c1-leaf-signature", "c1-tree-head-signature", "c1-bad-cosignature-counted", "c1-unknown-witness-counted", "c1-quorum", "c1-index-range", "c1-root", "c1-small-order-key", "c1-duplicate-cosignature", "c1-too-many-nodes", "c1-uppercase-hex", "c1-path-length",
                      "transparency-submit-inside-repo",
@@ -2005,8 +2017,9 @@ CASES = {
         "    except BaseException:\n        raise"),
                                    "FAIL provision: a failing record stops swtpm"),
     "host-setup-verify-first": (["pins"], lambda t: edit(
-        t, "tools/host-setup", '        release_py(host, "verify", "--pub", pub, "--release", rel)\n', ""),
-                                "FAIL install-release: verify fails"),
+        t, 'tools/host-setup', '        release_py(host, "verify", "--pub", pub, "--release", rel, *verifier)\n',
+        ''),
+        'FAIL install-release: verify fails'),
     "host-setup-sha-first": (["pins"], lambda t: edit(
         t, "tools/host-setup", "        if digest != want:\n            raise Refused(f\"host-setup: the release's kozane-vm",
         "        if False:\n            raise Refused(f\"host-setup: the release's kozane-vm"),
@@ -2100,9 +2113,9 @@ CASES = {
         "            if True:"),
         "FAIL install-system deny: apply leaves the uplink where it was"),
     "host-setup-teardown-prefix-rule": (["pins"], lambda t: edit(
-        t, "tools/host-setup", '    why = H.rehearsal_prefix_problem(m["prefix"])\n    if why:',
-        '    why = H.rehearsal_prefix_problem(m["prefix"])\n    if False:'),
-        "FAIL teardown deny: a prefix no rehearsal makes"),
+        t, 'tools/host-setup', '    why = H.rehearsal_prefix_problem(m["prefix"], also=H.CLIENT_STATE)\n    if why:',
+        '    why = H.rehearsal_prefix_problem(m["prefix"], also=H.CLIENT_STATE)\n    if False:'),
+        'FAIL teardown deny: a prefix no rehearsal makes'),
     "host-setup-teardown-walk": (["pins"], lambda t: edit(
         t, "tools/hostspec.py", "nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)",
         "nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)"),
@@ -2171,10 +2184,9 @@ CASES = {
         t, "tools/host-setup", '"rust-toolchain.toml", ".cargo")', '"rust-toolchain.toml")'),
         "FAIL guard deny: .cargo/config.toml group-writable (round 2 N4)"),
     "host-setup-target-tree": (["pins"], lambda t: edit(
-        t, "tools/host-setup", "*(ROOT / s for s in CHECKED_SOURCES),\n"
-        "                            *(b.parents[1] for b in (POLICY_BIN, RELEASE_BIN, MKSECRETS_BIN))],",
-        "*(ROOT / s for s in CHECKED_SOURCES)],"),
-        "FAIL guard deny: a cargo dep in a target tree group-writable (round 2 N4)"),
+        t, 'tools/host-setup', '*(ROOT / s for s in CHECKED_SOURCES),\n                            *(b.parents[1] for b in (POLICY_BIN, RELEASE_BIN, MKSECRETS_BIN, SEAMS_LAUNCHER))],',
+        '*(ROOT / s for s in CHECKED_SOURCES)],'),
+        'FAIL guard deny: a cargo dep in a target tree group-writable (round 2 N4)'),
     "host-setup-node-form": (["pins"], lambda t: edit(
         t, "tools/host-setup", 'not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", a.node or "")',
         'not re.fullmatch(r"[a-zA-Z0-9./][a-zA-Z0-9_./-]*", a.node or "")'),
@@ -2200,9 +2212,9 @@ CASES = {
         '"--network", "host",\n                     "--mount"'),
         "FAIL dev step: root on the image's toolchain, none fetched"),
     "rehearse-seams-cwd": (["pins"], lambda t: edit(
-        t, "tools/rehearse-deploy", "               env=dict(os.environ, KOZANE_POLICY_GENESIS_PIN=pin), cwd=ROOT)",
-        "               env=dict(os.environ, KOZANE_POLICY_GENESIS_PIN=pin))"),
-        "FAIL dev step: the seams cargo build runs from the tree"),
+        t, 'tools/rehearse-deploy', '       env=dict(os.environ, KOZANE_POLICY_GENESIS_PIN=pin), cwd=tree)',
+        '       env=dict(os.environ, KOZANE_POLICY_GENESIS_PIN=pin))'),
+        'FAIL dev step: the seams cargo build runs from the tree'),
     "host-setup-build-toolchain": (["pins"], lambda t: edit(
         t, "tools/host-setup", '"--network", "host", *H.DEV_IMAGE_ROOT_ENV,\n                 "--mount"',
         '"--network", "host",\n                 "--mount"'),
@@ -2236,9 +2248,6 @@ CASES = {
         '"mtime_ns": 1794671738600592278,\n"sha256": "redacted: root-only 0600"',
         '"mtime_ns": 1794671738600592278,\n"sha256": "' + "0" * 64 + '"'),
         "FAIL own: every OWN field is on the privacy list (N12)"),
-    "rehearse-client-python": (["pins"], lambda t: edit(
-        t, "tools/host-setup", "import time\n\nROOT", "import time\nimport tomllib\n\nROOT"),
-        "FAIL client python: rehearse-deploy loads without tomllib"),
     "rehearse-prefix-parents": (["pins"], lambda t: edit(
         t, "tools/rehearse-deploy", '    if problems:\n        raise Refused(f"rehearse-deploy: --prefix {prefix} lies under',
         '    if False:\n        raise Refused(f"rehearse-deploy: --prefix {prefix} lies under'),
@@ -2308,14 +2317,13 @@ CASES = {
     "host-setup-seq-floor": (["pins"], lambda t: edit(t, "tools/host-setup", "            if seq < pinned:", "            if False:"),
                              "FAIL install-release deny S4: a release_seq below the pin's"),
     "host-setup-launcher-after-pin": (["pins"], lambda t: edit(
-        t, "tools/host-setup", "        if host.dry:\n            print(f\"dry-run: would run the release's kozane-vm pin-firmware",
-        "        host.write(H.LAUNCHER, (rel / \"kozane-vm\").read_bytes(), 0o755)\n"
-        "        if host.dry:\n            print(f\"dry-run: would run the release's kozane-vm pin-firmware"),
-        "FAIL install-release deny S4: pin-firmware failing leaves the installed launcher byte-identical"),
+        t, 'tools/host-setup', '        if host.dry:\n            what = "the seams launcher"',
+        '        host.write(prefixed(prefix, H.LAUNCHER), launcher.read_bytes(), 0o755)\n        if host.dry:\n            what = "the seams launcher"'),
+        'FAIL install-release deny S4: pin-firmware failing leaves the installed launcher byte-identical'),
     "host-setup-release-pub-required": (["pins"], lambda t: edit(
-        t, "tools/host-setup", '    if a.cmd == "install-release" and not a.expect_release_pub_sha256:',
-        "    if False:"),
-        "FAIL install-release deny S5: first install without --expect-release-pub-sha256"),
+        t, 'tools/host-setup', '    if a.cmd in ("install-release", "upgrade") and not a.expect_release_pub_sha256:',
+        '    if False:'),
+        'FAIL install-release deny S5: first install without --expect-release-pub-sha256'),
     "host-setup-release-pub-sha": (["pins"], lambda t: edit(t, "tools/host-setup", "            if got != expected[n]:",
                                                            "            if False:"),
                                    "FAIL install-release deny S5: first install a release-pub off the sha256 list"),
@@ -2367,12 +2375,8 @@ CASES = {
         "        data = {n: shutil.copyfile(p, work / n).read_bytes() for n, p in keys.items()}"),
         "FAIL deny: export with wg.sk a link"),
     # M10 deploy plan C8, T24, T26: one case per rehearse-deploy assertion and guard.
-    "rehearse-curl": (["pins"], lambda t: edit(
-        t, "tools/rehearse-deploy", '    if text != want:',
-        '    if False:'),
-        'FAIL deny: curl: another body'),
     "rehearse-console": (["pins"], lambda t: edit(
-        t, "tools/rehearse-deploy", '    if "policy: accepted version=0 slot=A lost=0" not in lines:',
+        t, 'tools/rehearse-deploy', '    if accepted not in lines:',
         '    if False:'),
         'FAIL deny: console: no accepted line'),
     "rehearse-pin": (["pins"], lambda t: edit(
@@ -2383,10 +2387,6 @@ CASES = {
         t, "tools/rehearse-deploy", '        if result != "EACCES":',
         '        if False:'),
         'FAIL deny: swtpm: the control socket accepts'),
-    "rehearse-restart": (["pins"], lambda t: edit(
-        t, "tools/rehearse-deploy", '    if before == after:',
-        '    if False:'),
-        'FAIL deny: restart: the same boot ID'),
     "rehearse-reprovision": (["pins"], lambda t: edit(
         t, "tools/rehearse-deploy", '    if f.get("nv_without_delete_keys_exit") in (None, "0"):',
         '    if False:'),
@@ -2410,10 +2410,6 @@ CASES = {
         t, "tools/rehearse-deploy", '        if state in ACTIVE:',
         '        if False:'),
         'FAIL deny: prepare while kozane-vm.service is active'),
-    "rehearse-client-state": (["pins"], lambda t: edit(
-        t, "tools/rehearse-deploy", '    if present:\n',
-        '    if False:\n'),
-        'FAIL deny: client-keys over an existing client.conf'),
     # The needle is the first catcher's: test_provision checks the same prefix rule and runs before test_client_setup.
     "rehearse-prefix": (["pins"], lambda t: edit(
         t, "tools/hostspec.py", '    if not p.name.startswith(REHEARSAL_PREFIX_NAME):',
@@ -2424,8 +2420,8 @@ CASES = {
         '            hit = None'),
         'FAIL deny: manifest item a production path'),
     "rehearse-verdict": (["pins"], lambda t: edit(
-        t, "tools/rehearse-deploy", '            elif "FAIL" in got[check]:',
-        '            elif False:'),
+        t, 'tools/rehearse-deploy', '        elif "FAIL" in got[check]:',
+        '        elif False:'),
         'FAIL deny: verdict with a failure then a pass'),
     "rehearse-evidence-tie": (["pins"], lambda t: edit(
         t, "tools/rehearse-deploy", '    if ev["rehearsal_ok"] != ev["commit"] and (ev["rehearsal_ok"], ev["commit"]) not in gaps:',
@@ -2452,8 +2448,8 @@ CASES = {
         t, "tools/rehearse-deploy", 'SEQ_TRAILER = re.compile(r" seq=\\d+(?=\\r*$)", re.M)', 'SEQ_TRAILER = re.compile(r" seq=\\d+", re.M)'),
         'FAIL deny: console: a seq= inside the line is not a trailer'),
     "rehearse-console-verdict-view": (["pins"], lambda t: edit(
-        t, "tools/rehearse-deploy", '        assert_console(view, release_seq)\n    except Failed as e:\n        return policy',
-        '        assert_console(policy, release_seq)\n    except Failed as e:\n        return policy'),
+        t, 'tools/rehearse-deploy', '        assert_console(view, release_seq, version, slot)\n    except Failed as e:\n        return policy',
+        '        assert_console(policy, release_seq, version, slot)\n    except Failed as e:\n        return policy'),
         'FAIL deny: console verdict: a PD halted outside the policy lines'),
     "rehearse-console-verdict-policy": (["pins"], lambda t: edit(
         t, "tools/rehearse-deploy",
@@ -2467,17 +2463,10 @@ CASES = {
         t, "tools/rehearse-deploy", 'if not any(re.fullmatch(r"checks=[1-9]\\d*", line) for line in lines):',
         'if not any(re.fullmatch(r"checks=\\d+", line) for line in lines):'),
         'FAIL deny: host-check clean: checks=0'),
-    "rehearse-restart-uuid": (["pins"], lambda t: edit(
-        t, "tools/rehearse-deploy", '    if not UUID.fullmatch(before) or not UUID.fullmatch(after):',
-        '    if not before or not after:'),
-        'FAIL deny: restart: a boot ID that is no UUID'),
     "rehearse-manifest-client-unit": (["pins"], lambda t: edit(
-        t, "tools/rehearse-deploy", '                and not (self.client and value in CLIENT_UNITS):',
-        '                and value not in CLIENT_UNITS:'),
-        'FAIL deny: manifest item a client unit in a gateway manifest'),
-    "rehearse-client-constants": (["pins"], lambda t: edit(
-        t, "tools/rehearse-deploy", 'CLIENT_UNITS = CS.UNITS\n', 'CLIENT_UNITS = ("kozane-psk.service", "kozane-net.service")\n'),
-        'FAIL deny: a unit added only in client-setup reaches the refusal'),
+        t, 'tools/rehearse-deploy', '        elif kind == "unit" and not value.startswith("kozane-rehearsal-"):',
+        '        elif kind == "unit" and not value.startswith(("kozane-rehearsal-", "kozane-psk")):'),
+        'FAIL deny: manifest item a client unit'),
     "rehearse-log-exists": (["pins"], lambda t: edit(
         t, "tools/rehearse-deploy", '            if os.path.lexists(self.log):\n', '            if False:\n'),
         'FAIL deny: prepare over an existing log'),
@@ -2497,8 +2486,8 @@ CASES = {
         '                fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK, dir_fd=dfd)'),
         'FAIL deny: state.json a link'),
     "rehearse-log-files": (["pins"], lambda t: edit(
-        t, "tools/rehearse-deploy", 'LOG_FILES = {"gateway": ("state.json", "manifest", "inventory-before.json"),',
-        'LOG_FILES = {"gateway": ("state.json", "manifest"),'),
+        t, 'tools/rehearse-deploy', 'LOG_FILES = {"gateway": ("state.json", "manifest", "inventory-before.json")}',
+        'LOG_FILES = {"gateway": ("state.json", "manifest")}'),
         'FAIL deny: a gateway log without inventory-before.json'),
     "rehearse-log-prefix": (["pins"], lambda t: edit(
         t, "tools/rehearse-deploy", '        check_prefix(prefix)\n    except Refused as e:', '        pass\n    except Refused as e:'),
@@ -2506,9 +2495,6 @@ CASES = {
     "rehearse-log-work": (["pins"], lambda t: edit(
         t, "tools/rehearse-deploy", '    if role == "gateway" and work != str(seam.p(f"{prefix}/work")):', '    if False:'),
         'FAIL deny: state.json with an edited work path'),
-    "rehearse-inbox-safecopy": (["pins"], lambda t: edit(
-        t, "tools/rehearse-deploy", '        copy_in(self.log / "inbox" / name, dst)', '        shutil.copytree(self.log / "inbox" / name, dst)'),
-        'FAIL deny: finish with inbox/client a link'),
     "rehearse-evidence-log-tie": (["pins"], lambda t: edit(
         t, "tools/rehearse-deploy", '        if logged != ev["rehearsal_ok"]:', '        if False:'),
         'FAIL deny: evidence a rehearsal log at another commit'),
@@ -3872,6 +3858,192 @@ CASES = {
         t, 'tools/package', '(out / "boot.desc").write_bytes(built[0])',
         '(out / "boot.desc").write_bytes(built[0][:-1])'),
         "FAIL descriptor-only: package's boot.desc for the same build, no secrets present"),
+    # M11 plan D11, D13: each gate, upgrade, write-slot and retire-package control dropped reddens its case.
+    "host-setup-upgrade-gate-order": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', '    if a.prefix:\n        gate(host, a.prefix)\n    install(host, a, commit, a.prefix)\n',
+        '    install(host, a, commit, a.prefix)\n    if a.prefix:\n        gate(host, a.prefix)\n'),
+        'FAIL upgrade gate deny: the real release build (SEAMS=0)'),
+    "hostspec-gate-seams-report": (["pins"], lambda t: edit(
+        t, 'tools/hostspec.py', '    if first != ["SEAMS=1"]:',
+        '    if False:'),
+        'FAIL upgrade gate deny: the real release build (SEAMS=0)'),
+    "hostspec-gate-path-before-exec": (["pins"], lambda t: edit(
+        t, 'tools/hostspec.py', '    if problems:\n        raise GateError(f"{tool}: --prefix {prefix} is refused',
+        '    if False:\n        raise GateError(f"{tool}: --prefix {prefix} is refused'),
+        'FAIL upgrade gate deny: an absent launcher'),
+    "hostspec-gate-no-link": (["pins"], lambda t: edit(
+        t, 'tools/hostspec.py', '        if stat.S_ISLNK(st.st_mode):\n            return problems + [f"{p} is a symbolic link"]\n',
+        ''),
+        'FAIL upgrade gate deny: a symlinked component'),
+    "hostspec-gate-component-mode": (["pins"], lambda t: edit(
+        t, 'tools/hostspec.py', '        why = writable_by_others(p, seam, sticky_ok=False)\n        if why:\n            problems.append(why)\n    return problems',
+        '    return problems'),
+        'FAIL upgrade gate deny: a group-writable launcher, marker-writing'),
+    "host-setup-install-release-no-prefix": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', '    if a.cmd == "install-release" and a.prefix:',
+        '    if False:'),
+        'FAIL install-release deny S79: a gate-passing prefix is refused at the entry'),
+    "host-setup-upgrade-envelopes": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', '        for name, kind in H.ENVELOPES.items():\n            release_py(host, "verify", "--pub", pub, "--release", rel, "--envelope"',
+        '        for name, kind in ():\n            release_py(host, "verify", "--pub", pub, "--release", rel, "--envelope"'),
+        'FAIL upgrade deny T116: an envelope the test-policy verifier refuses'),
+    "host-setup-upgrade-seams-verifier": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', '        verifier = seams_verifier(host, prefix)\n',
+        '        verifier = []\n'),
+        'FAIL upgrade allow: under the prefix past the gate'),
+    "host-setup-upgrade-release-build": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', '        if info.splitlines()[:1] != ["SEAMS=0"]:\n            raise Refused(f"host-setup: the release\'s kozane-vm',
+        '        if False:\n            raise Refused(f"host-setup: the release\'s kozane-vm'),
+        'FAIL upgrade deny T116: a release kozane-vm reporting SEAMS=1'),
+    "host-setup-upgrade-seed-prefix": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', '        seed = generation_seed(host, prefix)\n',
+        '        seed = generation_seed(host)\n'),
+        'FAIL upgrade allow: under the prefix past the gate'),
+    "host-setup-upgrade-transient-unit": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', '    host.change(["systemctl", "stop", H.REHEARSAL_VM_UNIT], ok_codes=(0, 5))\n    start_rehearsal_vm(host, prefix)\n',
+        '    host.change(["systemctl", "restart", H.UNIT])\n'),
+        'FAIL upgrade allow: under the prefix past the gate'),
+    "host-setup-build-seams-check": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', '    for b in (SEAMS_LAUNCHER, SEAMS_RELEASE_BIN, SEAMS_POLICY_BIN):\n        seams_build(host, b)',
+        '    for b in ():\n        seams_build(host, b)'),
+        'FAIL build deny T118: a SEAMS=0 artifact in build/host-seams fails the build'),
+    "host-setup-seams-tree": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', 'MKSECRETS_BIN, SEAMS_LAUNCHER))],\n                     [POLICY_BIN, RELEASE_BIN, MKSECRETS_BIN, SEAMS_LAUNCHER, SEAMS_RELEASE_BIN, SEAMS_POLICY_BIN],',
+        'MKSECRETS_BIN))],\n                     [POLICY_BIN, RELEASE_BIN, MKSECRETS_BIN],'),
+        'FAIL guard deny: a seams build writable (M11 T118)'),
+    "host-setup-install-build-commit": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', '    with the seams verifier and launcher and no host-check (F94)."""\n    check_build(commit)\n',
+        '    with the seams verifier and launcher and no host-check (F94)."""\n'),
+        'FAIL upgrade deny T118: build/host-seams built at another commit'),
+    "host-setup-write-slot-other": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', '    current, target = ("slot-a.bin", "slot-b.bin") if last["slot"] == "A" else ("slot-b.bin", "slot-a.bin")',
+        '    current, target = ("slot-a.bin", "slot-b.bin")'),
+        'FAIL write-slot allow: an export showing slot B writes A'),
+    "host-setup-write-slot-version": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', '        if new["version"] != last["version"] + 1:',
+        '        if False:'),
+        'FAIL write-slot deny: a version other than + 1'),
+    "host-setup-write-slot-prev": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', '        if new["prev_sha256"] != cur["body_sha256"]:',
+        '        if False:'),
+        "FAIL write-slot deny: prev equal to the other slot's body"),
+    "hostspec-slot-policy-refusal": (["pins"], lambda t: edit(
+        t, 'tools/hostspec.py', '    if r.returncode != 0:\n        raise GateError(f"policy verify refuses',
+        '    if False:\n        raise GateError(f"policy verify refuses'),
+        'FAIL write-slot deny: a file policy verify refuses'),
+    "hostspec-status-signature": (["pins"], lambda t: edit(
+        t, 'tools/hostspec.py', '    if r.returncode != 0:\n        raise GateError(f"{tool}: --status {status} is not signed',
+        '    if False:\n        raise GateError(f"{tool}: --status {status} is not signed'),
+        'FAIL write-slot deny: an export signed under another namespace'),
+    "hostspec-status-gateway": (["pins"], lambda t: edit(
+        t, 'tools/hostspec.py', '        last = gateways[gateway]["last_accepted"] if gateway in gateways else None',
+        '        last = next(iter(gateways.values()))["last_accepted"]'),
+        'FAIL write-slot deny: an export for another gateway'),
+    "hostspec-status-stale": (["pins"], lambda t: edit(
+        t, 'tools/hostspec.py', '    if seen is not None and when < seen:',
+        '    if False:'),
+        'FAIL write-slot deny T54: an export older than the last one taken'),
+    "nodehost-retire-seq": (["transparency"], lambda t: edit(
+        t, 'tools/nodehost', '    if last["release_seq"] != seq:',
+        '    if False:'),
+        'FAIL retire-package keep/deny: an export showing release_seq 2'),
+    "nodehost-retire-match": (["transparency"], lambda t: edit(
+        t, 'tools/nodehost', '    if not matched:\n',
+        '    if False:\n'),
+        'FAIL retire-package keep/deny: no counted rebuild match'),
+    "nodehost-retire-match-commit": (["transparency"], lambda t: edit(
+        t, 'tools/nodehost', 'r.get("commit") == current and',
+        ''),
+        'FAIL retire-package keep/deny: a match for another commit only'),
+    "nodehost-retire-current": (["transparency"], lambda t: edit(
+        t, 'tools/nodehost', 'package_commit(old[1] / "commit") == current:',
+        'False:'),
+        'FAIL retire-package keep/deny: a set-aside package of the current commit'),
+    "nodehost-retire-gate": (["transparency"], lambda t: edit(
+        t, 'tools/nodehost', '    if a.prefix:\n        hostspec.prefix_gate(',
+        '    if False:\n        hostspec.prefix_gate('),
+        'FAIL retire-package keep/deny: gate: the real release build (SEAMS=0)'),
+    "nodehost-retire-signature": (["transparency"], lambda t: edit(
+        t, 'tools/hostspec.py', '    if r.returncode != 0:\n        raise GateError(f"{tool}: --status {status} is not signed',
+        '    if False:\n        raise GateError(f"{tool}: --status {status} is not signed'),
+        'FAIL retire-package keep/deny: an export signed under another namespace'),
+    "policy-verify-slot-chain-digests": (["pins"], lambda t: edit(
+        t, 'tools/policy/src/main.rs', 'println!("policy: prev_sha256={} body_sha256={}", hex(&header.prev_sha256), hex(&head_body_sha256(&slot)?));',
+        'println!("policy: prev_sha256={} body_sha256={}", hex(&head_body_sha256(&slot)?), hex(&header.prev_sha256));'),
+        "FAIL verify --slot prints prev and body sha256, v1's prev v0's body (M11 F69)"),
+    # M11 plan C8: each of the rehearsal's leg checks dropped reddens its case.
+    "rehearse-n-pins": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '        if now[name] != pins[name]:',
+        '        if False:'),
+        'FAIL deny: an N artifact with one byte changed is refused before install (T122)'),
+    "rehearse-n-verify-x": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if want not in f.get("x_verify", ""):',
+        '    if False:'),
+        "FAIL deny: n-verify: X's verify refused N for another reason"),
+    "rehearse-status": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if got != want:',
+        '    if False:'),
+        'FAIL deny: status: another release_seq'),
+    "rehearse-upgrade-order": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if at != sorted(at):',
+        '    if False:'),
+        'FAIL deny: upgrade: the launcher installed before the gate'),
+    "rehearse-upgrade-production-unit": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if any(f"systemctl restart {H.UNIT}" in line or f"systemctl start {H.UNIT}" in line for line in lines):',
+        '    if False:'),
+        "FAIL deny: upgrade: production's unit started"),
+    "rehearse-generations-nonce": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if f.get("side0_nonce") != "0" * 32:',
+        '    if False:'),
+        'FAIL deny: generations: gen 0 under another nonce'),
+    "rehearse-refused-kept": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if not kept:',
+        '    if False:'),
+        'FAIL deny: retire-package: a refusal that changed the package set aside'),
+    "rehearse-pin-refuses-sha": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if not HEX64.fullmatch(before) or before != after:',
+        '    if not HEX64.fullmatch(before):'),
+        'FAIL deny: pin-refuses-n: the pin changed'),
+    "rehearse-write-slot-target": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '                 f"host-setup: wrote version {version} into {prefix}{H.NODE}/{target}", UPGRADE_LINES[2]):',
+        '                 UPGRADE_LINES[2]):'),
+        'FAIL deny: write-slot: into the slot last accepted'),
+    "rehearse-migrate-second": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if f.get("second_migrate_exit") != "0" or f.get("second_changed") != "no":',
+        '    if f.get("second_migrate_exit") != "0":'),
+        'FAIL deny: migrate: the second migrate changed the state'),
+    "rehearse-worktree-prune": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    HS.git("worktree", "prune")\n',
+        ''),
+        'FAIL allow: teardown removes every item and the prefix; host-check clean, inventory, git status ok'),
+    "rehearse-verdict-legs": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'REQUIRED_CHECKS = (*GATEWAY_CHECKS, *(c for leg in sorted(LEG_CHECKS) for c in LEG_CHECKS[leg]), *TEARDOWN_CHECKS)',
+        'REQUIRED_CHECKS = (*GATEWAY_CHECKS,)'),
+        "FAIL allow: the verdict needs M10's gateway checks, every leg's and the worktree prune, no client check (F100)"),
+    "rehearse-standin-one-log": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    leaves = [t.leaf_hash(bytes.fromhex(m)) for m in logged]',
+        '    leaves = [t.leaf_hash(bytes.fromhex(m)) for m in logged[-1:]]'),
+        "FAIL allow: each proof is its message's, at the log's size then, under that size's root"),
+    "rehearse-feed-receive": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '        return r.returncode == 0',
+        '        return True'),
+        'FAIL deny: feed stops when the monitor stores no segment'),
+    "rehearse-trust-namespace": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    line = f\'{H.EVIDENCE_PRINCIPAL} namespaces="{H.EVIDENCE_NAMESPACE}" {kind} {blob}\\n\'',
+        "    line = f'{H.EVIDENCE_PRINCIPAL} {kind} {blob}\\n'"),
+        "FAIL allow: the prefix's allowed_signers and ship.conf, root's, read as the gate reads them"),
+    "rehearse-prepare-build": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    HS.check_build(commit)\n',
+        ''),
+        'FAIL deny: prepare without `host-setup build` at X'),
+    "rehearse-dev-git-mount": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', ' "--mount", f"type=bind,src={ROOT}/.git,dst={ROOT}/.git",',
+        ''),
+        "FAIL dev step: this tree's .git mounted at its own path, for N's worktree (F101)"),
+    "rehearse-console-floor": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    accepted = f"policy: accepted version={version} slot={slot} lost=0"',
+        '    accepted = f"policy: accepted version={version} slot=A lost=0"'),
+        'FAIL allow: console: version 1 from slot B under release_seq 3 (the floor, D13)'),
     "capture-ship-ack-ignored": (["pins"], lambda t: edit(t, "tools/capture-ship", "            if not send(conf, seam, seg):\n                return 1\n",
                                                         "            send(conf, seam, seg)\n"),
                                  "FAIL ship: a failed acknowledgement keeps the offset"),

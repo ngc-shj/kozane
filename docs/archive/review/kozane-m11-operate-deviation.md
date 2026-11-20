@@ -373,3 +373,103 @@ Each is fixed in Phase 2 by the slice named; none is deferred.
   package input with it is refused. It skips the kernel, waiver,
   lock-binding and CT checks (F61, F81) and keeps the OUT-path check and the
   staging flow; OUT holds boot.desc alone.
+- **The rehearsal prefix's gate (slice 7):** hostspec.prefix_gate checks the
+  path (parents, the prefix, each component down to the launcher and to each
+  trust file) before opening the launcher with O_NOFOLLOW and running it as
+  `/proc/self/fd/N --build-info`, whose first line must be `SEAMS=1`; trust
+  files under the prefix are read by `read_root_only`. `CLIENT_STATE` and
+  `parent_problems` now live in hostspec; rehearse-deploy and client-setup
+  alias them. Every client-state path also lies under a SYSTEM_DIRS entry
+  (/etc, /var/lib), so `also=CLIENT_STATE` cannot change a verdict today and
+  has no red-proof.
+- **build/host-seams (slice 7):** `make host-seams` builds three seams
+  artifacts in one target directory: kozane-vm, release and the policy tool,
+  the last because write-slot under a prefix runs `policy verify` over
+  test-log proofs. `host-setup build` refuses unless each reports SEAMS=1;
+  BUILD_COMMIT and check_tree cover them. The pins and transparency targets
+  now depend on `host-launcher`: the gate's SEAMS=0 side runs the real
+  release launcher.
+- **upgrade (slice 7):** install-release and upgrade share `install()`;
+  install-release takes `--prefix` only to refuse it before anything else
+  (S79). Production upgrade is install-release's steps (the counter seeded)
+  and `systemctl restart kozane-vm.service`. Under the prefix: the gate, the
+  envelopes verified by the seams verifier, the release's own kozane-vm
+  checked (sha256, SEAMS=0), pin-firmware from a private copy of the seams
+  launcher with `--root-prefix`, the launcher installed and the counter
+  seeded under the prefix, the installed bytes read back, no host-check, and
+  `kozane-rehearsal-vm.service` stopped and started again by systemd-run
+  with rehearse-deploy's properties.
+- **write-slot's inputs (slice 7):** `write-slot FILE --status EXPORT
+  --fleet F --keys-pub DIR [--prefix P]`, with EXPORT.sig beside EXPORT. The
+  gateway is root's ship.conf's; the last export taken is recorded in
+  `/var/lib/kozane/status-seen` and an equal time is accepted. It also
+  refuses when the current slot's version is not the export's last
+  acceptance. `policy verify --slot` now prints `policy: prev_sha256=<hex>
+  body_sha256=<hex>`, parsed in hostspec.slot_fields, so tools/host-setup
+  holds no `--slot` literal; slice 9's forbidden pattern targets
+  host-setup's own options.
+- **retire-package's inputs (slice 7):** the set-aside copies are
+  `NODEDIR/pkg.old` and `pkg-public.old`. They are removed only when the
+  export verifies, the fleet node's `last_accepted.release_seq` equals this
+  tree's RELEASE_SEQ (equality, not `>=`), a release in the export has
+  `commit` equal to `pkg-public/commit` with `match: yes`, the set-aside
+  copy is not of the current commit, and the export is not older than
+  NODEDIR/status-seen; otherwise it keeps them and exits 1. It runs on the
+  host, outside nodehost-docker (/etc/kozane is never mounted there), with
+  the `--root`/`--trusted-uid` seam.
+- **The evidence signer (slice 7):** exports verify under the
+  allowed_signers principal `github.com@jpng.jp` (D18's), namespace
+  `kozane-evidence`, with `/usr/bin/ssh-keygen` by absolute path, on a
+  private copy.
+- **Left to slices 8 and 10 (slice 7):** rehearse-deploy installs ship.conf
+  and the test signer's allowed_signers under the prefix before write-slot
+  or retire-package run there; the v0.3.0 worktree, legs 1-7 and
+  KOZANE_TEST_ROTATE_AT; C5's QEMU rows (N+1 accepted under the floor
+  bundle, N booted to BelowFloor, the gap's reanchor) and C4's rows needing
+  the real launcher or N's tree. The runbook's Code patches section and the
+  deploy/host text are slice 10's.
+- **M10's client phases removed (slice 8):** rehearse-deploy is gateway-only
+  (F100): no client-keys, client, resume or client-teardown, and the finish
+  verdict reads no client results. Its phases are prepare, gateway, upgrade,
+  fence, migrate, reprovision, seams0, teardown and finish. deploy.md's
+  rehearsal section was rewritten so test_deploy_doc parses it; the
+  check-selftest entries for the removed client code are retired.
+- **The rehearsal's test log (slice 8):** sigsum-testlog's `proof` proves a
+  message in a tree of filler leaves, which no monitor can follow. The
+  rehearsal's stand-in (`rehearse-deploy _standin`) appends every logged
+  message to work/testlog/entries.json and proves it at index n-1 of the
+  tree of all n messages; a dev step writes the same entries as the
+  monitor's `file://` log before each monitor run.
+- **The rehearsal's monitor and feed (slice 8):** legs 1-2 run X's
+  sigsum-monitor directly with its seams: state in the work directory,
+  `build/host-seams`'s release bin, the roster-pinned `build/rehearsal`
+  seams policy (the host-seams policy has no genesis pin, which the monitor
+  checks), `--inbox-uid` root. The console reaches it through capture-ship's
+  own `run` over the prefix, its ssh `send` replaced by a local
+  `sigsum-monitor receive`; the shipping units and ssh hops stay leg 4's.
+- **The test signer (slice 8):** the prefix allowed_signers line names
+  `github.com@jpng.jp` with `namespaces="kozane-evidence"`, because
+  `verified_status` verifies for that principal only; the key is a throwaway
+  ed25519 key in work/signer, and the export is the monitor's status.json
+  signed with `ssh-keygen -Y sign -n kozane-evidence`. prepare also installs
+  the prefix ship.conf (gateway gw1).
+- **N's package and pins (slice 8):** N's package is made by v0.3.0's
+  nodehost in an interpreter of its own, so N's modules never mix with X's
+  hostspec. The ledger's one peer is `kzc keygen` of the kzc-seams build
+  under a root prefix. N and N+1 share one throwaway key directory, because
+  upgrade refuses differing release-keys. N's three builds are pinned at
+  prepare; its release files, release-pub and envelopes at gateway, checked
+  before install (`n-pinned`, T122). The dev container also mounts this
+  tree's .git at its own path, for N's worktree (F101).
+- **migrate's leg (slice 8):** v0.3.0's own sigsum-monitor builds an
+  M10-shaped state; on a copy X's monitor refuses `run`, the first `migrate
+  --release` changes the state, the second changes nothing, and a migrated
+  `run` may exit 2 (an empty spool can raise `unaligned`).
+- **Legs not yet built (slice 8):** legs 3, 4, 5 and 7, and leg 2's N boot
+  below the floor, have no phase yet; their check names are in `LEG_CHECKS`,
+  so `finish` refuses REHEARSAL-OK until they exist. They need: a prefix
+  mode for `install-ship` and capture-ship plus KOZANE_TEST_ROTATE_AT on the
+  transient unit (leg 4); a prefix mode for `monitorhost install` and its
+  WSL check (legs 5, 7); a trust-policy seam in tools/rebuild, since the
+  rehearsal's N+1 embeds the test trust policy (leg 3); and N's media,
+  launcher and pin under a sibling root sharing the swtpm (leg 2). Slice 8b.

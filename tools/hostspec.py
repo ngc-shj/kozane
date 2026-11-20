@@ -9,10 +9,13 @@ The shipped invocation passes neither, so PATH is `/` and N is 0.
 """
 
 import ipaddress
+import json
 import os
 import pathlib
 import re
 import stat
+import subprocess
+import tempfile
 
 ETC = "/etc/kozane"
 VM_CONF = f"{ETC}/vm.conf"
@@ -444,3 +447,201 @@ def check_tree(root: pathlib.Path, tops: list, files: list, seam: Seam, tool: st
     if problems:
         raise TreeError(f"{tool}: refusing to run from a tree a non-root user can write:\n  "
                         + "\n  ".join(sorted(set(problems))[:20]))
+
+
+# ---------------------------------------------------------------- the rehearsal prefix's gate (M11 plan D11)
+#
+# upgrade, write-slot and retire-package take a rehearsal prefix only past
+# this gate; install-release takes none (S79). One predicate for every
+# tool (F95, F103).
+
+# client-setup's state on the client host: what its teardown removes, so a
+# rehearsal prefix on either host is none of it (F103).
+CLIENT_STATE = (f"{ETC}/client.conf", f"{ETC}/gw-rp.pub", "/var/lib/kozane-psk", "/var/lib/kozane-net")
+# The owner's allowed_signers (D18), the YubiKey key's principal in it, and
+# the namespace every owner-signed evidence artifact is signed under (VE45,
+# S30).
+ALLOWED_SIGNERS = f"{ETC}/allowed_signers"
+EVIDENCE_PRINCIPAL = "github.com@jpng.jp"
+EVIDENCE_NAMESPACE = "kozane-evidence"
+SSH_KEYGEN = "/usr/bin/ssh-keygen"
+# The rehearsal's own launcher unit (rehearse-deploy's VM_UNIT): what an
+# `upgrade` under a prefix restarts, never kozane-vm.service (F102).
+REHEARSAL_VM_UNIT = "kozane-rehearsal-vm.service"
+TRUST_FILE_MAX = 1 << 20
+STATUS_MAX = 4 << 20
+
+
+class GateError(ValueError):
+    pass
+
+
+def parent_problems(path: pathlib.Path, seam: Seam) -> list:
+    """hostspec.check_tree's rule for the directories above `path`: root's
+    (the trusted uid), writable by nobody else; the seam alone admits a
+    sticky directory (its /tmp)."""
+    return [why for d in [*reversed(path.parents)] if (why := writable_by_others(d, seam, sticky_ok=seam.seamed))]
+
+
+def component_problems(top: pathlib.Path, fixed: str, seam: Seam) -> list:
+    """`top` and every component of `fixed` below it, down to the file
+    itself: each present, no link, root's (the trusted uid) and neither
+    group- nor other-writable (T98). Stops at the first absent or linked
+    one: nothing below it is looked at."""
+    parts = pathlib.PurePosixPath(fixed).parts[1:]
+    problems = []
+    for p in [top, *(top.joinpath(*parts[:i + 1]) for i in range(len(parts)))]:
+        try:
+            st = p.lstat()
+        except FileNotFoundError:
+            return problems + [f"{p} is absent"]
+        if stat.S_ISLNK(st.st_mode):
+            return problems + [f"{p} is a symbolic link"]
+        why = writable_by_others(p, seam, sticky_ok=False)
+        if why:
+            problems.append(why)
+    return problems
+
+
+def prefix_gate(prefix: str, seam: Seam, tool: str, trust_files=()):
+    """D11's gate (S56, S62, T79, F80, S67, F87, F91, S78, F98), before any
+    write: the prefix is a rehearsal prefix clear of CLIENT_STATE; its
+    parents, itself and every component down to the launcher and to each
+    of `trust_files` are root's, unlinked and writable by no one else; only
+    then is the launcher already at the prefix opened (O_NOFOLLOW) and run
+    from that descriptor (S80), and it must report SEAMS=1. A launcher
+    that is absent, that fails, or that is the release build refuses."""
+    why = rehearsal_prefix_problem(prefix, also=CLIENT_STATE)
+    if why:
+        raise GateError(f"{tool}: --prefix {why}")
+    top = seam.p(prefix)
+    problems = parent_problems(top, seam)
+    for fixed in (LAUNCHER, *trust_files):
+        problems += component_problems(top, fixed, seam)
+    if problems:
+        raise GateError(f"{tool}: --prefix {prefix} is refused; nothing was run or written:\n  "
+                        + "\n  ".join(dict.fromkeys(problems)))
+    launcher = top / LAUNCHER.lstrip("/")
+    try:
+        fd = os.open(launcher, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as e:
+        raise GateError(f"{tool}: --prefix {prefix}: the launcher {launcher}: {e.strerror}")
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid not in (0, seam.trusted_uid) or stat.S_IMODE(st.st_mode) & 0o022:
+            raise GateError(f"{tool}: --prefix {prefix}: the launcher {launcher} changed after its check")
+        try:
+            r = subprocess.run([f"/proc/self/fd/{fd}", "--build-info"], pass_fds=(fd,), capture_output=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise GateError(f"{tool}: --prefix {prefix}: the launcher {launcher} did not run: {e}")
+    finally:
+        os.close(fd)
+    if r.returncode != 0:
+        raise GateError(f"{tool}: --prefix {prefix}: the launcher {launcher} --build-info exited {r.returncode}")
+    first = r.stdout.decode(errors="replace").splitlines()[:1]
+    if first != ["SEAMS=1"]:
+        raise GateError(f"{tool}: --prefix {prefix}: the launcher {launcher} reports {first}, not SEAMS=1; a prefix "
+                        "is taken only where the rehearsal's seams launcher already runs")
+
+
+def read_root_only(path: pathlib.Path, seam: Seam, tool: str, limit: int = TRUST_FILE_MAX) -> bytes:
+    """A trust file (allowed_signers, ship.conf), read as read_manifest reads
+    the manifest (S80): a regular file of root's that no one else can
+    write, opened without following a link, at most `limit` bytes."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except OSError as e:
+        raise GateError(f"{tool}: {path}: {e.strerror}")
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_uid not in (0, seam.trusted_uid) or stat.S_IMODE(st.st_mode) & 0o022:
+            raise GateError(f"{tool}: {path} is not a regular file of root's that only root can write")
+        data = f.read(limit + 1)
+    if len(data) > limit:
+        raise GateError(f"{tool}: {path} is larger than {limit} bytes")
+    return data
+
+
+def prefixed(prefix: str, fixed: str) -> str:
+    return f"{prefix.rstrip('/')}{fixed}" if prefix else fixed
+
+
+def verified_status(status: pathlib.Path, signers: bytes, gateway: str, seen: int | None, tool: str) -> dict:
+    """The monitor's status export (sigsum-monitor's status_of), signed by
+    the owner (D11, D13, T54): `status`.sig verifies under `signers` for
+    EVIDENCE_PRINCIPAL in EVIDENCE_NAMESPACE over a private copy, the copy
+    is what is parsed, it holds a last acceptance for `gateway`, and its
+    time is not older than `seen` (the last export this tool took).
+    Returns {time, last_accepted, releases}."""
+    copies = {}
+    for name, src in (("status", status), ("sig", status.with_name(status.name + ".sig"))):
+        try:
+            fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError as e:
+            raise GateError(f"{tool}: --status {src}: {e.strerror}")
+        with os.fdopen(fd, "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                raise GateError(f"{tool}: --status {src} is not a regular file")
+            copies[name] = f.read(STATUS_MAX + 1)
+        if len(copies[name]) > STATUS_MAX:
+            raise GateError(f"{tool}: --status {src} is larger than {STATUS_MAX} bytes")
+    with tempfile.TemporaryDirectory(prefix=f"{tool}-status-") as d:
+        (pathlib.Path(d) / "signers").write_bytes(signers)
+        (pathlib.Path(d) / "status.sig").write_bytes(copies["sig"])
+        try:
+            r = subprocess.run([SSH_KEYGEN, "-Y", "verify", "-f", str(pathlib.Path(d) / "signers"), "-I",
+                                EVIDENCE_PRINCIPAL, "-n", EVIDENCE_NAMESPACE, "-s", str(pathlib.Path(d) / "status.sig")],
+                               input=copies["status"], capture_output=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise GateError(f"{tool}: ssh-keygen: {e}")
+    if r.returncode != 0:
+        raise GateError(f"{tool}: --status {status} is not signed by {EVIDENCE_PRINCIPAL} under {EVIDENCE_NAMESPACE} "
+                        f"({(r.stderr or r.stdout).decode(errors='replace').strip()})")
+    try:
+        export = json.loads(copies["status"])
+        when, releases, gateways = export["time"], export["releases"], export["gateways"]
+        if not isinstance(when, int) or not isinstance(releases, dict) or not isinstance(gateways, dict):
+            raise ValueError("no time, releases or gateways")
+        last = gateways[gateway]["last_accepted"] if gateway in gateways else None
+        if last is not None and not (isinstance(last.get("version"), int) and last.get("slot") in ("A", "B")
+                                     and isinstance(last.get("release_seq"), int)):
+            raise ValueError(f"gateway {gateway}'s last acceptance is malformed")
+    except (ValueError, KeyError, TypeError, AttributeError) as e:
+        raise GateError(f"{tool}: --status {status} is not a monitor status export: {e}")
+    if last is None:
+        raise GateError(f"{tool}: --status {status} holds no acceptance for the gateway {gateway}")
+    if seen is not None and when < seen:
+        raise GateError(f"{tool}: --status {status} is from {when}, older than the export of {seen} already taken")
+    return {"time": when, "last_accepted": last, "releases": releases}
+
+
+def read_seen(path: pathlib.Path, tool: str) -> int | None:
+    """The time of the last status export a tool took (verified_status's
+    `seen`), or None before the first."""
+    if not os.path.lexists(path):
+        return None
+    try:
+        return int(parse_kv(path.read_text(), ("time",))["time"])
+    except (OSError, UnicodeDecodeError, ValueError) as e:
+        raise GateError(f"{tool}: {path}: {e}")
+
+
+def slot_fields(policy_bin, slot: pathlib.Path, keys_pub, fleet=None) -> dict:
+    """`policy verify` over a slot file, the wire format read by the policy
+    tool alone (F69): {version, prev_sha256, body_sha256}. Raises GateError
+    with the tool's refusal."""
+    cmd = [str(policy_bin), "verify", "--keys-pub", str(keys_pub), "--slot", str(slot)]
+    if fleet is not None:
+        cmd += ["--fleet", str(fleet)]
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=600)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise GateError(f"policy: {e}")
+    out = r.stdout.decode(errors="replace")
+    if r.returncode != 0:
+        raise GateError(f"policy verify refuses {slot}: {(r.stderr or r.stdout).decode(errors='replace').strip()}")
+    version = re.findall(r"^policy: both signatures verify; version=(\d+) ", out, re.M)
+    digests = re.findall(r"^policy: prev_sha256=([0-9a-f]{64}) body_sha256=([0-9a-f]{64})$", out, re.M)
+    if len(version) != 1 or len(digests) != 1:
+        raise GateError(f"policy verify printed no single version and digest line for {slot}: {out.strip()[:400]}")
+    return {"version": int(version[0]), "prev_sha256": digests[0][0], "body_sha256": digests[0][1]}

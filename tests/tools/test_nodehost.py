@@ -27,6 +27,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -34,6 +35,10 @@ import tempfile
 import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
+sys.path.insert(0, str(ROOT / "tests/tools"))
+import hostspec as H  # noqa: E402
+import gate_fixture as GF  # noqa: E402
 POLICY = ROOT / "build/policy/target/release/policy"
 MKSECRETS = ROOT / "build/mksecrets/target/release/mksecrets"
 PIN = "5a" * 32
@@ -124,7 +129,8 @@ class World:
         self.tree = base / "tree"
         t = self.tree
         for rel in ("tools/nodehost", "tools/handoff.py", "tools/pin.py", "tools/hostspec.py", "config/gateway.toml",
-                    "crates/sigsum-wire/policy/sigsum-generic-2025-1.policy"):
+                    "crates/sigsum-wire/policy/sigsum-generic-2025-1.policy", "tools/release.py", "tools/measure.py",
+                    "crates/limits/src/lib.rs", "crates/release-seq/src/lib.rs"):
             (t / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / rel, t / rel)
         (t / "tools/ct_record.py").write_text(CT_RECORD)
@@ -542,11 +548,126 @@ def docker_cases(w: World) -> list:
     return out
 
 
+TREE_SEQ = int(re.search(r"^pub const RELEASE_SEQ: u32 = (\d+);$",
+                         (ROOT / "crates/release-seq/src/lib.rs").read_text(), re.M)[1])
+OLD_COMMIT, NEW_COMMIT = "1" * 40, "2" * 40
+
+
+def retire_world(w: World, name: str, launcher="marker") -> tuple:
+    """(NODEDIR, seam root): N's package set aside (pkg.old, pkg-public.old
+    of OLD_COMMIT), N+1's in pkg/ and pkg-public/ (NEW_COMMIT); the
+    owner's allowed_signers root's under the seam; with a prefix, its own
+    allowed_signers (the test signer) and its launcher (`launcher` as
+    test_host_setup's prefix_world takes it)."""
+    nd, root = w.base / f"{name}-node", w.base / f"{name}-root"
+    for d, commit in (("pkg", None), ("pkg-public", NEW_COMMIT), ("pkg.old", None), ("pkg-public.old", OLD_COMMIT)):
+        (nd / d).mkdir(parents=True)
+        (nd / d / "published.img").write_text(f"SYNTHETIC {d}\n")
+        if commit:
+            (nd / d / "commit").write_text(commit + "\n")
+    (nd / "fleet").mkdir()
+    (nd / "fleet/fleet.toml").write_text(f'fleet_id = "{FLEET_ID}"\n\n[[node]]\nname = "gw1"\n')
+    root.mkdir(mode=0o755)
+    w.owner = getattr(w, "owner", None) or GF.Signer(w.base / "signers", "owner")
+    w.test_signer = getattr(w, "test_signer", None) or GF.Signer(w.base / "signers", "test")
+    GF.put(root, H.ALLOWED_SIGNERS, w.owner.allowed)
+    GF.put(root, H.prefixed(GF.PREFIX, H.ALLOWED_SIGNERS), w.test_signer.allowed)
+    GF.place_launcher(root, GF.launcher(marker=w.base / f"{name}-marker") if launcher == "marker" else launcher)
+    return nd, root
+
+
+def retire(w: World, nd, root, status, prefix: str = "") -> tuple:
+    rc, text, _ = w.nodehost("retire-package", nd, "--status", status, *(["--prefix", prefix] if prefix else []),
+                             "--root", root, "--trusted-uid", os.getuid())
+    return rc, text
+
+
+def matched(commit: str = NEW_COMMIT, match: str = "yes") -> dict:
+    return {"cd" * 32: {"manifest_sha256": "ef" * 32, "commit": commit, "time": 1, "match": match}}
+
+
+def retire_cases(w: World) -> list:
+    """M11 plan C4: retire-package keeps N's package on an export showing
+    the old release_seq or no counted match, removes it at this tree's
+    with the match, refuses an export that does not verify under
+    kozane-evidence; the prefix gate (T70, T79, T104, T111, T112, S62,
+    S78). Every keep and deny leaves pkg/, pkg-public/ and the set-aside
+    copies byte-identical."""
+    out = []
+    status = w.base / "status.json"
+
+    def deny(name: str, nd, root, needle: str, prefix: str = "", marker: pathlib.Path = None):
+        before = GF.snapshot(nd)
+        rc, text = retire(w, nd, root, status, prefix)
+        out.append((f"retire-package keep/deny: {name}: refused, NODEDIR byte-identical",
+                    rc == 1 and needle in text and GF.snapshot(nd) == before
+                    and (marker is None or not marker.exists()), text))
+
+    nd, root = retire_world(w, "r1")
+    GF.export(status, w.owner, release_seq=TREE_SEQ - 1, releases=matched())
+    deny(f"an export showing release_seq {TREE_SEQ - 1}", nd, root, f"not this tree's {TREE_SEQ}")
+    GF.export(status, w.owner, releases=matched(match="no"))
+    deny("no counted rebuild match", nd, root, "with a counted rebuild match")
+    GF.export(status, w.owner, releases=matched(OLD_COMMIT))
+    deny("a match for another commit only", nd, root, "with a counted rebuild match")
+    GF.export(status, w.owner, releases=matched(), namespace="kozane-tags")
+    deny("an export signed under another namespace", nd, root, "is not signed by")
+    GF.export(status, w.test_signer, releases=matched())
+    deny("the test signer's export without a prefix (S77)", nd, root, "is not signed by")
+    GF.export(status, w.owner, releases=matched(), gateway="gw2")
+    deny("an export for another gateway", nd, root, "holds no acceptance for the gateway gw1")
+    # A deny that wrongly removed the set-aside copies has already failed;
+    # the rest still run.
+    for d in ("pkg.old", "pkg-public.old"):
+        (nd / d).mkdir(exist_ok=True)
+    (nd / "pkg-public.old/commit").write_text(NEW_COMMIT + "\n")
+    GF.export(status, w.owner, releases=matched())
+    deny("a set-aside package of the current commit", nd, root, "it is never retired")
+    for d in ("pkg.old", "pkg-public.old"):
+        (nd / d).mkdir(exist_ok=True)
+    (nd / "pkg-public.old/commit").write_text(OLD_COMMIT + "\n")
+
+    rc, text = retire(w, nd, root, status)
+    out.append((f"retire-package allow: release_seq {TREE_SEQ} with a counted match removes pkg.old and "
+                "pkg-public.old, keeps N+1's",
+                rc == 0 and not (nd / "pkg.old").exists() and not (nd / "pkg-public.old").exists()
+                and (nd / "pkg/published.img").exists() and (nd / "pkg-public/commit").read_text() == NEW_COMMIT + "\n"
+                and (nd / "status-seen").read_text() == "time=100\n", text))
+    (nd / "pkg.old").mkdir()
+    GF.export(status, w.owner, releases=matched(), time=99)
+    deny("an export older than the last one taken (T54)", nd, root, "older than the export of 100")
+
+    for name, launcher, setup, needle in (
+            ("the real release build (SEAMS=0)", GF.release_launcher(), None, "not SEAMS=1"),
+            ("an absent launcher", None, None, "is absent"),
+            ("a launcher exiting non-zero", GF.launcher(code=3), None, "--build-info exited 3"),
+            ("a group-writable launcher, marker-writing", "marker", "mode", "has mode 0775"),
+            ("a symlinked component", "marker", "link", "is a symbolic link")):
+        tag = f"g-{setup or name.split()[1]}"
+        nd, root = retire_world(w, tag, launcher)
+        lpath = root / H.prefixed(GF.PREFIX, H.LAUNCHER).lstrip("/")
+        if setup == "mode":
+            lpath.chmod(0o775)
+        elif setup == "link":
+            local = root / H.prefixed(GF.PREFIX, "/usr/local").lstrip("/")
+            local.rename(local.with_name("local.real"))
+            local.symlink_to("local.real")
+        GF.export(status, w.test_signer, releases=matched())
+        deny(f"gate: {name}", nd, root, needle, GF.PREFIX, w.base / f"{tag}-marker" if setup else None)
+    nd, root = retire_world(w, "g-ok")
+    GF.export(status, w.test_signer, releases=matched())
+    rc, text = retire(w, nd, root, status, GF.PREFIX)
+    out.append(("retire-package allow: under the prefix past the gate, the test signer's export in the prefix's "
+                "allowed_signers",
+                rc == 0 and not (nd / "pkg.old").exists() and (w.base / "g-ok-marker").exists(), text))
+    return out
+
+
 def main() -> int:
     results = []
     with tempfile.TemporaryDirectory(prefix="nodehost-") as d:
         w = World(pathlib.Path(d))
-        for cases in (template_cases, config_cases, package_cases, client_conf_cases, docker_cases):
+        for cases in (template_cases, config_cases, package_cases, client_conf_cases, docker_cases, retire_cases):
             results += cases(w)
     bad = 0
     for name, ok, text in results:

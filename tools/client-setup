@@ -92,8 +92,10 @@ GW_RP_PUB = f"{ETC}/gw-rp.pub"
 PSK_DIR = "/var/lib/kozane-psk"
 NET_DIR = "/var/lib/kozane-net"
 RUN = "/run"
-# What a rehearsal leaves on the client that teardown may remove.
-CLIENT_STATE = (CLIENT_CONF, GW_RP_PUB, PSK_DIR, NET_DIR)
+# What a rehearsal leaves on the client that teardown may remove: one set,
+# hostspec's, for every prefix check on either host (M11 F103).
+CLIENT_STATE = H.CLIENT_STATE
+assert CLIENT_STATE == (CLIENT_CONF, GW_RP_PUB, PSK_DIR, NET_DIR)
 # A rehearsal prefix is none of these, under one, or above one.
 SYSTEM = ("/etc", "/usr", "/var/lib", "/boot", "/bin", "/sbin", "/lib", "/run", "/proc", "/sys", "/dev", PSK_DIR, NET_DIR)
 # The McEliece 460896 public key's length (rp.pub, gateway.rp.pk).

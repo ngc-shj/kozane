@@ -1255,6 +1255,25 @@ def case_verify_slot_refuses_a_proofless_slot(d):
     return rc != 0 and "carries no Sigsum proof" in out and rc2 == 0 and "the Sigsum proof verifies" in out2, out + out2
 
 
+def case_verify_slot_prints_the_chain_digests(d):
+    """M11 plan D13 (F69): `verify --slot` prints prev_sha256 and
+    body_sha256; v1's prev is v0's body, and the two bodies differ (T73)."""
+    ctx = Ctx(d)
+    signed_v1(ctx)
+    got = {}
+    # The fixture's v0 already carries its proof: `slot` composes it.
+    rc, out = run(BIN, "slot", "--ledger", ctx.ledger, "--keys-pub", ctx.keys, "--version", 0, "--out", d / "v0.bin")
+    assert rc == 0, out
+    attach_proof(ctx.keys, ctx.ledger, 1, d / "v1.bin")
+    for v in (0, 1):
+        rc, out = run(BIN, "verify", "--keys-pub", ctx.keys, "--slot", d / f"v{v}.bin")
+        m = re.findall(r"^policy: prev_sha256=([0-9a-f]{64}) body_sha256=([0-9a-f]{64})$", out, re.M)
+        if rc != 0 or len(m) != 1:
+            return False, out
+        got[v] = m[0]
+    return got[1][0] == got[0][1] and got[1][1] != got[0][1] and got[0][0] != got[0][1], repr(got)
+
+
 def case_verify_slot_refuses_another_versions_proof(d):
     """v0's stored proof spliced byte for byte under v1's signed prefix:
     C1's refusal (the leaf signs another message). The signatures end
@@ -1731,6 +1750,7 @@ CASES = [
     ("the shipped build refuses a test-log proof (M10)", case_the_shipped_build_refuses_a_test_log_proof),
     ("verify --slot refuses a slot without a proof (M10)", case_verify_slot_refuses_a_proofless_slot),
     ("verify --slot refuses v0's proof under v1's prefix (M10)", case_verify_slot_refuses_another_versions_proof),
+    ("verify --slot prints prev and body sha256, v1's prev v0's body (M11 F69)", case_verify_slot_prints_the_chain_digests),
     ("slot refuses a version with no proof attached (M10)", case_slot_refuses_a_version_without_a_proof),
     ("log-attach refuses another version's proof (M10)", case_log_attach_refuses_another_versions_proof),
     ("log-attach refuses a proof short of quorum (M10)", case_log_attach_refuses_a_proof_short_of_quorum),

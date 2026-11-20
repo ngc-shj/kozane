@@ -12,6 +12,7 @@ Usage:
   nodehost package NODEDIR --keys-pub K --pin-file F --provisioned DIR
   nodehost client-conf NODEDIR --peers P --wg-endpoint IP:PORT --rp-endpoint IP:PORT
                        --wg-listen-port N --rp-listen-port N --out DIR
+  nodehost retire-package NODEDIR --status EXPORT [--prefix P]   (on the host, not in the container)
 
 `template` writes NODEDIR/gateway-template.toml: config/gateway.toml with
 the given addresses, the backend as its one inside neighbour, and no
@@ -40,6 +41,17 @@ four envelopes stay in NODEDIR/pkg, for `host-setup install-release
 client's address its allowed IP in --peers, the key host's peers.toml, the
 gateway's Rosenpass key at /etc/kozane/gw-rp.pub, where `client-setup
 configure` puts it) and --out/gateway.rp.pk.
+
+`retire-package` (M11 plan D11): before release N+1 is packaged, N's
+NODEDIR/pkg and pkg-public are moved aside to pkg.old and pkg-public.old;
+retire-package removes those once the owner-signed status export
+(EXPORT and EXPORT.sig, kozane-evidence, /etc/kozane/allowed_signers' owner
+principal; not older than the last export it took, NODEDIR/status-seen)
+shows the fleet's node last accepted under this tree's release_seq, and a
+release of pkg-public/commit with a counted rebuild match. Otherwise it
+keeps them and exits 1. With --prefix (the rehearsal) hostspec's prefix
+gate runs first and the prefix's allowed_signers is read instead. It runs
+on the host, outside the container: /etc/kozane is never mounted there.
 
 Every directory handed on (fleet/, pkg-public/, client-conf's --out) passes
 tools/handoff.py with its own names; the secrets are the spans `mksecrets
@@ -81,6 +93,9 @@ MLDSA65_PUB_LEN = 1952
 GW_RP_PUB = "/etc/kozane/gw-rp.pub"
 BLOBS = ("secrets.bin", "pqkey-secrets.bin", "tls-secrets.bin", "audit-secrets.bin")
 PACKAGE_PUBLIC = ("published.img", "boot.desc", "u-boot.bin", "pcrs", "node.sha256", "audit.pub")
+# Where D11's upgrade sets N's package aside before N+1's is made (`mv pkg
+# pkg.old; mv pkg-public pkg-public.old`); retire-package removes these.
+RETIRING = ("pkg.old", "pkg-public.old")
 MAC = re.compile(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}")
 NV_NAME = re.compile(r"000b[0-9a-f]{64}")
 
@@ -433,7 +448,67 @@ def client_conf(a) -> None:
     print(f"nodehost: client.conf for {address}; hand on {out}")
 
 
-COMMANDS = {"template": template, "config": config, "package": package, "client-conf": client_conf}
+def retire_package(a) -> None:
+    """M11 plan D11 (F25, F49): N's package, set aside before N+1's was
+    made, removed only once the owner-signed status export shows this
+    gateway accepted under this tree's release_seq and a counted rebuild
+    match for the package's commit. Every check, the prefix gate first,
+    before anything is removed."""
+    seam = hostspec.Seam(a.root, a.trusted_uid)
+    if os.geteuid() == 0 and seam.seamed:
+        raise Refused("nodehost: --root and --trusted-uid are the test seam; refused as root")
+    tool = "nodehost"
+    if a.prefix:
+        hostspec.prefix_gate(a.prefix, seam, tool, trust_files=(hostspec.ALLOWED_SIGNERS,))
+    nd = nodedir(a)
+    _, _, gateway = fleet_node(nd)
+    old = [nd / n for n in RETIRING]
+    if not any(os.path.lexists(p) for p in old):
+        raise Refused(f"nodehost: no package set aside ({', '.join(RETIRING)} in {nd}); nothing to retire")
+    for p in old:
+        if p.is_symlink() or (p.exists() and not p.is_dir()):
+            raise Refused(f"nodehost: {p} is not a directory")
+    current = package_commit(nd / "pkg-public/commit")
+    if os.path.lexists(old[1] / "commit") and package_commit(old[1] / "commit") == current:
+        raise Refused(f"nodehost: {old[1]} is the package of {current}, the current one; it is never retired")
+    signers = hostspec.read_root_only(seam.p(hostspec.prefixed(a.prefix, hostspec.ALLOWED_SIGNERS)), seam, tool)
+    seen = nd / "status-seen"
+    export = hostspec.verified_status(pathlib.Path(a.status), signers, gateway, hostspec.read_seen(seen, tool), tool)
+    import release as releasepy  # this tree's release_seq, read where release.py verify reads it
+    try:
+        seq = int(releasepy.release_seq())
+    except releasepy.Refused as e:
+        raise Refused(f"nodehost: {e}")
+    last = export["last_accepted"]
+    if last["release_seq"] != seq:
+        raise Refused(f"nodehost: the status export shows gateway {gateway} last accepted under release_seq "
+                      f"{last['release_seq']}, not this tree's {seq}; the package set aside is kept")
+    matched = [c for c, r in export["releases"].items()
+               if isinstance(r, dict) and r.get("commit") == current and r.get("match") == "yes"]
+    if not matched:
+        raise Refused(f"nodehost: the status export holds no release of commit {current} with a counted rebuild "
+                      "match; the package set aside is kept")
+    for p in old:
+        if os.path.lexists(p):
+            shutil.rmtree(p)
+    seen.unlink(missing_ok=True)
+    seen.write_text(hostspec.render_kv({"time": export["time"]}))
+    print(f"nodehost: retired {', '.join(RETIRING)}: gateway {gateway} accepted release_seq {seq}, release "
+          f"{matched[0]} of {current} rebuilt with a match")
+
+
+def package_commit(path: pathlib.Path) -> str:
+    try:
+        text = path.read_text()
+    except (OSError, UnicodeDecodeError) as e:
+        raise Refused(f"nodehost: {path}: {e}")
+    if not re.fullmatch(r"[0-9a-f]{40}\n", text):
+        raise Refused(f"nodehost: {path} is not a commit (40 hex digits and LF)")
+    return text.strip()
+
+
+COMMANDS = {"template": template, "config": config, "package": package, "client-conf": client_conf,
+            "retire-package": retire_package}
 
 
 def main(argv=None) -> int:
@@ -454,12 +529,16 @@ def main(argv=None) -> int:
         p["client-conf"].add_argument(flag, required=True)
     for flag in ("--wg-listen-port", "--rp-listen-port"):
         p["client-conf"].add_argument(flag, required=True, type=int, choices=range(1, 65536), metavar="N")
+    p["retire-package"].add_argument("--status", required=True)
+    p["retire-package"].add_argument("--prefix", default="")
+    p["retire-package"].add_argument("--root", default="/", help=argparse.SUPPRESS)
+    p["retire-package"].add_argument("--trusted-uid", type=int, default=0, help=argparse.SUPPRESS)
     for q in p.values():
         q.add_argument("nodedir")
     a = ap.parse_args(argv)
     try:
         COMMANDS[a.cmd](a)
-    except Refused as e:
+    except (Refused, hostspec.GateError) as e:
         print(e, file=sys.stderr)
         return 1
     return 0
