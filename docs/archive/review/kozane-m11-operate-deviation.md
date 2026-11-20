@@ -281,3 +281,95 @@ Each is fixed in Phase 2 by the slice named; none is deferred.
   rules (slice 9). No case runs the real sigsum-monitor (the tick uses a
   stand-in); one case runs the real capture-ship through a fake ssh into the
   real `receive`.
+- **The rebuilder enrolment (slice 6):** `enrol-rebuilder NAME --pub F
+  --pub-fingerprint SHA256:B64 --submitter F --submitter-fingerprint
+  SHA256:B64`; each key is refused unless its OpenSSH SHA256 fingerprint is
+  the compared one (S37's act, as install-ship's). A name is enrolled once;
+  the two keys must differ and neither may be enrolled already, so a key
+  names one rebuilder in one role. `state["rebuilders"][NAME] = {pub,
+  submitter, time}`; the submitter key is watched from enrolment.
+- **receive-attestation (slice 6):** `receive-attestation ATTESTATION SIG
+  PROOF`, the files copied first (bounded at 4096 bytes, 64 bytes, 64 KiB).
+  Order: `rebuild_attestation.parse` (the shared module tools/rebuild
+  renders through: domain line, `ct`), an acked release's manifest_sha256,
+  that manifest's commit, `release check-rebuild-sig` under each enrolled
+  signing key in name order (the first that verifies is the identity), then
+  `release check-rebuild-proof` and sigsum-go's `sigsum-verify --raw-hash`
+  under that rebuilder's submitter key with the monitor's trust policy. Any
+  refusal exits 2 with the state unchanged; the same leaf again changes
+  nothing.
+- **sigsum-verify in the monitor (slice 6):** the default is
+  `/opt/sigsum/bin/sigsum-verify` with its version record `SOURCE` two
+  levels up (v1.0.0), as release.py's; a missing tool, another version, or
+  an exit other than 0 or a proof refusal is no verdict and refuses. The
+  seam is `--sigsum-verify BIN`, SEAMS=1 only. D7's install on ul9c must
+  place both files.
+- **Findings, not causes (slice 6):** `unrebuilt`, `mismatch` and `ct-fail`
+  are findings (exit 1), so `CAUSES` and kozane-notify's code set are
+  unchanged (this replaces slice 3's expectation of `unrebuilt` and
+  `mismatch` as cause codes). `mismatch` and `ct-fail` are raised by
+  `receive-attestation` at once; an attestation that met every other
+  condition is recorded and its leaf accounted (its `unaccounted` finding
+  removed), counted only when `result=match` and `ct=pass`; one failing any
+  condition is refused and its leaf stays `unaccounted`.
+- **unrebuilt (slice 6):** `run` adds it after the log side and before the
+  first save, for each acked release with no counted match once `now - ack
+  time >= REBUILD_GRACE` (604800 s). A counted match removes it; one
+  `clear`ed is not raised again (its id is stable). `status`'s match is
+  "yes" only for a recorded attestation with `result=match` and `ct=pass`
+  (T72).
+- **The rebuild fixture (slice 6):** the monitor suite's rebuilt release is
+  signed by hand (`test_release.signed_release`) at a fixed commit, since
+  `make` names this tree's commit, possibly `-dirty`, which no attestation
+  can name. T53's one-verifier cases use a sigsum-go stand-in through
+  `--sigsum-verify`; the allow case uses the real
+  `/opt/sigsum/bin/sigsum-verify`.
+- **What a rebuild compares (slice 6):** compared: boot_desc_sha256,
+  cargo_lock_sha256, commit, dev_image, firmware_sha256, kozane_vm_sha256,
+  loader_img_sha256, pcrs, release_seq. Excluded by name: kani and verus
+  (dev image tool versions, which dev_image fixes), version (a label), seams
+  (the signing verifier). The launcher is rebuilt in the build container by
+  `make host-launcher`, the recipe of release.py's KOZANE_VM_BIN (host/,
+  `--release`, no `--features`, target `BUILD/host/target`), under X's
+  `host/rust-toolchain.toml` channel set per command, since the container's
+  RUSTUP_TOOLCHAIN is the root nightly. host/rust-toolchain.toml is not in
+  the frozen identity set, so a release whose host channel differs from X's
+  attests `mismatch:kozane_vm_sha256` rather than being refused. A dev_image
+  other than X's Dockerfile is refused before any build, not attested as a
+  mismatch.
+- **The rebuild's mounts (slice 6):** the build container mounts the output
+  directory at the tree's `build/` (`/work/build`, the Makefile's BUILD):
+  `tools/ct-gate` and `ct_record promote --root .` write `$root/build`
+  whatever BUILD says, and the source is read-only. The source is at `/work`
+  and CARGO_HOME (the fresh volume) at `/home/dev/.cargo`, the dev
+  container's own paths, so the build sees the paths the release was built
+  at; Docker seeds the empty volume with the image's `bin/`. The commit's
+  tree is exported by `git archive <commit>` from X's clone, without a
+  worktree.
+- **The rebuild's image (slice 6):** `rebuild` takes D18's `--no-cache` dev
+  image by ID (`--image sha256:...`; a tag is refused, checked with `docker
+  image inspect`) and builds none. The per-rebuild fresh state is the cargo
+  volume (a random name; an existing one refuses).
+- **The rebuild's checks and keys (slice 6):** the release's files are
+  copied into WORK/release, and that copy is what `release verify` checks
+  and the attestation names. Rebuilder keys come from `rebuild init`: the
+  signing key from openssl (Ed25519, signed with `pkeyutl -rawin`), the
+  submitter key from sigsum-key. `rebuild verify` exits 0 only for an
+  authentic match with ct=pass. The CT value is `make ct`'s exit status as
+  the build container recorded it. Reachability: an ancestor of X's HEAD, or
+  of the commit of a tag object in X's pre-M11 list present in the clone.
+  `rebuild` does not check the ack; the monitor's D17 does.
+- **The fetch (slice 6):** `cargo fetch --locked` over the workspace,
+  `tools/ct-harness` and `host/` manifests (host/ under X's host channel),
+  plus `-Zbuild-std` fetches for `aarch64-sel4-microkit` and the ct-harness
+  JSON target, all into the one fresh CARGO_HOME volume, network `bridge`.
+  These commands and the real build script have run only against the suite's
+  fake docker; C8 leg 3 is their first real run, which also first shows
+  whether the rebuilt kozane-vm and image are byte-identical to the shipped
+  ones.
+- **package --descriptor-only (slice 6):** build()'s steps 1-2 moved into
+  `descriptor()`, which both modes call. It takes only `--out --system
+  --policy --image --search-path --board --config --microkit`; any secret or
+  package input with it is refused. It skips the kernel, waiver,
+  lock-binding and CT checks (F61, F81) and keeps the OUT-path check and the
+  staging flow; OUT holds boot.desc alone.

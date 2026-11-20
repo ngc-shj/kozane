@@ -24,7 +24,8 @@ TOOL = ROOT / "tools/sigsum-submit"
 # M11 plan C7: the real verifier, test-seams build (the test log's policy).
 RELEASE_SEAMS = ROOT / "build/release-seams/target/release/release"
 TESTLOG = [sys.executable, "-B", str(ROOT / "tools/sigsum-testlog")]
-ATTESTATION = b"kozane-rebuild-v1\nmanifest_sha256=" + b"cd" * 32 + b"\ncommit=" + b"0123456789" * 4 + b"\nresult=match\n"
+ATTESTATION = (b"kozane-rebuild-v1\nmanifest_sha256=" + b"cd" * 32 + b"\ncommit=" + b"0123456789" * 4
+               + b"\nresult=match\nimage=sha256:" + b"ef" * 32 + b"\nct=pass\n")
 MESSAGE = "ab" * 32
 PIN = "5a" * 32
 

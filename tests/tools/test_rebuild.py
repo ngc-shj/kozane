@@ -1,0 +1,715 @@
+"""tools/rebuild (M11 plan D14-D16, C6) under its test seams: a throwaway
+git repository as X (--x), a `docker` on --docker that records each call,
+answers `docker inspect` in docker's own JSON shape and, for the build
+container, writes the outputs a build of the release would; the release is
+a real one made and logged with test keys (`release` render/sign, a
+sigsum-testlog proof, the test-seams verifier as --release-bin).
+
+Cases: release 2's shape (tools/package differs from X) attests a match
+with CT pass, signed, and `rebuild verify` accepts it; a seeded CT failure
+is attested as ct=fail and is not a counted match (T84); a missing or
+unknown CT status refuses (T100); a tampered reference manifest signed with
+the test key attests a mismatch, and so does a release shipping another
+kozane-vm than its commit builds; one mismatch per compared field, the field
+names taken from the manifest's keys; a field absent on both sides is not
+equal; an unclassified field refuses; a dirty X (a modified file, an
+untracked file) and a Dockerfile mismatch are refused; a commit reachable
+from neither X nor a listed tag refuses, an ancestor of a listed tag is
+accepted (F53, T60); each member of the identity set differing refuses
+(F85); each container's `docker inspect` against its own allowed set, the
+allowed shapes accepted (S69, S43, S50), and a read-write source refused
+before anything starts; the seams refused with the shipped build; init;
+verify's refusals; `--descriptor-only` gives package's descriptor with no
+secrets present (F44).
+
+Usage: python3 -B tests/tools/test_rebuild.py   (after `make release-tool release-seams`)
+Prints "REBUILD-CASES <n>" and exits non-zero on any mismatch.
+"""
+
+import contextlib
+import copy
+import hashlib
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+TOOL = ROOT / "tools/rebuild"
+SEAMS_BIN = ROOT / "build/release-seams/target/release/release"
+TESTLOG = [sys.executable, "-B", str(ROOT / "tools/sigsum-testlog")]
+sys.path.insert(0, str(ROOT / "tools"))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import measure  # noqa: E402
+import rebuild_attestation  # noqa: E402
+import test_package as tp  # noqa: E402  (its package module, fake microkit geometry and envelopes)
+
+loader = importlib.machinery.SourceFileLoader("rebuild", str(TOOL))
+spec = importlib.util.spec_from_loader("rebuild", loader)
+rb = importlib.util.module_from_spec(spec)
+loader.exec_module(rb)
+
+IMAGE = "sha256:" + "5e" * 32
+FIRMWARE = b"u-boot stand-in " * 64
+SLOT = measure.BUNDLE_MAX
+RANGES = [(0x1000, 0x400), (0x2000, 0x800), (0x3000, 0x400), (0x3800, 0x400), (0x4000, SLOT), (0x4000 + SLOT, SLOT)]
+GIT_ENV = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": "/nonexistent", "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.org",
+           "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.org"}
+# X's files the fixture repository carries: the identity set and X's tools,
+# copied from this tree, and what rebuilt_fields reads from the source.
+X_FILES = ("tools/measure.py", "docker/Dockerfile", ".cargo/config.toml", "rust-toolchain.toml", "tools/package",
+           "tools/ct_record.py", "tools/waivers.py", "Cargo.lock", "crates/release-seq/src/lib.rs",
+           "host/rust-toolchain.toml")
+LAUNCHER = b"#!/bin/sh\necho SEAMS=0\n"
+IDENTITY_FILES = {"tools/measure.py": "tools/measure.py", "crates/limits": "crates/limits/src/lib.rs",
+                  "docker/Dockerfile": "docker/Dockerfile", ".cargo/config.toml": ".cargo/config.toml",
+                  "rust-toolchain.toml": "rust-toolchain.toml"}
+
+# docker, as tools/rebuild drives it. Every call is logged; containers and
+# volumes live in the state directory. `start` of the build container
+# writes FAKE_BUILD's loader.img, u-boot.bin and boot.desc where the
+# release's build puts them and FAKE_CT as make ct's status ("none": no
+# status file). FAKE_DOCKER_VARIANT: <role>-rw-source (the source mount
+# shows read-write), volume-exists.
+FAKE_DOCKER = r'''#!/usr/bin/env python3
+import json, os, pathlib, shutil, sys
+state = pathlib.Path(os.environ["FAKE_DOCKER_STATE"])
+variant = os.environ.get("FAKE_DOCKER_VARIANT", "")
+args = sys.argv[1:]
+with open(state / "log", "a") as f:
+    f.write(json.dumps(args) + "\n")
+box = lambda name: state / "containers" / f"{name}.json"
+if args[:2] == ["image", "inspect"]:
+    if args[-1] != os.environ["FAKE_DOCKER_IMAGE"]:
+        sys.exit("Error response from daemon: No such image: " + args[-1])
+    print(args[-1])
+    sys.exit(0)
+if args[:2] == ["volume", "inspect"]:
+    sys.exit(0 if variant == "volume-exists" or (state / "volumes" / args[2]).exists() else 1)
+if args[:2] == ["volume", "create"]:
+    (state / "volumes" / args[2]).touch()
+    print(args[2])
+    sys.exit(0)
+if args[:2] == ["volume", "rm"]:
+    (state / "volumes" / args[-1]).unlink(missing_ok=True)
+    sys.exit(0)
+if args[0] == "create":
+    i, name, net, wd, mounts, env = 1, None, None, None, [], []
+    while args[i].startswith("-"):
+        flag, val = args[i], args[i + 1]
+        i += 2
+        if flag == "--name":
+            name = val
+        elif flag == "--network":
+            net = val
+        elif flag == "-w":
+            wd = val
+        elif flag == "-e":
+            env.append(val)
+        elif flag == "--mount":
+            parts = val.split(",")
+            spec = dict(p.split("=", 1) for p in parts if "=" in p)
+            m = {"Type": spec["type"], "Source": spec["src"], "Destination": spec["dst"], "Mode": "",
+                 "RW": "readonly" not in parts, "Propagation": "rprivate"}
+            if spec["type"] == "volume":
+                m.update(Name=spec["src"], Source=f"/var/lib/docker/volumes/{spec['src']}/_data", Driver="local",
+                         Mode="z", Propagation="")
+            mounts.append(m)
+        else:
+            sys.exit(f"fake docker: unknown create flag {flag}")
+    role = "fetch" if "-fetch-" in name else "build"
+    if variant == f"{role}-rw-source":
+        for m in mounts:
+            if m["Destination"] == "/work":
+                m["RW"] = True
+    obj = {"Id": "c0ffee" + name, "Name": "/" + name, "Image": args[i], "Mounts": mounts,
+           "Config": {"Image": args[i], "Env": env + ["PATH=/usr/local/bin:/usr/bin:/bin"], "WorkingDir": wd,
+                      "Cmd": args[i + 1:]},
+           "HostConfig": {"NetworkMode": net, "Binds": None, "Privileged": False, "CapAdd": None, "Devices": [],
+                          "VolumesFrom": None},
+           "State": {"Status": "created", "ExitCode": 0}}
+    box(name).write_text(json.dumps(obj))
+    (state / "inspected" / f"{role}.json").write_text(json.dumps(obj))
+    print(obj["Id"])
+    sys.exit(0)
+if args[0] == "inspect":
+    obj = json.loads(box(args[-1]).read_text())
+    print(obj["State"]["ExitCode"] if args[1] == "--format" else json.dumps([obj]))
+    sys.exit(0)
+if args[0] == "start":
+    obj = json.loads(box(args[-1]).read_text())
+    role = "fetch" if "-fetch-" in args[-1] else "build"
+    with open(state / "started", "a") as f:
+        f.write(role + "\n")
+    if role == "build":
+        out = pathlib.Path(next(m["Source"] for m in obj["Mounts"] if m["Destination"] == "/work/build"))
+        art = pathlib.Path(os.environ["FAKE_BUILD"])
+        (state / "build-saw").write_text(" ".join(sorted(p.name for p in (out / "inputs").iterdir())))
+        shutil.copyfile(art / "loader.img", out / "loader.img")
+        (out / "u-boot-shipped").mkdir()
+        shutil.copyfile(art / "u-boot.bin", out / "u-boot-shipped/u-boot.bin")
+        (out / "desc").mkdir()
+        shutil.copyfile(art / "boot.desc", out / "desc/boot.desc")
+        (out / "host/target/release").mkdir(parents=True)
+        shutil.copyfile(art / "kozane-vm", out / "host/target/release/kozane-vm")
+        ct = os.environ.get("FAKE_CT", "0")
+        if ct != "none":
+            (out / "ct.status").write_text(ct + "\n")
+    obj["State"] = {"Status": "exited", "ExitCode": 0}
+    box(args[-1]).write_text(json.dumps(obj))
+    sys.exit(0)
+if args[0] == "rm":
+    box(args[-1]).unlink(missing_ok=True)
+    sys.exit(0)
+sys.exit("fake docker: unexpected " + " ".join(args))
+'''
+
+
+def run(*cmd, env=None, cwd=None) -> tuple:
+    r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True, env=env, cwd=cwd)
+    return r.returncode, r.stdout + r.stderr
+
+
+def must(*cmd, env=None, cwd=None) -> str:
+    rc, text = run(*cmd, env=env, cwd=cwd)
+    if rc:
+        raise SystemExit(f"fixture step {cmd[:3]} failed: {text}")
+    return text
+
+
+def testlog(*args) -> bytes:
+    r = subprocess.run([*TESTLOG, *args], capture_output=True)
+    if r.returncode:
+        raise SystemExit(f"sigsum-testlog {args[0]} failed: {r.stderr.decode()}")
+    return r.stdout
+
+
+def sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+class Fixture:
+    """X's repository, the release keys, the rebuilder's keys, the build's
+    true outputs and the fake docker."""
+
+    def __init__(self, d: pathlib.Path):
+        self.d = d
+        self.keys = d / "release-keys"
+        must(SEAMS_BIN, "keygen", "--dir", self.keys, "--forbid", ROOT)
+        (self.keys / "sigsum-submitter.pub").write_bytes(testlog("submitter", "--ssh"))
+        self.rbkeys = d / "rebuilder-keys"
+        self.init_text = must(sys.executable, "-B", TOOL, "init", self.rbkeys, "--domain", "example.org")
+        self.truth = d / "truth"
+        self.truth.mkdir()
+        image = bytearray(bytes(range(1, 256)) * 65)[:0x4000] + bytes(2 * SLOT) + bytes(range(1, 256))
+        blob = bytes.fromhex(must(SEAMS_BIN, "trust-blob", "--submitter", self.keys / "sigsum-submitter.pub").strip())
+        image[0x200:0x200 + len(blob)] = blob
+        for at, length in RANGES:
+            image[at:at + length] = bytes(length)
+        self.image = bytes(image)
+        (self.truth / "loader.img").write_bytes(self.image)
+        (self.truth / "boot.desc").write_bytes(measure.pack(len(self.image), RANGES))
+        (self.truth / "u-boot.bin").write_bytes(FIRMWARE)
+        (self.truth / "kozane-vm").write_bytes(LAUNCHER)
+        self.inputs = d / "inputs"
+        self.inputs.mkdir()
+        (self.inputs / "image.toml").write_text('[gateway]\ntls_cert = "tls.der"\n')
+        (self.inputs / "tls.der").write_bytes(b"\x30\x00")
+        self.bin = d / "bin"
+        self.bin.mkdir()
+        self.docker = self.bin / "docker"
+        self.docker.write_text(FAKE_DOCKER)
+        self.docker.chmod(0o755)
+        self.x = d / "x"
+        self.make_x()
+        self.runs = 0
+
+    def git(self, *args) -> str:
+        return must("git", "-C", self.x, "-c", "init.defaultBranch=main", *args, env=GIT_ENV).strip()
+
+    def commit(self, message: str) -> str:
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", message)
+        return self.git("rev-parse", "HEAD")
+
+    def make_x(self):
+        """main: base (the release's commit R) then X (tools/package
+        changed, the tag list). side: R, S1, S2 tagged v0.side (annotated,
+        listed). loose: R, U (unlisted). id-<member>: R, one identity member
+        changed."""
+        x = self.x
+        x.mkdir()
+        self.git("init", "-q")
+        for f in X_FILES:
+            (x / f).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / f, x / f)
+        shutil.copytree(ROOT / "crates/limits", x / "crates/limits", ignore=shutil.ignore_patterns("target"))
+        (x / "Makefile").write_text("MICROKIT_BOARD := kozane_virt_aarch64_el1\n")
+        (x / "docs").mkdir()
+        (x / rb.TAG_LIST).write_text("")
+        self.base = self.commit("base")
+        self.git("checkout", "-q", "-b", "side")
+        (x / "side.txt").write_text("1\n")
+        self.s1 = self.commit("s1")
+        (x / "side.txt").write_text("2\n")
+        self.commit("s2")
+        self.git("tag", "-a", "-m", "side", "v0.side")
+        side_tag = self.git("rev-parse", "v0.side")
+        self.git("checkout", "-q", "-b", "loose", self.base)
+        (x / "loose.txt").write_text("1\n")
+        self.loose = self.commit("loose")
+        self.identity = {}
+        for member, path in IDENTITY_FILES.items():
+            self.git("checkout", "-q", "-b", "id-" + member.replace("/", "-").lstrip("."), self.base)
+            with open(x / path, "a") as f:
+                f.write("\n# changed\n")
+            self.identity[member] = self.commit("id " + member)
+        self.git("checkout", "-q", "main")
+        with open(x / "tools/package", "a") as f:
+            f.write("# X's tools/package differs from the release's (release 2's shape)\n")
+        (x / rb.TAG_LIST).write_text(f"{'1' * 40} v0.absent\n{side_tag} v0.side\n")
+        self.head = self.commit("x")
+
+    def release(self, name: str, commit: str, image: bytes = None, launcher: bytes = LAUNCHER,
+                **override) -> pathlib.Path:
+        """A release of `commit` made and logged with the test keys: its
+        manifest's fields are what a build of `commit` gives, unless
+        overridden."""
+        rel = self.d / f"rel-{name}"
+        rel.mkdir()
+        image = image or self.image
+        desc = (self.truth / "boot.desc").read_bytes()
+        (rel / "published.img").write_bytes(image)
+        (rel / "boot.desc").write_bytes(desc)
+        (rel / "u-boot.bin").write_bytes(FIRMWARE)
+        (rel / "kozane-vm").write_bytes(launcher)
+        seq = rb.RELEASE_SEQ.findall(self.git("show", f"{commit}:crates/release-seq/src/lib.rs") + "\n")[0]
+        fields = {
+            "boot_desc_sha256": sha(desc),
+            "cargo_lock_sha256": sha((ROOT / "Cargo.lock").read_bytes()),
+            "commit": commit,
+            "dev_image": "dockerfile-sha256:" + sha((self.x / "docker/Dockerfile").read_bytes()),
+            "firmware_sha256": sha(FIRMWARE),
+            "kani": "0.68.0",
+            "kozane_vm_sha256": sha((rel / "kozane-vm").read_bytes()),
+            "loader_img_sha256": sha(image),
+            "pcrs": ",".join(p.hex() for p in measure.expected_pcrs(desc, image)),
+            "release_seq": seq,
+            "seams": "1",
+            "verus": "test",
+            "version": "m11-test",
+        } | override
+        (rel / "manifest").write_text(must(SEAMS_BIN, "render", *(f"{k}={v}" for k, v in fields.items())))
+        must(SEAMS_BIN, "sign", "--keys", self.keys, "--manifest", rel / "manifest", "--out", rel / "manifest.sig")
+        message = sha(b"kozane-release-v1\0" + (rel / "manifest").read_bytes() + (rel / "manifest.sig").read_bytes())
+        (self.d / f"{name}.proof").write_bytes(testlog("proof", "--message", message, "--cosigners", "0,1,2",
+                                                       "--submitter", "0"))
+        must(SEAMS_BIN, "check-proof", "--pub", self.keys, "--release", rel, "--proof", self.d / f"{name}.proof",
+             "--out", rel / "manifest.sigsum-proof")
+        return rel
+
+    def rebuild(self, rel: pathlib.Path, *extra, variant="", ct="0", seams=True, image=IMAGE) -> dict:
+        """One `rebuild` run in a fresh work directory and docker state."""
+        self.runs += 1
+        state = self.d / f"docker-{self.runs}"
+        for sub in ("containers", "volumes", "inspected"):
+            (state / sub).mkdir(parents=True)
+        work = self.d / f"work-{self.runs}"
+        env = dict(os.environ, FAKE_DOCKER_STATE=str(state), FAKE_DOCKER_IMAGE=IMAGE, FAKE_DOCKER_VARIANT=variant,
+                   FAKE_BUILD=str(self.truth), FAKE_CT=ct)
+        argv = [sys.executable, "-B", TOOL, "--release", rel, "--release-pub", self.keys, "--inputs", self.inputs,
+                "--image", image, "--keys", self.rbkeys, "--work", work, "--x", self.x, "--docker", self.docker]
+        if seams:
+            argv += ["--release-bin", SEAMS_BIN]
+        rc, text = run(*argv, *extra, env=env)
+        att = work / "attestation"
+        started = (state / "started").read_text().split() if (state / "started").exists() else []
+        log = [json.loads(line) for line in (state / "log").read_text().splitlines()] if (state / "log").exists() \
+            else []
+        return {"rc": rc, "text": text, "work": work, "state": state, "started": started, "log": log,
+                "attestation": att.read_bytes() if att.exists() else None,
+                "fields": rebuild_attestation.parse(att.read_bytes()) if att.exists() else None,
+                "left": sorted(p.name for sub in ("containers", "volumes") for p in (state / sub).iterdir())}
+
+    def verify(self, work: pathlib.Path, *extra) -> tuple:
+        return run(sys.executable, "-B", TOOL, "verify", "--attestation", work / "attestation", "--sig",
+                   work / "attestation.sig", "--pub", self.rbkeys / "rebuilder.pub", "--release-bin", SEAMS_BIN, *extra)
+
+
+def refused(r: dict, needle: str) -> bool:
+    """Refused with `needle`, before any container started and with no
+    attestation."""
+    return r["rc"] == 1 and needle in r["text"] and r["attestation"] is None and r["started"] == []
+
+
+def attests(r: dict, rel: pathlib.Path, commit: str, result: str, ct: str) -> bool:
+    f = r["fields"] or {}
+    return (r["rc"] == 0 and f.get("result") == result and f.get("ct") == ct and f.get("commit") == commit
+            and f.get("image") == IMAGE and f.get("manifest_sha256") == sha((rel / "manifest").read_bytes()))
+
+
+def resign(fx: Fixture, d: pathlib.Path, data: bytes) -> pathlib.Path:
+    """`data` as an attestation signed with the rebuilder's key."""
+    d.mkdir()
+    (d / "attestation").write_bytes(data)
+    must("openssl", "pkeyutl", "-sign", "-inkey", fx.rbkeys / "rebuilder.pem", "-rawin", "-in", d / "attestation",
+         "-out", d / "attestation.sig")
+    return d
+
+
+def rebuild_cases(fx: Fixture) -> list:
+    out = []
+    rel = fx.release("r", fx.base)
+    package_differs = not subprocess.run(["git", "-C", fx.x, "diff", "--quiet", fx.base, fx.head, "--", "tools/package"],
+                                         env=GIT_ENV).returncode == 0
+    r = fx.rebuild(rel)
+    out.append(("allow: release 2's shape (only tools/package differs from X) attests a match with CT pass",
+                package_differs and attests(r, rel, fx.base, "match", "pass"), r["text"]))
+    out.append(("allow: the fetch and then the build container ran, each created and inspected before it started; "
+                "neither container nor the fresh volume is left",
+                r["started"] == ["fetch", "build"] and r["left"] == []
+                and [a[0] for a in r["log"] if a[0] in ("create", "inspect", "start")]
+                == ["create", "inspect", "start", "inspect", "create", "inspect", "start", "inspect"],
+                json.dumps(r["log"])[:2000]))
+    out.append(("allow: the build saw --inputs (image.toml and the file it names)",
+                (r["state"] / "build-saw").exists() and (r["state"] / "build-saw").read_text() == "image.toml tls.der",
+                r["text"]))
+    fetch, build = (" ".join(json.loads((r["state"] / "inspected" / f"{role}.json").read_text())["Config"]["Cmd"])
+                    for role in ("fetch", "build"))
+    host_channel = rb.toolchain(rb.Git(fx.x), "host/rust-toolchain.toml")
+    out.append(("allow: the fetch covers the workspace, ct-harness and host manifests and the build-std targets (F82); "
+                "the build runs make image, make host-launcher under X's host channel and make ct, records ct's "
+                "status, and X's package --descriptor-only (F71)",
+                all(s in fetch for s in ("--manifest-path /work/Cargo.toml --target aarch64-sel4-microkit",
+                                         "--manifest-path /work/tools/ct-harness/Cargo.toml", "-Zbuild-std=",
+                                         f"RUSTUP_TOOLCHAIN={host_channel} cargo fetch --locked --manifest-path "
+                                         "/work/host/Cargo.toml"))
+                and host_channel != rb.toolchain(rb.Git(fx.x))
+                and all(s in build for s in (" image /work/build/u-boot-shipped/u-boot.bin",
+                                             f"RUSTUP_TOOLCHAIN={host_channel} make host-launcher",
+                                             " ct || status=$?",
+                                             "> /work/build/ct.status", "python3 /x/tools/package --descriptor-only",
+                                             "--board kozane_virt_aarch64_el1 --config release")), fetch + "\n" + build))
+    rc, text = fx.verify(r["work"], "--manifest", rel / "manifest")
+    out.append(("allow: rebuild verify accepts the match under the rebuilder's key and the manifest",
+                rc == 0 and "a match with CT pass" in text, text))
+    allow = r
+
+    r = fx.rebuild(rel, ct="2")
+    rc, text = fx.verify(r["work"])
+    out.append(("ct: a seeded make ct failure is attested as ct=fail, and verify does not count it (T84)",
+                attests(r, rel, fx.base, "match", "fail") and rc == 1 and "not a counted match" in text,
+                r["text"] + text))
+    r = fx.rebuild(rel, ct="none")
+    out.append(("ct: no CT status from the build refuses (T100)",
+                r["rc"] == 1 and "no CT result" in r["text"] and r["attestation"] is None, r["text"]))
+    r = fx.rebuild(rel, ct="pass")
+    out.append(("ct: a CT status that is not an exit status refuses (T100)",
+                r["rc"] == 1 and "is not an exit status" in r["text"] and r["attestation"] is None, r["text"]))
+
+    flipped = bytearray(fx.image)
+    flipped[0x10] ^= 1
+    tampered = fx.release("tampered", fx.base, image=bytes(flipped))
+    r = fx.rebuild(tampered)
+    rc, text = fx.verify(r["work"])
+    out.append(("tamper: a reference manifest made for another image and signed with the test key attests "
+                "mismatch:loader_img_sha256", attests(r, tampered, fx.base, "mismatch:loader_img_sha256", "pass")
+                and rc == 1, r["text"] + text))
+
+    other_launcher = fx.release("launcher", fx.base, launcher=LAUNCHER + b"# another build\n")
+    r = fx.rebuild(other_launcher)
+    out.append(("tamper: a release whose shipped kozane-vm is not the one its commit builds attests "
+                "mismatch:kozane_vm_sha256", attests(r, other_launcher, fx.base, "mismatch:kozane_vm_sha256", "pass"),
+                r["text"]))
+
+    dirty = fx.x / "untracked.txt"
+    dirty.write_text("x\n")
+    r = fx.rebuild(rel)
+    dirty.unlink()
+    out.append(("deny: X with an untracked file", refused(r, "has uncommitted changes"), r["text"]))
+    package = fx.x / "tools/package"
+    kept = package.read_bytes()
+    package.write_bytes(kept + b"# edited\n")
+    r = fx.rebuild(rel)
+    package.write_bytes(kept)
+    out.append(("deny: X with a modified tracked file", refused(r, "has uncommitted changes"), r["text"]))
+
+    other_docker = fx.release("dockerfile", fx.base, dev_image="dockerfile-sha256:" + "00" * 32)
+    r = fx.rebuild(other_docker)
+    out.append(("deny: a manifest whose dev_image is not X's Dockerfile", refused(r, "is not X's Dockerfile"), r["text"]))
+
+    r = fx.rebuild(fx.release("loose", fx.loose))
+    out.append(("deny: a commit reachable from neither X nor a listed tag (F53)", refused(r, "is not reachable"),
+                r["text"]))
+    listed = fx.release("listed", fx.s1)
+    r = fx.rebuild(listed)
+    out.append(("allow: an ancestor of a listed tag, not of X (6d2deba's shape, T60)",
+                attests(r, listed, fx.s1, "match", "pass"), r["text"]))
+
+    for member, commit in fx.identity.items():
+        r = fx.rebuild(fx.release("id-" + member.replace("/", "-").lstrip("."), commit))
+        out.append((f"deny: {member} differs between the release's commit and X (F85)",
+                    refused(r, f"{IDENTITY_FILES[member]} differ between") , r["text"]))
+
+    r = fx.rebuild(rel, variant="build-rw-source")
+    out.append(("deny: a build container whose source mount is read-write is refused before anything starts (S43)",
+                r["rc"] == 1 and "the build container's mount at /work is read-write" in r["text"]
+                and r["started"] == ["fetch"] and r["attestation"] is None and r["left"] == [], r["text"]))
+    r = fx.rebuild(rel, variant="fetch-rw-source")
+    out.append(("deny: a fetch container whose source mount is read-write never starts (S50)",
+                r["rc"] == 1 and "the fetch container's mount at /work is read-write" in r["text"]
+                and r["started"] == [] and r["left"] == [], r["text"]))
+    r = fx.rebuild(rel, variant="volume-exists")
+    out.append(("deny: an existing cargo volume", refused(r, "already exists; every rebuild takes a fresh one"),
+                r["text"]))
+    r = fx.rebuild(rel, image="kozane-dev:latest")
+    out.append(("deny: --image by tag", refused(r, "is not an image ID"), r["text"]))
+    r = fx.rebuild(rel, image="sha256:" + "77" * 32)
+    out.append(("deny: an image docker does not have", refused(r, "docker does not know image"), r["text"]))
+    r = fx.rebuild(rel, seams=False)
+    out.append(("deny: --x and --docker with the shipped release build", refused(r, "are test seams"), r["text"]))
+
+    out += shape_cases(fx, allow)
+    out += verify_cases(fx, allow, rel)
+    return out
+
+
+def shape_cases(fx: Fixture, allow: dict) -> list:
+    """S69: each container's inspect output against its own allowed set."""
+    volume = next(a[2] for a in allow["log"] if a[:2] == ["volume", "create"])
+    channel = rb.toolchain(rb.Git(fx.x))
+    want = {role: rb.shape(role, IMAGE, allow["work"], volume, channel) for role in ("fetch", "build")}
+    seen = {role: json.loads((allow["state"] / "inspected" / f"{role}.json").read_text()) for role in want}
+    key_mount = {"Type": "bind", "Source": "/home/owner/keys", "Destination": "/keys", "Mode": "", "RW": False,
+                 "Propagation": "rprivate"}
+
+    def changed(role, edit):
+        obj = copy.deepcopy(seen[role])
+        edit(obj)
+        return rb.check_container(role, obj, want[role])
+
+    def mount_at(obj, dst):
+        return next(m for m in obj["Mounts"] if m["Destination"] == dst)
+
+    cases = [
+        ("fetch: the allowed shape (source read-only, the cargo volume, outside the tree, CARGO_HOME and "
+         "RUSTUP_TOOLCHAIN)", None, rb.check_container("fetch", seen["fetch"], want["fetch"])),
+        ("build: the allowed shape (source and X tools read-only, the output directory, the cargo volume, no network)",
+         None, rb.check_container("build", seen["build"], want["build"])),
+        ("fetch: a read-write source", "the fetch container's mount at /work is read-write",
+         changed("fetch", lambda o: mount_at(o, "/work").update(RW=True))),
+        ("build: a read-write source", "the build container's mount at /work is read-write",
+         changed("build", lambda o: mount_at(o, "/work").update(RW=True))),
+        ("build: a read-write X tools mount", "the build container's mount at /x is read-write",
+         changed("build", lambda o: mount_at(o, "/x").update(RW=True))),
+        ("fetch: a key mount", "mounts /home/owner/keys at /keys, outside its allowed set",
+         changed("fetch", lambda o: o["Mounts"].append(key_mount))),
+        ("build: a key mount", "mounts /home/owner/keys at /keys, outside its allowed set",
+         changed("build", lambda o: o["Mounts"].append(key_mount))),
+        ("fetch: the output directory mounted (not in its set)", "outside its allowed set",
+         changed("fetch", lambda o: o["Mounts"].append(copy.deepcopy(mount_at(seen["build"], "/work/build"))))),
+        ("build: X's tools mount missing", "lacks its mount at /x",
+         changed("build", lambda o: o["Mounts"].remove(mount_at(o, "/x")))),
+        ("build: the source from another directory", "is bind /elsewhere",
+         changed("build", lambda o: mount_at(o, "/work").update(Source="/elsewhere"))),
+        ("fetch: the working directory inside the tree", "working directory is '/work'",
+         changed("fetch", lambda o: o["Config"].update(WorkingDir="/work"))),
+        ("fetch: no CARGO_HOME", f"does not hold CARGO_HOME={rb.CARGO_HOME}",
+         changed("fetch", lambda o: o["Config"].update(Env=[e for e in o["Config"]["Env"]
+                                                            if not e.startswith("CARGO_HOME=")]))),
+        ("fetch: another RUSTUP_TOOLCHAIN", f"does not hold RUSTUP_TOOLCHAIN={channel}",
+         changed("fetch", lambda o: o["Config"]["Env"].append("RUSTUP_TOOLCHAIN=stable"))),
+        ("build: a network", "network is 'bridge'",
+         changed("build", lambda o: o["HostConfig"].update(NetworkMode="bridge"))),
+        ("build: a -v bind", "has Binds",
+         changed("build", lambda o: o["HostConfig"].update(Binds=["/home/owner/.ssh:/ssh:ro"]))),
+        ("build: privileged", "is privileged", changed("build", lambda o: o["HostConfig"].update(Privileged=True))),
+        ("build: another image", "runs sha256:", changed("build", lambda o: o.update(Image="sha256:" + "00" * 32))),
+    ]
+    return [(f"inspect {name}", (problems == []) if needle is None else any(needle in p for p in problems),
+             "\n".join(problems) or "accepted") for name, needle, problems in cases]
+
+
+def verify_cases(fx: Fixture, allow: dict, rel: pathlib.Path) -> list:
+    out = []
+    data = allow["attestation"]
+    sig = (allow["work"] / "attestation.sig").read_bytes()
+    bad = fx.d / "bad-sig"
+    bad.mkdir()
+    (bad / "attestation").write_bytes(data)
+    (bad / "attestation.sig").write_bytes(bytes([sig[0] ^ 1]) + sig[1:])
+    rc, text = fx.verify(bad)
+    out.append(("verify deny: a signature with one byte changed", rc == 1 and "verif" in text
+                and "a match with CT pass" not in text, text))
+    no_ct = resign(fx, fx.d / "no-ct", data.replace(b"ct=pass\n", b""))
+    rc, text = fx.verify(no_ct)
+    out.append(("verify deny: an attestation with no ct line, signed by the rebuilder (T100)",
+                rc == 1 and "field lines" in text, text))
+    rc, text = fx.verify(allow["work"], "--manifest", fx.d / "rel-tampered" / "manifest")
+    out.append(("verify deny: --manifest of another release", rc == 1 and "the attestation names manifest" in text,
+                text))
+    return out
+
+
+def classification_cases(fx: Fixture) -> list:
+    out = []
+    ref = rb.parse_manifest((fx.d / "rel-r" / "manifest").read_bytes())
+    keys = re.search(r"pub const KEYS: \[&str; \d+\] = \[(.*?)\];", (ROOT / "tools/release/src/manifest.rs").read_text(),
+                     re.S)[1]
+    manifest_keys = set(re.findall(r'"([a-z0-9_]+)"', keys))
+    out.append(("classify: every manifest key tools/release knows is compared or excluded, and no other",
+                set(rb.COMPARED) | set(rb.EXCLUDED) == manifest_keys and not set(rb.COMPARED) & set(rb.EXCLUDED),
+                f"{sorted(manifest_keys ^ (set(rb.COMPARED) | set(rb.EXCLUDED)))}"))
+    out.append(("match: the manifest's own fields as rebuilt", rb.first_mismatch(ref, dict(ref)) is None, ""))
+    for key in sorted(ref):
+        rebuilt = dict(ref, **{key: ref[key] + "0"})
+        got = rb.first_mismatch(ref, rebuilt)
+        if key in rb.COMPARED:
+            out.append((f"mismatch: {key} alone differing is mismatch:{key}", got == key, f"got {got}"))
+    excluded = dict(ref, **{k: ref[k] + "0" for k in rb.EXCLUDED})
+    out.append(("match: the excluded fields differing", rb.first_mismatch(ref, excluded) is None, ""))
+    absent = {k: v for k, v in ref.items() if k != "boot_desc_sha256"}
+    got = rb.first_mismatch(absent, dict(absent))
+    out.append(("mismatch: a field absent on both sides is not equal", got == "boot_desc_sha256", f"got {got}"))
+    try:
+        rb.first_mismatch(dict(ref, new_field="1"), dict(ref, new_field="1"))
+        out.append(("deny: an unclassified field", False, "accepted"))
+    except rb.Refused as e:
+        out.append(("deny: an unclassified field", "new_field" in str(e), str(e)))
+    return out
+
+
+def init_cases(fx: Fixture) -> list:
+    out = []
+    kd = fx.rbkeys
+    line = (kd / "rebuilder.pub").read_text()
+    fp = rb.ssh_fingerprint(line)
+    toml = (kd / "sigsum-submit.toml").read_text()
+    out.append(("init: the signing key, its OpenSSH line and fingerprint, the submitter key and the config",
+                line.startswith("ssh-ed25519 ") and f"rebuilder signing key {fp}" in fx.init_text
+                and "rebuilder submitter key SHA256:" in fx.init_text and "TXT _sigsum_v1.example.org = " in fx.init_text
+                and (kd / "sigsum-submitter").is_file() and f'key = "{kd / "sigsum-submitter"}"' in toml
+                and oct(kd.stat().st_mode & 0o777) == "0o700"
+                and oct((kd / "rebuilder.pem").stat().st_mode & 0o777) == "0o600", fx.init_text))
+    rc, text = run(sys.executable, "-B", TOOL, "init", kd, "--domain", "example.org")
+    out.append(("init deny: a key directory that is not empty", rc == 1 and "is not empty" in text, text))
+    rc, text = run(sys.executable, "-B", TOOL, "init", ROOT / "build" / "rebuilder-keys", "--domain", "example.org")
+    out.append(("init deny: a key directory inside the repository", rc == 1 and "inside the repository" in text, text))
+    return out
+
+
+def descriptor_case(d: pathlib.Path, variant: str = None) -> list:
+    """tools/package's build() and --descriptor-only over the same fake
+    microkit (test_package's geometry): the same boot.desc, and the
+    descriptor-only run with no secrets present runs no mksecrets and no
+    policy tool. Returns the errors."""
+    pkg = tp.pkg
+    real_run, real_argv = pkg.subprocess.run, sys.argv
+    calls = []
+    (d / "slot.bin").write_bytes(bytes(SLOT))
+    (d / "system.xml").write_text(tp.SYSTEM.replace("slot-placeholder.bin", str(d / "slot.bin")))
+    (d / "placeholder.img").write_bytes(tp.BUILD_IMG)
+    (d / "u-boot.bin").write_bytes(FIRMWARE)
+
+    def arg(cmd, flag):
+        return cmd[cmd.index(flag) + 1]
+
+    def fake_run(cmd, check=False, **_):
+        calls.append(cmd)
+        if "mksecrets" in cmd and "audit-public" in cmd:
+            pathlib.Path(arg(cmd, "--out")).write_text(tp.AUDIT_PUB)
+        elif "mksecrets" in cmd:
+            mr = {"key": "secrets", "pq": "pq_secrets", "tls": "tls_secrets", "audit": "audit_secrets"}[arg(cmd, "--kind")]
+            pathlib.Path(arg(cmd, "--out")).write_bytes(tp.envelope(mr))
+        elif cmd[:2] == ["policy", "node-digest"]:
+            pathlib.Path(arg(cmd, "--out")).write_text(tp.NODE_DIGEST)
+        elif cmd[0] != "cargo":
+            img = bytearray(tp.BUILD_IMG)
+            system = pkg.ET.fromstring(pathlib.Path(cmd[1]).read_text())
+            for mr, at in (("secrets", tp.KEY_AT), ("pq_secrets", tp.PQ_AT), ("tls_secrets", tp.TLS_AT),
+                           ("audit_secrets", tp.AUDIT_AT), ("policy_a", tp.SLOT_A_AT), ("policy_b", tp.SLOT_B_AT)):
+                prefill = [m.get("prefill_path") for m in system.iter("memory_region") if m.get("name") == mr][0]
+                data = pathlib.Path(prefill).read_bytes()
+                img[at:at + len(data)] = data
+            pathlib.Path(arg(cmd, "-o")).write_bytes(bytes(img))
+
+    class A:
+        system, image, firmware, policy, search_path, board, config, microkit, gateway_config, policy_bin = (
+            str(d / "system.xml"), str(d / "placeholder.img"), str(d / "u-boot.bin"), "p", "s", "b", "c",
+            "microkit", "gw/gateway.toml", "policy")
+
+    pkg.subprocess.run = fake_run
+    errors = []
+    try:
+        staging = d / "staging"
+        staging.mkdir()
+        with contextlib.redirect_stdout(io.StringIO()) as printed:
+            status = pkg.build(A, tp.BLOBS, tp.SRK, staging)
+        if status != 0:
+            return [f"package's build failed: {printed.getvalue()}"]
+        calls.clear()
+        argv = ["package", "--descriptor-only", "--out", str(d / "desc"), "--system", A.system, "--policy", "p",
+                "--image", A.image, "--search-path", "s", "--board", "b", "--config", "c", "--microkit", "microkit"]
+        if variant == "with-secrets":
+            argv += ["--secrets", str(d / "secrets.bin")]
+        sys.argv = argv
+        with contextlib.redirect_stdout(io.StringIO()) as printed, contextlib.redirect_stderr(io.StringIO()) as err:
+            try:
+                status = pkg.main()
+            except SystemExit as e:
+                status = f"exit {e.code}"
+        if variant == "with-secrets":
+            return [] if status == "exit 2" and "takes no secrets" in err.getvalue() and not calls \
+                else [f"--descriptor-only with --secrets was not refused: {status} {err.getvalue()}"]
+        if status != 0:
+            return [f"--descriptor-only failed ({status}): {printed.getvalue()}{err.getvalue()}"]
+        if sorted(p.name for p in (d / "desc").iterdir()) != ["boot.desc"]:
+            errors.append(f"OUT holds {sorted(p.name for p in (d / 'desc').iterdir())}")
+        if (d / "desc/boot.desc").read_bytes() != (staging / "boot.desc").read_bytes():
+            errors.append("--descriptor-only's boot.desc is not package's")
+        if any("mksecrets" in c or c[:1] == ["policy"] for c in calls):
+            errors.append(f"--descriptor-only ran a secrets or policy tool: {calls}")
+        if [c[0] for c in calls if c[0] != "cargo"] != ["microkit"]:
+            errors.append(f"--descriptor-only ran microkit other than once: {calls}")
+        return errors
+    finally:
+        pkg.subprocess.run, sys.argv = real_run, real_argv
+
+
+def main() -> int:
+    os.umask(0o022)
+    if not SEAMS_BIN.is_file():
+        print(f"FAIL {SEAMS_BIN} is missing; run make release-seams")
+        print("REBUILD-CASES 0")
+        return 1
+    results = []
+    with tempfile.TemporaryDirectory(prefix="test-rebuild-") as tmp:
+        d = pathlib.Path(tmp)
+        fx = Fixture(d)
+        results += init_cases(fx)
+        results += rebuild_cases(fx)
+        results += classification_cases(fx)
+        for name, variant in (("descriptor-only: package's boot.desc for the same build, no secrets present", None),
+                              ("descriptor-only deny: a secret given with it", "with-secrets")):
+            sub = d / f"desc-{variant}"
+            sub.mkdir()
+            errors = descriptor_case(sub, variant)
+            results.append((name, errors == [], "\n".join(errors)))
+    bad = 0
+    for name, ok, text in results:
+        bad += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f"\n  {text.strip()[:3000]}"))
+    print(f"REBUILD-CASES {len(results)}")
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

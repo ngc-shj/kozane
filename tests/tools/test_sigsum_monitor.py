@@ -5,7 +5,11 @@ releases from test_release's fixture under the seams verifier, an owner
 ack key made with ssh-keygen, and gateway consoles from test_audit_verify's
 device model, shipped as tools/capture-ship's segments into an inbox owned
 by the test's uid (--inbox-uid), with provisioning records signed by
-`tools/provision record-sign` under record keys made for the run. The
+`tools/provision record-sign` under record keys made for the run, and
+rebuild attestations (D17) written here, signed by rebuilder keys made for
+the run, with test-log proofs under their own submitter keys, checked by
+the seams `release` and sigsum-go's `sigsum-verify` (a stand-in where one
+verifier must refuse alone). The
 genesis pin (M10 Phase 4 D6) is the fixture roster's digest, which the real
 pinned `policy` carries. The spool child's hooks (--test-hook) and a stub
 audit-verify (--audit-verify) stand in for a hung, crashed or truncated
@@ -17,6 +21,7 @@ Usage: python3 -B tests/tools/test_sigsum_monitor.py
 Prints "MONITOR-CASES <n>" and exits non-zero on any mismatch.
 """
 
+import base64
 import hashlib
 import http.server
 import importlib.machinery
@@ -57,6 +62,11 @@ NONCE1, NONCE2 = "1" * 32, "2" * 32
 # D6: four checkpoint intervals of an idle node.
 WAIT = 4 * hostspec.audit_const("HEARTBEAT_S") * hostspec.audit_const("CHECKPOINT_EVERY")
 HEARTBEAT_S = hostspec.audit_const("HEARTBEAT_S")
+# D17: rebuilders, each a signing key and its own submitter key.
+COMMIT = "0123456789" * 4
+REBUILD_GRACE = 7 * DAY
+RB_A, RB_A_SUB = TL.Key("rebuilder-a"), TL.Key("rebuilder-a-submitter")
+RB_B, RB_B_SUB = TL.Key("rebuilder-b"), TL.Key("rebuilder-b-submitter")
 
 
 class World:
@@ -105,7 +115,15 @@ class World:
         assert rc == 0, out
         rc, out = test_release.attach_proof(self.rel_dir, "rel2")
         assert rc == 0, out
+        # A release at a 40-hex commit, as a rebuild attestation names one
+        # (D16): `make` names this tree's, which may be dirty.
+        rebuilt = self.rel_dir / "rebuilt"
+        rebuilt.mkdir()
+        for name in ("keys", "pkg"):
+            (rebuilt / name).symlink_to(self.rel_dir / name)
+        assert test_release.signed_release(rebuilt, COMMIT)
         self.releases = {name: self.rel_dir / name for name in ("rel", "rel2")}
+        self.releases["rb"] = rebuilt / "rel"
         self.release_msgs = {name: hashlib.sha256(b"kozane-release-v1\0" + (p / "manifest").read_bytes()
                                                   + (p / "manifest.sig").read_bytes()).digest()
                              for name, p in self.releases.items()}
@@ -2219,6 +2237,212 @@ def case_migrated_acceptance_of_an_ended_boot(d):
             and f"cleared {ident}" in out4, out1 + out2 + out3 + out4)
 
 
+# --- rebuilders (D17) ------------------------------------------------------
+
+
+def fingerprint(key) -> str:
+    blob = base64.b64decode(key.ssh().split()[1])
+    return "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+
+
+def enrol_rebuilder(c: Case, name: str, key, submitter, pub_fp=None) -> tuple:
+    (c.d / f"{name}.pub").write_text(key.ssh())
+    (c.d / f"{name}-submitter.pub").write_text(submitter.ssh())
+    return c.monitor("enrol-rebuilder", name, "--pub", c.d / f"{name}.pub", "--pub-fingerprint", pub_fp or fingerprint(key),
+                     "--submitter", c.d / f"{name}-submitter.pub", "--submitter-fingerprint", fingerprint(submitter))
+
+
+def manifest_of(rel: str) -> str:
+    return hashlib.sha256((W.releases[rel] / "manifest").read_bytes()).hexdigest()
+
+
+def attestation(rel: str = "rb", domain: str = "kozane-rebuild-v1", **fields) -> bytes:
+    """D16's text, written here (not by tools/rebuild_attestation.py); a
+    field given as None is left out."""
+    fields = {"manifest_sha256": manifest_of(rel), "commit": COMMIT, "result": "match", "image": "sha256:" + "ee" * 32,
+              "ct": "pass", **fields}
+    return (domain + "\n" + "".join(f"{k}={v}\n" for k, v in fields.items() if v is not None)).encode()
+
+
+def rebuild_message(att: bytes, signer=RB_A) -> bytes:
+    return hashlib.sha256(b"kozane-rebuild-v1\0" + att + signer.sign(att)).digest()
+
+
+def rebuild_files(c: Case, att: bytes, signer=RB_A, submitter=RB_A_SUB, message: bytes = None,
+                  cosigners=(0, 1, 2)) -> list:
+    """The attestation, its signature and a test-log proof of its rebuild
+    message (or `message`), as files."""
+    sig = signer.sign(att)
+    proof = TL.render(TL.make(message or rebuild_message(att, signer), submitter=submitter, cosigners=cosigners))
+    n = len(list(c.d.glob("attestation-*")))
+    paths = [c.d / f"attestation-{n}", c.d / f"attestation-{n}.sig", c.d / f"attestation-{n}.proof"]
+    for path, data in zip(paths, (att, sig, proof)):
+        path.write_bytes(data)
+    return paths
+
+
+def go_stub(c: Case, verdict: str) -> list:
+    """`--sigsum-verify` to a sigsum-go stand-in and its version record."""
+    tool = c.d / "go/bin/sigsum-verify"
+    tool.parent.mkdir(parents=True)
+    tool.write_text("#!/bin/sh\ncat > /dev/null\n" + verdict + "\n")
+    tool.chmod(0o755)
+    (c.d / "go/SOURCE").write_text("v1.0.0\n")
+    return ["--sigsum-verify", tool]
+
+
+def rebuild_case(d, entries=(), rebuilders=(("a", RB_A, RB_A_SUB),), time=TL.TIME, now=NOW) -> Case:
+    """Release rb acked at `now`, the rebuilders enrolled."""
+    c = Case(d, bundles() + list(entries), time=time)
+    rc, out = c.monitor("ack", W.releases["rb"], ack_sig(d, "rb"), now=now)
+    assert rc == 0, out
+    for name, key, submitter in rebuilders:
+        rc, out = enrol_rebuilder(c, name, key, submitter)
+        assert rc == 0, out
+    return c
+
+
+def match_state(c: Case) -> str:
+    Gw(c).enrol_new()
+    rc, out = c.monitor("status", "gw1")
+    return out
+
+
+def case_rebuild_match_counted(d):
+    c = rebuild_case(d)
+    rc, out = c.monitor("receive-attestation", *rebuild_files(c, attestation()))
+    status = match_state(c)
+    return (rc == 0 and "counted" in out and f"release {checksum(W.release_msgs['rb'])}: manifest_sha256="
+            f"{manifest_of('rb')} match=yes" in status, out + status)
+
+
+def attestation_refused(d, needle, att=None, extra=(), rebuilders=(("a", RB_A, RB_A_SUB),), **kw) -> tuple:
+    c = rebuild_case(d, rebuilders=rebuilders)
+    files = rebuild_files(c, att or attestation(), **kw)
+    flags = go_stub(c, extra) if isinstance(extra, str) else list(extra)
+    before = c.snapshot()
+    return unchanged(c, before, *c.monitor("receive-attestation", *files, *flags), needle)
+
+
+def case_rebuild_unenrolled_signing_key(d):
+    return attestation_refused(d, "verifies under no enrolled rebuilder's signing key", signer=TL.Key("stranger-rebuilder"))
+
+
+def case_rebuild_manifest_of_no_acked_release(d):
+    return attestation_refused(d, f"manifest_sha256={manifest_of('rel')} is no acked release's",
+                               attestation(manifest_sha256=manifest_of("rel")))
+
+
+def case_rebuild_commit_not_the_manifests(d):
+    return attestation_refused(d, f"commit={'f' * 40} is not release", attestation(commit="f" * 40))
+
+
+def case_rebuild_proof_under_another_rebuilders_key(d):
+    return attestation_refused(d, "release check-rebuild-proof:", rebuilders=(("a", RB_A, RB_A_SUB), ("b", RB_B, RB_B_SUB)),
+                               submitter=RB_B_SUB)
+
+
+def case_rebuild_domain_line_not_first(d):
+    return attestation_refused(d, "does not begin with the kozane-rebuild-v1 line", attestation(domain="kozane-rebuild-v2"))
+
+
+def case_rebuild_ct_fail(d):
+    """T84, T95: ct=fail is a ct-fail finding at once, not counted."""
+    c = rebuild_case(d)
+    rc, out = c.monitor("receive-attestation", *rebuild_files(c, attestation(ct="fail")))
+    status = match_state(c)
+    return rc == 1 and "ct-fail: rebuilder a's attestation" in out and "match=no" in status, out + status
+
+
+def case_rebuild_ct_missing(d):
+    return attestation_refused(d, "field lines, not 5", attestation(ct=None))
+
+
+def case_rebuild_ct_unknown(d):
+    return attestation_refused(d, "ct='garbage' is not a value", attestation(ct="garbage"))
+
+
+def case_rebuild_proof_for_another_leaf(d):
+    return attestation_refused(d, "release check-rebuild-proof:", message=hashlib.sha256(b"another leaf").digest())
+
+
+def case_rebuild_check_rebuild_proof_refusing_alone(d):
+    """T53: sigsum-go accepts (a stand-in), release refuses (quorum short)."""
+    return attestation_refused(d, "release check-rebuild-proof:", extra="exit 0", cosigners=(1,))
+
+
+def case_rebuild_sigsum_verify_refusing_alone(d):
+    """T53: release accepts, sigsum-go refuses (a stand-in)."""
+    return attestation_refused(d, "the verifiers disagree", extra="echo 'Sigsum proof failed to verify: stub' >&2; exit 1")
+
+
+def case_rebuild_mismatch_is_a_finding(d):
+    """A mismatch: a finding at once, its leaf accounted, the release's
+    match state still "no" (T72)."""
+    att = attestation(result="mismatch:pcrs")
+    c = rebuild_case(d, entries=[(rebuild_message(att), RB_A_SUB)])
+    rc1, out1 = c.monitor("receive-attestation", *rebuild_files(c, att))
+    rc2, out2 = c.run()
+    status = match_state(c)
+    return (rc1 == 1 and "mismatch: rebuilder a rebuilt release" in out1 and "result=mismatch:pcrs" in out1 and rc2 == 1
+            and "mismatch: rebuilder a" in out2 and "unaccounted" not in out2 and "match=no" in status,
+            out1 + out2 + status)
+
+
+def unrebuilt_case(d, after: int) -> tuple:
+    """A release acked at NOW, no attestation, run at NOW + `after`."""
+    c = rebuild_case(d, time=NOW + after - HOUR)
+    return c.run(now=NOW + after)
+
+
+def case_unrebuilt_absent_a_second_before_the_grace(d):
+    rc, out = unrebuilt_case(d, REBUILD_GRACE - 1)
+    return rc == 0 and "unrebuilt" not in out, out
+
+
+def case_unrebuilt_raised_a_second_after_the_grace(d):
+    rc, out = unrebuilt_case(d, REBUILD_GRACE + 1)
+    return rc == 1 and f"unrebuilt: release {checksum(W.release_msgs['rb'])}" in out, out
+
+
+def case_unrebuilt_migrated_ack(d):
+    """T48: a migrated ack's time is the migrate time."""
+    c, g, dev, line = m10_case(d)
+    c.monitor("migrate", "--release", W.releases["rel"], now=NOW)
+    c.regrow(bundles(), time=NOW + REBUILD_GRACE - HOUR)
+    rc1, out1 = c.run(now=NOW + REBUILD_GRACE - 1)
+    rc2, out2 = c.run(now=NOW + REBUILD_GRACE + 1)
+    return ("unrebuilt" not in out1 and rc2 == 1 and f"unrebuilt: release {checksum(W.release_msgs['rel'])}" in out2,
+            out1 + out2)
+
+
+def case_rebuild_attestation_before_its_leaf(d):
+    att = attestation()
+    c = rebuild_case(d)
+    rc1, out1 = c.monitor("receive-attestation", *rebuild_files(c, att))
+    c.regrow(bundles() + [(rebuild_message(att), RB_A_SUB)])
+    rc2, out2 = c.run()
+    return rc1 == 0 and rc2 == 0 and "FINDING" not in out2, out1 + out2
+
+
+def case_rebuild_leaf_before_its_attestation(d):
+    """The rebuilder's submitter key is watched: its leaf is unaccounted
+    until the attestation arrives."""
+    att = attestation()
+    c = rebuild_case(d, entries=[(rebuild_message(att), RB_A_SUB)])
+    rc1, out1 = c.run()
+    rc2, out2 = c.monitor("receive-attestation", *rebuild_files(c, att))
+    rc3, out3 = c.run()
+    return (rc1 == 1 and "unaccounted: leaf 2" in out1 and rc2 == 0 and rc3 == 0 and "FINDING" not in out3,
+            out1 + out2 + out3)
+
+
+def case_enrol_rebuilder_another_fingerprint(d):
+    c = rebuild_case(d, rebuilders=())
+    before = c.snapshot()
+    return unchanged(c, before, *enrol_rebuilder(c, "a", RB_A, RB_A_SUB, pub_fp=fingerprint(RB_B)), "not the compared")
+
+
 CASES = [
     ("bundles accounted, the checkpoint advanced", case_bundles_accounted),
     ("a head equal to the checkpoint leaves it unchanged", case_head_unchanged),
@@ -2400,6 +2624,26 @@ CASES = [
     ("drop-capture refuses an empty reason", case_drop_capture_without_a_reason),
     ("an acceptance after the last checkpoint of a boot that ended stays until cleared",
      case_migrated_acceptance_of_an_ended_boot),
+    ("a rebuild match is counted: the release's match state is yes", case_rebuild_match_counted),
+    ("a rebuild attestation under no enrolled signing key is refused", case_rebuild_unenrolled_signing_key),
+    ("a rebuild attestation naming no acked release's manifest is refused", case_rebuild_manifest_of_no_acked_release),
+    ("a rebuild attestation naming another commit than the manifest's is refused", case_rebuild_commit_not_the_manifests),
+    ("a rebuild proof under another rebuilder's submitter key is refused", case_rebuild_proof_under_another_rebuilders_key),
+    ("a rebuild attestation without its domain line first is refused", case_rebuild_domain_line_not_first),
+    ("a rebuild attestation with ct=fail is a ct-fail finding, not counted", case_rebuild_ct_fail),
+    ("a rebuild attestation without a ct line is refused", case_rebuild_ct_missing),
+    ("a rebuild attestation with an unknown ct is refused", case_rebuild_ct_unknown),
+    ("a rebuild proof for another leaf is refused", case_rebuild_proof_for_another_leaf),
+    ("a rebuild proof release check-rebuild-proof alone refuses is refused (T53)",
+     case_rebuild_check_rebuild_proof_refusing_alone),
+    ("a rebuild proof sigsum-verify alone refuses is refused (T53)", case_rebuild_sigsum_verify_refusing_alone),
+    ("a rebuild mismatch is a finding at once, the match state stays no", case_rebuild_mismatch_is_a_finding),
+    ("unrebuilt is absent a second before REBUILD_GRACE", case_unrebuilt_absent_a_second_before_the_grace),
+    ("unrebuilt is raised a second after REBUILD_GRACE", case_unrebuilt_raised_a_second_after_the_grace),
+    ("unrebuilt runs from a migrated ack's migrate time (T48)", case_unrebuilt_migrated_ack),
+    ("a rebuild attestation before its leaf", case_rebuild_attestation_before_its_leaf),
+    ("a rebuild leaf before its attestation", case_rebuild_leaf_before_its_attestation),
+    ("enrol-rebuilder refuses a fingerprint other than the compared one", case_enrol_rebuilder_another_fingerprint),
 ]
 
 

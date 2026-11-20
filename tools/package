@@ -16,6 +16,14 @@ Usage: package --secrets FILE --pq-secrets FILE --tls-secrets FILE
                --gen-config gen_config.h --search-path DIR --board BOARD
                --config CONFIG --microkit BIN --harness CT_HARNESS
                --gateway-config GATEWAY_TOML --policy-bin POLICY
+       package --descriptor-only --out DIR --system FILE --policy FILE --image LOADER
+               --search-path DIR --board BOARD --config CONFIG --microkit BIN
+
+`--descriptor-only` (M11 plan D14, F44, F61, F81) is the rebuilder's: steps
+1-2 below, the same code over the same urandom stand-ins, and OUT holds
+boot.desc alone. It takes no secret and no SRK, and runs none of the
+kernel, waiver, lock-binding or CT checks; tools/rebuild runs `make ct`
+itself and records the result.
 
 --srk-public is the target TPM's SRK, the TPM2B_PUBLIC `tpm2_readpublic -o`
 writes (mksecrets seal checks it is the storage template). The flow:
@@ -145,6 +153,11 @@ ENVELOPE_MAGIC = b"SOSSEAL1"
 SRK_PUBLIC_LEN = 90
 OUTPUTS = ("published.img", "boot.desc", "secrets.env", "pq_secrets.env", "tls_secrets.env", "audit_secrets.env",
            "audit.pub", "node.sha256", "u-boot.bin", "pcrs")
+PACKAGE_OPTS = ("secrets", "pq-secrets", "tls-secrets", "audit-secrets", "srk-public", "firmware", "out", "system",
+                "policy", "image", "gen-config", "search-path", "board", "config", "microkit", "harness",
+                "gateway-config", "policy-bin")
+# What steps 1-2 read: the placeholder build and microkit's inputs.
+DESCRIPTOR_OPTS = ("out", "system", "policy", "image", "search-path", "board", "config", "microkit")
 
 
 def is_debug(gen_config: str) -> bool:
@@ -443,41 +456,63 @@ def main() -> int:
     for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(s, exit_on_signal)
     ap = argparse.ArgumentParser()
-    for opt in ("secrets", "pq-secrets", "tls-secrets", "audit-secrets", "srk-public", "firmware", "out", "system", "policy", "image",
-                "gen-config",
-                "search-path", "board", "config", "microkit", "harness", "gateway-config", "policy-bin"):
-        ap.add_argument(f"--{opt}", required=True)
+    ap.add_argument("--descriptor-only", action="store_true")
+    for opt in PACKAGE_OPTS:
+        ap.add_argument(f"--{opt}")
     a = ap.parse_args()
+    needed = DESCRIPTOR_OPTS if a.descriptor_only else PACKAGE_OPTS
+    missing = [f"--{opt}" for opt in needed if getattr(a, opt.replace("-", "_")) is None]
+    if missing:
+        ap.error(f"the following arguments are required: {', '.join(missing)}")
+    if a.descriptor_only:
+        extra = [f"--{opt}" for opt in PACKAGE_OPTS if opt not in DESCRIPTOR_OPTS
+                 and getattr(a, opt.replace("-", "_")) is not None]
+        if extra:
+            ap.error(f"--descriptor-only takes no secrets or package inputs: {', '.join(extra)}")
 
-    secrets = {mr: pathlib.Path(path) for mr, path in blob_args(a).items()}
     out = pathlib.Path(a.out)
-    # All run, so each refusal stays reachable with the others removed.
-    gen_config = pathlib.Path(a.gen_config).read_text()
-    errors = require_release(gen_config) + check_waivers(gen_config, WAIVERS) + check_bindings(LOCK, WAIVERS)
-    errors += check_ct(gen_config, pathlib.Path(a.harness), a.search_path, a.system)
-    if errors:
-        print("\n".join(errors))
-        return 1
-    try:
-        errors = [e for path in secrets.values() for e in check_secrets_path(path, ROOT)]
-        errors += check_out_path(out, ROOT)
-    except OSError as e:
-        print(f"package: cannot resolve a path to check: {e}")
-        return 1
-    if errors:
-        print("\n".join(errors))
-        return 1
-    blobs = {mr: path.read_bytes() for mr, path in secrets.items()}
-    errors = [e for kind in KINDS for e in check_blob(kind, blobs[kind.mr])]
-    try:
-        srk = pathlib.Path(a.srk_public).read_bytes()
-    except OSError as e:
-        print(f"package: cannot read --srk-public: {e}")
-        return 1
-    errors += check_srk_public(srk)
-    if errors:
-        print("\n".join(errors))
-        return 1
+    blobs, srk = None, None
+    if a.descriptor_only:
+        # No kernel, waiver, lock-binding or CT check: they would resolve
+        # into X's tools mount, not the release's tree; the rebuilder runs
+        # `make ct` itself (M11 plan F61, F81).
+        try:
+            errors = check_out_path(out, ROOT)
+        except OSError as e:
+            print(f"package: cannot resolve a path to check: {e}")
+            return 1
+        if errors:
+            print("\n".join(errors))
+            return 1
+    else:
+        secrets = {mr: pathlib.Path(path) for mr, path in blob_args(a).items()}
+        # All run, so each refusal stays reachable with the others removed.
+        gen_config = pathlib.Path(a.gen_config).read_text()
+        errors = require_release(gen_config) + check_waivers(gen_config, WAIVERS) + check_bindings(LOCK, WAIVERS)
+        errors += check_ct(gen_config, pathlib.Path(a.harness), a.search_path, a.system)
+        if errors:
+            print("\n".join(errors))
+            return 1
+        try:
+            errors = [e for path in secrets.values() for e in check_secrets_path(path, ROOT)]
+            errors += check_out_path(out, ROOT)
+        except OSError as e:
+            print(f"package: cannot resolve a path to check: {e}")
+            return 1
+        if errors:
+            print("\n".join(errors))
+            return 1
+        blobs = {mr: path.read_bytes() for mr, path in secrets.items()}
+        errors = [e for kind in KINDS for e in check_blob(kind, blobs[kind.mr])]
+        try:
+            srk = pathlib.Path(a.srk_public).read_bytes()
+        except OSError as e:
+            print(f"package: cannot read --srk-public: {e}")
+            return 1
+        errors += check_srk_public(srk)
+        if errors:
+            print("\n".join(errors))
+            return 1
 
     # The parent is resolved again here (check_out_path resolved it too); a
     # path component swapped in between is caught by re-checking the staging
@@ -491,7 +526,7 @@ def main() -> int:
         errors = check_location("staging directory", staging, forbidden_roots(ROOT))
         if errors:
             print("\n".join(errors))
-        elif build(a, blobs, srk, staging) == 0:
+        elif (descriptor_only(a, staging) if a.descriptor_only else build(a, blobs, srk, staging)) == 0:
             if out.exists() or out.is_symlink():
                 print(f"package: output directory {out} appeared during the build")
             else:
@@ -604,18 +639,10 @@ def check_hex_file(path: pathlib.Path) -> list:
     return []
 
 
-def build(a, blobs: dict, srk: bytes, out: pathlib.Path) -> int:
-    """Builds in the staging dir `out`. The envelopes are sealed from private
-    copies of the blob bytes that were checked (`blobs`, by mr), never from
-    the caller's paths again, so swapping a path after the check cannot
-    change what is sealed; the copies go as soon as all are sealed and
-    audit.pub is exported. No microkit run ever sees a blob."""
-    placeholder_system = pathlib.Path(a.system).read_text()
-    published = pathlib.Path(a.image).read_bytes()
-    firmware = pathlib.Path(a.firmware).read_bytes()
-    srk_copy = out / "srk.pub"
-    srk_copy.write_bytes(srk)
-
+def descriptor(a, placeholder_system: str, published: bytes, out: pathlib.Path):
+    """Steps 1-2, shared by `build` and `--descriptor-only`: the descriptor
+    and PCRs 0-8, or None once the refusal is printed. Only urandom
+    stand-ins reach microkit here, never a blob."""
     # 1. Stand-ins: where microkit puts each prefill.
     standins = {mr: os.urandom(size) for mr, size in zip(STANDIN_MRS, STANDIN_SIZES)}
     standin_paths = {mr: out / f"standin-{mr}.bin" for mr in STANDIN_MRS}
@@ -629,7 +656,7 @@ def build(a, blobs: dict, srk: bytes, out: pathlib.Path) -> int:
     errors += check_images(published, standin_img, [standins[mr] for mr in STANDIN_MRS])
     if errors:
         print("\n".join(errors))
-        return 1
+        return None
 
     # 2. The descriptor and the PCRs 0-8 U-Boot will leave.
     ranges = [(standin_img.find(standins[mr]), len(standins[mr])) for mr in STANDIN_MRS]
@@ -643,11 +670,42 @@ def build(a, blobs: dict, srk: bytes, out: pathlib.Path) -> int:
         placeholder = measure.check_placeholder(published, desc)
         if placeholder:
             print("\n".join(f"package: {e}" for e in placeholder))
-            return 1
+            return None
         pcrs = measure.expected_pcrs(desc, published)
     except measure.DescriptorError as e:
         print(f"package: {e}")
+        return None
+    return desc, pcrs
+
+
+def descriptor_only(a, out: pathlib.Path) -> int:
+    """`--descriptor-only` (M11 plan D14, F44): boot.desc alone, from steps
+    1-2 in the staging dir `out`."""
+    built = descriptor(a, pathlib.Path(a.system).read_text(), pathlib.Path(a.image).read_bytes(), out)
+    if built is None:
         return 1
+    (out / "boot.desc").write_bytes(built[0])
+    for p in out.iterdir():
+        if p.name != "boot.desc":
+            p.unlink()
+    return 0
+
+
+def build(a, blobs: dict, srk: bytes, out: pathlib.Path) -> int:
+    """Builds in the staging dir `out`. The envelopes are sealed from private
+    copies of the blob bytes that were checked (`blobs`, by mr), never from
+    the caller's paths again, so swapping a path after the check cannot
+    change what is sealed; the copies go as soon as all are sealed and
+    audit.pub is exported. No microkit run ever sees a blob."""
+    placeholder_system = pathlib.Path(a.system).read_text()
+    published = pathlib.Path(a.image).read_bytes()
+    firmware = pathlib.Path(a.firmware).read_bytes()
+    srk_copy = out / "srk.pub"
+    srk_copy.write_bytes(srk)
+    built = descriptor(a, placeholder_system, published, out)
+    if built is None:
+        return 1
+    desc, pcrs = built
 
     # 3. Seal each blob from its private copy; the audit key's public half
     # comes from the same copy as its envelope.

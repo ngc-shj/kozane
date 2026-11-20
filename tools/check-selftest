@@ -242,6 +242,13 @@ CASES_FOR_GATE = {
              # M11 plan C2: the monitor host's receive, tick and notifier.
              "monitorhost-notify-reply", "monitorhost-notify-peercred", "monitorhost-notify-cause-set", "monitorhost-notify-items-bound", "monitorhost-receive-gateway", "monitorhost-receive-count-cap", "monitorhost-tick-entry-links",
              "monitorhost-tick-entry-kept", "monitorhost-tick-standing", "monitorhost-tick-refusals", "monitorhost-tick-crash-other", "monitorhost-budget", "monitorhost-wsl-interop", "monitorhost-token-private",
+             # M11 plan C6: tools/rebuild and package --descriptor-only.
+             "rebuild-dirty-x", "rebuild-dockerfile", "rebuild-identity-set", "rebuild-reachable", "rebuild-listed-tag",
+             "rebuild-absent-both", "rebuild-unclassified", "rebuild-first-mismatch", "rebuild-mount-rw", "rebuild-mount-set",
+             "rebuild-mount-missing", "rebuild-network", "rebuild-workdir", "rebuild-env", "rebuild-binds",
+             "rebuild-inspect-gate", "rebuild-ct-fail", "rebuild-ct-unknown", "rebuild-fresh-volume", "rebuild-image-id",
+             "rebuild-seams-gate", "rebuild-verify-sig", "rebuild-verify-manifest", "rebuild-verify-counted", "rebuild-init-inside-repo",
+             "package-descriptor-only-secrets", "package-descriptor-only-equal",
              # M11 plan D5: audit-verify --fresh-boot, reanchor's mode.
              "audit-verify-fresh-srk", "audit-verify-fresh-reset", "audit-verify-fresh-seq0",
              "pins-shipped-after-suites", "release-file-truncated", "policy-tool-key-only-with-proofs", "policy-tool-proof-replaced", "audit-verify-logged-interleave",
@@ -350,7 +357,7 @@ CASES_FOR_GATE = {
     "ct-shape": {"ct-shape", "ct-identity", "verus-erasure", "tls-identity", "stage-run-init", "stage-callee-boot-stop"},
     # M9 plan C7, I7.2 (deviation D-16): the initiator's residue cases.
     # M10 plan C7: the differential oracle and the test log's own checks.
-    "transparency": {"rebuild-domain-python", "submit-rebuild-unchecked", "transparency-r-check", "transparency-sigsum-version", "transparency-test-policy",
+    "transparency": {"monitor-rebuild-identity", "monitor-rebuild-acked", "monitor-rebuild-commit", "monitor-rebuild-same-submitter", "monitor-rebuild-domain", "monitor-rebuild-ct-counted", "monitor-rebuild-ct-fail-finding", "monitor-rebuild-ct-unknown", "monitor-rebuild-wire-proof", "monitor-rebuild-go-proof", "monitor-rebuild-leaf-accounted", "monitor-rebuild-unaccounted-removed", "monitor-rebuild-watched", "monitor-unrebuilt-edge", "monitor-unrebuilt-raised", "monitor-rebuild-mismatch-finding", "monitor-rebuild-mismatch-counted", "monitor-rebuilder-fingerprint", "rebuild-domain-python", "submit-rebuild-unchecked", "transparency-r-check", "transparency-sigsum-version", "transparency-test-policy",
                      # Review T1: one per C1 check the oracle reaches.
                      "c1-subgroup-counted", "c1-all-threshold", "submit-release-unchecked", "submit-seams-partial", "submit-release-copy", "c1-unknown-log", "c1-submitter-mismatch", "c1-leaf-signature", "c1-tree-head-signature", "c1-bad-cosignature-counted", "c1-unknown-witness-counted", "c1-quorum", "c1-index-range", "c1-root", "c1-small-order-key", "c1-duplicate-cosignature", "c1-too-many-nodes", "c1-uppercase-hex", "c1-path-length",
                      "transparency-submit-inside-repo",
@@ -2874,6 +2881,79 @@ CASES = {
     "rebuild-domain": (["unit"], lambda t: edit(t, "crates/sigsum-wire/src/lib.rs", '    sha256(&[b"kozane-rebuild-v1\\0", attestation, signature])\n',
         '    sha256(&[b"kozane-rebuild-v2\\0", attestation, signature])\n'),
         "---- tests::the_rebuild_message_matches_its_known_answers stdout ----"),
+    # M11 plan D17: each of the monitor's rebuild conditions dropped reddens its case.
+    "monitor-rebuild-identity": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '        except Unexaminable:\n            continue\n        return name\n',
+        '        except Unexaminable:\n            pass\n        return name\n'),
+        'FAIL a rebuild attestation under no enrolled signing key is refused'),
+    "monitor-rebuild-acked": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '        acked = [c for c in state["acks"] if state["releases"][c]["manifest_sha256"] == fields["manifest_sha256"]]\n',
+        '        acked = list(state["acks"])\n'),
+        "FAIL a rebuild attestation naming no acked release's manifest is refused"),
+    "monitor-rebuild-commit": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '        if fields["commit"] != state["releases"][release]["commit"]:\n',
+        '        if False:\n'),
+        "FAIL a rebuild attestation naming another commit than the manifest's is refused"),
+    "monitor-rebuild-same-submitter": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '        (s / "submitter.pub").write_text(state["rebuilders"][name]["submitter"] + "\\n")\n',
+        '        (s / "submitter.pub").write_text(max(state["rebuilders"].items())[1]["submitter"] + "\\n")\n'),
+        "FAIL a rebuild proof under another rebuilder's submitter key is refused"),
+    "monitor-rebuild-domain": (["transparency"], lambda t: edit(
+        t, 'tools/rebuild_attestation.py', '    if lines[0] != DOMAIN:\n',
+        '    if False:\n'),
+        'FAIL a rebuild attestation without its domain line first is refused'),
+    "monitor-rebuild-ct-counted": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', 'x["result"] == "match" and x["ct"] == "pass" for x in state["attestations"])\n',
+        'x["result"] == "match" for x in state["attestations"])\n'),
+        'FAIL a rebuild attestation with ct=fail is a ct-fail finding, not counted'),
+    "monitor-rebuild-ct-fail-finding": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    if fields["ct"] != "pass":\n',
+        '    if False:\n'),
+        'FAIL a rebuild attestation with ct=fail is a ct-fail finding, not counted'),
+    "monitor-rebuild-ct-unknown": (["transparency"], lambda t: edit(
+        t, 'tools/rebuild_attestation.py', '    "ct": re.compile(r"pass|fail"),\n',
+        '    "ct": re.compile(r"[a-z]+"),\n'),
+        'FAIL a rebuild attestation with an unknown ct is refused'),
+    "monitor-rebuild-wire-proof": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '        run_tool(a.release_bin_path, ["check-rebuild-proof", ',
+        '        (lambda *_: None)(a.release_bin_path, ["check-rebuild-proof", '),
+        "FAIL a rebuild proof under another rebuilder's submitter key is refused"),
+    "monitor-rebuild-go-proof": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '        if not sigsum_verify(a, message, s / "proof", s / "submitter.pub"):\n',
+        '        if False:\n'),
+        'FAIL a rebuild proof sigsum-verify alone refuses is refused (T53)'),
+    "monitor-rebuild-leaf-accounted": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    sums |= {x["leaf"] for x in state["attestations"]}\n',
+        ''),
+        'FAIL a rebuild mismatch is a finding at once, the match state stays no'),
+    "monitor-rebuild-unaccounted-removed": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '(f["kind"] == "unaccounted" and f.get("checksum") == leaf)\n',
+        '(f["kind"] == "unaccounted" and False)\n'),
+        'FAIL a rebuild leaf before its attestation'),
+    "monitor-rebuild-watched": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    return {sha256(openssh_key(f)).hex() for f in files} | rebuilders\n',
+        '    return {sha256(openssh_key(f)).hex() for f in files}\n'),
+        'FAIL a rebuild leaf before its attestation'),
+    "monitor-unrebuilt-edge": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '        if not matched(state, c) and now - r["time"] >= REBUILD_GRACE:\n',
+        '        if not matched(state, c) and now - r["time"] >= REBUILD_GRACE - 2:\n'),
+        'FAIL unrebuilt is absent a second before REBUILD_GRACE'),
+    "monitor-unrebuilt-raised": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    add_findings(state, unrebuilt(state, now))\n',
+        ''),
+        'FAIL unrebuilt is raised a second after REBUILD_GRACE'),
+    "monitor-rebuild-mismatch-finding": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    if fields["result"] != "match":\n',
+        '    if False:\n'),
+        'FAIL a rebuild mismatch is a finding at once, the match state stays no'),
+    "monitor-rebuild-mismatch-counted": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    return any(x["release"] == checksum and x["result"] == "match" and ',
+        '    return any(x["release"] == checksum and '),
+        'FAIL a rebuild mismatch is a finding at once, the match state stays no'),
+    "monitor-rebuilder-fingerprint": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    if got != fingerprint:\n',
+        '    if False:\n'),
+        'FAIL enrol-rebuilder refuses a fingerprint other than the compared one'),
     "rebuild-domain-python": (["transparency"], lambda t: edit(
         t, "tools/sigsum-submit", '    return hashlib.sha256(b"kozane-rebuild-v1\\0" + b"".join(parts)).hexdigest()\n',
         '    return hashlib.sha256(b"kozane-rebuild-v2\\0" + b"".join(parts)).hexdigest()\n'),
@@ -3683,6 +3763,115 @@ CASES = {
         t, "tools/monitorhost", 'st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) & 0o077:',
         'st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) & 0o007:'),
         'FAIL real path deny: a token file readable by its group is not used, the tick exits non-zero'),
+    # M11 plan C6: each of the rebuild's controls dropped reddens its case.
+    "rebuild-dirty-x": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', 'if git.out("status", "--porcelain", "--untracked-files=all"):',
+        'if False and git.out("status", "--porcelain", "--untracked-files=all"):'),
+        'FAIL deny: X with an untracked file'),
+    "rebuild-dockerfile": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', 'if fields["dev_image"] != dockerfile:',
+        'if False:'),
+        "FAIL deny: a manifest whose dev_image is not X's Dockerfile"),
+    "rebuild-identity-set": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', 'if not git.ok("diff", "--quiet", commit, "HEAD", "--", *IDENTITY):',
+        'if False:'),
+        "FAIL deny: tools/measure.py differs between the release's commit and X (F85)"),
+    "rebuild-reachable": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', 'if not (git.ok("merge-base", "--is-ancestor", commit, "HEAD")',
+        'if False and not (git.ok("merge-base", "--is-ancestor", commit, "HEAD")'),
+        'FAIL deny: a commit reachable from neither X nor a listed tag (F53)'),
+    "rebuild-listed-tag": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', 'or any(git.ok("merge-base", "--is-ancestor", commit, c) for c in listed_tags(git))',
+        'or False'),
+        "FAIL allow: an ancestor of a listed tag, not of X (6d2deba's shape, T60)"),
+    "rebuild-absent-both": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', 'if want is None or got is None or want != got:',
+        'if want != got:'),
+        'FAIL mismatch: a field absent on both sides is not equal'),
+    "rebuild-unclassified": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', '    if unclassified:\n',
+        '    if False:\n'),
+        'FAIL deny: an unclassified field'),
+    "rebuild-first-mismatch": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', '            return key\n',
+        '            return None\n'),
+        'FAIL tamper: a reference manifest made for another image and signed with the test key attests mismatch:loader_img_sha256'),
+    "rebuild-mount-rw": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', 'if m.get("RW") is not rw:',
+        'if False:'),
+        'FAIL deny: a build container whose source mount is read-write is refused before anything starts (S43)'),
+    "rebuild-mount-set": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', 'problems.append(f"the {role} container mounts {m.get(\'Source\')} at {dst}, outside its allowed set")',
+        'pass'),
+        'FAIL inspect fetch: a key mount'),
+    "rebuild-mount-missing": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', 'problems.append(f"the {role} container lacks its mount at {dst}")',
+        'pass'),
+        "FAIL inspect build: X's tools mount missing"),
+    "rebuild-network": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', 'if host.get("NetworkMode") != want["network"]:',
+        'if False:'),
+        'FAIL inspect build: a network'),
+    "rebuild-workdir": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', 'if workdir != want["workdir"] or (role == "fetch" and (workdir == SRC or workdir.startswith(SRC + "/"))):',
+        'if False:'),
+        'FAIL inspect fetch: the working directory inside the tree'),
+    "rebuild-env": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', 'if [e for e in env if e.startswith(f"{k}=")] != [f"{k}={v}"]:',
+        'if False:'),
+        'FAIL inspect fetch: no CARGO_HOME'),
+    "rebuild-binds": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', 'for key in ("Binds", "VolumesFrom", "Devices", "CapAdd"):',
+        'for key in ("VolumesFrom", "Devices", "CapAdd"):'),
+        'FAIL inspect build: a -v bind'),
+    "rebuild-inspect-gate": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', '        if problems:\n            raise Refused("rebuild: refused before it ran:',
+        '        if False:\n            raise Refused("rebuild: refused before it ran:'),
+        'FAIL deny: a build container whose source mount is read-write is refused before anything starts (S43)'),
+    "rebuild-ct-fail": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', 'return "pass" if text == "0\\n" else "fail"',
+        'return "pass"'),
+        'FAIL ct: a seeded make ct failure is attested as ct=fail, and verify does not count it (T84)'),
+    "rebuild-ct-unknown": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', 'if not CT_STATUS.fullmatch(text):',
+        'if False:'),
+        'FAIL ct: a CT status that is not an exit status refuses (T100)'),
+    "rebuild-fresh-volume": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', 'if self.ok("volume", "inspect", name):',
+        'if False:'),
+        'FAIL deny: an existing cargo volume'),
+    "rebuild-image-id": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', 'if not IMAGE_ID.fullmatch(a.image):',
+        'if False:'),
+        'FAIL deny: --image by tag'),
+    "rebuild-seams-gate": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', 'if seams == "SEAMS=0" and (a.x or a.docker):',
+        'if False:'),
+        'FAIL deny: --x and --docker with the shipped release build'),
+    "rebuild-verify-sig": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', 'release.tool("check-rebuild-sig", "--pub", a.pub, "--attestation", str(att), "--sig", a.sig)',
+        'pass'),
+        'FAIL verify deny: a signature with one byte changed'),
+    "rebuild-verify-manifest": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', 'if hashlib.sha256(manifest).hexdigest() != fields["manifest_sha256"]:',
+        'if False:'),
+        'FAIL verify deny: --manifest of another release'),
+    "rebuild-verify-counted": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', 'if fields["result"] != "match" or fields["ct"] != "pass":',
+        'if False:'),
+        'FAIL ct: a seeded make ct failure is attested as ct=fail, and verify does not count it (T84)'),
+    "rebuild-init-inside-repo": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', 'if path == ROOT or ROOT in path.parents:',
+        'if False:'),
+        'FAIL init deny: a key directory inside the repository'),
+    "package-descriptor-only-secrets": (["pins"], lambda t: edit(
+        t, 'tools/package', '        if extra:\n',
+        '        if False:\n'),
+        'FAIL descriptor-only deny: a secret given with it'),
+    "package-descriptor-only-equal": (["pins"], lambda t: edit(
+        t, 'tools/package', '(out / "boot.desc").write_bytes(built[0])',
+        '(out / "boot.desc").write_bytes(built[0][:-1])'),
+        "FAIL descriptor-only: package's boot.desc for the same build, no secrets present"),
     "capture-ship-ack-ignored": (["pins"], lambda t: edit(t, "tools/capture-ship", "            if not send(conf, seam, seg):\n                return 1\n",
                                                         "            send(conf, seam, seg)\n"),
                                  "FAIL ship: a failed acknowledgement keeps the offset"),

@@ -1,0 +1,640 @@
+#!/usr/bin/env python3
+"""Rebuilds a logged release from its commit and attests the result (M11
+plan D14-D16, C6): the owner on the rebuilder host (mrx33), from X's
+verified checkout (D18), never inside `make check`.
+
+Usage:
+  rebuild init KEYDIR --domain D
+  rebuild --release DIR --release-pub DIR --inputs DIR --image sha256:<id> --keys KEYDIR --work DIR
+  rebuild verify --attestation FILE --sig FILE --pub FILE [--manifest FILE]
+
+`init` makes KEYDIR (outside this repository, 0700, new or empty):
+  rebuilder.pem, rebuilder.pub   the attestation signing key (Ed25519,
+                                 openssl) and its OpenSSH line
+  sigsum-submitter(.pub)         the rebuilder's own submitter key (F43,
+                                 sigsum-key)
+  sigsum-submit.toml             tools/sigsum-submit's config
+and prints both keys' fingerprints, which the owner compares before the
+monitor enrols them (S37), and the TXT value for _sigsum_v1.<domain>.
+
+The rebuild (D14, D15):
+  1. X, this checkout, must be clean (`git status --porcelain` empty). The
+     release's files are copied into WORK/release, and the copy must pass
+     `release verify` under --release-pub (both
+     signatures, the media, the trust blob, the Sigsum proof). Every
+     manifest key must be COMPARED or EXCLUDED by name: a new key refuses
+     until it is classified.
+  2. The manifest's commit (40 hex digits) must be in X's repository; the
+     manifest's dev_image must be X's Dockerfile; the identity set
+     (IDENTITY) must not differ between the commit and X (F72, F85;
+     tools/package may differ, F62, F63); the commit must be an ancestor
+     of X or of a tag object listed in X's pre-M11 list (F53, T60).
+  3. --image must be the dev image ID D18 built from X (`docker build
+     --no-cache`), never a tag.
+  4. The commit's tree goes out by `git archive` into WORK/src, X's tools
+     (X_TOOLS) into WORK/x, --inputs (image.toml and the files beside it,
+     D15) into WORK/out/inputs. Neither container sees a `.git`, X's
+     checkout, a key, the release or its manifest (S43, S50, S57, S61).
+  5. A fresh cargo volume. The fetch container (network on) fills it:
+     the source read-only at SRC and the volume at CARGO_HOME are its only
+     mounts; its working directory is outside the tree, with CARGO_HOME
+     and RUSTUP_TOOLCHAIN (X's channel) set (S59, F82); host/'s manifest
+     is fetched under X's host/rust-toolchain.toml channel.
+  6. The build container (`--network none`): the source read-only at SRC,
+     WORK/out at SRC/build (the Makefile's BUILD; CARGO_TARGET_DIR is under
+     it), X's tools read-only at XMOUNT, the volume at CARGO_HOME. It
+     builds the image, the firmware and the host launcher (`make
+     host-launcher` under X's host channel, as the release's kozane-vm is
+     built), runs `make ct` and records its exit status, and runs X's
+     `tools/package --descriptor-only` (F71, F81).
+  Each container is created, its `docker inspect` checked against its own
+  allowed set (S69), and only then started.
+  7. Outside the containers, from X's tools: the rebuilt fields (pcrs by
+     X's measure.py from the rebuilt descriptor and loader) are compared
+     with the manifest's; the first differing COMPARED field, in manifest
+     order, is the mismatch. A value missing on either side is not equal.
+  8. The attestation (tools/rebuild_attestation.py, D16) goes to
+     WORK/attestation, its raw Ed25519 signature to WORK/attestation.sig,
+     checked by `release check-rebuild-sig`; `sigsum-submit --rebuild WORK
+     --keys-pub KEYDIR/rebuilder.pub` logs it.
+A `make ct` status other than 0 is attested as ct=fail; no status file, or
+one that is not a number, is refused (T84, T100).
+
+`verify` parses the attestation (rebuild_attestation.parse) and checks its
+signature under --pub (`release check-rebuild-sig`). With --manifest, its
+manifest_sha256 and commit must be that manifest's. It exits 0 only for a
+match with ct=pass; an authentic attestation of anything else is reported
+and exits 1.
+
+The tools are the shipped builds (`release --build-info` prints SEAMS=0).
+--release-bin names a test-seams build (SEAMS=1) instead, and only then are
+the fixtures' seams accepted: --x (another checkout as X) and --docker (a
+stand-in for docker).
+
+Control class: detection (D17 counts an attestation; nothing here blocks a
+release). Any check that cannot be made is a refusal.
+"""
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import pathlib
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tarfile
+import tomllib
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+import measure  # noqa: E402
+import rebuild_attestation as attestation  # noqa: E402
+import release  # noqa: E402  (tools/release.py: the release binary's build-info check)
+
+SIGSUM_KEY = "/opt/sigsum/bin/sigsum-key"
+TAG_LIST = "docs/kozane-release-tags-pre-m11.txt"
+# D14's identity set: equal between the release's commit and X (F72, F85).
+IDENTITY = ("tools/measure.py", "crates/limits", "docker/Dockerfile", ".cargo/config.toml", "rust-toolchain.toml")
+# X's files the build container runs (F71).
+RELEASE_FILES = ("manifest", "manifest.sig", "manifest.sigsum-proof", "published.img", "boot.desc")
+X_TOOLS = ("tools/package","tools/measure.py", "tools/ct_record.py", "tools/waivers.py", "crates/limits")
+# D14: every manifest field is compared unless excluded here by name.
+COMPARED = ("boot_desc_sha256", "cargo_lock_sha256", "commit", "dev_image", "firmware_sha256",
+            "kozane_vm_sha256", "loader_img_sha256", "pcrs", "release_seq")
+EXCLUDED = {
+    "kani": "a tool version of the dev image, which dev_image fixes",
+    "verus": "a tool version of the dev image, which dev_image fixes",
+    "version": "a label given to `release.py make`",
+    "seams": "which verifier signed the manifest, not what was built",
+}
+# Paths inside the containers: the dev container's own, so the build sees
+# the paths the release was built at.
+SRC, XMOUNT, CARGO_HOME = "/work", "/x", "/home/dev/.cargo"
+BUILD = f"{SRC}/build"
+IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
+COMMIT = re.compile(r"[0-9a-f]{40}")
+CT_STATUS = re.compile(r"(0|[1-9][0-9]{0,2})\n")
+# crates/release-seq's constant, as tools/release.py reads it.
+RELEASE_SEQ = re.compile(r"^pub const RELEASE_SEQ: u32 = (0|[1-9][0-9]*);$", re.M)
+BOARD = re.compile(r"^MICROKIT_BOARD := ([a-z0-9_]+)$", re.M)
+# DER SubjectPublicKeyInfo of an Ed25519 key, before its 32 raw bytes.
+ED25519_SPKI = bytes.fromhex("302a300506032b6570032100")
+
+# Every manifest the build, `make ct` and the launcher read, including the
+# build-std targets (F82). The working directory is outside the tree, so the
+# tree's cargo config and toolchain files are not read: its target path is
+# given here, and host/ (the launcher's workspace) gets X's host channel.
+FETCH_SCRIPT = """set -eu
+export RUST_TARGET_PATH={src}/support/targets
+cargo fetch --locked --manifest-path {src}/Cargo.toml
+cargo -Zbuild-std=core,alloc,compiler_builtins fetch --locked --manifest-path {src}/Cargo.toml --target aarch64-sel4-microkit
+cargo fetch --locked --manifest-path {src}/tools/ct-harness/Cargo.toml
+cargo -Zbuild-std=std,panic_abort -Zjson-target-spec fetch --locked --manifest-path {src}/tools/ct-harness/Cargo.toml \\
+    --target {src}/support/targets/aarch64-ct-harness.json
+RUSTUP_TOOLCHAIN={host_channel} cargo fetch --locked --manifest-path {src}/host/Cargo.toml
+"""
+# The launcher as tools/release.py's KOZANE_VM_BIN is built (`make
+# host-launcher`: host/, --release, no --features, BUILD/host/target).
+BUILD_SCRIPT = """set -eu
+make MICROKIT_CONFIG=release KOZANE_CONFIG={build}/inputs/image.toml image {build}/u-boot-shipped/u-boot.bin
+RUSTUP_TOOLCHAIN={host_channel} make host-launcher
+status=0
+make MICROKIT_CONFIG=release KOZANE_CONFIG={build}/inputs/image.toml ct || status=$?
+echo "$status" > {build}/ct.status
+python3 {x}/tools/package --descriptor-only --out {build}/desc --system system/kozane.system --policy policy/laws.toml \\
+    --image {build}/loader.img --search-path {build} --board {board} --config release --microkit "$MICROKIT_SDK/bin/microkit"
+"""
+
+
+class Refused(Exception):
+    pass
+
+
+def run(cmd: list, *, cwd=None, env=None, data: bytes = None) -> bytes:
+    """`cmd`'s stdout; a non-zero exit or a missing binary is refused."""
+    try:
+        r = subprocess.run([str(c) for c in cmd], cwd=cwd, env=env, input=data, capture_output=True)
+    except OSError as e:
+        raise Refused(f"rebuild: {cmd[0]}: {e}")
+    if r.returncode != 0:
+        raise Refused(f"rebuild: {' '.join(str(c) for c in cmd[:3])} failed (exit {r.returncode}): "
+                      f"{(r.stderr or r.stdout).decode(errors='replace').strip()}")
+    return r.stdout
+
+
+class Git:
+    """git in X's checkout under D18's environment (S73): no system, global
+    or attribute config, no hooks."""
+
+    def __init__(self, x: pathlib.Path):
+        self.x = x
+        self.env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": "/nonexistent", "GIT_CONFIG_NOSYSTEM": "1",
+                    "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_ATTR_NOSYSTEM": "1"}
+
+    def argv(self, *args) -> list:
+        return ["git", "-C", str(self.x), "-c", "core.hooksPath=/dev/null", *args]
+
+    def out(self, *args) -> str:
+        return run(self.argv(*args), env=self.env).decode()
+
+    def ok(self, *args) -> bool:
+        return subprocess.run(self.argv(*args), env=self.env, capture_output=True).returncode == 0
+
+    def archive(self, rev: str, dest: pathlib.Path, *paths):
+        """`git archive` of `rev` (only `paths`, when given) into `dest`."""
+        dest.mkdir()
+        p = subprocess.Popen(self.argv("archive", "--format=tar", rev, "--", *paths), env=self.env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            with tarfile.open(fileobj=p.stdout, mode="r|") as tar:
+                tar.extractall(dest, filter="data")
+        except (tarfile.TarError, OSError) as e:
+            p.kill()
+            raise Refused(f"rebuild: git archive {rev}: {e}")
+        finally:
+            err = p.stderr.read()
+            p.wait()
+        if p.returncode != 0:
+            raise Refused(f"rebuild: git archive {rev} failed: {err.decode(errors='replace').strip()}")
+
+
+def sha256(path: pathlib.Path):
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+
+
+def ssh_fingerprint(line: str) -> str:
+    blob = base64.b64decode(line.split()[1], validate=True)
+    return "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+
+
+def outside_repo(path: pathlib.Path, what: str) -> pathlib.Path:
+    path = path.resolve()
+    if path == ROOT or ROOT in path.parents:
+        raise Refused(f"rebuild: {what} {path} is inside the repository")
+    return path
+
+
+# --- init ---------------------------------------------------------------
+
+def init(a) -> None:
+    kd = outside_repo(pathlib.Path(a.keydir), "the key directory")
+    if kd.is_symlink() or (kd.exists() and not kd.is_dir()):
+        raise Refused(f"rebuild: the key directory {kd} is not a directory")
+    if kd.exists() and any(kd.iterdir()):
+        raise Refused(f"rebuild: the key directory {kd} is not empty; nothing is overwritten")
+    kd.mkdir(mode=0o700, parents=True, exist_ok=True)
+    kd.chmod(0o700)
+    os.umask(0o077)
+    try:
+        run(["openssl", "genpkey", "-algorithm", "ed25519", "-out", kd / "rebuilder.pem"])
+        der = run(["openssl", "pkey", "-in", kd / "rebuilder.pem", "-pubout", "-outform", "DER"])
+        if len(der) != len(ED25519_SPKI) + 32 or not der.startswith(ED25519_SPKI):
+            raise Refused("rebuild: openssl wrote no Ed25519 public key")
+        blob = b"".join(len(p).to_bytes(4, "big") + p for p in (b"ssh-ed25519", der[len(ED25519_SPKI):]))
+        line = f"ssh-ed25519 {base64.b64encode(blob).decode()} kozane-rebuilder\n"
+        (kd / "rebuilder.pub").write_text(line)
+        run([SIGSUM_KEY, "generate", "-o", kd / "sigsum-submitter"])
+        txt = run([SIGSUM_KEY, "to-hex", "-k", kd / "sigsum-submitter.pub"]).decode().strip()
+        (kd / "sigsum-submit.toml").write_text(f'key = "{kd / "sigsum-submitter"}"\ndomain = "{a.domain}"\n')
+    except Refused as e:
+        raise Refused(f"{e}\nrebuild: {kd} is incomplete; remove it and run init again")
+    for name in ("rebuilder.pub", "sigsum-submitter.pub"):
+        (kd / name).chmod(0o644)
+    print(f"rebuild: keys in {kd}")
+    print(f"rebuilder signing key {ssh_fingerprint(line)} ({kd / 'rebuilder.pub'})")
+    print(f"rebuilder submitter key {ssh_fingerprint((kd / 'sigsum-submitter.pub').read_text())} "
+          f"({kd / 'sigsum-submitter.pub'})")
+    print(f"TXT _sigsum_v1.{a.domain} = {txt}")
+
+
+# --- the rebuild --------------------------------------------------------
+
+def classify(keys) -> None:
+    unclassified = sorted(k for k in keys if k not in COMPARED and k not in EXCLUDED)
+    if unclassified:
+        raise Refused(f"rebuild: manifest field(s) {', '.join(unclassified)} are neither compared nor excluded; "
+                      "classify them in tools/rebuild first")
+
+
+def first_mismatch(reference: dict, rebuilt: dict):
+    """The first COMPARED field, in manifest (sorted) order, whose rebuilt
+    value is not the reference's; a value absent on either side is never
+    equal. None when every compared field is equal."""
+    classify(reference)
+    for key in sorted(set(reference) | set(COMPARED)):
+        if key in EXCLUDED:
+            continue
+        want, got = reference.get(key), rebuilt.get(key)
+        if want is None or got is None or want != got:
+            return key
+    return None
+
+
+def parse_manifest(data: bytes) -> dict:
+    """The fields of a manifest `release verify` accepted (canonical
+    `key=value` lines)."""
+    return dict(line.split("=", 1) for line in data.decode().splitlines())
+
+
+def x_problems(git: Git) -> None:
+    if git.out("status", "--porcelain", "--untracked-files=all"):
+        raise Refused(f"rebuild: X ({git.x}) has uncommitted changes; rebuild from the D18-verified checkout only")
+
+
+def listed_tags(git: Git) -> list:
+    """The commits of X's pre-M11 list's tag objects present in X's
+    repository (D18 checked the list's signature)."""
+    commits = []
+    for line in git.out("show", f"HEAD:{TAG_LIST}").splitlines():
+        oid = line.split()[0] if line.split() else ""
+        if re.fullmatch(r"[0-9a-f]{40}", oid) and git.ok("cat-file", "-e", f"{oid}^{{commit}}"):
+            commits.append(git.out("rev-parse", f"{oid}^{{commit}}").strip())
+    return commits
+
+
+def commit_problems(git: Git, fields: dict) -> str:
+    commit = fields["commit"]
+    if not COMMIT.fullmatch(commit):
+        raise Refused(f"rebuild: the manifest's commit {commit!r} is not a commit id (a dirty release is not rebuilt)")
+    if not git.ok("cat-file", "-e", f"{commit}^{{commit}}"):
+        raise Refused(f"rebuild: commit {commit} is not in X's repository")
+    dockerfile = "dockerfile-sha256:" + hashlib.sha256(run(git.argv("show", "HEAD:docker/Dockerfile"),
+                                                          env=git.env)).hexdigest()
+    if fields["dev_image"] != dockerfile:
+        raise Refused(f"rebuild: the manifest's dev_image {fields['dev_image']} is not X's Dockerfile ({dockerfile}); "
+                      "the rebuild would run in another image")
+    if not git.ok("diff", "--quiet", commit, "HEAD", "--", *IDENTITY):
+        names = git.out("diff", "--name-only", commit, "HEAD", "--", *IDENTITY).split()
+        raise Refused(f"rebuild: {', '.join(names)} differ between {commit} and X; D14's identity set must not (F85)")
+    if not (git.ok("merge-base", "--is-ancestor", commit, "HEAD")
+            or any(git.ok("merge-base", "--is-ancestor", commit, c) for c in listed_tags(git))):
+        raise Refused(f"rebuild: commit {commit} is not reachable from X or a tag in {TAG_LIST} (F53)")
+    return commit
+
+
+def toolchain(git: Git, path: str = "rust-toolchain.toml") -> str:
+    try:
+        channel = tomllib.loads(git.out("show", f"HEAD:{path}"))["toolchain"]["channel"]
+    except (tomllib.TOMLDecodeError, KeyError, TypeError) as e:
+        raise Refused(f"rebuild: X's {path} names no channel: {e}")
+    if not re.fullmatch(r"[a-z0-9.-]{1,64}", channel):
+        raise Refused(f"rebuild: X's toolchain channel {channel!r} ({path}) is not a channel name")
+    return channel
+
+
+def mount(kind: str, source: str, dst: str, readonly: bool) -> list:
+    return ["--mount", f"type={kind},src={source},dst={dst}" + (",readonly" if readonly else "")]
+
+
+def shape(role: str, image: str, work: pathlib.Path, volume: str, channel: str) -> dict:
+    """What `docker inspect` must show for `role`'s container (S69): its
+    mounts by destination as (type, source or volume name, read-write),
+    its network, working directory and required environment."""
+    src = str(work / "src")
+    mounts = {SRC: ("bind", src, False), CARGO_HOME: ("volume", volume, True)}
+    env = {"CARGO_HOME": CARGO_HOME, "RUSTUP_TOOLCHAIN": channel}
+    if role == "fetch":
+        return {"image": image, "mounts": mounts, "network": "bridge", "workdir": "/home/dev", "env": env}
+    mounts |= {BUILD: ("bind", str(work / "out"), True), XMOUNT: ("bind", str(work / "x"), False)}
+    return {"image": image, "mounts": mounts, "network": "none", "workdir": SRC,
+            "env": env | {"CARGO_TARGET_DIR": f"{BUILD}/target", "CARGO_NET_OFFLINE": "true"}}
+
+
+def create_argv(docker: str, name: str, want: dict, script: str) -> list:
+    argv = [docker, "create", "--name", name, "--network", want["network"], "-w", want["workdir"]]
+    for dst, (kind, source, rw) in want["mounts"].items():
+        argv += mount(kind, source, dst, not rw)
+    for k, v in want["env"].items():
+        argv += ["-e", f"{k}={v}"]
+    return argv + ["-e", "PYTHONDONTWRITEBYTECODE=1", want["image"], "sh", "-c", script]
+
+
+def check_container(role: str, inspect: dict, want: dict) -> list:
+    """`docker inspect` of a created container against its allowed set:
+    every mount is one `want` names, of its type, source and mode, and
+    none is missing; no other way in (binds, volumes-from, devices,
+    privilege, capabilities); its network, image, working directory and
+    environment."""
+    problems = []
+    host, config = inspect.get("HostConfig") or {}, inspect.get("Config") or {}
+    if inspect.get("Image") != want["image"]:
+        problems.append(f"the {role} container runs {inspect.get('Image')}, not {want['image']}")
+    for key in ("Binds", "VolumesFrom", "Devices", "CapAdd"):
+        if host.get(key):
+            problems.append(f"the {role} container has {key} {host.get(key)}")
+    if host.get("Privileged"):
+        problems.append(f"the {role} container is privileged")
+    if host.get("NetworkMode") != want["network"]:
+        problems.append(f"the {role} container's network is {host.get('NetworkMode')!r}, not {want['network']!r}")
+    seen = set()
+    for m in inspect.get("Mounts") or []:
+        dst = m.get("Destination")
+        if dst not in want["mounts"] or dst in seen:
+            problems.append(f"the {role} container mounts {m.get('Source')} at {dst}, outside its allowed set")
+            continue
+        seen.add(dst)
+        kind, source, rw = want["mounts"][dst]
+        got = m.get("Name") if kind == "volume" else m.get("Source")
+        if m.get("Type") != kind or got != source:
+            problems.append(f"the {role} container's mount at {dst} is {m.get('Type')} {got}, not {kind} {source}")
+        if m.get("RW") is not rw:
+            problems.append(f"the {role} container's mount at {dst} is {'read-write' if m.get('RW') else 'read-only'}, "
+                            f"not {'read-write' if rw else 'read-only'}")
+    for dst in sorted(set(want["mounts"]) - seen):
+        problems.append(f"the {role} container lacks its mount at {dst}")
+    workdir = config.get("WorkingDir") or ""
+    if workdir != want["workdir"] or (role == "fetch" and (workdir == SRC or workdir.startswith(SRC + "/"))):
+        problems.append(f"the {role} container's working directory is {workdir!r}, not {want['workdir']!r}")
+    env = config.get("Env") or []
+    for k, v in want["env"].items():
+        if [e for e in env if e.startswith(f"{k}=")] != [f"{k}={v}"]:
+            problems.append(f"the {role} container's environment does not hold {k}={v} once")
+    return problems
+
+
+class Docker:
+    def __init__(self, binary: str):
+        self.binary = binary
+        self.containers, self.volume = [], None
+
+    def __call__(self, *args) -> bytes:
+        return run([self.binary, *args])
+
+    def ok(self, *args) -> bool:
+        return subprocess.run([self.binary, *args], capture_output=True).returncode == 0
+
+    def fresh_volume(self) -> str:
+        name = f"kozane-rebuild-{secrets.token_hex(8)}"
+        if self.ok("volume", "inspect", name):
+            raise Refused(f"rebuild: the cargo volume {name} already exists; every rebuild takes a fresh one")
+        self("volume", "create", name)
+        self.volume = name
+        return name
+
+    def run_checked(self, role: str, want: dict, script: str) -> None:
+        """Create, inspect against `want`, then start; a container that
+        fails its check never starts."""
+        name = f"kozane-rebuild-{role}-{secrets.token_hex(8)}"
+        self.containers.append(name)
+        run(create_argv(self.binary, name, want, script))
+        try:
+            inspect = json.loads(self("inspect", name))[0]
+        except (ValueError, IndexError, KeyError) as e:
+            raise Refused(f"rebuild: docker inspect {name}: {e}")
+        problems = check_container(role, inspect, want)
+        if problems:
+            raise Refused("rebuild: refused before it ran:\n" + "\n".join(f"  {p}" for p in problems))
+        subprocess.run([self.binary, "start", "-a", name])
+        code = self("inspect", "--format", "{{.State.ExitCode}}", name).decode().strip()
+        if code != "0":
+            raise Refused(f"rebuild: the {role} container exited {code}")
+
+    def cleanup(self) -> None:
+        for name in self.containers:
+            subprocess.run([self.binary, "rm", "-f", name], capture_output=True)
+        if self.volume:
+            subprocess.run([self.binary, "volume", "rm", "-f", self.volume], capture_output=True)
+
+
+def stage_inputs(inputs: pathlib.Path, dest: pathlib.Path) -> None:
+    """--inputs' regular files, flat, image.toml among them (D15)."""
+    if not (inputs / "image.toml").is_file():
+        raise Refused(f"rebuild: --inputs {inputs} holds no image.toml")
+    dest.mkdir()
+    for p in sorted(inputs.iterdir()):
+        if p.is_symlink() or not p.is_file():
+            raise Refused(f"rebuild: --inputs holds {p.name}, which is not a regular file")
+        shutil.copyfile(p, dest / p.name)
+
+
+def rebuilt_fields(src: pathlib.Path, out: pathlib.Path, commit: str) -> dict:
+    """The COMPARED fields from the rebuilt tree and outputs; None where an
+    output is missing or unreadable."""
+    desc, loader = out / "desc/boot.desc", out / "loader.img"
+    pcrs = None
+    if desc.is_file() and loader.is_file():
+        try:
+            pcrs = ",".join(p.hex() for p in measure.expected_pcrs(desc.read_bytes(), loader.read_bytes()))
+        except measure.DescriptorError:
+            pcrs = None
+    seq_src = src / "crates/release-seq/src/lib.rs"
+    seq = RELEASE_SEQ.findall(seq_src.read_text()) if seq_src.is_file() else []
+    dockerfile = sha256(src / "docker/Dockerfile")
+    return {
+        "boot_desc_sha256": sha256(desc),
+        "cargo_lock_sha256": sha256(src / "Cargo.lock"),
+        "commit": commit,
+        "dev_image": dockerfile and "dockerfile-sha256:" + dockerfile,
+        "firmware_sha256": sha256(out / "u-boot-shipped/u-boot.bin"),
+        "kozane_vm_sha256": sha256(out / "host/target/release/kozane-vm"),
+        "loader_img_sha256": sha256(loader),
+        "pcrs": pcrs,
+        "release_seq": seq[0] if len(seq) == 1 else None,
+    }
+
+
+def ct_result(out: pathlib.Path) -> str:
+    """`make ct`'s exit status as the build recorded it: pass or fail;
+    anything else refuses (T100)."""
+    try:
+        text = (out / "ct.status").read_text()
+    except (OSError, UnicodeDecodeError) as e:
+        raise Refused(f"rebuild: no CT result from the build: {e}")
+    if not CT_STATUS.fullmatch(text):
+        raise Refused(f"rebuild: the CT result {text!r} is not an exit status")
+    return "pass" if text == "0\n" else "fail"
+
+
+def sign(keys: pathlib.Path, work: pathlib.Path, data: bytes) -> None:
+    att, sig = work / "attestation", work / "attestation.sig"
+    att.write_bytes(data)
+    run(["openssl", "pkeyutl", "-sign", "-inkey", keys / "rebuilder.pem", "-rawin", "-in", att, "-out", sig])
+    if len(sig.read_bytes()) != 64:
+        raise Refused("rebuild: openssl wrote no 64-byte Ed25519 signature")
+    release.tool("check-rebuild-sig", "--pub", str(keys / "rebuilder.pub"), "--attestation", str(att), "--sig", str(sig))
+    att.chmod(0o644)
+    sig.chmod(0o644)
+
+
+def rebuild(a) -> None:
+    x = pathlib.Path(a.x).resolve()
+    git = Git(x)
+    keys = pathlib.Path(a.keys).resolve()
+    for name in ("rebuilder.pem", "rebuilder.pub"):
+        if not (keys / name).is_file():
+            raise Refused(f"rebuild: {keys} has no {name}; `rebuild init` makes it")
+    work = pathlib.Path(a.work).resolve()
+    if os.path.lexists(work):
+        raise Refused(f"rebuild: --work {work} already exists")
+    if work == x or x in work.parents:
+        raise Refused(f"rebuild: --work {work} is inside X")
+    if "," in str(work):
+        raise Refused(f"rebuild: --work {work} has a comma, which a docker --mount cannot carry")
+    if not IMAGE_ID.fullmatch(a.image):
+        raise Refused(f"rebuild: --image {a.image!r} is not an image ID (sha256:<64 hex>); D18 runs images by ID")
+
+    x_problems(git)
+    work.mkdir(mode=0o700)
+    # The files `release verify` reads, copied first: the manifest attested
+    # is the one verified. No container mounts this copy.
+    rel = work / "release"
+    rel.mkdir()
+    for name in RELEASE_FILES:
+        shutil.copyfile(pathlib.Path(a.release) / name, rel / name)
+    release.tool("verify", "--pub", str(pathlib.Path(a.release_pub).resolve()), "--release", str(rel))
+    manifest = (rel / "manifest").read_bytes()
+    fields = parse_manifest(manifest)
+    classify(fields)
+    commit = commit_problems(git, fields)
+    channel = toolchain(git)
+    # The launcher's own pin (host/, M9 plan D12): the containers'
+    # RUSTUP_TOOLCHAIN would otherwise override host/rust-toolchain.toml.
+    host_channel = toolchain(git, "host/rust-toolchain.toml")
+    docker = Docker(a.docker)
+    if not docker.ok("image", "inspect", a.image) \
+            or docker("image", "inspect", "--format", "{{.Id}}", a.image).decode().strip() != a.image:
+        raise Refused(f"rebuild: docker does not know image {a.image}")
+
+    src, out = work / "src", work / "out"
+    git.archive(commit, src)
+    (src / "build").mkdir()
+    git.archive("HEAD", work / "x", *X_TOOLS)
+    out.mkdir()
+    stage_inputs(pathlib.Path(a.inputs), out / "inputs")
+    board = BOARD.findall((src / "Makefile").read_text()) if (src / "Makefile").is_file() else []
+    if len(board) != 1:
+        raise Refused("rebuild: the release's Makefile names no single MICROKIT_BOARD")
+    try:
+        volume = docker.fresh_volume()
+        docker.run_checked("fetch", shape("fetch", a.image, work, volume, channel),
+                           FETCH_SCRIPT.format(src=SRC, host_channel=host_channel))
+        docker.run_checked("build", shape("build", a.image, work, volume, channel),
+                           BUILD_SCRIPT.format(build=BUILD, x=XMOUNT, board=board[0], host_channel=host_channel))
+    finally:
+        docker.cleanup()
+
+    diff = first_mismatch(fields, rebuilt_fields(src, out, commit))
+    data = attestation.render({
+        "manifest_sha256": hashlib.sha256(manifest).hexdigest(),
+        "commit": commit,
+        "result": "match" if diff is None else f"mismatch:{diff}",
+        "image": a.image,
+        "ct": ct_result(out),
+    })
+    sign(keys, work, data)
+    sys.stdout.write(data.decode())
+    print(f"rebuild: wrote {work / 'attestation'} and its signature; "
+          f"log it with `sigsum-submit --rebuild {work} --keys-pub {keys / 'rebuilder.pub'}`")
+
+
+# --- verify -------------------------------------------------------------
+
+def verify(a) -> None:
+    att = pathlib.Path(a.attestation)
+    with open(att, "rb") as f:
+        data = f.read(attestation.ATTESTATION_MAX + 1)
+    try:
+        fields = attestation.parse(data)
+    except attestation.Malformed as e:
+        raise Refused(f"rebuild: {e}")
+    release.tool("check-rebuild-sig", "--pub", a.pub, "--attestation", str(att), "--sig", a.sig)
+    if a.manifest:
+        manifest = pathlib.Path(a.manifest).read_bytes()
+        if hashlib.sha256(manifest).hexdigest() != fields["manifest_sha256"]:
+            raise Refused(f"rebuild: the attestation names manifest {fields['manifest_sha256']}, not {a.manifest}")
+        if parse_manifest(manifest).get("commit") != fields["commit"]:
+            raise Refused(f"rebuild: the attestation's commit {fields['commit']} is not {a.manifest}'s")
+    for k in attestation.KEYS:
+        print(f"{k}={fields[k]}")
+    if fields["result"] != "match" or fields["ct"] != "pass":
+        raise Refused(f"rebuild: the attestation verifies, but it is not a counted match "
+                      f"({fields['result']}, ct={fields['ct']})")
+    print("rebuild: the attestation verifies: a match with CT pass")
+
+
+def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    ap = argparse.ArgumentParser(prog="rebuild")
+    if argv[:1] == ["init"]:
+        ap.add_argument("keydir")
+        ap.add_argument("--domain", required=True)
+        a = ap.parse_args(argv[1:])
+        command = init
+    elif argv[:1] == ["verify"]:
+        for opt in ("attestation", "sig", "pub"):
+            ap.add_argument(f"--{opt}", required=True)
+        ap.add_argument("--manifest")
+        ap.add_argument("--release-bin")
+        a = ap.parse_args(argv[1:])
+        command = verify
+    else:
+        for opt in ("release", "release-pub", "inputs", "image", "keys", "work"):
+            ap.add_argument(f"--{opt}", required=True)
+        ap.add_argument("--release-bin")
+        ap.add_argument("--x", help=argparse.SUPPRESS)
+        ap.add_argument("--docker", help=argparse.SUPPRESS)
+        a = ap.parse_args(argv)
+        command = rebuild
+    for name in ("release_bin", "pub", "attestation", "sig", "manifest"):
+        if getattr(a, name, None):
+            setattr(a, name, os.path.abspath(getattr(a, name)))
+    try:
+        if command is not init:
+            seams = release.checked_release_bin(a)
+            if command is rebuild:
+                if seams == "SEAMS=0" and (a.x or a.docker):
+                    raise Refused("rebuild: --x and --docker are test seams; they need a test-seams --release-bin")
+                a.x, a.docker = a.x or str(ROOT), a.docker or "docker"
+        command(a)
+    except (Refused, release.Refused, OSError) as e:
+        print(e if str(e).startswith("rebuild:") else f"rebuild: refused: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

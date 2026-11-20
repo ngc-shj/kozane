@@ -2,7 +2,8 @@
 """The fleet's Sigsum monitor (M10 plan C6, D9; M11 plan C3): a report, not
 a gate, run on a host neither the signing-key nor the submitter-key
 custodians can write. Its custodian alone runs `init`, `enrol`, `ack`,
-`clear`, `drop-spool`, `reanchor` and `migrate`.
+`clear`, `drop-spool`, `reanchor`, `migrate`, `enrol-rebuilder` and
+`receive-attestation`.
 
 Usage:
   sigsum-monitor init --state DIR --release-keys DIR --ack-signers FILE
@@ -24,11 +25,16 @@ Usage:
   sigsum-monitor migrate --state DIR [--release RELEASE_DIR...]
   sigsum-monitor drop-capture --state DIR GATEWAY CAPTURE_FILE --reason TEXT
                               (an M10-shaped state only, before `migrate`)
+  sigsum-monitor enrol-rebuilder --state DIR NAME --pub SIGNING_PUB
+                                 --pub-fingerprint SHA256:B64
+                                 --submitter SUBMITTER_PUB
+                                 --submitter-fingerprint SHA256:B64
+  sigsum-monitor receive-attestation --state DIR ATTESTATION SIG PROOF
 Seams (tests only, refused unless both tool binaries are test-seams
 builds): --release-bin BIN --policy-bin BIN --now SECONDS
 --log-url LOG=URL --policy FILE --inbox-uid UID --spool-quota BYTES
 --account-deadline SECONDS --spool-deadline SECONDS --audit-verify BIN
---test-hook NAME.
+--sigsum-verify BIN --test-hook NAME.
 
 Each run, per log of the trust policy: fetch the tree head and require
 its log signature and a quorum of cosignatures timed in [now - 24 h,
@@ -140,6 +146,26 @@ checked against the allowed-signers file in state. The checksum joins the
 ack list with its manifest's sha256, commit and the ack time, and its
 findings go, in one write.
 
+Rebuilds (M11 plan D17; detection only, SC64). `enrol-rebuilder NAME`
+enrols a rebuilder's two keys, its signing key and its own Sigsum submitter
+key, each refused unless its SHA256 fingerprint is the one the owner
+compared (S37); a name, or a key, enrolled once is refused again. The
+submitter key is watched from then on. `receive-attestation` takes D16's
+attestation (parsed only by tools/rebuild_attestation.py, as tools/rebuild
+renders it), its raw signature and its Sigsum proof. It is refused unless:
+it parses (the domain line first, a `ct` of pass or fail; T100); its
+manifest_sha256 is an acked release's and its commit that manifest's (S37);
+`release check-rebuild-sig` verifies it under an enrolled rebuilder's
+signing key, the identity; and both `release check-rebuild-proof` and
+sigsum-go's `sigsum-verify` accept the proof over D16's rebuild message
+under the same rebuilder's submitter key (either refusing alone refuses,
+T53). Its leaf is then accounted. A `match` with `ct=pass` is counted;
+`ct=fail` is a `ct-fail` finding (T84, T95) and a `mismatch` a `mismatch`
+finding, at once, neither counted. Each `run`, with the log side, an acked
+release with no counted match REBUILD_GRACE after its ack time (a migrated
+ack's is the migrate time) is an `unrebuilt` finding, gone when a match is
+counted; one `clear`ed is not raised again.
+
 State: DIR/state.json (checkpoints, gateways with their chain anchor,
 spool streams, pending acceptances, floor, causes and clock, ack list,
 findings, cleared log), replaced by rename; spooled bytes are written once
@@ -191,6 +217,11 @@ RELEASE_BIN = ROOT / "build/release/target/release/release"
 POLICY_BIN = ROOT / "build/policy/target/release/policy"
 AUDIT_VERIFY = ROOT / "tools/audit-verify"
 PROVISION = ROOT / "tools/provision"
+REBUILD_ATTESTATION = ROOT / "tools/rebuild_attestation.py"
+# sigsum-go's verifier (M11 plan D7, D17); its version record is SOURCE
+# two levels up, as in the dev image's /opt/sigsum.
+SIGSUM_VERIFY = "/opt/sigsum/bin/sigsum-verify"
+SIGSUM_GO_VERSION = "v1.0.0"
 POLICIES = {"SEAMS=0": ROOT / "crates/sigsum-wire/policy/sigsum-generic-2025-1.policy",
             "SEAMS=1": ROOT / "crates/sigsum-wire/policy/test.policy"}
 SUBMITTER_FILE = "sigsum-submitter.pub"
@@ -231,6 +262,11 @@ CAUSES = ("accounting", "log", "pending", "anchor", "failed", "gap", "unaligned"
 HOOKS = ("hang", "crash", "empty", "truncated")
 # What `release verify` reads of a release directory; `ack` copies these.
 RELEASE_FILES = ("manifest", "manifest.sig", "manifest.sigsum-proof", "published.img", "boot.desc")
+# D16's rebuild message domain, and D17's grace for an acked release's
+# first counted match.
+REBUILD_DOMAIN = b"kozane-rebuild-v1\0"
+REBUILD_GRACE = 7 * 24 * 3600
+PROOF_MAX = 64 << 10
 # The first release whose `policy` PD requires a proof (M10): every
 # gateway's floor starts there (M11 plan D9).
 M10_RELEASE_SEQ = 2
@@ -504,24 +540,35 @@ def write_json(d: pathlib.Path, name: str, value: dict):
 
 def openssh_key(path: pathlib.Path) -> bytes:
     try:
-        words = path.read_text().split()
-        blob = base64.b64decode(words[1], validate=True)
-    except (OSError, IndexError, ValueError) as e:
+        text = path.read_text()
+    except OSError as e:
         raise Unexaminable(f"{path}: not an OpenSSH ssh-ed25519 public key line ({e})")
+    return openssh_line(text, str(path))
+
+
+def openssh_line(text: str, what: str) -> bytes:
+    """The raw key of an OpenSSH `ssh-ed25519` public key line."""
+    try:
+        words = text.split()
+        blob = base64.b64decode(words[1], validate=True)
+    except (IndexError, ValueError) as e:
+        raise Unexaminable(f"{what}: not an OpenSSH ssh-ed25519 public key line ({e})")
     want = len(b"ssh-ed25519").to_bytes(4, "big") + b"ssh-ed25519" + (32).to_bytes(4, "big")
     if words[0] != "ssh-ed25519" or len(blob) != len(want) + 32 or not blob.startswith(want):
-        raise Unexaminable(f"{path}: not an OpenSSH ssh-ed25519 public key line")
+        raise Unexaminable(f"{what}: not an OpenSSH ssh-ed25519 public key line")
     return blob[len(want):]
 
 
 def watched_keys(d: pathlib.Path, state: dict) -> set:
     """Key hashes of every submitter key a deployed gateway or host pins:
-    each fleet's current and retired keys, and the releases'."""
+    each fleet's current and retired keys, and the releases'; and each
+    enrolled rebuilder's own (D17)."""
     files = sorted((d / "release-keys").glob("sigsum-submitter*.pub"))
     for name in state["fleets"]:
         keys = d / "fleets" / name / "keys-pub"
         files += sorted(keys.glob("sigsum-submitter*.pub"))
-    return {sha256(openssh_key(f)).hex() for f in files}
+    rebuilders = {sha256(openssh_line(r["submitter"], f"rebuilder {n}")).hex() for n, r in state["rebuilders"].items()}
+    return {sha256(openssh_key(f)).hex() for f in files} | rebuilders
 
 
 def finding(kind: str, **fields) -> dict:
@@ -557,10 +604,10 @@ def tools(a) -> str:
             raise Unexaminable("--release-bin and --policy-bin must both be given or both left out")
     if seams == "SEAMS=0" and (a.now is not None or a.log_url or a.policy or a.inbox_uid is not None
                                or a.spool_quota is not None or a.account_deadline is not None
-                               or a.spool_deadline is not None or a.audit_verify or a.test_hook):
+                               or a.spool_deadline is not None or a.audit_verify or a.sigsum_verify or a.test_hook):
         raise Unexaminable("--now, --log-url, --policy, --inbox-uid, --spool-quota, --account-deadline, "
-                           "--spool-deadline, --audit-verify and --test-hook are test seams; they need the test-seams "
-                           "binaries")
+                           "--spool-deadline, --audit-verify, --sigsum-verify and --test-hook are test seams; they need "
+                           "the test-seams binaries")
     return seams
 
 
@@ -589,8 +636,10 @@ def run_tool(binary: str, args: list) -> str:
 
 def accounted(a, d: pathlib.Path, state: dict) -> set:
     """Checksums of every bundle of each fleet's ledger copy that verifies
-    under the fleet's keys in monitor state, and the ack list."""
+    under the fleet's keys in monitor state, the ack list, and the leaves of
+    the rebuild attestations received (D17)."""
     sums = set(state["acks"])
+    sums |= {x["leaf"] for x in state["attestations"]}
     for name, fleet in sorted(state["fleets"].items()):
         keys = str(d / "fleets" / name / "keys-pub")
         # One verified read gives every version's message (review F4).
@@ -717,6 +766,7 @@ def cmd_run(a, d: pathlib.Path) -> int:
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)
+    add_findings(state, unrebuilt(state, now))
     save_state(d, state)
     result, failed = spool_child(a, d, state, urls, views, now)
     spent = []
@@ -832,8 +882,24 @@ def clock(gw: str, g: dict, now: int) -> list:
 
 
 def matched(state: dict, checksum: str) -> bool:
-    """Whether a counted rebuild attestation matched the release (D17)."""
-    return any(x.get("checksum") == checksum and x.get("verdict") == "match" for x in state["attestations"])
+    """Whether a counted rebuild attestation matched the release: a `match`
+    with `ct=pass` (D17, T95). A received attestation has met the other
+    conditions already."""
+    return any(x["release"] == checksum and x["result"] == "match" and x["ct"] == "pass" for x in state["attestations"])
+
+
+def unrebuilt(state: dict, now: int) -> list:
+    """D17: an `unrebuilt` finding for each acked release with no counted
+    match REBUILD_GRACE after its ack time, unless one was cleared."""
+    cleared = {c["id"] for c in state["cleared"]}
+    found = []
+    for c in state["acks"]:
+        r = state["releases"][c]
+        if not matched(state, c) and now - r["time"] >= REBUILD_GRACE:
+            found.append(finding("unrebuilt", release=c, detail=f"release {c} (manifest_sha256={r['manifest_sha256']}, "
+                                                                f"acked at {r['time']}) has no counted rebuild match "
+                                                                f"REBUILD_GRACE ({REBUILD_GRACE} s) after its ack"))
+    return [f for f in found if f["id"] not in cleared]
 
 
 def status_of(state: dict, now: int) -> dict:
@@ -1772,6 +1838,156 @@ def cmd_ack(a, d: pathlib.Path) -> int:
     return 0
 
 
+# --- rebuilds (M11 plan D17) -----------------------------------------------
+
+
+def rebuilder_key(path: str, fingerprint: str, flag: str) -> str:
+    """`ssh-ed25519 <base64>` of a key file, refused unless its OpenSSH
+    SHA256 fingerprint is the one the owner compared (S37)."""
+    raw = openssh_key(pathlib.Path(path))
+    blob = b"".join(len(x).to_bytes(4, "big") + x for x in (b"ssh-ed25519", raw))
+    got = "SHA256:" + base64.b64encode(sha256(blob)).decode().rstrip("=")
+    if got != fingerprint:
+        raise Unexaminable(f"enrol-rebuilder: {flag} {path} has fingerprint {got}, not the compared {fingerprint}")
+    return "ssh-ed25519 " + base64.b64encode(blob).decode()
+
+
+def cmd_enrol_rebuilder(a, d: pathlib.Path) -> int:
+    state = load_state(d)
+    name = a.args[0]
+    if not GATEWAY.fullmatch(name):
+        raise Unexaminable(f"enrol-rebuilder: name {name!r} is not [a-z0-9_-]+")
+    if not (a.pub and a.pub_fingerprint and a.submitter and a.submitter_fingerprint):
+        raise Unexaminable("enrol-rebuilder needs --pub, --pub-fingerprint, --submitter and --submitter-fingerprint")
+    if name in state["rebuilders"]:
+        raise Unexaminable(f"enrol-rebuilder: rebuilder {name} is already enrolled")
+    pub = rebuilder_key(a.pub, a.pub_fingerprint, "--pub")
+    submitter = rebuilder_key(a.submitter, a.submitter_fingerprint, "--submitter")
+    # A key names one rebuilder in one role: the signing key is the identity
+    # a proof's submitter key is bound to.
+    enrolled = {k for r in state["rebuilders"].values() for k in (r["pub"], r["submitter"])}
+    if pub == submitter or {pub, submitter} & enrolled:
+        raise Unexaminable("enrol-rebuilder: the signing and submitter keys must be two keys, neither enrolled before")
+    now = int(time.time()) if a.now is None else a.now
+    state["rebuilders"][name] = {"pub": pub, "submitter": submitter, "time": now}
+    save_state(d, state)
+    print(f"sigsum-monitor: enrolled rebuilder {name}: signing key {a.pub_fingerprint}, submitter key "
+          f"{a.submitter_fingerprint}")
+    return 0
+
+
+def read_bounded(path: str, limit: int) -> bytes:
+    try:
+        with open(path, "rb") as f:
+            data = f.read(limit + 1)
+    except OSError as e:
+        raise Unexaminable(f"receive-attestation: {e}")
+    if len(data) > limit:
+        raise Unexaminable(f"receive-attestation: {path} is more than {limit} bytes")
+    return data
+
+
+def sigsum_verify(a, message: bytes, proof: pathlib.Path, submitter: pathlib.Path) -> bool:
+    """sigsum-go's verdict (D17, as tools/release.py's for a release): True
+    accepted, False refused as a proof; a missing tool, another version or a
+    usage error is no verdict, never a pass."""
+    tool = pathlib.Path(a.sigsum_verify or SIGSUM_VERIFY)
+    source = tool.parent.parent / "SOURCE"
+    try:
+        version = source.read_text().rstrip()
+    except OSError as e:
+        raise Unexaminable(f"sigsum-go's version record {source}: {e}")
+    if version != SIGSUM_GO_VERSION:
+        raise Unexaminable(f"sigsum-go is {version!r} ({source}), not {SIGSUM_GO_VERSION}")
+    with tempfile.TemporaryDirectory(prefix="sigsum-monitor-") as s:
+        policy = pathlib.Path(s) / "trust.policy"
+        policy.write_text(a.policy_text)
+        try:
+            r = subprocess.run([str(tool), "--raw-hash", "-k", str(submitter), "-p", str(policy), str(proof)],
+                               input=message.hex() + "\n", capture_output=True, text=True, timeout=TOOL_TIMEOUT)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise Unexaminable(f"sigsum-verify {tool}: {e}")
+    if r.returncode == 0:
+        return True
+    if r.returncode == 1 and r.stderr.startswith(("Sigsum proof failed to verify:", "Invalid proof:")):
+        return False
+    raise Unexaminable(f"sigsum-verify did not examine the proof (exit {r.returncode}): {r.stderr.strip()}")
+
+
+def rebuilder_of(a, s: pathlib.Path, state: dict) -> str:
+    """The enrolled rebuilder under whose signing key `release
+    check-rebuild-sig` verifies the attestation: the identity (D17)."""
+    for name, r in sorted(state["rebuilders"].items()):
+        (s / "rebuilder.pub").write_text(r["pub"] + "\n")
+        try:
+            run_tool(a.release_bin_path, ["check-rebuild-sig", "--pub", str(s / "rebuilder.pub"),
+                                          "--attestation", str(s / "attestation"), "--sig", str(s / "attestation.sig")])
+        except Unexaminable:
+            continue
+        return name
+    raise Unexaminable("receive-attestation: the attestation's signature verifies under no enrolled rebuilder's "
+                       "signing key")
+
+
+def cmd_receive_attestation(a, d: pathlib.Path) -> int:
+    """D17: an attestation is recorded once every condition but its result
+    and CT holds; then a `match` with `ct=pass` counts, and `ct=fail` and a
+    `mismatch` are findings."""
+    state = load_state(d)
+    rb = tool_module("rebuild_attestation", REBUILD_ATTESTATION)
+    now = int(time.time()) if a.now is None else a.now
+    # The bytes verified are the bytes recorded: one private copy serves both.
+    with tempfile.TemporaryDirectory(prefix="sigsum-monitor-") as s:
+        s = pathlib.Path(s)
+        att, sig, proof = (read_bounded(p, n) for p, n in zip(a.args, (rb.ATTESTATION_MAX, 64, PROOF_MAX)))
+        for file, data in (("attestation", att), ("attestation.sig", sig), ("proof", proof)):
+            (s / file).write_bytes(data)
+        try:
+            fields = rb.parse(att)
+        except rb.Malformed as e:
+            raise Unexaminable(f"receive-attestation: {e}")
+        acked = [c for c in state["acks"] if state["releases"][c]["manifest_sha256"] == fields["manifest_sha256"]]
+        if not acked:
+            raise Unexaminable(f"receive-attestation: manifest_sha256={fields['manifest_sha256']} is no acked release's")
+        release = acked[0]
+        if fields["commit"] != state["releases"][release]["commit"]:
+            raise Unexaminable(f"receive-attestation: commit={fields['commit']} is not release {release}'s manifest "
+                               f"commit {state['releases'][release]['commit']}")
+        name = rebuilder_of(a, s, state)
+        (s / "submitter.pub").write_text(state["rebuilders"][name]["submitter"] + "\n")
+        run_tool(a.release_bin_path, ["check-rebuild-proof", "--submitter", str(s / "submitter.pub"),
+                                      "--attestation", str(s / "attestation"), "--sig", str(s / "attestation.sig"),
+                                      "--proof", str(s / "proof")])
+        message = sha256(REBUILD_DOMAIN, att, sig)
+        if not sigsum_verify(a, message, s / "proof", s / "submitter.pub"):
+            raise Unexaminable("receive-attestation: sigsum-verify refuses a proof release check-rebuild-proof "
+                               "accepts: the verifiers disagree")
+    leaf = sha256(message).hex()
+    if any(x["leaf"] == leaf for x in state["attestations"]):
+        print(f"sigsum-monitor: attestation {leaf} was received before; nothing changed")
+        return 0
+    found = []
+    if fields["ct"] != "pass":
+        found.append(finding("ct-fail", rebuilder=name, release=release, leaf=leaf,
+                             detail=f"rebuilder {name}'s attestation for release {release} carries ct={fields['ct']}: "
+                                    "its own make ct failed; not counted"))
+    if fields["result"] != "match":
+        found.append(finding("mismatch", rebuilder=name, release=release, leaf=leaf,
+                             detail=f"rebuilder {name} rebuilt release {release} at commit {fields['commit']}: "
+                                    f"result={fields['result']}"))
+    state["attestations"].append({"leaf": leaf, "rebuilder": name, "release": release, **fields, "time": now})
+    add_findings(state, found)
+    counted = matched(state, release)
+    # Its leaf is accounted now; a counted match ends the release's wait.
+    state["findings"] = [f for f in state["findings"] if not (f["kind"] == "unaccounted" and f.get("checksum") == leaf)
+                         and not (counted and f["kind"] == "unrebuilt" and f.get("release") == release)]
+    save_state(d, state)
+    print(f"sigsum-monitor: attestation {leaf} from rebuilder {name} for release {release}: "
+          + ("counted" if not found else "not counted")
+          + "".join(f"\nFINDING {f['id']} {f['kind']}: {f['detail']}" for f in found))
+    return 1 if found else 0
+
+
 def fresh_gateway(pub: str, fields: dict, record: str, now: int) -> dict:
     return {"pub": pub, "anchor_pub": None, "fleet_id": fields["fleet_id"], "node": fields["node"], "anchor": None,
             "record": record, "pending": [], "spool": empty_spool(0), "floor": M10_RELEASE_SEQ, "last_accepted": None,
@@ -2064,7 +2280,8 @@ def cmd_drop_capture(a, d: pathlib.Path) -> int:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="sigsum-monitor", description=__doc__.split("\n\n")[0])
     ap.add_argument("command", choices=["init", "enrol", "receive", "run", "status", "ack", "clear", "drop-spool",
-                                        "reanchor", "migrate", "drop-capture", "spool-child"])
+                                        "reanchor", "migrate", "drop-capture", "spool-child", "enrol-rebuilder",
+                                        "receive-attestation"])
     ap.add_argument("args", nargs="*")
     ap.add_argument("--state", required=True)
     ap.add_argument("--release-keys")
@@ -2074,6 +2291,9 @@ def main(argv=None) -> int:
     ap.add_argument("--record-keys")
     ap.add_argument("--roster-sha256")
     ap.add_argument("--pub")
+    ap.add_argument("--pub-fingerprint")
+    ap.add_argument("--submitter")
+    ap.add_argument("--submitter-fingerprint")
     ap.add_argument("--from-provisioning")
     ap.add_argument("--from-anchor")
     ap.add_argument("--rotate", action="store_true")
@@ -2092,11 +2312,13 @@ def main(argv=None) -> int:
     ap.add_argument("--account-deadline", type=float)
     ap.add_argument("--spool-deadline", type=float)
     ap.add_argument("--audit-verify")
+    ap.add_argument("--sigsum-verify")
     ap.add_argument("--test-hook", choices=HOOKS)
     a = ap.parse_args(argv)
     d = pathlib.Path(a.state)
     want = {"init": 0, "enrol": 1, "receive": 2, "run": 0, "status": 1, "ack": 2, "clear": 1, "drop-spool": 1,
-            "reanchor": 1, "migrate": 0, "drop-capture": 2, "spool-child": 0}[a.command]
+            "reanchor": 1, "migrate": 0, "drop-capture": 2, "spool-child": 0, "enrol-rebuilder": 1,
+            "receive-attestation": 3}[a.command]
     try:
         if len(a.args) != want:
             raise Unexaminable(f"{a.command} takes {want} positional arguments")
@@ -2120,7 +2342,8 @@ def main(argv=None) -> int:
             a.finding = a.args[0]
         return {"enrol": cmd_enrol, "receive": cmd_receive, "run": cmd_run, "status": cmd_status, "ack": cmd_ack,
                 "clear": cmd_clear, "drop-spool": cmd_drop_spool, "reanchor": cmd_reanchor, "migrate": cmd_migrate,
-                "drop-capture": cmd_drop_capture}[a.command](a, d)
+                "drop-capture": cmd_drop_capture, "enrol-rebuilder": cmd_enrol_rebuilder,
+                "receive-attestation": cmd_receive_attestation}[a.command](a, d)
     except Unexaminable as e:
         print(f"sigsum-monitor: {e}", file=sys.stderr)
         return 2
