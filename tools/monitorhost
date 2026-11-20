@@ -1,0 +1,1138 @@
+#!/usr/bin/env python3
+"""The monitor host (ul9c): its root install, the inbox's forced command,
+the hourly tick and the notifier (M11 plan C2, D1, D7).
+
+Usage:
+  monitorhost install --uid-base N --notify-url URL --notify-token FILE
+                      --ship-key GATEWAY PUB_FILE SHA256:B64 [--ship-key ...] [--dry-run]
+  monitorhost receive GATEWAY       kozane-inbox's forced command
+  monitorhost tick [--unit-failed]  kozane-monitor.service (and its OnFailure= unit), as kozane-mon
+  monitorhost notify                kozane-notify.service, as kozane-notify
+
+install (root, run from a root-owned checkout at a D18-verified tag; the
+units run that checkout with `python3 -I`): the accounts with explicit ids
+(kozane-mon N, kozane-notify N+1, kozane-inbox N+2 and their own groups,
+kozane-notify-clients N+3 with kozane-mon its one member); kozane-inbox
+with /bin/sh, a root-owned home and no group but its own (S34); the inbox
+on a filesystem of its own (its quota), its segment directory setgid
+kozane-mon; the root-owned AuthorizedKeysFile, one line per gateway's
+shipping key, `restrict,command="... monitorhost receive <gateway>"`, each
+key's fingerprint compared with the one the owner was given out of band
+(R2), and an sshd drop-in naming it; the notifier's URL and token, read
+from files and written readable by kozane-notify alone (R1); the units,
+refused unless ACCOUNT_DEADLINE + SPOOL_DEADLINE + NOTIFY_TIMEOUT <
+TimeoutStartSec < the timer's period (D5, both deadlines read from
+sigsum-monitor's source). First, the WSL check (S41): interop's binfmt
+entry absent, /mnt/c with no group or other access (drvfs umask=077) and a
+uid and gid of no kozane-* account, /mnt/wsl writable by none of them.
+Everything is decided before anything is written; pins (the keys, the URL,
+the token) are never rewritten: remove one first to change it.
+
+receive GATEWAY: one segment on stdin (tools/capture-ship's), at most
+CAPTURE_MAX bytes, its header naming GATEWAY (the key line fixes it, F35).
+SSH_ORIGINAL_COMMAND is never read. Under the inbox's lock: at most
+INBOX_MAX entries, the next number of a monotonic counter, a temp file
+written and fsynced, linked to `<counter>.<gateway>.seg`, the directory
+fsynced; then `stored <sha256>` and exit 0. Anything else writes no
+segment, counts a refusal (the next tick's `inbox-refused` cause) and
+exits 1.
+
+tick: each inbox entry in counter order (opened without following a link:
+regular, one link, kozane-inbox's, at most CAPTURE_MAX) goes to
+`sigsum-monitor receive`, and leaves the inbox only when that succeeds; a
+gateway's later entries wait behind its failed one (`receive-failed`).
+Then `sigsum-monitor run`, and one notification to kozane-notify: a
+heartbeat for a clean run, else an alert carrying exit 1, 2 or `other`
+(a crash, a signal, an unexpected code), finding ids and cause codes, each
+marked new or standing (standing: in the last delivered notification).
+The tick exits 0 only when kozane-notify answers `delivered`, after the
+service's verdict (T50); otherwise it fails its unit. `--unit-failed` is
+the OnFailure= unit's one `tick-failed` alert.
+
+notify: kozane-notify's server on a SOCK_SEQPACKET socket, mode 0660 in a
+0750 directory of group kozane-notify-clients (S45). A peer whose
+SO_PEERCRED uid is not kozane-mon's is answered `refused`. kozane-notify
+enforces the payload: exit 0, 1, 2 or `other`; cause codes from
+sigsum-monitor's CAUSES and the tick's own, anything else `other`; at most
+ITEMS_MAX items and PAYLOAD_MAX bytes. It POSTs the payload (the body
+only) to the configured URL with `Authorization: Bearer <token>`, the
+token read from its file for each delivery, no redirect followed, and
+answers `delivered` for a 2xx within ADAPTER_TIMEOUT, else `failed`.
+
+--root PATH and --trusted-uid N are the test seam, as in tools/host-setup:
+fixed paths are read under PATH, every chown lands on the caller's own ids,
+and the WSL check reads PATH's /proc and /mnt (T42). Under it alone: tick
+--monitor/--monitor-arg/--notify-timeout and notify --deliver-file (the
+file notifier)/--adapter-timeout. They are refused as root.
+"""
+
+import argparse
+import ast
+import base64
+import fcntl
+import hashlib
+import http.client
+import ipaddress
+import json
+import os
+import pathlib
+import re
+import signal
+import socket
+import ssl
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import urllib.parse
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+import hostspec as H  # noqa: E402
+import safecopy  # noqa: E402
+
+MONITOR = ROOT / "tools/sigsum-monitor"
+MON_USER, NOTIFY_USER, INBOX_USER = "kozane-mon", "kozane-notify", "kozane-inbox"
+CLIENTS_GROUP = "kozane-notify-clients"
+MON_DIR = "/var/lib/kozane-mon"
+MON_STATE = f"{MON_DIR}/state"
+TICK_STATE = f"{MON_DIR}/tick.json"
+INBOX_HOME = "/var/lib/kozane-inbox"
+# The inbox's own filesystem (its quota): segments, and the counter,
+# refusal count and lock that `receive` keeps.
+INBOX = "/var/spool/kozane/inbox"
+INBOX_SEGMENTS = f"{INBOX}/segments"
+INBOX_STATE = f"{INBOX}/state"
+INBOX_IMAGE = "/var/lib/kozane-inbox.img"
+INBOX_MOUNT_UNIT = "var-spool-kozane-inbox.mount"
+INBOX_MAX = 32
+INBOX_KEYS = "/etc/kozane/inbox/authorized_keys"
+SSHD_DROPIN = "/etc/ssh/sshd_config.d/60-kozane-inbox.conf"
+NOTIFY_DIR = "/run/kozane-notify"
+NOTIFY_SOCKET = f"{NOTIFY_DIR}/notify.sock"
+NOTIFY_CONF_DIR = "/etc/kozane/notify"
+NOTIFY_CONF = f"{NOTIFY_CONF_DIR}/notify.conf"
+NOTIFY_CONF_KEYS = ("url",)
+NOTIFY_TOKEN = f"{NOTIFY_CONF_DIR}/token"
+TOKEN_MAX = 1024
+CAPTURE_MAX = H.capture_const("CAPTURE_MAX")
+SEGMENT_HEADER_MAX = H.capture_const("SEGMENT_HEADER_MAX")
+ENTRY = re.compile(r"([0-9]{20})\.([a-z0-9][a-z0-9_-]{0,62})\.seg")
+
+# The tick's budget (M11 plan D5, T86): ACCOUNT_DEADLINE + SPOOL_DEADLINE
+# (sigsum-monitor's) + NOTIFY_TIMEOUT < TIMEOUT_START < the timer's period.
+# The inbox's receives run in the margin.
+NOTIFY_TIMEOUT = 120
+# kozane-notify gives its verdict before the tick stops waiting for it.
+ADAPTER_TIMEOUT = 90
+TIMEOUT_START = 3540
+CALENDAR_PERIODS = {"hourly": 3600}
+TIMER_CALENDAR = "hourly"
+
+# The tick's own cause codes, beside sigsum-monitor's CAUSES.
+TICK_CAUSES = ("receive-failed", "inbox-refused", "tick-failed")
+CODE_MAX = 32
+ITEMS_MAX = 32
+REQUEST_MAX = 16 << 10
+PAYLOAD_MAX = 4096
+GW = r"[a-z0-9][a-z0-9_-]{0,62}"
+REQUEST_HEAD = re.compile(r"kozane-tick v1 exit=(\S{1,16}) dropped=(0|[1-9][0-9]{0,8})")
+FINDING_ITEM = re.compile(rf"finding ([0-9a-f]{{16}}) (new|standing) ({GW}|-)")
+CAUSE_ITEM = re.compile(rf"cause (\S+) (new|standing) ({GW}|-)")
+EXITS = ("0", "1", "2", "other")
+assert ADAPTER_TIMEOUT < NOTIFY_TIMEOUT
+# The longest item and head fit PAYLOAD_MAX ITEMS_MAX times over.
+assert len(f"kozane-monitor v1 kind=heartbeat exit=other items={ITEMS_MAX} dropped=999999999\n") \
+    + ITEMS_MAX * len(f"cause {'x' * CODE_MAX} standing {'g' * 63}\n") <= PAYLOAD_MAX
+
+# What the monitor prints (its docstring): `FINDING <id> <kind>: <detail>`
+# and `CAUSE <code> <key|-> <detail>`.
+FINDING_LINE = re.compile(r"FINDING ([0-9a-f]{16}) \S+: ?(.*)")
+CAUSE_LINE = re.compile(r"CAUSE (\S+) (\S+) ?(.*)")
+DETAIL_GATEWAY = re.compile(rf"\bgateway ({GW})\b")
+
+UNIT_HARDENING = """PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+NoNewPrivileges=yes
+UMask=0077
+"""
+
+
+class Refused(Exception):
+    pass
+
+
+def monitor_consts() -> dict:
+    """CAUSES, ACCOUNT_DEADLINE, SPOOL_DEADLINE and SEGMENT from
+    sigsum-monitor's source, never a copy (T103, T110): read by `ast`, so
+    nothing of it runs here."""
+    want = ("CAUSES", "ACCOUNT_DEADLINE", "SPOOL_DEADLINE", "SEGMENT")
+    out = {}
+    for node in ast.parse(MONITOR.read_text()).body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name) \
+                and node.targets[0].id in want:
+            value = node.value.args[0] if node.targets[0].id == "SEGMENT" else node.value
+            out[node.targets[0].id] = ast.literal_eval(value)
+    if set(out) != set(want) or not out["CAUSES"] or "other" not in out["CAUSES"]:
+        raise Refused(f"monitorhost: {MONITOR} does not define {', '.join(w for w in want if w not in out) or 'CAUSES'}"
+                      " as this tool reads it")
+    out["SEGMENT"] = re.compile(out["SEGMENT"])
+    return out
+
+
+def cause_set() -> tuple:
+    return (*monitor_consts()["CAUSES"], *TICK_CAUSES)
+
+
+# ---------------------------------------------------------------- the host
+
+
+class Host:
+    """Every read and change goes through here (tools/host-setup's idiom):
+    fixed paths under the seam's root, changes skipped (and printed) under
+    --dry-run; under the seam every chown is to the caller's own ids."""
+
+    def __init__(self, a):
+        self.seam = H.Seam(a.root, a.trusted_uid)
+        self.dry = getattr(a, "dry_run", False)
+        self.root_gid = os.getgid() if self.seam.seamed else 0
+
+    def p(self, fixed: str) -> pathlib.Path:
+        return self.seam.p(fixed)
+
+    def run(self, cmd: list, *, change: bool, ok_codes=(0,)) -> str:
+        cmd = [str(c) for c in cmd]
+        if change and self.dry:
+            print(f"dry-run: would run: {' '.join(cmd)}")
+            return ""
+        try:
+            r = subprocess.run(cmd, capture_output=True, timeout=3600 if change else 600)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise Refused(f"monitorhost: {pathlib.Path(cmd[0]).name}: {e}")
+        if r.returncode not in ok_codes:
+            detail = (r.stderr or r.stdout).decode(errors="replace").strip()
+            raise Refused(f"monitorhost: {' '.join([pathlib.Path(cmd[0]).name, *cmd[1:4]])} exited {r.returncode}"
+                          + (f": {detail}" if detail else ""))
+        return r.stdout.decode(errors="replace")
+
+    def rc(self, cmd: list) -> int:
+        try:
+            return subprocess.run([str(c) for c in cmd], capture_output=True, timeout=120).returncode
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise Refused(f"monitorhost: {pathlib.Path(str(cmd[0])).name}: {e}")
+
+    def change(self, cmd: list) -> str:
+        return self.run(cmd, change=True)
+
+    def table(self, fixed: str) -> dict:
+        """/etc/passwd or /etc/group: {name: fields}."""
+        try:
+            text = self.p(fixed).read_text()
+        except FileNotFoundError:
+            return {}
+        except OSError as e:
+            raise Refused(f"monitorhost: {fixed}: {e.strerror}")
+        return {f[0]: f for f in (line.split(":") for line in text.splitlines()) if len(f) >= 3 and f[2].isdigit()}
+
+    def ids(self, user: str = None, group: str = None) -> tuple:
+        """The (uid, gid) a change is chowned to: root's, or the named
+        account's and group's; the caller's own under the seam."""
+        if self.seam.seamed:
+            return self.seam.trusted_uid, self.root_gid
+        uid = int(self.table("/etc/passwd")[user][2]) if user else 0
+        gid = int(self.table("/etc/group")[group][2]) if group else 0
+        return uid, gid
+
+    def mkdir(self, fixed: str, mode: int, user: str = None, group: str = None):
+        """A directory with exactly this owner and mode; made if absent."""
+        path = self.p(fixed)
+        if path.is_symlink() or (path.exists() and not path.is_dir()):
+            raise Refused(f"monitorhost: {fixed} is not a directory")
+        owner = f"{user or 'root'}:{group or 'root'}"
+        if self.dry:
+            if not path.is_dir() or stat.S_IMODE(path.lstat().st_mode) != mode:
+                print(f"dry-run: would make {fixed} ({mode:04o}, {owner})")
+            return
+        uid, gid = self.ids(user, group)
+        path.mkdir(mode=0o755, parents=True, exist_ok=True)
+        st = path.lstat()
+        if (st.st_uid, st.st_gid) != (uid, gid):
+            os.chown(path, uid, gid)
+        if stat.S_IMODE(st.st_mode) != mode:
+            path.chmod(mode)
+
+    def write(self, fixed: str, data: bytes, mode: int, user: str = None, group: str = None) -> bool:
+        """`data` at `fixed`, staged and renamed into place; equal content,
+        mode and owner are left alone. Returns whether it wrote."""
+        path = self.p(fixed)
+        uid, gid = self.ids(user, group) if not self.dry else (None, None)
+        if os.path.lexists(path) and not path.is_symlink() and path.is_file():
+            st = path.lstat()
+            if path.read_bytes() == data and stat.S_IMODE(st.st_mode) == mode \
+                    and (self.dry or (st.st_uid, st.st_gid) == (uid, gid)):
+                return False
+        if self.dry:
+            print(f"dry-run: would write {fixed} ({mode:04o}, {user or 'root'}:{group or 'root'}, {len(data)} bytes)")
+            return True
+        path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        staged = path.with_name(f".{path.name}.monitorhost")
+        if os.path.lexists(staged):
+            staged.unlink()
+        fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                os.fchown(f.fileno(), uid, gid)
+                os.fchmod(f.fileno(), mode)
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            os.rename(staged, path)
+        finally:
+            if os.path.lexists(staged):
+                staged.unlink()
+        return True
+
+    def remove(self, fixed: str):
+        if not self.dry:
+            self.p(fixed).unlink(missing_ok=True)
+
+
+def seam_of(a) -> H.Seam:
+    seam = H.Seam(a.root, a.trusted_uid)
+    if os.geteuid() == 0 and seam.seamed:
+        raise Refused("monitorhost: --root and --trusted-uid are the test seam; refused as root")
+    return seam
+
+
+def account_ids(host_or_seam, name: str, table: str = "/etc/passwd") -> int:
+    p = host_or_seam.p(table)
+    try:
+        for line in p.read_text().splitlines():
+            f = line.split(":")
+            if len(f) >= 3 and f[0] == name and f[2].isdigit():
+                return int(f[2])
+    except OSError as e:
+        raise Refused(f"monitorhost: {table}: {e.strerror}")
+    raise Refused(f"monitorhost: no {'user' if table.endswith('passwd') else 'group'} {name}; run install first")
+
+
+# ---------------------------------------------------------------- install
+
+
+def accounts(base: int) -> dict:
+    """Each account's uid (its own group's gid too), home and shell, and
+    the clients group's gid."""
+    return {"users": {MON_USER: (base, MON_DIR, "/usr/sbin/nologin"),
+                      NOTIFY_USER: (base + 1, "/nonexistent", "/usr/sbin/nologin"),
+                      INBOX_USER: (base + 2, INBOX_HOME, "/bin/sh")},
+            "clients": base + 3}
+
+
+def check_accounts(host: Host, plan: dict) -> list:
+    """The account changes to make; an existing account or group of another
+    shape refuses."""
+    passwd, group = host.table("/etc/passwd"), host.table("/etc/group")
+    todo = []
+    for name, gid in [*((n, u[0]) for n, u in plan["users"].items()), (CLIENTS_GROUP, plan["clients"])]:
+        if name in group:
+            if int(group[name][2]) != gid:
+                raise Refused(f"monitorhost: group {name} exists with gid {group[name][2]}, not {gid}")
+        else:
+            todo.append(["groupadd", "--system", "--gid", gid, name])
+    for name, (uid, home, shell) in plan["users"].items():
+        if name in passwd:
+            f = passwd[name]
+            if len(f) != 7 or (int(f[2]), int(f[3]), f[5], f[6]) != (uid, uid, home, shell):
+                raise Refused(f"monitorhost: user {name} exists as {':'.join(f)}, not uid and gid {uid}, home "
+                              f"{home}, shell {shell}")
+        else:
+            todo.append(["useradd", "--system", "--uid", uid, "--gid", uid, "--no-create-home", "--home-dir", home,
+                         "--shell", shell, *(["--groups", CLIENTS_GROUP] if name == MON_USER else []), name])
+    # kozane-mon is the clients group's one member; kozane-inbox is in no
+    # group but its own (S34).
+    for name, f in group.items():
+        members = set(filter(None, f[3].split(","))) if len(f) == 4 else set()
+        if name == CLIENTS_GROUP and members - {MON_USER}:
+            raise Refused(f"monitorhost: group {CLIENTS_GROUP} has members {','.join(sorted(members))}; only "
+                          f"{MON_USER} may connect to the notifier")
+        if INBOX_USER in members:
+            raise Refused(f"monitorhost: {INBOX_USER} is a member of group {name}; it has no group but its own")
+    if MON_USER in passwd and (CLIENTS_GROUP not in group or MON_USER not in group[CLIENTS_GROUP][3].split(",")):
+        todo.append(["usermod", "--append", "--groups", CLIENTS_GROUP, MON_USER])
+    return todo
+
+
+def wsl_problems(host: Host, plan: dict) -> list:
+    """S41: interop's binfmt entry absent; /mnt/c with no group or other
+    access, its uid and gid none of the kozane-* accounts'; /mnt/wsl
+    writable by none of them. An absent mount passes."""
+    uids = {u[0] for u in plan["users"].values()} | {int(f[2]) for n, f in host.table("/etc/passwd").items()
+                                                     if n.startswith("kozane-")}
+    gids = uids | {plan["clients"]} | {int(f[2]) for n, f in host.table("/etc/group").items()
+                                       if n.startswith("kozane-")}
+    problems = []
+    binfmt = host.p("/proc/sys/fs/binfmt_misc")
+    if binfmt.is_dir():
+        problems += [f"/proc/sys/fs/binfmt_misc/{n} is present: WSL interop can run Windows programs; set "
+                     "[interop] enabled=false in /etc/wsl.conf" for n in sorted(os.listdir(binfmt))
+                     if n.startswith("WSLInterop")]
+    c = host.p("/mnt/c")
+    if os.path.lexists(c):
+        st = c.lstat()
+        if stat.S_ISLNK(st.st_mode):
+            problems.append("/mnt/c is a link")
+        elif stat.S_IMODE(st.st_mode) & 0o077:
+            problems.append(f"/mnt/c has mode {stat.S_IMODE(st.st_mode):04o}; mount drvfs with umask=077")
+        if st.st_uid in uids or st.st_gid in gids:
+            problems.append(f"/mnt/c is owned by uid {st.st_uid} gid {st.st_gid}, a kozane-* account's; give drvfs "
+                            "a uid and gid of no kozane-* account")
+    w = host.p("/mnt/wsl")
+    if os.path.lexists(w):
+        st = w.lstat()
+        mode = stat.S_IMODE(st.st_mode)
+        if st.st_uid in uids or mode & 0o002 or (mode & 0o020 and st.st_gid in gids):
+            problems.append(f"/mnt/wsl (uid {st.st_uid} gid {st.st_gid} mode {mode:04o}) is writable by a kozane-* "
+                            "account")
+    return problems
+
+
+def ship_key_line(gateway: str, path: str, fingerprint: str, receive: str) -> tuple:
+    """(key blob, authorized_keys line) for one gateway's shipping key,
+    refused unless it is one ssh-ed25519 key with the compared
+    fingerprint."""
+    if not H.GATEWAY_NAME.fullmatch(gateway):
+        raise Refused(f"monitorhost: --ship-key {gateway!r} is not a gateway name")
+    try:
+        fields = pathlib.Path(path).read_text().split()
+        blob = base64.b64decode(fields[1], validate=True) if len(fields) in (2, 3) else b""
+    except (OSError, UnicodeDecodeError, ValueError) as e:
+        raise Refused(f"monitorhost: --ship-key {gateway} {path}: {e}")
+    if fields[:1] != ["ssh-ed25519"] or blob[:15] != b"\0\0\0\x0bssh-ed25519" or len(blob) != 51:
+        raise Refused(f"monitorhost: --ship-key {gateway} {path} is not one ssh-ed25519 public key")
+    got = "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+    if got != fingerprint:
+        raise Refused(f"monitorhost: --ship-key {gateway} {path} has fingerprint {got}, not the compared {fingerprint}")
+    return blob, f'restrict,command="{receive} {gateway}" ssh-ed25519 {fields[1]} kozane-ship@{gateway}\n'
+
+
+def check_url(url: str) -> str:
+    """https to any host, or http to the loopback alone; no user info, no
+    fragment."""
+    try:
+        u = urllib.parse.urlsplit(url)
+        host = u.hostname or ""
+        u.port
+    except ValueError as e:
+        raise Refused(f"monitorhost: the notifier URL: {e}")
+    try:
+        loopback = host == "localhost" or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        loopback = False
+    if u.scheme not in ("https", "http") or not host or u.username or u.password or u.fragment \
+            or (u.scheme == "http" and not loopback) or not all(0x21 <= ord(ch) < 0x7F for ch in url):
+        raise Refused("monitorhost: the notifier URL must be https (or http to the loopback), with no user info "
+                      "or fragment")
+    return url
+
+
+def check_token(data: bytes, shown: str) -> str:
+    text = data.decode(errors="replace").removesuffix("\n")
+    if not text or len(text) > TOKEN_MAX or not all(0x21 <= ord(ch) < 0x7F for ch in text):
+        raise Refused(f"monitorhost: {shown} is not one line of 1 to {TOKEN_MAX} printable characters")
+    return text
+
+
+def unit_files(budget: dict = None) -> dict:
+    """The rendered units, by name."""
+    tick = f"/usr/bin/python3 -I {ROOT}/tools/monitorhost tick"
+    return {
+        "kozane-monitor.service": f"""[Unit]
+Description=Kozane monitor tick (M11 plan D7)
+After=kozane-notify.service {INBOX_MOUNT_UNIT}
+Requires={INBOX_MOUNT_UNIT}
+OnFailure=kozane-monitor-failed.service
+
+[Service]
+Type=oneshot
+User={MON_USER}
+Group={MON_USER}
+ExecStart={tick}
+{UNIT_HARDENING}ReadWritePaths={MON_DIR} {INBOX_SEGMENTS}
+TimeoutStartSec={TIMEOUT_START}
+""",
+        "kozane-monitor.timer": f"""[Unit]
+Description=Run the Kozane monitor tick hourly
+
+[Timer]
+OnCalendar={TIMER_CALENDAR}
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+""",
+        "kozane-monitor-failed.service": f"""[Unit]
+Description=Kozane monitor tick failed: one alert (M11 plan D7)
+
+[Service]
+Type=oneshot
+User={MON_USER}
+Group={MON_USER}
+ExecStart={tick} --unit-failed
+{UNIT_HARDENING}TimeoutStartSec={NOTIFY_TIMEOUT + 30}
+""",
+        "kozane-notify.service": f"""[Unit]
+Description=Kozane notifier (M11 plan D7)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={NOTIFY_USER}
+Group={CLIENTS_GROUP}
+ExecStart=/usr/bin/python3 -I {ROOT}/tools/monitorhost notify
+RuntimeDirectory={pathlib.PurePosixPath(NOTIFY_DIR).name}
+RuntimeDirectoryMode=0750
+{UNIT_HARDENING}RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+""",
+        INBOX_MOUNT_UNIT: f"""[Unit]
+Description=Kozane inbox filesystem (its quota, M11 plan C2)
+
+[Mount]
+What={INBOX_IMAGE}
+Where={INBOX}
+Type=ext4
+Options=loop,nodev,nosuid,noexec
+
+[Install]
+WantedBy=local-fs.target
+""",
+    }
+
+
+def budget_problem(service: str, timer: str, account: float, spool: float, notify: float) -> str | None:
+    """D5 on the rendered units: account + spool + notify < TimeoutStartSec
+    < the timer's period, each a plain number of seconds."""
+    m = re.findall(r"^TimeoutStartSec=([0-9]+)$", service, re.M)
+    c = re.findall(r"^OnCalendar=(\S+)$", timer, re.M)
+    if len(m) != 1 or len(c) != 1 or c[0] not in CALENDAR_PERIODS:
+        return "the tick's unit needs one TimeoutStartSec= in seconds and its timer one OnCalendar= of " \
+               f"{', '.join(CALENDAR_PERIODS)}"
+    start, period = int(m[0]), CALENDAR_PERIODS[c[0]]
+    if not account + spool + notify < start:
+        return (f"ACCOUNT_DEADLINE {account} + SPOOL_DEADLINE {spool} + NOTIFY_TIMEOUT {notify} = "
+                f"{account + spool + notify} s is not below TimeoutStartSec={start}")
+    if not start < period:
+        return f"TimeoutStartSec={start} is not below the timer's period of {period} s"
+    return None
+
+
+SSHD_TEXT = f"""# Kozane (tools/monitorhost install): the inbox account (M11 plan D1).
+Match User {INBOX_USER}
+    AuthorizedKeysFile {INBOX_KEYS}
+    AuthenticationMethods publickey
+    PermitTTY no
+    AllowTcpForwarding no
+    AllowStreamLocalForwarding no
+    AllowAgentForwarding no
+    X11Forwarding no
+    PermitTunnel no
+    PermitUserRC no
+"""
+
+
+def pinned(host: Host, fixed: str, data: bytes):
+    path = host.p(fixed)
+    if os.path.lexists(path) and (path.is_symlink() or not path.is_file() or path.read_bytes() != data):
+        raise Refused(f"monitorhost: {fixed} exists and differs; remove it first to change what is pinned")
+
+
+def check_tree(seam: H.Seam):
+    """The checkout the units run and root runs now: writable by root
+    alone (tools/host-setup's rule)."""
+    if not re.fullmatch(r"[A-Za-z0-9/._-]+", str(ROOT)):
+        raise Refused(f"monitorhost: {ROOT} has a character a forced command or ExecStart= would need quoted")
+    try:
+        H.check_tree(ROOT, [ROOT / "tools", ROOT / "crates", ROOT / "build"], [], seam, "monitorhost")
+    except H.TreeError as e:
+        raise Refused(str(e))
+
+
+def cmd_install(host: Host, a):
+    # Everything decided before anything is written.
+    consts = monitor_consts()
+    if a.uid_base < 1000 or a.uid_base > 60000:
+        raise Refused(f"monitorhost: --uid-base {a.uid_base} is outside 1000-60000")
+    plan = accounts(a.uid_base)
+    problems = wsl_problems(host, plan)
+    if problems:
+        raise Refused("monitorhost: the WSL check refuses:\n  " + "\n  ".join(problems))
+    todo = check_accounts(host, plan)
+    receive = f"/usr/bin/python3 -I {ROOT}/tools/monitorhost receive"
+    lines, blobs = [], set()
+    for gateway, path, fingerprint in a.ship_key:
+        blob, line = ship_key_line(gateway, path, fingerprint, receive)
+        if blob in blobs or any(f" {gateway}\" " in x for x in lines):
+            raise Refused(f"monitorhost: --ship-key {gateway}: a gateway or a key is named twice")
+        blobs.add(blob)
+        lines.append(line)
+    keys = "".join(sorted(lines)).encode()
+    conf = H.render_kv({"url": check_url(a.notify_url)}).encode()
+    with tempfile.TemporaryDirectory(prefix="monitorhost-") as d:
+        try:
+            token = check_token(safecopy.copy_in(a.notify_token, pathlib.Path(d) / "token", TOKEN_MAX + 1).read_bytes(),
+                                "--notify-token")
+        except safecopy.CopyError as e:
+            raise Refused(f"monitorhost: --notify-token: {e}")
+    units = unit_files()
+    why = budget_problem(units["kozane-monitor.service"], units["kozane-monitor.timer"], consts["ACCOUNT_DEADLINE"],
+                         consts["SPOOL_DEADLINE"], NOTIFY_TIMEOUT)
+    if why:
+        raise Refused(f"monitorhost: the tick's budget (D5): {why}")
+    pinned(host, INBOX_KEYS, keys)
+    pinned(host, NOTIFY_CONF, conf)
+    pinned(host, NOTIFY_TOKEN, f"{token}\n".encode())
+
+    for cmd in todo:
+        host.change(cmd)
+    changed = install_inbox_fs(host)
+    host.mkdir(INBOX, 0o755)
+    host.mkdir(INBOX_SEGMENTS, 0o2770, INBOX_USER, MON_USER)
+    host.mkdir(INBOX_STATE, 0o2750, INBOX_USER, MON_USER)
+    host.mkdir(INBOX_HOME, 0o755)
+    host.mkdir(MON_DIR, 0o700, MON_USER, MON_USER)
+    host.mkdir(str(pathlib.PurePosixPath(INBOX_KEYS).parent), 0o755)
+    host.mkdir(NOTIFY_CONF_DIR, 0o700, NOTIFY_USER, NOTIFY_USER)
+    ssh = host.write(INBOX_KEYS, keys, 0o644)
+    host.write(NOTIFY_CONF, conf, 0o400, NOTIFY_USER, NOTIFY_USER)
+    host.write(NOTIFY_TOKEN, f"{token}\n".encode(), 0o400, NOTIFY_USER, NOTIFY_USER)
+    if host.write(SSHD_DROPIN, SSHD_TEXT.encode(), 0o644):
+        ssh = True
+        if not host.dry and host.rc(["sshd", "-t"]) != 0:
+            host.remove(SSHD_DROPIN)
+            raise Refused(f"monitorhost: sshd -t refuses the configuration with {SSHD_DROPIN}; it was removed")
+    for name, text in units.items():
+        if name != INBOX_MOUNT_UNIT:
+            changed |= host.write(f"{H.UNIT_DIR}/{name}", text.encode(), 0o644)
+    if changed:
+        host.change(["systemctl", "daemon-reload"])
+    host.change(["systemctl", "enable", "--now", "kozane-notify.service", "kozane-monitor.timer"])
+    if ssh:
+        host.change(["systemctl", "reload", "ssh.service"])
+    print(f"monitorhost: install done; the units run {ROOT}; initialise the monitor's state as {MON_USER} with "
+          f"`sigsum-monitor init --state {MON_STATE} ...`")
+
+
+def install_inbox_fs(host: Host) -> bool:
+    """The inbox's own filesystem: a loop image of INBOX_MAX + 2 segments,
+    mounted at INBOX before anything is made inside it."""
+    if host.rc(["findmnt", "-n", "--mountpoint", host.p(INBOX)]) == 0:
+        return False
+    if not os.path.lexists(host.p(INBOX_IMAGE)):
+        host.change(["fallocate", "-l", f"{(INBOX_MAX + 2) * CAPTURE_MAX >> 20}M", host.p(INBOX_IMAGE)])
+        host.change(["chmod", "0600", host.p(INBOX_IMAGE)])
+        host.change(["mkfs.ext4", "-q", "-F", host.p(INBOX_IMAGE)])
+    host.write(f"{H.UNIT_DIR}/{INBOX_MOUNT_UNIT}", unit_files()[INBOX_MOUNT_UNIT].encode(), 0o644)
+    host.mkdir(INBOX, 0o755)
+    host.change(["systemctl", "daemon-reload"])
+    host.change(["systemctl", "enable", "--now", INBOX_MOUNT_UNIT])
+    if not host.dry and host.rc(["findmnt", "-n", "--mountpoint", host.p(INBOX)]) != 0:
+        raise Refused(f"monitorhost: {INBOX} is not mounted after {INBOX_MOUNT_UNIT} started")
+    return True
+
+
+# ---------------------------------------------------------------- receive
+
+
+def open_dir(path: pathlib.Path) -> int:
+    try:
+        return os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as e:
+        raise Refused(f"monitorhost: {path}: {e.strerror}")
+
+
+def read_count(state_fd: int, name: str) -> int:
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=state_fd)
+    except FileNotFoundError:
+        return 0
+    with os.fdopen(fd) as f:
+        text = f.read(32)
+    if not re.fullmatch(r"(0|[1-9][0-9]{0,18})\n", text):
+        raise Refused(f"monitorhost: the inbox's {name} is not a count")
+    return int(text)
+
+
+def write_count(state_fd: int, name: str, n: int):
+    tmp = f".{name}.new"
+    try:
+        os.unlink(tmp, dir_fd=state_fd)
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640, dir_fd=state_fd)
+    with os.fdopen(fd, "w") as f:
+        os.fchmod(f.fileno(), 0o640)
+        f.write(f"{n}\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.rename(tmp, name, src_dir_fd=state_fd, dst_dir_fd=state_fd)
+    os.fsync(state_fd)
+
+
+def check_segment(data: bytes, gateway: str) -> str | None:
+    """Why `data` is no segment of `gateway`'s, or None."""
+    if len(data) > CAPTURE_MAX:
+        return f"more than CAPTURE_MAX ({CAPTURE_MAX}) bytes"
+    nl = data.find(b"\n", 0, SEGMENT_HEADER_MAX)
+    m = monitor_consts()["SEGMENT"].fullmatch(data[:nl + 1]) if nl >= 0 else None
+    if not m:
+        return "it does not begin with a kozane-segment v1 header line"
+    if m[1].decode() != gateway:
+        return f"its header names gateway {m[1].decode()}, and this key ships for gateway {gateway}"
+    if int(m[5]) != len(data) - nl - 1:
+        return f"its header says length={int(m[5])} and it holds {len(data) - nl - 1} bytes"
+    return None
+
+
+def cmd_receive(seam: H.Seam, gateway: str) -> int:
+    # SSH_ORIGINAL_COMMAND is never read: the key line's forced command
+    # names the gateway, and nothing the client sends chooses anything.
+    if not H.GATEWAY_NAME.fullmatch(gateway):
+        raise Refused(f"monitorhost: receive: {gateway!r} is not a gateway name")
+    data = sys.stdin.buffer.read(CAPTURE_MAX + 1)
+    segs, state = open_dir(seam.p(INBOX_SEGMENTS)), open_dir(seam.p(INBOX_STATE))
+    try:
+        lock = os.open("lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o640, dir_fd=state)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            why = check_segment(data, gateway)
+            if why is None and len(os.listdir(segs)) >= INBOX_MAX:
+                why = f"the inbox holds {INBOX_MAX} entries, the most it takes; the tick has not taken them"
+            if why:
+                write_count(state, "refused", read_count(state, "refused") + 1)
+                raise Refused(f"monitorhost: receive: gateway {gateway}: refused: {why}")
+            n = read_count(state, "counter") + 1
+            write_count(state, "counter", n)
+            name, tmp = f"{n:020d}.{gateway}.seg", f".{n:020d}.tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640, dir_fd=segs)
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    os.fchmod(f.fileno(), 0o640)
+                    f.write(data)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.link(tmp, name, src_dir_fd=segs, dst_dir_fd=segs, follow_symlinks=False)
+            finally:
+                os.unlink(tmp, dir_fd=segs)
+            os.fsync(segs)
+        finally:
+            os.close(lock)
+    finally:
+        os.close(segs)
+        os.close(state)
+    sys.stdout.write(f"stored {hashlib.sha256(data).hexdigest()}\n")
+    sys.stdout.flush()
+    return 0
+
+
+# ---------------------------------------------------------------- the payload
+
+
+def render_request(exit_code: str, items: list) -> bytes:
+    """The tick's request: its exit and up to ITEMS_MAX items, new ones
+    first."""
+    items = sorted(items, key=lambda i: i[2] != "new")
+    shown = items[:ITEMS_MAX]
+    return (f"kozane-tick v1 exit={exit_code} dropped={len(items) - len(shown)}\n"
+            + "".join(f"{kind} {ident} {mark} {gw}\n" for kind, ident, mark, gw in shown)).encode()
+
+
+def normalise(data: bytes, truncated: bool, causes: tuple) -> bytes:
+    """kozane-notify's own rule over a request (S45, S22): exit 0, 1, 2 or
+    `other`; cause codes from `causes`, anything else `other`; at most
+    ITEMS_MAX items; the payload at most PAYLOAD_MAX bytes. A malformed
+    request is an alert, never dropped."""
+    lines = data.decode("ascii", errors="replace").split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    head = REQUEST_HEAD.fullmatch(lines[0]) if lines and not truncated else None
+    exit_code, dropped, items = "other", 0, []
+    if head:
+        exit_code = head[1] if head[1] in EXITS else "other"
+        dropped = int(head[2])
+    else:
+        items.append(("cause", "other", "new", "-"))
+    for line in lines[1:] if head else []:
+        f, c = FINDING_ITEM.fullmatch(line), CAUSE_ITEM.fullmatch(line)
+        if f:
+            items.append(("finding", f[1], f[2], f[3]))
+        elif c:
+            items.append(("cause", c[1] if len(c[1]) <= CODE_MAX and c[1] in causes else "other", c[2], c[3]))
+        else:
+            items.append(("cause", "other", "new", "-"))
+    shown = items[:ITEMS_MAX]
+    dropped += len(items) - len(shown)
+    kind = "heartbeat" if exit_code == "0" and not items and not dropped else "alert"
+    out = (f"kozane-monitor v1 kind={kind} exit={exit_code} items={len(shown)} dropped={min(dropped, 999999999)}\n"
+           + "".join(" ".join(i) + "\n" for i in shown)).encode()
+    assert len(out) <= PAYLOAD_MAX
+    return out
+
+
+# ---------------------------------------------------------------- tick
+
+
+def read_entry(segs: int, name: str, inbox_uid: int) -> str | None:
+    """sigsum-monitor's read_inbox checks on one entry: None, or why not."""
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=segs)
+    except OSError as e:
+        return f"{name}: {e.strerror}"
+    try:
+        st = os.fstat(fd)
+    finally:
+        os.close(fd)
+    if not stat.S_ISREG(st.st_mode):
+        return f"{name} is not a regular file"
+    if st.st_uid != inbox_uid:
+        return f"{name} is owned by uid {st.st_uid}, not {INBOX_USER}'s ({inbox_uid})"
+    if st.st_nlink != 1:
+        return f"{name} has {st.st_nlink} links, not 1"
+    if st.st_size > CAPTURE_MAX:
+        return f"{name} is more than CAPTURE_MAX bytes"
+    return None
+
+
+def monitor_argv(a, *args) -> list:
+    return [sys.executable, "-I", str(a.monitor or MONITOR), *args, "--state", str(a.seam.p(MON_STATE)),
+            *a.monitor_arg]
+
+
+def inbox(a, items: list):
+    """Each entry to `sigsum-monitor receive` in counter order; removed only
+    after it succeeds. A gateway's later entries wait behind a failure."""
+    segs = open_dir(a.seam.p(INBOX_SEGMENTS))
+    try:
+        inbox_uid = account_ids(a.seam, INBOX_USER)
+        blocked = set()
+        entries = []
+        for name in os.listdir(segs):
+            m = ENTRY.fullmatch(name)
+            if m:
+                entries.append((m[1], m[2], name))
+            elif not name.startswith("."):
+                print(f"monitorhost: tick: {INBOX_SEGMENTS}/{name} is not an inbox entry", file=sys.stderr)
+                items.append(("cause", "receive-failed", f"cause:receive-failed:-:{name}", "-"))
+        for _, gw, name in sorted(entries):
+            if gw in blocked:
+                continue
+            why = read_entry(segs, name, inbox_uid)
+            if why is None:
+                r = subprocess.run(monitor_argv(a, "receive", gw, str(a.seam.p(INBOX_SEGMENTS) / name)),
+                                   capture_output=True, text=True)
+                print(r.stdout + r.stderr, end="")
+                if r.returncode == 0:
+                    os.unlink(name, dir_fd=segs)
+                    continue
+                why = f"sigsum-monitor receive {name} exited {r.returncode}"
+            print(f"monitorhost: tick: gateway {gw}: {why}; the entry stays", file=sys.stderr)
+            blocked.add(gw)
+            items.append(("cause", "receive-failed", f"cause:receive-failed:{gw}", gw))
+        os.fsync(segs)
+    finally:
+        os.close(segs)
+
+
+def refusals(a) -> int:
+    state = open_dir(a.seam.p(INBOX_STATE))
+    try:
+        return read_count(state, "refused")
+    finally:
+        os.close(state)
+
+
+def run_monitor(a, items: list) -> str:
+    """`sigsum-monitor run`: its exit as the payload's, and its findings and
+    causes as items."""
+    r = subprocess.run(monitor_argv(a, "run"), capture_output=True, text=True)
+    print(r.stdout + r.stderr, end="")
+    for line in r.stdout.splitlines():
+        f, c = FINDING_LINE.fullmatch(line), CAUSE_LINE.fullmatch(line)
+        if f:
+            g = DETAIL_GATEWAY.search(f[2])
+            items.append(("finding", f[1], f"finding:{f[1]}", g[1] if g else "-"))
+        elif c:
+            g = DETAIL_GATEWAY.search(c[3])
+            gw = g[1] if g else "-"
+            items.append(("cause", c[1], f"cause:{c[1]}:{c[2]}" + (f":{gw}" if c[2] == "-" else ""), gw))
+    if r.returncode not in (0, 1, 2):
+        items.append(("cause", "other", "cause:other:-:-", "-"))
+        print(f"monitorhost: tick: sigsum-monitor run ended with {r.returncode}", file=sys.stderr)
+        return "other"
+    if r.returncode == 2 and not any(i[0] == "cause" for i in items):
+        items.append(("cause", "other", "cause:other:-:-", "-"))
+    return str(r.returncode)
+
+
+def load_tick_state(a) -> dict:
+    p = a.seam.p(TICK_STATE)
+    if not p.exists():
+        return {"notified": [], "refused": 0}
+    s = json.loads(p.read_text())
+    if set(s) != {"notified", "refused"}:
+        raise ValueError(f"{TICK_STATE} is not the tick's state")
+    return s
+
+
+def save_tick_state(a, s: dict):
+    p = a.seam.p(TICK_STATE)
+    tmp = p.with_name(".tick.json.new")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(json.dumps(s, sort_keys=True))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, p)
+
+
+def send(a, request: bytes) -> tuple:
+    """(delivered, kozane-notify's answer): delivered only when it answers
+    `delivered`, after the service's verdict (T50)."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    s.settimeout(a.notify_timeout)
+    try:
+        s.connect(str(a.seam.p(NOTIFY_SOCKET)))
+        s.send(request)
+        reply = s.recv(256)
+    except OSError as e:
+        return False, f"kozane-notify: {e}"
+    finally:
+        s.close()
+    return reply == b"delivered\n", reply.decode(errors="replace").strip() or "no answer"
+
+
+def cmd_tick(a) -> int:
+    if a.unit_failed:
+        ok, answer = send(a, render_request("other", [("cause", "tick-failed", "new", "-")]))
+        print(f"monitorhost: tick-failed alert: {answer}")
+        return 0 if ok else 1
+    items, exit_code, prev, refused = [], "other", {"notified": [], "refused": 0}, None
+    try:
+        prev = load_tick_state(a)
+        inbox(a, items)
+        refused = refusals(a)
+        if refused != prev["refused"]:
+            items.append(("cause", "inbox-refused", f"cause:inbox-refused:{refused}", "-"))
+        exit_code = run_monitor(a, items)
+        if exit_code == "0" and items:
+            exit_code = "2"
+    except Exception as e:  # noqa: BLE001  R4: the tick still ends in an alert
+        print(f"monitorhost: tick: {type(e).__name__}: {e}", file=sys.stderr)
+        items.append(("cause", "other", "cause:other:-:-", "-"))
+        exit_code = "other"
+    seen, request_items, idents = set(prev["notified"]), [], []
+    for kind, code, ident, gw in items:
+        if ident in idents:
+            continue
+        idents.append(ident)
+        request_items.append((kind, code, "standing" if ident in seen else "new", gw))
+    ok, answer = send(a, render_request(exit_code, request_items))
+    print(f"monitorhost: tick: {'heartbeat' if exit_code == '0' else 'alert'} exit={exit_code} "
+          f"items={len(request_items)}: {answer}")
+    if not ok:
+        return 1
+    save_tick_state(a, {"notified": idents, "refused": prev["refused"] if refused is None else refused})
+    return 0
+
+
+# ---------------------------------------------------------------- notify
+
+
+class Expired(Exception):
+    pass
+
+
+def expire(signum, frame):
+    raise Expired()
+
+
+def read_private(path: pathlib.Path, limit: int) -> bytes:
+    """A file of this account's alone (mode 0400 or 0600, no group or
+    other access), opened without following a link."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) & 0o077:
+            raise Refused(f"{path.name} is not a regular file readable by {NOTIFY_USER} alone")
+        data = f.read(limit + 1)
+    if len(data) > limit:
+        raise Refused(f"{path.name} is larger than {limit} bytes")
+    return data
+
+
+def deliver_http(seam: H.Seam, payload: bytes, timeout: float) -> tuple:
+    """The production adapter (O1 undecided, see the deviation log): POST
+    the payload to the configured URL with the token as a bearer token,
+    no redirect followed; delivered on a 2xx."""
+    try:
+        conf = H.parse_kv(read_private(seam.p(NOTIFY_CONF), 4096).decode(), NOTIFY_CONF_KEYS)
+        url = urllib.parse.urlsplit(check_url(conf["url"]))
+        token = check_token(read_private(seam.p(NOTIFY_TOKEN), TOKEN_MAX + 1), "the token file")
+    except (OSError, UnicodeDecodeError, ValueError, Refused) as e:
+        return False, f"configuration: {e}"
+    cls = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
+    kw = {"context": ssl.create_default_context()} if url.scheme == "https" else {}
+    previous = signal.signal(signal.SIGALRM, expire)
+    signal.setitimer(signal.ITIMER_REAL, timeout)
+    conn = cls(url.hostname, url.port, timeout=timeout, **kw)
+    try:
+        conn.request("POST", (url.path or "/") + (f"?{url.query}" if url.query else ""), body=payload,
+                     headers={"Authorization": f"Bearer {token}", "Content-Type": "text/plain; charset=us-ascii"})
+        r = conn.getresponse()
+        r.read(4096)
+        status = r.status
+    except Expired:
+        return False, f"the service gave no verdict within {timeout} s"
+    except (OSError, http.client.HTTPException) as e:
+        return False, f"the service: {type(e).__name__}"
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+        conn.close()
+    return 200 <= status < 300, f"the service answered {status}"
+
+
+def deliver_file(path: str, payload: bytes) -> tuple:
+    """The suites' file notifier (VE44): one JSON line per delivery."""
+    with open(path, "a") as f:
+        f.write(json.dumps({"payload": payload.decode()}) + "\n")
+    return True, "written"
+
+
+def notify_socket(seam: H.Seam) -> socket.socket:
+    """The listening socket, in its 0750 directory of the clients group,
+    itself 0660 (S45); the directory is the unit's RuntimeDirectory."""
+    clients = account_ids(seam, CLIENTS_GROUP, "/etc/group")
+    d, path = seam.p(NOTIFY_DIR), seam.p(NOTIFY_SOCKET)
+    st = os.lstat(d)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_gid != clients \
+            or stat.S_IMODE(st.st_mode) != 0o750:
+        raise Refused(f"monitorhost: notify: {NOTIFY_DIR} must be a 0750 directory of {NOTIFY_USER}'s, group "
+                      f"{CLIENTS_GROUP}")
+    if os.path.lexists(path):
+        if not stat.S_ISSOCK(os.lstat(path).st_mode):
+            raise Refused(f"monitorhost: notify: {NOTIFY_SOCKET} exists and is not a socket")
+        path.unlink()
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    old = os.umask(0o177)
+    try:
+        s.bind(str(path))
+    finally:
+        os.umask(old)
+    if os.lstat(path).st_gid != clients:
+        os.chown(path, -1, clients)
+    os.chmod(path, 0o660)
+    s.listen(8)
+    return s
+
+
+def cmd_notify(a) -> int:
+    causes = cause_set()
+    mon_uid = account_ids(a.seam, MON_USER)
+    server = notify_socket(a.seam)
+    print(f"monitorhost: notify: listening on {NOTIFY_SOCKET}", flush=True)
+    while True:
+        conn, _ = server.accept()
+        with conn:
+            _, uid, _ = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                                                            struct.calcsize("3i")))
+            if uid != mon_uid:
+                print(f"monitorhost: notify: refused a connection from uid {uid}", flush=True)
+                try:
+                    conn.send(b"refused\n")
+                except OSError:
+                    pass
+                continue
+            conn.settimeout(NOTIFY_TIMEOUT)
+            try:
+                data, _, flags, _ = conn.recvmsg(REQUEST_MAX)
+            except OSError as e:
+                print(f"monitorhost: notify: no request: {e}", flush=True)
+                continue
+            payload = normalise(data, bool(flags & socket.MSG_TRUNC), causes)
+            if a.deliver_file:
+                ok, detail = deliver_file(a.deliver_file, payload)
+            else:
+                ok, detail = deliver_http(a.seam, payload, a.adapter_timeout)
+            print(f"monitorhost: notify: {payload.split(b' ', 3)[2].decode()}: "
+                  f"{'delivered' if ok else 'failed'} ({detail})", flush=True)
+            try:
+                conn.send(b"delivered\n" if ok else f"failed {detail}\n".encode()[:250])
+            except OSError as e:
+                print(f"monitorhost: notify: the answer was not sent: {e}", flush=True)
+
+
+# ---------------------------------------------------------------- main
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="monitorhost", description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    i = sub.add_parser("install")
+    i.add_argument("--uid-base", type=int, required=True)
+    i.add_argument("--notify-url", required=True)
+    i.add_argument("--notify-token", required=True)
+    i.add_argument("--ship-key", nargs=3, action="append", required=True, metavar=("GATEWAY", "PUB", "FINGERPRINT"))
+    i.add_argument("--dry-run", action="store_true")
+    r = sub.add_parser("receive")
+    r.add_argument("gateway")
+    t = sub.add_parser("tick")
+    t.add_argument("--unit-failed", action="store_true")
+    t.add_argument("--monitor", help=argparse.SUPPRESS)
+    t.add_argument("--monitor-arg", action="append", default=[], help=argparse.SUPPRESS)
+    t.add_argument("--notify-timeout", type=float, help=argparse.SUPPRESS)
+    n = sub.add_parser("notify")
+    n.add_argument("--deliver-file", help=argparse.SUPPRESS)
+    n.add_argument("--adapter-timeout", type=float, help=argparse.SUPPRESS)
+    for q in (i, r, t, n):
+        q.add_argument("--root", default="/", help=argparse.SUPPRESS)
+        q.add_argument("--trusted-uid", type=int, default=0, help=argparse.SUPPRESS)
+    a = ap.parse_args(argv)
+    try:
+        a.seam = seam_of(a)
+        seams = [f for f, v in (("--monitor", getattr(a, "monitor", None)),
+                                ("--monitor-arg", getattr(a, "monitor_arg", None)),
+                                ("--notify-timeout", getattr(a, "notify_timeout", None)),
+                                ("--deliver-file", getattr(a, "deliver_file", None)),
+                                ("--adapter-timeout", getattr(a, "adapter_timeout", None))) if v]
+        if seams and not a.seam.seamed:
+            raise Refused(f"monitorhost: {', '.join(seams)} are test seams; they need --root and --trusted-uid")
+        if a.cmd == "install":
+            host = Host(a)
+            if not host.seam.seamed and os.geteuid() != 0:
+                raise Refused("monitorhost: install: run it as root")
+            check_tree(host.seam)
+            if a.dry_run:
+                print("monitorhost: dry run; nothing is written and no changing command runs")
+            cmd_install(host, a)
+            return 0
+        if a.cmd == "receive":
+            return cmd_receive(a.seam, a.gateway)
+        if a.cmd == "tick":
+            a.notify_timeout = a.notify_timeout or NOTIFY_TIMEOUT
+            return cmd_tick(a)
+        a.adapter_timeout = a.adapter_timeout or ADAPTER_TIMEOUT
+        return cmd_notify(a)
+    except Refused as e:
+        print(e, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

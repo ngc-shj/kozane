@@ -239,6 +239,9 @@ CASES_FOR_GATE = {
              "capture-ship-owner", "install-ship-fingerprint", "install-ship-logrotate", "install-ship-pin",
              # M11 plan D16, D17: the rebuild attestation's checks.
              "rebuild-sig-unchecked", "rebuild-domain-line", "rebuild-proof-domain", "rebuild-proof-placeholder",
+             # M11 plan C2: the monitor host's receive, tick and notifier.
+             "monitorhost-notify-reply", "monitorhost-notify-peercred", "monitorhost-notify-cause-set", "monitorhost-notify-items-bound", "monitorhost-receive-gateway", "monitorhost-receive-count-cap", "monitorhost-tick-entry-links",
+             "monitorhost-tick-entry-kept", "monitorhost-tick-standing", "monitorhost-tick-refusals", "monitorhost-tick-crash-other", "monitorhost-budget", "monitorhost-wsl-interop", "monitorhost-token-private",
              # M11 plan D5: audit-verify --fresh-boot, reanchor's mode.
              "audit-verify-fresh-srk", "audit-verify-fresh-reset", "audit-verify-fresh-seq0",
              "pins-shipped-after-suites", "release-file-truncated", "policy-tool-key-only-with-proofs", "policy-tool-proof-replaced", "audit-verify-logged-interleave",
@@ -3623,6 +3626,63 @@ CASES = {
                                   "FAIL generations deny F66: no counter but a renamed generation"),
     "host-setup-reseed-no-sidecar": (["pins"], lambda t: edit(t, "tools/host-setup", "    if not sides:\n", "    if False:\n"),
                                      "FAIL reseed-gen: row 9 deny"),
+    # M11 plan C2: each of the monitor host's controls dropped reddens its case.
+    "monitorhost-notify-reply": (["pins"], lambda t: edit(
+        t, "tools/monitorhost", '    return reply == b"delivered\\n", reply.decode',
+        '    return bool(reply), reply.decode'),
+        'FAIL real path deny: a token file readable by its group is not used, the tick exits non-zero'),
+    "monitorhost-notify-peercred": (["pins"], lambda t: edit(
+        t, "tools/monitorhost", '            if uid != mon_uid:',
+        '            if False:'),
+        "FAIL real path deny: a foreign uid's connection is refused, nothing delivered"),
+    "monitorhost-notify-cause-set": (["pins"], lambda t: edit(
+        t, "tools/monitorhost", 'c[1] if len(c[1]) <= CODE_MAX and c[1] in causes else "other"',
+        'c[1]'),
+        'FAIL real path: kozane-notify normalises an out-of-range exit and an over-long cause to other'),
+    "monitorhost-notify-items-bound": (["pins"], lambda t: edit(
+        t, "tools/monitorhost", '    shown = items[:ITEMS_MAX]\n    dropped += ',
+        '    shown = items\n    dropped += '),
+        'FAIL real path: kozane-notify bounds a request of 40 items to 32 and PAYLOAD_MAX, the rest counted'),
+    "monitorhost-receive-gateway": (["pins"], lambda t: edit(
+        t, "tools/monitorhost", '    if m[1].decode() != gateway:',
+        '    if False:'),
+        'FAIL receive deny: key A (gw1) shipping a segment naming gateway B is refused, no file, counted'),
+    "monitorhost-receive-count-cap": (["pins"], lambda t: edit(
+        t, "tools/monitorhost", 'len(os.listdir(segs)) >= INBOX_MAX',
+        'len(os.listdir(segs)) > INBOX_MAX'),
+        "FAIL matrix: a count-cap refusal since the last tick is the next tick's exit-2 alert"),
+    "monitorhost-tick-entry-links": (["pins"], lambda t: edit(
+        t, "tools/monitorhost", '    if st.st_nlink != 1:',
+        '    if False:'),
+        'FAIL tick deny: a hard-linked entry is refused, never handed to sigsum-monitor, and kept'),
+    "monitorhost-tick-entry-kept": (["pins"], lambda t: edit(
+        t, "tools/monitorhost", '                if r.returncode == 0:\n                    os.unlink',
+        '                if True:\n                    os.unlink'),
+        'FAIL matrix: receive fails: one alert receive-failed, the inbox file stays'),
+    "monitorhost-tick-standing": (["pins"], lambda t: edit(
+        t, "tools/monitorhost", '"standing" if ident in seen else "new"',
+        '"new"'),
+        'FAIL matrix: the same finding on the next tick is one alert marked standing'),
+    "monitorhost-tick-refusals": (["pins"], lambda t: edit(
+        t, "tools/monitorhost", '        if refused != prev["refused"]:',
+        '        if False:'),
+        "FAIL matrix: a count-cap refusal since the last tick is the next tick's exit-2 alert"),
+    "monitorhost-tick-crash-other": (["pins"], lambda t: edit(
+        t, "tools/monitorhost", '    if r.returncode not in (0, 1, 2):',
+        '    if False:'),
+        'FAIL matrix: a crash (exit 7) gives one alert with code other, tick exit 0'),
+    "monitorhost-budget": (["pins"], lambda t: edit(
+        t, "tools/monitorhost", 'TIMEOUT_START = 3540',
+        'TIMEOUT_START = 3600'),
+        "FAIL T86: the rendered units hold the budget with sigsum-monitor's deadlines"),
+    "monitorhost-wsl-interop": (["pins"], lambda t: edit(
+        t, "tools/monitorhost", 'if n.startswith("WSLInterop")]',
+        'if n.startswith("WSLInteropX")]'),
+        'FAIL WSL deny: interop refuses before anything is written'),
+    "monitorhost-token-private": (["pins"], lambda t: edit(
+        t, "tools/monitorhost", 'st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) & 0o077:',
+        'st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) & 0o007:'),
+        'FAIL real path deny: a token file readable by its group is not used, the tick exits non-zero'),
     "capture-ship-ack-ignored": (["pins"], lambda t: edit(t, "tools/capture-ship", "            if not send(conf, seam, seg):\n                return 1\n",
                                                         "            send(conf, seam, seg)\n"),
                                  "FAIL ship: a failed acknowledgement keeps the offset"),

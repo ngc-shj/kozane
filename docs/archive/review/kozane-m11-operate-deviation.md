@@ -215,3 +215,69 @@ Each is fixed in Phase 2 by the slice named; none is deferred.
   log prove it, and requires the real test-seams verifier to accept the
   proof over the attestation. The Python consumer (the monitor's
   `receive-attestation`) joins this in slice 6.
+- **O1's interface (slice 4):** the alert service is not chosen, so the
+  production adapter is a minimal HTTP interface: kozane-notify POSTs the
+  payload as `text/plain` to `url=` from `/etc/kozane/notify/notify.conf`
+  with `Authorization: Bearer <token>`, the token read from
+  `/etc/kozane/notify/token` on every delivery. Both files are 0400
+  kozane-notify in a 0700 directory and refused on any group or other bit.
+  No redirect is followed (http.client, not urllib), so the token never
+  reaches another host; a 2xx within ADAPTER_TIMEOUT, under one SIGALRM
+  deadline over the whole exchange, is the only success; https is required
+  except http to the loopback. The suites use a local stub of this interface
+  and a file notifier (seam `notify --deliver-file`). Once O1 is chosen, its
+  adapter replaces `deliver_http` behind the same verdict contract.
+- **The names (slice 4):** accounts kozane-mon, kozane-notify, kozane-inbox
+  and group kozane-notify-clients, ids N..N+3 from `--uid-base N` (the
+  explicit uids C9 step 1 needs); inbox
+  `/var/spool/kozane/inbox/{segments,state}` on
+  `var-spool-kozane-inbox.mount`; state
+  `/var/lib/kozane-mon/{state,tick.json}`; keys
+  `/etc/kozane/inbox/authorized_keys` with the sshd drop-in
+  `/etc/ssh/sshd_config.d/60-kozane-inbox.conf`; socket
+  `/run/kozane-notify/notify.sock`. The plan names none of these.
+- **The checkout (slice 4):** install neither copies the tree nor takes a
+  tree flag: it requires the checkout it runs from to be writable by root
+  alone (hostspec.check_tree over tools/, crates/ and build/), and the units
+  and the forced command run that checkout with `python3 -I` (D7/S15: a
+  root-owned checkout of the D18 tag).
+- **The protocol (slice 4):** one SOCK_SEQPACKET request and answer per
+  tick; kozane-notify checks SO_PEERCRED against kozane-mon and answers
+  `delivered` only after the service's verdict. `tick --unit-failed` is the
+  OnFailure= handler rather than a fifth subcommand.
+- **The tick's own causes (slice 4):** `receive-failed`, `inbox-refused` and
+  `tick-failed`, enforced by kozane-notify beside CAUSES. Count-cap, size
+  and header refusals all count into the inbox's `refused`.
+- **New vs standing (slice 4):** "standing" means the identity was in the
+  last delivered notification; the tick state is saved only after
+  `delivered`, so an undelivered alert stays "new". An item's gateway comes
+  from the `gateway <name>` text in the monitor's detail, else `-`; a
+  finding's kind and every detail text stay out of the payload (S22).
+- **Inbox order (slice 4):** a gateway's later entries wait behind its
+  failed entry (they would be holes). Names that are not entries raise
+  `receive-failed`. Dot-temp files left by a crashed receive are not reaped;
+  they count against the cap and so surface as refusals.
+- **Budget scope (slice 4):** the inbox receives are outside D5's sum and
+  run in the 720 s margin (3540 - 2820). The period is `OnCalendar=hourly`
+  (3600 s), the only calendar value accepted.
+- **Pins (slice 4):** authorized_keys, notify.conf and the token are never
+  rewritten (remove one first to change it), as in install-ship; one key or
+  gateway named twice refuses.
+- **Seams (slice 4):** `--root`/`--trusted-uid` as in host-setup, refused as
+  root; under them every chown lands on the caller's own ids and the WSL
+  check reads `--root`'s /proc and /mnt (T42). tick takes `--monitor`,
+  `--monitor-arg` and `--notify-timeout`; notify takes `--deliver-file` and
+  `--adapter-timeout`; all are refused unless seamed.
+- **The WSL check (slice 4):** "mode 077" is read as drvfs `umask=077`: no
+  group or other bits on /mnt/c. An absent /mnt/c or /mnt/wsl passes;
+  /mnt/wsl refuses on a kozane owner, an other-write bit, or a group-write
+  bit on a kozane gid.
+- **Left to C8 and later (slice 4):** the real OnFailure= under a timeout
+  kill (T59, C8 leg 7); real ownership, setgid, the loop mount and `Match
+  User` (`sshd -T -C user=kozane-inbox`) (C8 leg 5, C9 step 1); the leg 5
+  deny probes, which need real accounts; a rehearsal prefix for the WSL
+  check run as root (slice 8); the suites under python 3.10 (P8; both files
+  parse with `feature_version=(3,10)`); the check-pins forbidden-pattern
+  rules (slice 9). No case runs the real sigsum-monitor (the tick uses a
+  stand-in); one case runs the real capture-ship through a fake ssh into the
+  real `receive`.

@@ -428,7 +428,9 @@ def cases(run: Run) -> list:
          "not allowed with argument")
     case("deny: --anchor-pub with --from-provisioning (T97)",
          run.verify(clean, anchor_pub=k.pub), 2, "--anchor-pub needs --after or --fresh-boot")
-    bad_anchor = anchor[:-30] + bytes([anchor[-30] ^ 1]) + anchor[-29:]
+    # One signature digit replaced by another of its alphabet: XOR could leave
+    # the alphabet and make the line unparsable rather than unverifiable.
+    bad_anchor = anchor[:-30] + (b"1" if anchor[-30:-29] == b"0" else b"0") + anchor[-29:]
     case("fresh-boot deny: an anchor line with one flipped byte (T85)",
          run.verify(capture(good), fresh=bad_anchor), 1, "the --fresh-boot anchor's signature does not verify")
     case("fresh-boot deny: an anchor valid only under the other key (T85)",
