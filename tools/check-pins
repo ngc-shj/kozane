@@ -307,6 +307,34 @@ the only guard for pqkey-core's wrappers. L8's adjudicating control is
   P46 the Makefile's rules name no variable defined further down: make
      expands a rule's targets and prerequisites as it reads the line, so
      such a prerequisite is silently empty (M10: package without U-Boot)
+  P47 the freeze (M11 plan C6, F73): tools/measure.py, crates/limits,
+     docker/Dockerfile, .cargo/config.toml and rust-toolchain.toml are
+     exactly FROZEN, their content at release 2's commit 6d2deba, by
+     sha256, with no file added to crates/limits: a rebuild of release 2
+     at a later X needs them identical (F72). The plan's `git diff --quiet
+     6d2deba HEAD` over the same files, without needing the repository
+     (the fixtures and the self-test run on copies that have none)
+  P48 M11's forbidden patterns (M11 plan, Forbidden patterns; T49):
+     `StrictHostKeyChecking=no`, `UserKnownHostsFile=/dev/null` in tools/;
+     `copytruncate` and `id_ed25519\b` in tools/ and docs/operations;
+     `M10_RELEASE_SEQ` in tools/ anywhere but its definition and the two
+     floor seeds in tools/sigsum-monitor (`cmd_migrate`, and
+     `fresh_gateway` for a gateway enrolled later); `--force`,
+     `--allow-downgrade`, `--skip-pin`, `--slot` as a whole flag in
+     tools/host-setup; `|| true` and `2>/dev/null` in tools/monitorhost;
+     `setdefault` in tools/sigsum-monitor's `load_state`; `kozane-dev:latest`
+     in tools/keyhost-docker and docker/Makefile; in tools/rebuild,
+     `result=match` spelled, or a "match" literal that is neither compared
+     nor the one `"match" if diff is None else` after the one `diff =
+     first_mismatch(`; in tools/monitorhost, a name or string holding
+     `token` inside a list, a tuple or an `env=` argument. This file and
+     tools/check-selftest (whose mutants spell them) are not read.
+     Tripwires over text; each pattern's reason names its control
+  P49 the pre-M11 tag list (M11 plan D18, C10):
+     docs/kozane-release-tags-pre-m11.txt verifies against its .sig under
+     TAG_SIGNER, the owner's key as the committed signature carries it,
+     in the namespace `kozane-tags`. A regression gate, not provenance
+     (S26): a host trusts the key in its own /etc/kozane/allowed_signers
 """
 
 import argparse
@@ -318,7 +346,9 @@ import json
 import os
 import pathlib
 import re
+import subprocess
 import sys
+import tempfile
 import tomllib
 
 sys.dont_write_bytecode = True
@@ -328,7 +358,7 @@ import waivers  # noqa: E402
 RULES = ["P1", "P2", "P3", "P4", "P5", "P6", "P7", "P8", "P9", "P10", "P11", "P12", "P13", "P14", "P15", "P16", "P18",
          "P19", "P20", "P21", "P22", "P23", "P24", "P25", "P26", "P27", "P28", "P29", "P30", "P31",
          "P32", "P33", "P34", "P35", "P36", "P37", "P38", "P39", "P40", "P41", "P42",
-         "P43", "P44", "P45", "P46"]
+         "P43", "P44", "P45", "P46", "P47", "P48", "P49"]
 # Crates whose secrets must not be copied by value (P10).
 COPY_CRATES = ["crates/hs-core", "crates/key-core", "crates/data-core", "crates/wg-core", "crates/tpm2",
                "crates/tls-core", "crates/tlskey-core", "crates/pds/key", "crates/pds/hs", "crates/pds/data",
@@ -2119,6 +2149,170 @@ def check_pin_adjudicator(root: pathlib.Path, out: list):
             out.append(f"P45 {rel}:{line(m)}: sigsum_wire in the launcher: verify_release is the adjudicator")
 
 
+# P47: what a rebuild needs identical at the release's commit and at X
+# (M11 plan C6), by sha256 as release 2's commit 6d2deba holds them.
+FROZEN_DIR = "crates/limits"
+FROZEN = {
+    ".cargo/config.toml": "0ed9ab7823740163e9529ffdbbcf6b1ecdd9e2c421a0fbce6bd1dbe73eb8bf65",
+    "crates/limits/Cargo.toml": "a093effe64a1732cce4976e9f3d45c36a854874d981585d26f1217ac42b3168d",
+    "crates/limits/src/lib.rs": "323025f7646d5323936683881255491b8f2753659d933478489701b61eb704e0",
+    "crates/limits/src/tests.rs": "926a30af1cd8a260d9cc240ef3e2c2d5b10a00de27a3059695c5278fcb060a69",
+    "docker/Dockerfile": "22056e5c3bad350c5c493aa3041bfe517de87e65dc0931cfe1e46093f1bb58b6",
+    "rust-toolchain.toml": "1c7700e37d913f796d5d44fdb3fb2739b08e54d8f6655fc6e5c849a4e6d7bff8",
+    "tools/measure.py": "27a7a66c877b6f7760a209847e8240511befd9566bf9d2aa984420317bca41f2",
+}
+
+
+def check_frozen(root: pathlib.Path, out: list):
+    pinned = dict(FROZEN)
+    present = set()
+    if (root / FROZEN_DIR).is_dir():
+        present = {p.relative_to(root).as_posix() for p in (root / FROZEN_DIR).rglob("*")
+                   if p.is_file() and "target" not in p.relative_to(root).parts}
+    else:
+        # The synthetic P7 trees have no crates/limits.
+        pinned = {rel: digest for rel, digest in FROZEN.items() if not rel.startswith(FROZEN_DIR + "/")}
+    for rel in sorted(present | set(pinned)):
+        path = root / rel
+        if rel not in pinned:
+            out.append(f"P47 {rel}: not in {FROZEN_DIR} at 6d2deba; M11 freezes it (M11 plan F73)")
+        elif not path.is_file():
+            out.append(f"P47 {rel}: missing; M11 freezes it as 6d2deba has it (M11 plan F73)")
+        elif (got := hashlib.sha256(path.read_bytes()).hexdigest()) != pinned[rel]:
+            out.append(f"P47 {rel}: sha256 {got}, at 6d2deba {pinned[rel]}; M11 freezes it (M11 plan F73)")
+
+
+# P48: M11's forbidden patterns. (where, pattern, why); a directory is read
+# whole, but for this file and the self-test's catalogue of mutants.
+M11_SELF = {"tools/check-pins", "tools/check-selftest"}
+M11_PATTERNS = (
+    (("tools",), r"StrictHostKeyChecking=no|UserKnownHostsFile=/dev/null", "both hops pin their host keys"),
+    (("tools", "docs/operations"), r"copytruncate", "the launcher rotates its own log (D3)"),
+    (("tools", "docs/operations"), r"id_ed25519\b", "the session has its confined key only (O2)"),
+    (("tools/host-setup",), r"--(?:force|allow-downgrade|skip-pin|slot)(?![\w-])",
+     "fix-forward only; write-slot derives the slot"),
+    (("tools/monitorhost",), r"\|\|\s*true\b|2>\s*/dev/null", "no silent failure (R4)"),
+    (("tools/keyhost-docker", "docker/Makefile"), r"kozane-dev:latest", "D18 runs images by ID (T78)"),
+)
+MONITOR_PY = "tools/sigsum-monitor"
+# Where M10_RELEASE_SEQ seeds a gateway's floor: migrate, and enrolment.
+FLOOR_SEEDS = ("cmd_migrate", "fresh_gateway")
+REBUILD_PY = "tools/rebuild"
+REBUILD_MATCH = '"match" if diff is None else'
+MONITORHOST_PY = "tools/monitorhost"
+
+
+def m11_texts(root: pathlib.Path, top: str):
+    """(relative path, text) of the file `top`, or of each text file under
+    the directory `top`; None for a text that cannot be read."""
+    base = root / top
+    for p in tree_files(base, ("build", ".git")) if base.is_dir() else [base]:
+        rel = p.relative_to(root).as_posix()
+        if rel in M11_SELF:
+            continue
+        try:
+            yield rel, p.read_text()
+        except UnicodeDecodeError:
+            continue
+        except OSError:
+            yield rel, None
+
+
+def names_token(node: ast.AST) -> bool:
+    for n in ast.walk(node):
+        name = n.id if isinstance(n, ast.Name) else n.attr if isinstance(n, ast.Attribute) else \
+            n.arg if isinstance(n, ast.keyword) else \
+            n.value if isinstance(n, ast.Constant) and isinstance(n.value, str) else ""
+        if "token" in (name or "").lower():
+            return True
+    return False
+
+
+def check_m11_patterns(root: pathlib.Path, out: list):
+    texts = {}
+    for tops, pattern, why in M11_PATTERNS:
+        for top in tops:
+            for rel, text in m11_texts(root, top):
+                texts[rel] = text
+                if text is None:
+                    out.append(f"P48 {rel}: cannot read")
+                    continue
+                for n, line in enumerate(text.splitlines(), 1):
+                    if (m := re.search(pattern, line)):
+                        out.append(f"P48 {rel}:{n}: {m.group(0)}: {why} (M11 plan, Forbidden patterns)")
+    line_of = lambda text, pos: text.count("\n", 0, pos) + 1
+    monitor = texts.get(MONITOR_PY)
+    seeds = [python_def(monitor, name) for name in FLOOR_SEEDS] if monitor else []
+    for rel, text in sorted(texts.items()):
+        for m in re.finditer(r"\bM10_RELEASE_SEQ\b", text if text and rel.startswith("tools/") else ""):
+            line = text[text.rfind("\n", 0, m.start()) + 1:text.find("\n", m.start())]
+            seeded = re.search(r'(?:floor=|"floor": )$', text[:m.start()]) and any(a < m.start() < b for a, b in seeds)
+            if rel != MONITOR_PY or not (re.fullmatch(r"M10_RELEASE_SEQ = \d+", line) or seeded):
+                out.append(f"P48 {rel}:{line_of(text, m.start())}: M10_RELEASE_SEQ outside a floor seed: "
+                           "the floor moves by verified lines only (D8)")
+    if monitor:
+        start, end = python_def(monitor, "load_state")
+        if start < 0:
+            out.append(f"P48 {MONITOR_PY}: no top-level load_state to read (D9)")
+        for m in re.finditer(r"setdefault", monitor[max(start, 0):max(end, 0)]):
+            out.append(f"P48 {MONITOR_PY}:{line_of(monitor, start + m.start())}: setdefault in load_state: "
+                       "new state enters through migrate alone (D9)")
+    if (rebuild := texts.get(REBUILD_PY)):
+        for m in re.finditer(r"result=match", rebuild):
+            out.append(f"P48 {REBUILD_PY}:{line_of(rebuild, m.start())}: result=match spelled; "
+                       "the result is first_mismatch's alone (C6)")
+        for m in re.finditer(r"""["']match["']""", rebuild):
+            if not (rebuild.startswith(REBUILD_MATCH, m.start()) or rebuild[:m.start()].endswith(("!= ", "== "))):
+                out.append(f"P48 {REBUILD_PY}:{line_of(rebuild, m.start())}: \"match\" outside the all-fields-equal "
+                           "path (C6)")
+        for what in (REBUILD_MATCH, "diff = first_mismatch("):
+            if rebuild.count(what) != 1:
+                out.append(f"P48 {REBUILD_PY}: {rebuild.count(what)} `{what}`, want exactly one (C6)")
+    if (host := texts.get(MONITORHOST_PY)):
+        try:
+            tree = ast.parse(host)
+        except SyntaxError as e:
+            out.append(f"P48 {MONITORHOST_PY}: cannot parse ({e})")
+            return
+        for node in ast.walk(tree):
+            value = node.value if isinstance(node, ast.keyword) and node.arg == "env" else \
+                node if isinstance(node, (ast.List, ast.Tuple)) else None
+            if value is not None and names_token(value):
+                what = "an env= mapping" if isinstance(node, ast.keyword) else "a list"
+                out.append(f"P48 {MONITORHOST_PY}:{value.lineno}: the notifier token in {what}: it is read from its "
+                           "file and sent in a header only (R1)")
+
+
+# P49: the pre-M11 tag list, and the key its committed signature carries.
+TAG_LIST = "docs/kozane-release-tags-pre-m11.txt"
+TAG_PRINCIPAL = "github.com@jpng.jp"
+TAG_NAMESPACE = "kozane-tags"
+TAG_SIGNER = ("sk-ecdsa-sha2-nistp256@openssh.com AAAAInNrLWVjZHNhLXNoYTItbmlzdHAyNTZAb3BlbnNzaC5jb20AAAAIbmlzdHAyNTYAAABBBOgH"
+              "vXfSAlfsyDNYDV4Evo5IzUCf3duW6QzjLsSIQvApEUxgUi3flV6zjt0rnbaawyDuRF5zqkOV/nCbeRgYQCMAAAAQc3NoOmtvemFuZS1vd25lcg==")
+
+
+def check_tag_list(root: pathlib.Path, out: list):
+    sig = root / f"{TAG_LIST}.sig"
+    try:
+        data = (root / TAG_LIST).read_bytes()
+        sig.read_bytes()
+    except OSError as e:
+        out.append(f"P49 {TAG_LIST}: cannot read the list or its .sig ({e})")
+        return
+    with tempfile.TemporaryDirectory() as d:
+        signers = pathlib.Path(d) / "allowed_signers"
+        signers.write_text(f'{TAG_PRINCIPAL} namespaces="{TAG_NAMESPACE}" {TAG_SIGNER}\n')
+        try:
+            r = subprocess.run(["ssh-keygen", "-Y", "verify", "-f", str(signers), "-I", TAG_PRINCIPAL,
+                                "-n", TAG_NAMESPACE, "-s", str(sig)], input=data, capture_output=True)
+        except OSError as e:
+            out.append(f"P49 {TAG_LIST}: ssh-keygen did not run ({e})")
+            return
+    if r.returncode != 0:
+        out.append(f"P49 {TAG_LIST}: not signed by the owner's key under {TAG_NAMESPACE} "
+                   f"({(r.stdout + r.stderr).decode(errors='replace').strip().splitlines()[-1:]})")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default=".")
@@ -2174,6 +2368,9 @@ def main() -> int:
     check_trust_reader(root, out)
     check_sigsum_wire(root, out)
     check_pin_adjudicator(root, out)
+    check_frozen(root, out)
+    check_m11_patterns(root, out)
+    check_tag_list(root, out)
     failing = [l for l in out if l.split()[0] not in pending]
     for line in out:
         print(line if line in failing else f"pending {line}")

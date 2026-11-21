@@ -27,7 +27,14 @@ FILES = ["docker/Dockerfile", "Makefile", "rust-toolchain.toml", "Cargo.toml", "
          # integration cases are run.py's, above; fixtures are copied below).
          "docs/operations/audit-map.md", "tools/check-selftest",
          # P36: the system file; P41: the host unit in host.md.
-         "system/kozane.system", "docs/operations/host.md", "docs/operations/client.md"]
+         "system/kozane.system", "docs/operations/host.md", "docs/operations/client.md",
+         # P47: the frozen files that are not crates/limits' sources.
+         "tools/measure.py",
+         # P48: the files M11's forbidden patterns name.
+         "tools/host-setup", "tools/monitorhost", "tools/rebuild", "tools/sigsum-monitor", "tools/keyhost-docker",
+         "docker/Makefile",
+         # P49: the pre-M11 tag list and its signature.
+         "docs/kozane-release-tags-pre-m11.txt", "docs/kozane-release-tags-pre-m11.txt.sig"]
 # P35, P36: the SDK files the rules read, copied into each tree's sdk/.
 SDK = pathlib.Path(os.environ.get("MICROKIT_SDK", "/nonexistent-sdk"))
 SDK_FILES = ["kozane-virt.dtb", "board/kozane_virt_aarch64_el1/release/address_space_constants.json"]
@@ -144,7 +151,22 @@ def bump_lock(path: pathlib.Path, name: str, version: str):
     edit(path, f'name = "{name}"\nversion = "{version}"\n', f'name = "{name}"\nversion = "{version}9"\n')
 
 
+def resign_tag_list(t: pathlib.Path, namespace: str = "kozane-tags"):
+    """The tag list signed again, by a key made here (P49)."""
+    key, sig = t / "throwaway-key", t / f"{TAG_LIST}.sig"
+    sig.unlink()
+    for argv in (["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
+                 ["ssh-keygen", "-q", "-Y", "sign", "-f", str(key), "-n", namespace, str(t / TAG_LIST)]):
+        subprocess.run(argv, check=True, capture_output=True)
+    key.unlink()
+    key.with_suffix(".pub").unlink()
+
+
 HOST_UNIT = "docs/operations/host.md"
+TAG_LIST = "docs/kozane-release-tags-pre-m11.txt"
+MONITOR = "tools/sigsum-monitor"
+MONITORHOST = "tools/monitorhost"
+REBUILD = "tools/rebuild"
 CPU = "crates/cpu/src/lib.rs"
 LAWS_CHECK = "tools/laws/src/check.rs"
 SDK_CONSTANTS = "sdk/board/kozane_virt_aarch64_el1/release/address_space_constants.json"
@@ -156,24 +178,26 @@ def move_startup_after_extend(path: pathlib.Path):
          "tpm2 pcr_extend 8 0x6fb00000 || REFUSE\ntpm2 startup TPM2_SU_CLEAR || REFUSE\n")
 
 
+# A case that changes a file P47 freezes (the Dockerfile, the toolchain,
+# .cargo/config.toml) fires P47 beside its own rule.
 CASES = [
     ("clean copy passes", set(), lambda t: None),
-    ("P1 download without hash check", {"P1"},
+    ("P1 download without hash check", {"P1", "P47"},
      lambda t: edit(t / "docker/Dockerfile", 'echo "$RUSTUP_SHA256  /tmp/rustup-init" | sha256sum -c -; \\\n', "")),
-    ("P1 hash check names a different file", {"P1"},
+    ("P1 hash check names a different file", {"P1", "P47"},
      lambda t: edit(t / "docker/Dockerfile", 'echo "$RUSTUP_SHA256  /tmp/rustup-init" | sha256sum -c -',
                     'echo "$RUSTUP_SHA256  /tmp/other" | sha256sum -c -')),
-    ("P1 download without -o", {"P1"},
+    ("P1 download without -o", {"P1", "P47"},
      lambda t: edit(t / "docker/Dockerfile", "WORKDIR /work",
                     "RUN curl -sSfLO https://example.invalid/x; \\\n    echo 0  x | sha256sum -c -\nWORKDIR /work")),
-    ("P1 curl with URL before options", {"P1"},
+    ("P1 curl with URL before options", {"P1", "P47"},
      lambda t: edit(t / "docker/Dockerfile", 'curl -sSfL -o /tmp/rustup-init "https://static.rust-lang.org',
                     'curl "https://example.invalid/x" -o /tmp/x; curl -sSfL -o /tmp/rustup-init "https://static.rust-lang.org')),
-    ("P1 ADD from URL", {"P1"},
+    ("P1 ADD from URL", {"P1", "P47"},
      lambda t: edit(t / "docker/Dockerfile", "WORKDIR /work", "ADD https://example.invalid/x /x\nWORKDIR /work")),
-    ("P1 git clone", {"P1"},
+    ("P1 git clone", {"P1", "P47"},
      lambda t: edit(t / "docker/Dockerfile", "WORKDIR /work", "RUN git clone https://example.invalid/r\nWORKDIR /work")),
-    ("P2 download piped to shell", {"P2"},
+    ("P2 download piped to shell", {"P2", "P47"},
      lambda t: edit(t / "docker/Dockerfile", "WORKDIR /work",
                     "RUN curl -sSf https://example.invalid/x.sh | sh; \\\n    sha256sum -c /dev/null\nWORKDIR /work")),
     ("P3 git dep without rev", {"P3"},
@@ -181,7 +205,7 @@ CASES = [
     ("P3 git dep with branch", {"P3"},
      lambda t: edit(t / "Cargo.toml", 'rev = "86a0dbf4f53e6766734331c5df61851489ed38a1", default-features',
                     'rev = "86a0dbf4f53e6766734331c5df61851489ed38a1", branch = "main", default-features')),
-    ("P4 toolchain mismatch", {"P4"},
+    ("P4 toolchain mismatch", {"P4", "P47"},
      lambda t: edit(t / "rust-toolchain.toml", "nightly-2026-08-21", "nightly-2026-08-22")),
     ("P5 shell not bash", {"P5"}, lambda t: edit(t / "Makefile", "SHELL := bash", "SHELL := sh")),
     ("P5 no pipefail", {"P5"},
@@ -595,7 +619,7 @@ CASES = [
     ("P16 default features on zeroize", {"P16"},
      lambda t: edit(t / "crates/mce460896/Cargo.toml", 'zeroize = { version = "=1.8.1", default-features = false }',
                     'zeroize = { version = "=1.8.1" }')),
-    ("P16 a source replacement in .cargo/config.toml", {"P16"},
+    ("P16 a source replacement in .cargo/config.toml", {"P16", "P47"},
      lambda t: append(t / ".cargo/config.toml", '\n[source.crates-io]\nreplace-with = "vendored"\n')),
     ("P16 a [patch] in the legacy .cargo/config", {"P16"},
      lambda t: write(t / ".cargo/config", '[patch.crates-io]\nsha3 = { path = "x" }\n')),
@@ -614,7 +638,7 @@ CASES = [
     ("P16 a sha3 with features in [workspace.dependencies]", {"P16"},
      lambda t: edit(t / "Cargo.toml", "[workspace.dependencies]\n",
                     '[workspace.dependencies]\nsha3 = { version = "=0.10.9", features = ["asm"] }\n')),
-    ("P16 rustflags in .cargo/config.toml", {"P16"},
+    ("P16 rustflags in .cargo/config.toml", {"P16", "P47"},
      lambda t: append(t / ".cargo/config.toml", '\n[build]\nrustflags = ["--cfg", "feature=\\"asm\\""]\n')),
     ("P16 an inherited sha3 with member features", {"P16"},
      lambda t: (edit(t / "Cargo.toml", "[workspace.dependencies]\n",
@@ -643,13 +667,13 @@ CASES = [
      lambda t: (edit(t / "crates/rosenpass-core/Cargo.toml", 'sha3 = { version = "=0.10.9", default-features = false }',
                      'h = { package = "sha3", version = "=0.10.9", default-features = false }'),
                 append(t / "crates/rosenpass-core/Cargo.toml", '\n[features]\nx = ["h/asm"]\n'))),
-    ("P16 rustflags in a [target] table", {"P16"},
+    ("P16 rustflags in a [target] table", {"P16", "P47"},
      lambda t: append(t / ".cargo/config.toml", "\n[target.aarch64-unknown-linux-gnu]\nrustflags = [\"-C\", \"x\"]\n")),
     ("P16 a workspace member without a Cargo.toml", {"P16"},
      lambda t: (t / "crates/wg-core/Cargo.toml").rename(t / "crates/wg-core/Cargo.toml.gone")),
     ("P16 a closure package without a checksum", {"P16", "P39"},
      lambda t: edit(t / "Cargo.lock", 'checksum = "cb26cec98cce3a3d96cbb7bced3c4b16e3d13f27ec56dbd62cbc8f39cfb9d653"\n', "")),
-    ("P16 a [patch] in .cargo/config.toml", {"P16"},
+    ("P16 a [patch] in .cargo/config.toml", {"P16", "P47"},
      lambda t: append(t / ".cargo/config.toml", '\n[patch.crates-io]\nsha3 = { path = "x" }\n')),
     ("P16 a [patch] in the workspace", {"P16"},
      lambda t: edit(t / "Cargo.toml", "[patch.crates-io]\n", '[patch.crates-io]\nsha3 = { path = "vendor/sha3" }\n')),
@@ -1100,7 +1124,7 @@ CASES = [
     ("P34 the excerpt's upstream value edited", {"P33", "P34"},
      lambda t: edit(t / RP_VECTORS / "upstream-constants.txt", "RETRANSMIT_DELAY_END: Timing = 10.0;",
                     "RETRANSMIT_DELAY_END: Timing = 11.0;")),
-    ("P34 the oracle's upstream commit bumped", {"P34"},
+    ("P34 the oracle's upstream commit bumped", {"P34", "P47"},
      lambda t: edit(t / "docker/Dockerfile", "ARG RP_MASTER_COMMIT=9e72", "ARG RP_MASTER_COMMIT=9e73")),
     ("allow a constant spelled as a plain literal", set(),
      lambda t: edit(t / RP_STATE, "= 10_000 * NS_PER_MS;", "= 10_000_000_000;")),
@@ -1250,6 +1274,95 @@ CASES = [
                     "qemu=/opt/kozane-qemu/bin/qemu-system-aarch64\nqemu=/opt/kozane-qemu/bin/qemu-system-aarch64\n")),
     ("allow a comment and a blank line in the host unit", set(),
      lambda t: edit(t / HOST_UNIT, "Restart=always\n", "# restarted by systemd\n\nRestart=always\n")),
+    # P47 (M11 plan F73): the files frozen at 6d2deba.
+    ("P47 measure.py changed", {"P47"}, lambda t: append(t / "tools/measure.py", "\n# changed\n")),
+    ("P47 a limit changed", {"P47"}, lambda t: append(t / "crates/limits/src/lib.rs", "\n// changed\n")),
+    ("P47 a file added to crates/limits", {"P47"}, lambda t: write(t / "crates/limits/src/more.rs", "// new\n")),
+    ("P47 crates/limits without its tests", {"P47"}, lambda t: (t / "crates/limits/src/tests.rs").unlink()),
+    ("P47 the Dockerfile changed", {"P47"}, lambda t: append(t / "docker/Dockerfile", "\n# changed\n")),
+    ("P47 .cargo/config.toml changed", {"P47"}, lambda t: append(t / ".cargo/config.toml", "\n# changed\n")),
+    ("P47 rust-toolchain.toml changed", {"P47"}, lambda t: append(t / "rust-toolchain.toml", "\n# changed\n")),
+    ("allow a file added beside the frozen Dockerfile", set(),
+     lambda t: write(t / "docker/Dockerfile.monitor", "FROM scratch\n")),
+    # P48 (M11 plan, Forbidden patterns; T49): one hit and one near miss each.
+    ("P48 StrictHostKeyChecking=no in a tool", {"P48"},
+     lambda t: write(t / "tools/ship-probe", "ssh -o StrictHostKeyChecking=no host true\n")),
+    ("P48 UserKnownHostsFile=/dev/null in a tool", {"P48"},
+     lambda t: write(t / "tools/ship-probe", "ssh -o UserKnownHostsFile=/dev/null host true\n")),
+    ("allow the two ssh options with pinning values", set(),
+     lambda t: write(t / "tools/ship-probe",
+                     "ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/kozane/known_hosts host true\n")),
+    ("P48 M10_RELEASE_SEQ compared outside a floor seed", {"P48"},
+     lambda t: append(t / MONITOR, "\n\ndef below(seq: int) -> bool:\n    return seq < M10_RELEASE_SEQ\n")),
+    ("P48 M10_RELEASE_SEQ in another tool", {"P48"}, lambda t: append(t / REBUILD, "\nM10_RELEASE_SEQ = 2\n")),
+    ("P48 M10_RELEASE_SEQ seeding another member in migrate", {"P48"},
+     lambda t: edit(t / MONITOR, "        new.update(spool=empty_spool(0), floor=M10_RELEASE_SEQ, last_accepted=None,",
+                    "        new.update(spool=empty_spool(M10_RELEASE_SEQ), floor=M10_RELEASE_SEQ, last_accepted=None,")),
+    ("allow a longer name than M10_RELEASE_SEQ", set(), lambda t: append(t / MONITOR, "\nM10_RELEASE_SEQS = (2,)\n")),
+    ("P48 --force in host-setup", {"P48"}, lambda t: append(t / "tools/host-setup", '\nFORCE = "--force"\n')),
+    ("P48 --allow-downgrade in host-setup", {"P48"},
+     lambda t: append(t / "tools/host-setup", "\n# upgrade --allow-downgrade\n")),
+    ("P48 --skip-pin in host-setup", {"P48"}, lambda t: append(t / "tools/host-setup", "\n# upgrade --skip-pin\n")),
+    ("P48 --slot in host-setup", {"P48"}, lambda t: append(t / "tools/host-setup", '\nSLOT = ["--slot", "b"]\n')),
+    ("allow --slot-b and --forced in host-setup, and --slot in another tool", set(),
+     lambda t: (append(t / "tools/host-setup", '\nARGS = ["--slot-b", "--forced"]\n'),
+                append(t / REBUILD, '\nARGS = ["--slot", "--force"]\n'))),
+    ("P48 result=match spelled in rebuild", {"P48"}, lambda t: append(t / REBUILD, '\nLINE = "result=match\\n"\n')),
+    ("P48 match written whatever the comparison found", {"P48"},
+     lambda t: edit(t / REBUILD, '"match" if diff is None else f"mismatch:{diff}"', '"match"')),
+    ("P48 a second writer of match in rebuild", {"P48"},
+     lambda t: append(t / REBUILD, '\n\ndef same() -> dict:\n    return {"result": "match"}\n')),
+    ("P48 match on another condition than first_mismatch's", {"P48"},
+     lambda t: edit(t / REBUILD, "    diff = first_mismatch(fields, rebuilt_fields(src, out, commit))\n",
+                    "    diff = None\n")),
+    ("allow match compared in rebuild", set(),
+     lambda t: append(t / REBUILD, '\n\ndef matched(fields: dict) -> bool:\n    return fields["result"] == "match"\n')),
+    ("P48 || true in monitorhost", {"P48"}, lambda t: append(t / MONITORHOST, '\nRUN = "sigsum-monitor run || true"\n')),
+    ("P48 2>/dev/null in monitorhost", {"P48"}, lambda t: append(t / MONITORHOST, '\nSEND = "notify 2>/dev/null"\n')),
+    ("allow 2>&1 and || exit 1 in monitorhost, and || true in another tool", set(),
+     lambda t: (append(t / MONITORHOST, '\nRUN = "sigsum-monitor run 2>&1 || exit 1"\n'),
+                write(t / "tools/ship-probe", "probe 2>/dev/null || true\n"))),
+    ("P48 copytruncate in an operations doc", {"P48"},
+     lambda t: append(t / HOST_UNIT, "\nRotate with `copytruncate`.\n")),
+    ("P48 copytruncate in a tool", {"P48"}, lambda t: write(t / "tools/logrotate.conf", "copytruncate\n")),
+    ("allow copytruncate in an archived document", set(),
+     lambda t: write(t / "docs/archive/old.md", "Rotate with `copytruncate`.\n")),
+    ("P48 setdefault in load_state", {"P48"},
+     lambda t: edit(t / MONITOR, "    state = read_state(d)\n    if set(state) == STATE_KEYS_M10:\n",
+                    '    state = read_state(d)\n    state.setdefault("releases", {})\n'
+                    "    if set(state) == STATE_KEYS_M10:\n")),
+    ("P48 load_state renamed away", {"P48"},
+     lambda t: (t / MONITOR).write_text((t / MONITOR).read_text().replace("load_state(", "read_checked("))),
+    ("allow setdefault in another function of the monitor", set(),
+     lambda t: append(t / MONITOR, '\n\ndef seen(g: dict) -> list:\n    return g.setdefault("seen", [])\n')),
+    ("P48 the notifier token in an argv list", {"P48"},
+     lambda t: append(t / MONITORHOST, '\n\ndef curl(token: str) -> list:\n'
+                                       '    return ["curl", "-H", f"Authorization: Bearer {token}"]\n')),
+    ("P48 the notifier token in an env= mapping", {"P48"},
+     lambda t: append(t / MONITORHOST, '\n\ndef send(secret: str):\n'
+                                       '    subprocess.run("notify", env=dict(NOTIFY_TOKEN=secret))\n')),
+    ("allow the notifier token in a header mapping", set(),
+     lambda t: append(t / MONITORHOST, '\n\ndef headers(token: str) -> dict:\n'
+                                       '    return {"Authorization": f"Bearer {token}"}\n')),
+    ("P48 id_ed25519 in a tool", {"P48"}, lambda t: write(t / "tools/ship-probe", "ssh -i ~/.ssh/id_ed25519 host\n")),
+    ("P48 id_ed25519.pub in an operations doc", {"P48"},
+     lambda t: append(t / HOST_UNIT, "\nCopy `~/.ssh/id_ed25519.pub` to the host.\n")),
+    ("allow a key named past id_ed25519", set(),
+     lambda t: write(t / "tools/ship-probe", "ssh -i /root/.ssh/id_ed25519_kozane_ship host\n")),
+    ("P48 kozane-dev:latest in keyhost-docker", {"P48"},
+     lambda t: edit(t / "tools/keyhost-docker", '\t"$image" \\\n', '\t"${KOZANE_IMAGE:-kozane-dev:latest}" \\\n')),
+    ("P48 kozane-dev:latest in docker/Makefile", {"P48"},
+     lambda t: edit(t / "docker/Makefile", "image := kozane-dev\n", "image := kozane-dev:latest\n")),
+    ("allow kozane-dev:latest in another wrapper, and another tag in docker/Makefile", set(),
+     lambda t: (write(t / "tools/nodehost-docker", 'docker run "${KOZANE_IMAGE:-kozane-dev:latest}"\n'),
+                append(t / "docker/Makefile", "\n# kozane-dev:amd64\n"))),
+    # P49 (M11 plan D18, C10): the signed pre-M11 tag list, a regression gate.
+    ("P49 the tag list with one byte changed", {"P49"},
+     lambda t: edit(t / TAG_LIST, "99775f5c615347e0b2fb865d3e1d947cdd1d06aa v0.3.0", "99775f5c615347e0b2fb865d3e1d947cdd1d06ab v0.3.0")),
+    ("P49 a line added to the tag list", {"P49"}, lambda t: append(t / TAG_LIST, "0" * 40 + " v0.3.1\n")),
+    ("P49 the tag list signed by another key", {"P49"}, lambda t: resign_tag_list(t)),
+    ("P49 the tag list without its signature", {"P49"}, lambda t: (t / f"{TAG_LIST}.sig").unlink()),
+    ("P49 the signature without its list", {"P49"}, lambda t: (t / TAG_LIST).unlink()),
 ]
 
 

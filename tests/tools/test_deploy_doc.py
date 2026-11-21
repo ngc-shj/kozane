@@ -12,6 +12,12 @@ name in the directory the wrapper runs from; `[...]` keeps its contents,
 so optional flags are checked too. A `|` pipeline is checked command by
 command, and a `>` redirect's target is dropped.
 
+The one ```sh block is D18's signed-source check (M11 plan D18): it is run
+as written, its four inputs and the allowed-signers path filled in,
+against a throwaway repository with throwaway signing keys and a `docker`
+stub; `make -C docker verified` and tools/keyhost-docker's D18 path run
+under the same stub.
+
 Usage: python3 -B tests/tools/test_deploy_doc.py
 Prints "DEPLOY-DOC-CASES <n>" and exits non-zero on any mismatch.
 """
@@ -25,6 +31,7 @@ import os
 import pathlib
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -38,6 +45,13 @@ EXTERNAL = {"kzc", "systemctl", "ssh"}
 TOOLS = {"host-setup": "host-setup", "host-check": "host-check", "client-setup": "client-setup",
          "rehearse-deploy": "rehearse-deploy",
          "tools/keyhost-docker": "keyhost", "tools/nodehost-docker": "nodehost"}
+# What D18's `make verified` hands to keyhost-docker: an image ID and the
+# verified tag object's id.
+IMAGE = "sha256:" + "5e" * 32
+D18_ENV = {"KOZANE_IMAGE": IMAGE, "KOZANE_TAG_OID": "7a" * 20}
+SIGNERS = "/etc/kozane/allowed_signers"
+PRINCIPAL = "github.com@jpng.jp"
+TAG_LIST = "docs/kozane-release-tags-pre-m11.txt"
 
 
 def load(name: str):
@@ -74,13 +88,27 @@ def parse(module, argv: list) -> tuple:
 
 
 def commands(text: str) -> list:
-    """Every non-empty line inside a fenced block, with its line number."""
-    out, fenced = [], False
+    """Every non-empty line inside a plain fenced block, with its line
+    number; a ```sh block is a script, run whole (`scripts`)."""
+    out, fence = [], None
     for n, line in enumerate(text.splitlines(), 1):
         if line.startswith("```"):
-            fenced = not fenced
-        elif fenced and line.strip():
+            fence = line[3:].strip() if fence is None else None
+        elif fence == "" and line.strip():
             out.append((n, line.strip()))
+    return out
+
+
+def scripts(text: str) -> list:
+    """Each ```sh block's text."""
+    out, block = [], None
+    for line in text.splitlines():
+        if line.startswith("```"):
+            if block is not None:
+                out.append("\n".join(block) + "\n")
+            block = [] if block is None and line[3:].strip() == "sh" else None
+        elif block is not None:
+            block.append(line)
     return out
 
 
@@ -135,7 +163,7 @@ class World:
             prev = arg
         self.log.unlink(missing_ok=True)
         r = subprocess.run(["sh", str(ROOT / tool), *argv], cwd=self.here, capture_output=True, text=True,
-                           env=dict(os.environ, PATH=f"{self.shim}:{os.environ['PATH']}",
+                           env=dict(os.environ, **D18_ENV, PATH=f"{self.shim}:{os.environ['PATH']}",
                                     DOC_DOCKER_LOG=str(self.log)))
         if r.returncode == 0 and self.log.exists():
             return None
@@ -532,10 +560,260 @@ def operations_cases(w: World) -> list:
     return out
 
 
+# `docker` for D18: every call logged, one line of \037-ended words; the
+# volumes it lists and makes kept in a file; a build's --iidfile written.
+D18_DOCKER = r"""#!/bin/sh
+{ for a; do printf '%s\037' "$a"; done; echo; } >> "$D18_DOCKER_LOG"
+case "$1 ${2:-}" in
+"volume ls") [ ! -f "$D18_DOCKER_VOLUMES" ] || cat "$D18_DOCKER_VOLUMES" ;;
+"volume create") echo "$3" >> "$D18_DOCKER_VOLUMES"; echo "$3" ;;
+build\ *) prev=
+	for a; do [ "$prev" != --iidfile ] || printf %s "$D18_IMAGE" > "$a"; prev=$a; done ;;
+esac
+"""
+
+
+class Source:
+    """D18's world: a repository with the owner's signed tag and the tags
+    that must be refused, two throwaway signers, and the docker stub. main
+    is one commit past every tag, so a checkout of the clone's HEAD is not
+    a checkout of any of them."""
+
+    def __init__(self, base: pathlib.Path):
+        self.base, self.origin, self.n = base, base / "origin", 0
+        for d in ("home", "bin", "keys", "cwd"):
+            (base / d).mkdir(parents=True)
+        (base / "bin/docker").write_text(D18_DOCKER)
+        (base / "bin/docker").chmod(0o755)
+        self.log, self.volumes = base / "docker.log", base / "docker.volumes"
+        self.git_env = {"PATH": os.environ["PATH"], "HOME": str(base / "home"), "GIT_CONFIG_NOSYSTEM": "1",
+                        "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.org",
+                        "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.org"}
+        for name in ("owner", "other"):
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", name, "-f", str(base / "keys" / name)],
+                           check=True)
+        self.signers = base / "allowed_signers"
+        self.signers.write_text(f'{PRINCIPAL} namespaces="git,kozane-tags" {(base / "keys/owner.pub").read_text()}')
+        self.git(None, "init", "-q", "-b", "main", str(self.origin))
+        for rel, text in ((TAG_LIST, f"{'1' * 40} v0.3.0\n"), (".gitignore", "build/\n"), ("README", "one\n")):
+            (self.origin / rel).parent.mkdir(exist_ok=True)
+            (self.origin / rel).write_text(text)
+        (self.origin / "docker").mkdir()
+        shutil.copy(ROOT / "docker/Makefile", self.origin / "docker/Makefile")
+        self.sign_list("kozane-tags")
+        self.good = self.commit("the tagged commit")
+        self.tag("v1.0.0", "owner")
+        self.tag("v1.0.1", "other")
+        self.git(self.origin, "tag", "v1.0.2")
+        self.tag("v1.0.3-rc", "owner")
+        self.git(self.origin, "update-ref", "refs/tags/v1.0.3", self.oid("v1.0.3-rc"))
+        # A list with one byte changed under its signature, and a list
+        # signed for git's own namespace, each at a commit of its own.
+        (self.origin / TAG_LIST).write_text(f"{'1' * 39}2 v0.3.0\n")
+        self.changed_list = self.commit("a list changed under its signature")
+        self.tag("v1.0.4", "owner")
+        (self.origin / TAG_LIST).write_text(f"{'1' * 40} v0.3.0\n")
+        self.sign_list("git")
+        self.other_namespace = self.commit("a list signed for another namespace")
+        self.tag("v1.0.5", "owner")
+        self.git(self.origin, "reset", "-q", "--hard", self.good)
+        (self.origin / "README").write_text("two\n")
+        self.head = self.commit("past the tag")
+
+    def git(self, cwd, *args) -> str:
+        return subprocess.run(["git", *args], cwd=cwd, env=self.git_env, check=True, capture_output=True,
+                              text=True).stdout.strip()
+
+    def commit(self, message: str) -> str:
+        self.git(self.origin, "add", "-A")
+        self.git(self.origin, "commit", "-q", "-m", message)
+        return self.git(self.origin, "rev-parse", "HEAD")
+
+    def tag(self, name: str, signer: str):
+        self.git(self.origin, "-c", "gpg.format=ssh", "-c", f"user.signingkey={self.base / 'keys' / signer}",
+                 "tag", "-s", "-m", name, name)
+
+    def oid(self, tag: str) -> str:
+        return self.git(self.origin, "rev-parse", f"refs/tags/{tag}")
+
+    def sign_list(self, namespace: str):
+        sig = self.origin / f"{TAG_LIST}.sig"
+        sig.unlink(missing_ok=True)
+        subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-f", str(self.base / "keys/owner"), "-n", namespace,
+                        str(self.origin / TAG_LIST)], check=True, capture_output=True)
+
+    def calls(self) -> list:
+        return [line.split("\037")[:-1] for line in self.log.read_text().splitlines()] if self.log.exists() else []
+
+    def stubbed(self, argv: list, cwd, env: dict | None = None) -> tuple:
+        """(exit status, output, the docker calls made) of argv under the
+        stub, with D18's two variables only as `env` gives them."""
+        self.log.unlink(missing_ok=True)
+        inherited = {k: v for k, v in os.environ.items() if k not in D18_ENV}
+        r = subprocess.run(argv, cwd=cwd, capture_output=True, text=True,
+                           env={**inherited, "PATH": f"{self.base / 'bin'}:{os.environ['PATH']}", "D18_IMAGE": IMAGE,
+                                "D18_DOCKER_LOG": str(self.log), "D18_DOCKER_VOLUMES": str(self.volumes), **(env or {})})
+        return r.returncode, r.stdout + r.stderr, self.calls()
+
+    def d18(self, script: str, tag: str, commit: str, *, before_status: str = "", env: dict | None = None,
+            dest: pathlib.Path | None = None, volumes: tuple = ()) -> tuple:
+        """deploy.md's script with its inputs filled in: (exit status,
+        output, the clone, the docker calls)."""
+        self.n += 1
+        dest = dest or self.base / f"clone-{self.n}"
+        inputs = {"tag": tag, "commit": commit, "url": str(self.origin), "dest": str(dest)}
+        text, filled = re.subn(r"(?m)^(tag|commit|url|dest)=<[^>\n]*>$",
+                               lambda m: f"{m.group(1)}={shlex.quote(inputs[m.group(1)])}", script)
+        status = '[ -z "$(clean git -C "$dest" status '
+        if filled != len(inputs) or text.count(SIGNERS) != 1 or text.count(status) != 1:
+            raise SystemExit("deploy.md's D18 block is not in the shape this check fills in")
+        text = text.replace(SIGNERS, str(self.signers)).replace(status, before_status + status)
+        self.volumes.write_text("".join(f"{v}\n" for v in volumes))
+        rc, out, calls = self.stubbed(["sh", "-c", text], self.base / "cwd", env)
+        return rc, out, dest, calls
+
+    def head_of(self, clone: pathlib.Path) -> str:
+        return self.git(clone, "rev-parse", "HEAD")
+
+
+def built(calls: list, oid: str) -> bool:
+    """`make verified`'s docker calls: the volume looked for, the old
+    container removed, the image built without the cache, the volume made."""
+    return (len(calls) == 4 and calls[0] == ["volume", "ls", "-q"] and calls[1] == ["rm", "-f", "kozane-dev"]
+            and calls[2][:2] == ["build", "--no-cache"] and "--iidfile" in calls[2]
+            and calls[3] == ["volume", "create", f"kozane-cargo-{oid}"])
+
+
+def d18_cases(s: Source) -> list:
+    out = []
+    blocks = scripts(DOC.read_text())
+    out.append(("allow: deploy.md's one sh block is D18's", len(blocks) == 1 and 'echo "D18: ' in blocks[0], repr(blocks)[:200]))
+    script = blocks[0] if blocks else ""
+    oid = s.oid("v1.0.0")
+    handed = f"KOZANE_IMAGE={IMAGE} KOZANE_TAG_OID={oid}"
+
+    rc, text, clone, calls = s.d18(script, "v1.0.0", s.good)
+    ok = rc == 0 and built(calls, oid) and handed in text.splitlines()
+    out.append(("allow: D18 on the owner's signed tag: checked out, the image built --no-cache, the oid's volume made",
+                ok, text + repr(calls)))
+    ok = ok and s.head_of(clone) == s.good != s.head and (clone / "README").read_text() == "one\n"
+    out.append(("allow: D18 checks out the tag's commit, not the clone's default branch (S49)", ok, text))
+
+    refused = {
+        "a tag signed by another key": ("v1.0.1", s.good, "is not signed by the owner's key"),
+        "a lightweight tag": ("v1.0.2", s.good, "is not an annotated tag"),
+        "a tag object whose header names another tag": ("v1.0.3", s.good, "does not name v1.0.3"),
+        "a signed tag on another commit than the reviewed one": ("v1.0.0", s.head, "not the reviewed"),
+        "a pre-M11 list with one byte changed (T67)": ("v1.0.4", s.changed_list, "the pre-M11 tag list"),
+        "a pre-M11 list signed under another namespace (T67)": ("v1.0.5", s.other_namespace, "the pre-M11 tag list"),
+    }
+    for name, (tag, commit, needle) in refused.items():
+        rc, text, clone, calls = s.d18(script, tag, commit)
+        # Refused before the checkout: the clone holds no file to run.
+        out.append((f"deny: D18 {name}", rc == 1 and needle in text and not calls
+                    and [p.name for p in clone.iterdir()] == [".git"], text + repr(calls)))
+    dirty = {
+        "a modified tracked file (T94)": 'echo changed >> "$dest/README"\n',
+        "an untracked file (T94)": 'echo new > "$dest/untracked"\n',
+        "an ignored file, as a carried-over build/ is": 'mkdir "$dest/build" && echo old > "$dest/build/artifact"\n',
+    }
+    for name, line in dirty.items():
+        rc, text, clone, calls = s.d18(script, "v1.0.0", s.good, before_status=line)
+        out.append((f"deny: D18 a checkout with {name}", rc == 1 and "is not clean" in text and not calls,
+                    text + repr(calls)))
+    rc, text, clone, calls = s.d18(script, "v1.0.0", s.good, volumes=(f"kozane-cargo-{oid}",))
+    out.append(("deny: D18 with the oid's cargo volume already there (S65)", rc != 0 and "already exists" in text
+                and calls == [["volume", "ls", "-q"]], text + repr(calls)))
+    taken = s.base / "taken"
+    taken.mkdir()
+    rc, text, clone, calls = s.d18(script, "v1.0.0", s.good, dest=taken)
+    out.append(("deny: D18 into a directory that exists", rc == 1 and "gets a new clone" in text and not calls
+                and not any(taken.iterdir()), text))
+
+    # T106: the caller's environment names another repository, a global
+    # configuration that rewrites the URL to it, and a hook.
+    evil, marker = s.base / "evil", s.base / "marker"
+    s.git(None, "clone", "-q", str(s.origin), str(evil))
+    (evil / "README").write_text("evil\n")
+    s.git(evil, "commit", "-q", "-a", "-m", "evil")
+    s.git(evil, "tag", "-f", "v1.0.0")
+    (s.base / "hooks").mkdir()
+    for hook in ("post-checkout", "reference-transaction"):
+        (s.base / "hooks" / hook).write_text(f"#!/bin/sh\necho ran > {shlex.quote(str(marker))}\n")
+        (s.base / "hooks" / hook).chmod(0o755)
+    config = s.base / "hostile.gitconfig"
+    config.write_text(f'[core]\n\thooksPath = {s.base / "hooks"}\n[url "{evil}"]\n\tinsteadOf = {s.origin}\n')
+    rc, text, clone, calls = s.d18(script, "v1.0.0", s.good, env={"GIT_DIR": str(evil / ".git"),
+                                                                  "GIT_CONFIG_GLOBAL": str(config)})
+    ok = (rc == 0 and built(calls, oid) and not marker.exists() and s.head_of(clone) == s.good
+          and s.git(clone, "config", "remote.origin.url") == str(s.origin)
+          and s.git(evil, "rev-parse", "HEAD") != s.good)
+    out.append(("allow: D18 under a hostile GIT_DIR, global config and hook checks out the verified commit, "
+                "no hook run (T106)", ok, text))
+    return out
+
+
+def d18_docker_cases(s: Source, w: World) -> list:
+    """docker/Makefile's `verified` and tools/keyhost-docker's D18 path
+    (T78, T92), each refusal beside the run by image ID it guards."""
+    out = []
+    oid = "3c" * 20
+    make = ["make", "-s", "-C", str(ROOT / "docker"), "verified"]
+
+    def verified(*args, volumes=()):
+        s.volumes.write_text("".join(f"{v}\n" for v in volumes))
+        return s.stubbed([*make, *args], s.base / "cwd")
+
+    # Another tag's volume is no reason to refuse.
+    rc, text, calls = verified(f"oid={oid}", volumes=(f"kozane-cargo-{'4d' * 20}", "kozane-cargo-registry"))
+    handed = dict(word.split("=", 1) for word in text.split()) if rc == 0 else {}
+    out.append(("allow: make verified removes the old container, builds --no-cache, makes the oid's volume and "
+                "prints the image ID", rc == 0 and built(calls, oid)
+                and handed == {"KOZANE_IMAGE": IMAGE, "KOZANE_TAG_OID": oid}, text + repr(calls)))
+    rc, text, calls = verified(f"oid={oid}", volumes=(f"kozane-cargo-{oid}",))
+    out.append(("deny: make verified with the oid's volume already there (T92)", rc != 0 and "already exists" in text
+                and calls == [["volume", "ls", "-q"]], text + repr(calls)))
+    for name, args in (("no oid", ()), ("a tag name for the oid", ("oid=v1.0.0",))):
+        rc, text, calls = verified(*args)
+        out.append((f"deny: make verified with {name}", rc != 0 and "verified needs oid=" in text and not calls,
+                    text + repr(calls)))
+
+    def keyhost(**changed):
+        """keyhost-docker with what `make verified` printed, but for `changed`."""
+        env = {k: v for k, v in {**handed, **changed}.items() if v is not None}
+        rc, text, calls = s.stubbed(["sh", str(ROOT / "tools/keyhost-docker"), "log-bundle", str(w.keydir),
+                                     "--out", "o"], w.here, env)
+        return rc, text, [c for c in calls if c[:1] == ["run"]]
+
+    rc, text, runs = keyhost()
+    ok = rc == 0 and len(runs) == 1
+    if ok:
+        argv = runs[0]
+        mounts = [argv[i + 1] for i, a in enumerate(argv) if a == "--mount"]
+        ok = (argv[argv.index("sh") - 1] == IMAGE and "kozane-dev:latest" not in argv
+              and [m for m in mounts if m.startswith("type=volume")]
+              == [f"type=volume,src=kozane-cargo-{oid},dst=/home/dev/.cargo/registry"])
+    out.append(("allow: keyhost-docker runs the image by its ID with the oid's volume (T78)", ok, text + repr(runs)))
+    denied = {
+        "KOZANE_IMAGE unset": ({"KOZANE_IMAGE": None}, "KOZANE_IMAGE must be the ID"),
+        "KOZANE_IMAGE kozane-dev:latest": ({"KOZANE_IMAGE": "kozane-dev:latest"}, "KOZANE_IMAGE must be the ID"),
+        "KOZANE_IMAGE a tag of the oid": ({"KOZANE_IMAGE": f"kozane-dev:{oid}"}, "KOZANE_IMAGE must be the ID"),
+        "KOZANE_IMAGE an ID one digit short": ({"KOZANE_IMAGE": IMAGE[:-1]}, "KOZANE_IMAGE must be the ID"),
+        "KOZANE_IMAGE an ID without sha256:": ({"KOZANE_IMAGE": IMAGE[7:]}, "KOZANE_IMAGE must be the ID"),
+        "KOZANE_TAG_OID unset": ({"KOZANE_TAG_OID": None}, "KOZANE_TAG_OID must be"),
+        "KOZANE_TAG_OID a tag name": ({"KOZANE_TAG_OID": "v1.0.0"}, "KOZANE_TAG_OID must be"),
+    }
+    for name, (changed, needle) in denied.items():
+        rc, text, runs = keyhost(**changed)
+        out.append((f"deny: keyhost-docker with {name}", rc == 2 and needle in text and not runs, text + repr(runs)))
+    return out
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="deploy-doc-") as d:
-        w = World(pathlib.Path(d))
-        results = cases(w) + operations_cases(w)
+        world = World(pathlib.Path(d) / "doc")
+        source = Source(pathlib.Path(d) / "d18")
+        results = cases(world) + d18_cases(source) + d18_docker_cases(source, world) + operations_cases(world)
     bad = 0
     for name, ok, why in results:
         bad += not ok

@@ -33,13 +33,95 @@ Every host runs the same commit, X, the one you deploy:
   - The session's own checkout, for `tools/nodehost-docker`. Its `package`
     records HEAD, so this one must be clean at X too.
 - **The client:** a root-owned checkout at X and the dev image tagged
-  `kozane-dev:latest` (on an x86_64 host, `make -C docker image`'s native
+  `kozane-dev:latest` (on an x86_64 host, `make -C docker build`'s native
   build). `client-setup build` runs `make client` in it as root, with the
   dev container's seccomp profile and `/dev/net/tun` for its kernel
   WireGuard test; `client-setup install` installs that build.
 
-`keyhost-docker` and `nodehost-docker` need the dev image (`make -C
-docker image`) on their host.
+`nodehost-docker` needs the dev image (`make -C docker build`) on its
+host. `keyhost-docker` runs only the image the signed-source check below
+builds.
+
+## The signed source (D18)
+
+No owner host runs a checkout before this check has passed on it: the key
+host, the monitor host and the rebuilder each run it, as the owner, for
+every tag they use. It is written out here and is not a tool of the
+repository, because a check inside the checkout it checks is circular.
+Take it from a tag this check has already passed.
+
+Before it:
+
+- The owner has reviewed the diff from the last verified tag and signed
+  the tag on the key host. `commit` below is the commit that was reviewed.
+- `/etc/kozane/allowed_signers` holds the owner's signing key under the
+  principal `github.com@jpng.jp`. The owner wrote it from the fingerprint
+  compared out of band; it is root's, and no checkout supplies it. A
+  line that names `namespaces=` must allow `git` (the tag) and
+  `kozane-tags` (the pre-M11 list). GitHub's "Verified" mark is not this
+  check.
+
+Fill in the first four lines, then run it in a POSIX shell:
+
+```sh
+set -eu
+tag=<the signed tag>
+commit=<X>
+url=<the repository's URL>
+dest=<a directory that does not exist yet>
+
+signers=/etc/kozane/allowed_signers
+list=docs/kozane-release-tags-pre-m11.txt
+die() { echo "D18: $*" >&2; exit 1; }
+[ ! -e "$dest" ] || die "$dest exists; each verified tag gets a new clone"
+tmp=$(mktemp -d)
+mkdir "$tmp/home"
+clean() {
+	env -i PATH=/usr/bin:/bin HOME="$tmp/home" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1 "$@"
+}
+clean git clone --quiet --no-checkout -- "$url" "$dest"
+oid=$(clean git -C "$dest" rev-parse --verify "refs/tags/$tag") || die "the clone has no tag $tag"
+[ "$(clean git -C "$dest" cat-file -t "$oid")" = tag ] || die "$tag is not an annotated tag"
+clean git -C "$dest" -c core.hooksPath=/dev/null -c gpg.ssh.allowedSignersFile="$signers" verify-tag "$oid" \
+	|| die "tag object $oid is not signed by the owner's key"
+[ "$(clean git -C "$dest" cat-file tag "$oid" | sed -n -e '/^$/q' -e 's/^tag //p')" = "$tag" ] \
+	|| die "tag object $oid does not name $tag"
+tagged=$(clean git -C "$dest" rev-parse --verify "$oid^{commit}")
+[ "$tagged" = "$commit" ] || die "$tag is commit $tagged, not the reviewed $commit"
+clean git -C "$dest" show "$tagged:$list" > "$tmp/list"
+clean git -C "$dest" show "$tagged:$list.sig" > "$tmp/list.sig"
+clean ssh-keygen -Y verify -f "$signers" -I github.com@jpng.jp -n kozane-tags -s "$tmp/list.sig" < "$tmp/list" \
+	|| die "the pre-M11 tag list at $tagged is not signed by the owner's key under kozane-tags"
+clean git -C "$dest" -c core.hooksPath=/dev/null -c core.autocrlf=false -c core.attributesFile=/dev/null \
+	checkout --quiet --detach "$tagged"
+[ "$(clean git -C "$dest" rev-parse HEAD)" = "$tagged" ] || die "HEAD is not the verified commit $tagged"
+[ -z "$(clean git -C "$dest" status --porcelain --untracked-files=all --ignored)" ] \
+	|| die "the checkout of $tagged is not clean"
+make -C "$dest/docker" verified oid="$oid"
+```
+
+What it holds to:
+
+- **One object.** The tag is resolved once, to `oid`. That object is an
+  annotated tag, carries the owner's signature, names `tag` in its own
+  header, and points at the reviewed commit. The checkout is of that
+  commit, detached, whatever the clone's default branch is.
+- **The pre-M11 list** (`v0.1.0` to `v0.3.0`, which the hardware key never
+  signed as tags) is read from the verified commit into a directory
+  outside the clone, and verifies under the same key in its own namespace.
+- **One environment** for every git and ssh-keygen step: no system or
+  user configuration, attribute, filter or hook, and none of the caller's
+  variables. `PATH` is fixed; a host whose git lives elsewhere changes
+  that one value.
+- **Nothing reused.** The clone is new. `make verified` removes the
+  `kozane-dev` container, builds the dev image with `--no-cache`, and
+  makes the cargo registry volume `kozane-cargo-<oid>`; it refuses when
+  that volume exists.
+
+Its last line prints `KOZANE_IMAGE=sha256:... KOZANE_TAG_OID=...`. Export
+both: `tools/keyhost-docker` runs that image by its ID, with that volume,
+and refuses without them or with a tag such as `:latest`. `dest` is the
+checkout every later step on this host uses. Keep the transcript.
 
 ## What is yours to do by hand
 

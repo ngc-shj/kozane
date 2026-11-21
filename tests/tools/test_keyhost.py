@@ -609,11 +609,17 @@ def docker_cases(w: World) -> list:
     log = d / "docker.argv"
     (shim / "docker").write_text('#!/bin/sh\nfor a; do printf "%s\\0" "$a"; done > "$KH_DOCKER_LOG"\n')
     (shim / "docker").chmod(0o755)
+    # M11 plan D18: the image by its ID and the verified tag object's id,
+    # as `make -C docker verified` prints them (test_deploy_doc has the
+    # refusals).
+    image, oid = "sha256:" + "5e" * 32, "7a" * 20
+    env = dict(os.environ, PATH=f"{shim}:{os.environ['PATH']}", KH_DOCKER_LOG=str(log), KOZANE_IMAGE=image,
+               KOZANE_TAG_OID=oid)
 
     def docker(cwd, *args):
         log.unlink(missing_ok=True)
         r = subprocess.run(["sh", str(ROOT / "tools/keyhost-docker"), *map(str, args)], cwd=cwd, capture_output=True,
-                           text=True, env=dict(os.environ, PATH=f"{shim}:{os.environ['PATH']}", KH_DOCKER_LOG=str(log)))
+                           text=True, env=env)
         return r.returncode, r.stdout + r.stderr, log.read_text().split("\0")[:-1] if log.exists() else None
 
     def mounts(argv):
@@ -624,11 +630,11 @@ def docker_cases(w: World) -> list:
     pin = w.kd / "public/roster.sha256"
     want = sorted([f"type=bind,src={ROOT},dst=/work", f"type=bind,src={w.kd},dst={w.kd}",
                    f"type=bind,src={here},dst={here}", f"type=bind,src={sub_home},dst={sub_home},readonly",
-                   "type=volume,src=kozane-cargo-registry,dst=/home/dev/.cargo/registry"])
+                   f"type=volume,src=kozane-cargo-{oid},dst=/home/dev/.cargo/registry"])
     ok = rc == 0 and argv is not None and mounts(argv) == want
     if ok:
         i = argv.index("-c")
-        ok = (argv[i + 2:i + 5] == ["keyhost", str(pin), "log-bundle"] and 'GENESIS_PIN_FILE="$pin"' in argv[i + 1]
+        ok = (argv[i - 2] == image and argv[i + 2:i + 5] == ["keyhost", str(pin), "log-bundle"] and 'GENESIS_PIN_FILE="$pin"' in argv[i + 1]
               and "tools/pin.py check" in argv[i + 1] and argv[-6:] == ["--ledger", "l", "--version", "0", "--out", "o"])
     out.append(("allow: keyhost-docker mounts the repo, KEYDIR, the cwd and the submitter's directory read-only, "
                 "and pins the build to roster.sha256", ok, text + repr(argv)))
@@ -684,9 +690,7 @@ def docker_cases(w: World) -> list:
         alias.symlink_to(inside)
         log.unlink(missing_ok=True)
         r = subprocess.run(["sh", str(ROOT / "tools/keyhost-docker"), "log-bundle", str(w.kd), "--out", "o"], cwd=alias,
-                           capture_output=True, text=True,
-                           env=dict(os.environ, PWD=str(alias), PATH=f"{shim}:{os.environ['PATH']}",
-                                    KH_DOCKER_LOG=str(log)))
+                           capture_output=True, text=True, env=dict(env, PWD=str(alias)))
         out.append(("deny: keyhost-docker run through a link into the repository", r.returncode == 2
                     and "outside the repository" in r.stdout + r.stderr and not log.exists()
                     and not any(inside.iterdir()), r.stdout + r.stderr))

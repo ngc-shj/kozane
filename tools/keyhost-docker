@@ -13,9 +13,24 @@
 #
 # Run it from a directory outside the repository that holds the inputs
 # (ledger, work directory, package, release) and receives --out.
-# KOZANE_IMAGE overrides the image.
+#
+# Nothing from before the signed-tag check is reused (M11 plan D18): the
+# image is the one docker/Makefile's `verified` built, named by its ID in
+# KOZANE_IMAGE (no default, no tag), and the cargo registry is the volume
+# that step made for the tag object KOZANE_TAG_OID names.
 set -eu
 [ $# -ge 2 ] || { echo "usage: tools/keyhost-docker SUBCOMMAND KEYDIR [ARGS...]" >&2; exit 2; }
+image=${KOZANE_IMAGE:-}
+case "$image" in
+sha256:*) hex=${image#sha256:} ;;
+*) hex= ;;
+esac
+case "$hex" in *[!0-9a-f]*) hex= ;; esac
+[ ${#hex} -eq 64 ] \
+	|| { echo "keyhost-docker: KOZANE_IMAGE must be the ID of the image D18 built (sha256:<64 hex>), not a tag" >&2; exit 2; }
+oid=${KOZANE_TAG_OID:-}
+case "$oid" in *[!0-9a-f]*) oid= ;; esac
+[ ${#oid} -eq 40 ] || { echo "keyhost-docker: KOZANE_TAG_OID must be the verified tag object's id (40 hex)" >&2; exit 2; }
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
 cmd=$1
 keydir=$2
@@ -94,8 +109,8 @@ exec docker run --rm -i -w "$here" \
 	--mount "type=bind,src=$keydir,dst=$keydir" \
 	${here_mount:+--mount "$here_mount"} \
 	${key_mount:+--mount "$key_mount"} \
-	--mount type=volume,src=kozane-cargo-registry,dst=/home/dev/.cargo/registry \
-	"${KOZANE_IMAGE:-kozane-dev:latest}" \
+	--mount "type=volume,src=kozane-cargo-$oid,dst=/home/dev/.cargo/registry" \
+	"$image" \
 	sh -c 'pin=$1; shift
 if [ -z "$pin" ]; then
 	make -s -C /work policy-tool release-tool >&2 || exit 1

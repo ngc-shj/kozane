@@ -290,6 +290,20 @@ CASES_FOR_GATE = {
              "ops-doc-monitor-count-source", "ops-doc-monitor-drift", "ops-doc-retire-status", "ops-doc-rebuild-verify",
              "ops-doc-unknown-fence", "ops-doc-pinned-count", "ops-doc-inline-no-subcommand", "ops-doc-inline-no-flag",
              "ops-doc-inline-flat", "ops-doc-inline-wrapped", "ops-doc-inline-double",
+             # M11 plan D18 and the slice 9 gates (P47-P49).
+             "deploy-doc-d18-env-clean", "deploy-doc-d18-build-head", "deploy-doc-d18-head-commit", "deploy-doc-d18-dest-new",
+             "deploy-doc-d18-annotated", "deploy-doc-d18-verify-tag", "deploy-doc-d18-tag-header", "deploy-doc-d18-reviewed-commit",
+             "deploy-doc-d18-list-verify", "deploy-doc-d18-list-namespace", "deploy-doc-d18-status-clean", "deploy-doc-d18-status-untracked",
+             "deploy-doc-d18-status-ignored", "docker-verified-volume-new", "docker-verified-no-cache", "docker-verified-rm-container",
+             "docker-verified-oid-shape", "keyhost-docker-image-id", "keyhost-docker-image-prefix", "keyhost-docker-oid",
+             "keyhost-docker-by-id", "keyhost-docker-oid-volume", "check-pins-p47-measure", "check-pins-p47-digest",
+             "check-pins-p47-added", "check-pins-p47-missing", "check-pins-p48-strict-host-key", "check-pins-p48-known-hosts",
+             "check-pins-p48-copytruncate", "check-pins-p48-copytruncate-tools", "check-pins-p48-id-ed25519", "check-pins-p48-id-ed25519-docs",
+             "check-pins-p48-force", "check-pins-p48-allow-downgrade", "check-pins-p48-skip-pin", "check-pins-p48-slot",
+             "check-pins-p48-or-true", "check-pins-p48-dev-null", "check-pins-p48-latest-keyhost", "check-pins-p48-latest-makefile",
+             "check-pins-p48-seq-outside-seed", "check-pins-p48-seq-other-tool", "check-pins-p48-seq-floor-only", "check-pins-p48-setdefault",
+             "check-pins-p48-load-state-present", "check-pins-p48-result-match-spelled", "check-pins-p48-match-literal", "check-pins-p48-match-one-path",
+             "check-pins-p48-token-argv", "check-pins-p48-token-env", "check-pins-p49-verify", "check-pins-p49-present",
              # M11 plan D5: audit-verify --fresh-boot, reanchor's mode.
              "audit-verify-fresh-srk", "audit-verify-fresh-reset", "audit-verify-fresh-seq0",
              "pins-shipped-after-suites", "release-file-truncated", "policy-tool-key-only-with-proofs", "policy-tool-proof-replaced", "audit-verify-logged-interleave",
@@ -4486,6 +4500,215 @@ CASES = {
         t, 'tests/tools/test_deploy_doc.py', '(?<!`)(`+)(?!`)',
         '(?<!`)(`)(?!`)'),
         'FAIL deny: inline: a flag inside a double-backtick span'),
+    # M11 plan D18: each step of deploy.md's signed-source check, of the verified image path, and of check-pins P47-P49 dropped reddens its case.
+    "deploy-doc-d18-env-clean": (["pins"], lambda t: edit(
+        t, 'docs/operations/deploy.md', 'env -i PATH=/usr/bin:/bin',
+        'env PATH=/usr/bin:/bin'),
+        'FAIL allow: D18 under a hostile GIT_DIR'),
+    "deploy-doc-d18-build-head": (["pins"], lambda t: edit(
+        t, 'docs/operations/deploy.md', 'checkout --quiet --detach "$tagged"\n[ "$(clean git -C "$dest" rev-parse HEAD)" = "$tagged" ] || die "HEAD is not the verified commit $tagged"\n',
+        'checkout --quiet --detach HEAD\n'),
+        "FAIL allow: D18 checks out the tag's commit, not the clone's default branch"),
+    "deploy-doc-d18-head-commit": (["pins"], lambda t: edit(
+        t, 'docs/operations/deploy.md', 'checkout --quiet --detach "$tagged"\n',
+        'checkout --quiet --detach HEAD\n'),
+        "FAIL allow: D18 on the owner's signed tag"),
+    "deploy-doc-d18-dest-new": (["pins"], lambda t: edit(
+        t, 'docs/operations/deploy.md', '[ ! -e "$dest" ] || die "$dest exists; each verified tag gets a new clone"\n',
+        ''),
+        'FAIL deny: D18 into a directory that exists'),
+    "deploy-doc-d18-annotated": (["pins"], lambda t: edit(
+        t, 'docs/operations/deploy.md', '[ "$(clean git -C "$dest" cat-file -t "$oid")" = tag ] || die "$tag is not an annotated tag"\n',
+        ''),
+        'FAIL deny: D18 a lightweight tag'),
+    "deploy-doc-d18-verify-tag": (["pins"], lambda t: edit(
+        t, 'docs/operations/deploy.md', 'verify-tag "$oid"',
+        'cat-file -e "$oid"'),
+        'FAIL deny: D18 a tag signed by another key'),
+    "deploy-doc-d18-tag-header": (["pins"], lambda t: edit(
+        t, 'docs/operations/deploy.md', 's/^tag //p\')" = "$tag" ]',
+        's/^tag //p\')" != "" ]'),
+        'FAIL deny: D18 a tag object whose header names another tag'),
+    "deploy-doc-d18-reviewed-commit": (["pins"], lambda t: edit(
+        t, 'docs/operations/deploy.md', '[ "$tagged" = "$commit" ] || die',
+        '[ -n "$tagged" ] || die'),
+        'FAIL deny: D18 a signed tag on another commit than the reviewed one'),
+    "deploy-doc-d18-list-verify": (["pins"], lambda t: edit(
+        t, 'docs/operations/deploy.md', 'clean ssh-keygen -Y verify -f "$signers" -I github.com@jpng.jp -n kozane-tags -s "$tmp/list.sig" < "$tmp/list" \\\n',
+        'true \\\n'),
+        'FAIL deny: D18 a pre-M11 list with one byte changed'),
+    "deploy-doc-d18-list-namespace": (["pins"], lambda t: edit(
+        t, 'docs/operations/deploy.md', '-n kozane-tags -s',
+        '-n git -s'),
+        "FAIL allow: D18 on the owner's signed tag"),
+    "deploy-doc-d18-status-clean": (["pins"], lambda t: edit(
+        t, 'docs/operations/deploy.md', '--untracked-files=all --ignored)" ]',
+        '--untracked-files=all --ignored > /dev/null)" ]'),
+        'FAIL deny: D18 a checkout with a modified tracked file'),
+    "deploy-doc-d18-status-untracked": (["pins"], lambda t: edit(
+        t, 'docs/operations/deploy.md', ' --untracked-files=all --ignored)',
+        ' --untracked-files=no)'),
+        'FAIL deny: D18 a checkout with an untracked file'),
+    "deploy-doc-d18-status-ignored": (["pins"], lambda t: edit(
+        t, 'docs/operations/deploy.md', ' --untracked-files=all --ignored)',
+        ' --untracked-files=all)'),
+        'FAIL deny: D18 a checkout with an ignored file'),
+    "docker-verified-volume-new": (["pins"], lambda t: edit(
+        t, 'docker/Makefile', "grep -Fqx 'kozane-cargo-$(oid)'",
+        "grep -Fqx 'kozane-cargo-'"),
+        "FAIL deny: D18 with the oid's cargo volume already there"),
+    "docker-verified-no-cache": (["pins"], lambda t: edit(
+        t, 'docker/Makefile', 'docker build --no-cache --iidfile',
+        'docker build --iidfile'),
+        "FAIL allow: D18 on the owner's signed tag"),
+    "docker-verified-rm-container": (["pins"], lambda t: edit(
+        t, 'docker/Makefile', '\tdocker rm -f $(container)\n\t@iid=',
+        '\t@iid='),
+        "FAIL allow: D18 on the owner's signed tag"),
+    "docker-verified-oid-shape": (["pins"], lambda t: edit(
+        t, 'docker/Makefile', "grep -Eqx '[0-9a-f]{40}'",
+        "grep -Eqx '.*'"),
+        'FAIL deny: make verified with no oid'),
+    "keyhost-docker-image-id": (["pins"], lambda t: edit(
+        t, 'tools/keyhost-docker', '[ ${#hex} -eq 64 ] \\\n',
+        'true \\\n'),
+        'FAIL deny: keyhost-docker with KOZANE_IMAGE unset'),
+    "keyhost-docker-image-prefix": (["pins"], lambda t: edit(
+        t, 'tools/keyhost-docker', '*) hex= ;;\nesac\ncase "$hex"',
+        '*) hex=$image ;;\nesac\ncase "$hex"'),
+        'FAIL deny: keyhost-docker with KOZANE_IMAGE an ID without sha256:'),
+    "keyhost-docker-oid": (["pins"], lambda t: edit(
+        t, 'tools/keyhost-docker', '[ ${#oid} -eq 40 ] ||',
+        'true ||'),
+        'FAIL deny: keyhost-docker with KOZANE_TAG_OID unset'),
+    "keyhost-docker-by-id": (["pins"], lambda t: edit(
+        t, 'tools/keyhost-docker', '\t"$image" \\\n',
+        '\tkozane-dev \\\n'),
+        "FAIL allow: keyhost-docker runs the image by its ID with the oid's volume"),
+    "keyhost-docker-oid-volume": (["pins"], lambda t: edit(
+        t, 'tools/keyhost-docker', 'src=kozane-cargo-$oid,',
+        'src=kozane-cargo-registry,'),
+        "FAIL allow: keyhost-docker runs the image by its ID with the oid's volume"),
+    "check-pins-p47-measure": (["pins"], lambda t: edit(
+        t, 'tools/check-pins', '    "tools/measure.py": "27a7a66c877b6f7760a209847e8240511befd9566bf9d2aa984420317bca41f2",\n',
+        ''),
+        'FAIL P47 measure.py changed'),
+    "check-pins-p47-digest": (["pins"], lambda t: edit(
+        t, 'tools/check-pins', '!= pinned[rel]:\n            out.append(f"P47',
+        '!= pinned[rel] and False:\n            out.append(f"P47'),
+        'FAIL P47 measure.py changed'),
+    "check-pins-p47-added": (["pins"], lambda t: edit(
+        t, 'tools/check-pins', '    for rel in sorted(present | set(pinned)):',
+        '    for rel in sorted(pinned):'),
+        'FAIL P47 a file added to crates/limits'),
+    "check-pins-p47-missing": (["pins"], lambda t: edit(
+        t, 'tools/check-pins', '        elif not path.is_file():\n            out.append(f"P47',
+        '        elif not path.is_file():\n            continue\n            out.append(f"P47'),
+        'FAIL P47 crates/limits without its tests'),
+    "check-pins-p48-strict-host-key": (["pins"], lambda t: edit(
+        t, 'tools/check-pins', 'r"StrictHostKeyChecking=no|',
+        'r"StrictHostKeyChecking=never|'),
+        'FAIL P48 StrictHostKeyChecking=no in a tool'),
+    "check-pins-p48-known-hosts": (["pins"], lambda t: edit(
+        t, 'tools/check-pins', '|UserKnownHostsFile=/dev/null", "both',
+        '", "both'),
+        'FAIL P48 UserKnownHostsFile=/dev/null in a tool'),
+    "check-pins-p48-copytruncate": (["pins"], lambda t: edit(
+        t, 'tools/check-pins', 'r"copytruncate", "the launcher',
+        'r"copytruncate-not", "the launcher'),
+        'FAIL P48 copytruncate in an operations doc'),
+    "check-pins-p48-copytruncate-tools": (["pins"], lambda t: edit(
+        t, 'tools/check-pins', '(("tools", "docs/operations"), r"copytruncate"',
+        '(("docs/operations",), r"copytruncate"'),
+        'FAIL P48 copytruncate in a tool'),
+    "check-pins-p48-id-ed25519": (["pins"], lambda t: edit(
+        t, 'tools/check-pins', 'r"id_ed25519\\b", "the session',
+        'r"id_ed25519-not\\b", "the session'),
+        'FAIL P48 id_ed25519 in a tool'),
+    "check-pins-p48-id-ed25519-docs": (["pins"], lambda t: edit(
+        t, 'tools/check-pins', '(("tools", "docs/operations"), r"id_ed25519',
+        '(("tools",), r"id_ed25519'),
+        'FAIL P48 id_ed25519.pub in an operations doc'),
+    "check-pins-p48-force": (["pins"], lambda t: edit(
+        t, 'tools/check-pins', '(?:force|',
+        '(?:force-not|'),
+        'FAIL P48 --force in host-setup'),
+    "check-pins-p48-allow-downgrade": (["pins"], lambda t: edit(
+        t, 'tools/check-pins', '|allow-downgrade|',
+        '|allow-downgrade-not|'),
+        'FAIL P48 --allow-downgrade in host-setup'),
+    "check-pins-p48-skip-pin": (["pins"], lambda t: edit(
+        t, 'tools/check-pins', '|skip-pin|',
+        '|skip-pin-not|'),
+        'FAIL P48 --skip-pin in host-setup'),
+    "check-pins-p48-slot": (["pins"], lambda t: edit(
+        t, 'tools/check-pins', '|slot)(?!',
+        '|slot-not)(?!'),
+        'FAIL P48 --slot in host-setup'),
+    "check-pins-p48-or-true": (["pins"], lambda t: edit(
+        t, 'tools/check-pins', 'r"\\|\\|\\s*true\\b|2>',
+        'r"2>'),
+        'FAIL P48 || true in monitorhost'),
+    "check-pins-p48-dev-null": (["pins"], lambda t: edit(
+        t, 'tools/check-pins', '|2>\\s*/dev/null", "no silent',
+        '", "no silent'),
+        'FAIL P48 2>/dev/null in monitorhost'),
+    "check-pins-p48-latest-keyhost": (["pins"], lambda t: edit(
+        t, 'tools/check-pins', '(("tools/keyhost-docker", "docker/Makefile"), r"kozane-dev:latest"',
+        '(("docker/Makefile",), r"kozane-dev:latest"'),
+        'FAIL P48 kozane-dev:latest in keyhost-docker'),
+    "check-pins-p48-latest-makefile": (["pins"], lambda t: edit(
+        t, 'tools/check-pins', '(("tools/keyhost-docker", "docker/Makefile"), r"kozane-dev:latest"',
+        '(("tools/keyhost-docker",), r"kozane-dev:latest"'),
+        'FAIL P48 kozane-dev:latest in docker/Makefile'),
+    "check-pins-p48-seq-outside-seed": (["pins"], lambda t: edit(
+        t, 'tools/check-pins', 'if rel != MONITOR_PY or not (re.fullmatch(r"M10_RELEASE_SEQ = \\d+", line) or seeded):',
+        'if rel != MONITOR_PY:'),
+        'FAIL P48 M10_RELEASE_SEQ compared outside a floor seed'),
+    "check-pins-p48-seq-other-tool": (["pins"], lambda t: edit(
+        t, 'tools/check-pins', 'text if text and rel.startswith("tools/") else ""',
+        'text if text and rel == MONITOR_PY else ""'),
+        'FAIL P48 M10_RELEASE_SEQ in another tool'),
+    "check-pins-p48-seq-floor-only": (["pins"], lambda t: edit(
+        t, 'tools/check-pins', 'seeded = re.search(r\'(?:floor=|"floor": )$\', text[:m.start()]) and any(',
+        'seeded = any('),
+        'FAIL P48 M10_RELEASE_SEQ seeding another member in migrate'),
+    "check-pins-p48-setdefault": (["pins"], lambda t: edit(
+        t, 'tools/check-pins', 'for m in re.finditer(r"setdefault", monitor[',
+        'for m in re.finditer(r"setdefault-not", monitor['),
+        'FAIL P48 setdefault in load_state'),
+    "check-pins-p48-load-state-present": (["pins"], lambda t: edit(
+        t, 'tools/check-pins', '        if start < 0:\n            out.append(f"P48 {MONITOR_PY}: no top-level',
+        '        if False:\n            out.append(f"P48 {MONITOR_PY}: no top-level'),
+        'FAIL P48 load_state renamed away'),
+    "check-pins-p48-result-match-spelled": (["pins"], lambda t: edit(
+        t, 'tools/check-pins', 'for m in re.finditer(r"result=match", rebuild):',
+        'for m in re.finditer(r"result=match-not", rebuild):'),
+        'FAIL P48 result=match spelled in rebuild'),
+    "check-pins-p48-match-literal": (["pins"], lambda t: edit(
+        t, 'tools/check-pins', '            if not (rebuild.startswith(REBUILD_MATCH, m.start()) or',
+        '            if False and not (rebuild.startswith(REBUILD_MATCH, m.start()) or'),
+        'FAIL P48 a second writer of match in rebuild'),
+    "check-pins-p48-match-one-path": (["pins"], lambda t: edit(
+        t, 'tools/check-pins', '            if rebuild.count(what) != 1:',
+        '            if False:'),
+        "FAIL P48 match on another condition than first_mismatch's"),
+    "check-pins-p48-token-argv": (["pins"], lambda t: edit(
+        t, 'tools/check-pins', 'node if isinstance(node, (ast.List, ast.Tuple)) else None',
+        'None'),
+        'FAIL P48 the notifier token in an argv list'),
+    "check-pins-p48-token-env": (["pins"], lambda t: edit(
+        t, 'tools/check-pins', 'node.arg == "env" else',
+        'node.arg == "env-not" else'),
+        'FAIL P48 the notifier token in an env= mapping'),
+    "check-pins-p49-verify": (["pins"], lambda t: edit(
+        t, 'tools/check-pins', '    if r.returncode != 0:\n        out.append(f"P49',
+        '    if False:\n        out.append(f"P49'),
+        'FAIL P49 the tag list with one byte changed'),
+    "check-pins-p49-present": (["pins"], lambda t: edit(
+        t, 'tools/check-pins', '        out.append(f"P49 {TAG_LIST}: cannot read the list or its .sig ({e})")\n',
+        ''),
+        'FAIL P49 the tag list without its signature'),
     "capture-ship-ack-ignored": (["pins"], lambda t: edit(t, "tools/capture-ship", "            if not send(conf, seam, seg):\n                return 1\n",
                                                         "            send(conf, seam, seg)\n"),
                                  "FAIL ship: a failed acknowledgement keeps the offset"),

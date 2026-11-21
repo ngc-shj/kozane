@@ -621,3 +621,54 @@ Each is fixed in Phase 2 by the slice named; none is deferred.
   bullet.
 - **PLAN.md (slice 10):** the M11 row is written as "in progress"; it is
   reworded at closing, once C8, C9 and C10 are done.
+- **The reviewed commit (slice 9):** D18's "its commit equals X's" is read
+  as: the tag object's commit equals the commit the owner reviewed, which
+  the script takes as a fourth input beside the tag, the URL and the new
+  directory. A signed tag on any other commit refuses. The tag object must
+  be annotated; a lightweight tag refuses before verify-tag with its own
+  text.
+- **D18's environment (slice 9):** every git and ssh-keygen step runs
+  through one `clean()` wrapper with `PATH=/usr/bin:/bin`; a host whose git
+  lives elsewhere changes that value. `status` runs with
+  `--untracked-files=all --ignored`, so a carried-over `build/` refuses too.
+  The destination must not exist. The docker steps are `make -C
+  <checkout>/docker verified oid=<oid>`, run from the checkout once it is
+  verified.
+- **verified and keyhost-docker (slice 9):** `make -C docker verified`
+  refuses an existing `kozane-cargo-<oid>` volume before it removes the
+  `kozane-dev` container, builds `--no-cache`, tags the image
+  `kozane-dev:<oid>` (so a prune keeps it) and prints `KOZANE_IMAGE` and
+  `KOZANE_TAG_OID`. keyhost-docker requires both: the image as `sha256:<64
+  hex>` only, so every tag refuses, not only `:latest`; the volume is the
+  oid's. It does not check that the volume exists. `build`, `run` and
+  nodehost-docker are unchanged.
+- **Where the D18 cases run (slice 9):** test_deploy_doc runs deploy.md's
+  one `sh` block as written, its four inputs and the allowed-signers path
+  filled in, against a throwaway repository, two throwaway signers and a
+  docker stub. The dirty-checkout cases insert one line before the status
+  check, because a fresh clone cannot be dirty by itself. The keyhost-docker
+  and `verified` cases are in the same suite, in the pins layer.
+- **The freeze by digest (slice 9):** P47 pins the seven frozen files by the
+  sha256 they have at 6d2deba and refuses a file added to crates/limits,
+  instead of `git diff --quiet 6d2deba HEAD`: check-pins has no git rule,
+  and its fixtures and the self-test run on copies without a repository.
+  Thirteen older fixtures that edit a frozen file now expect P47 beside
+  their own rule.
+- **The forbidden patterns (slice 9):** P48 holds all ten. host-setup's four
+  flags match as whole flags, so `provision`'s `--slot-a` passes.
+  `M10_RELEASE_SEQ` is allowed in its definition and as the floor seed in
+  `cmd_migrate` and `fresh_gateway`. `result=match` is the literal plus the
+  shape of rebuild's one `"match" if diff is None else`. The monitorhost
+  shell patterns apply to the whole file. The token rule reads monitorhost
+  by `ast`: no name or string holding `token` in a list, a tuple or an
+  `env=` argument. `tools/check-pins` and `tools/check-selftest` are not
+  read.
+- **The tag-list gate (slice 9):** P49 verifies
+  docs/kozane-release-tags-pre-m11.txt against its .sig under the key that
+  signature carries, held as a constant in check-pins, in `kozane-tags`. It
+  is a regression pin (S26); the owner compares that key's fingerprint with
+  the hardware key's once. No copy of the list goes under
+  tests/fixtures/own.
+- **Left to C9 and later (slice 9):** C10's OWN fixtures (release 3, the
+  floor bundle, the attestations, the published rebuild inputs) and their
+  gates.
