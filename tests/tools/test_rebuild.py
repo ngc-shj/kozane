@@ -20,10 +20,17 @@ accepted (F53, T60); each member of the identity set differing refuses
 allowed shapes accepted (S69, S43, S50), and a read-write source refused
 before anything starts; the seams refused with the shipped build; init;
 verify's refusals; `--descriptor-only` gives package's descriptor with no
-secrets present (F44).
+secrets present (F44); what the build container wrote is read only as data
+(a link, a FIFO or a file past the bound is absent, review 1 S6); docker,
+git or openssl failing, or a container exiting non-zero, is a refusal that
+names it and leaves no attestation, container or volume; each input guard
+(the manifest's commit, --inputs, --work, --keys, X's toolchain files, the
+release's Makefile) refuses before a container starts (review 1 T6).
 
 Usage: python3 -B tests/tools/test_rebuild.py   (after `make release-tool release-seams`)
-Prints "REBUILD-CASES <n>" and exits non-zero on any mismatch.
+Prints "REBUILD-CASES <n>" and exits non-zero on any mismatch; a group of
+cases that raises is one FAIL line naming it, and the count line is then
+withheld.
 """
 
 import contextlib
@@ -78,7 +85,12 @@ IDENTITY_FILES = {"tools/measure.py": "tools/measure.py", "crates/limits": "crat
 # writes FAKE_BUILD's loader.img, u-boot.bin and boot.desc where the
 # release's build puts them and FAKE_CT as make ct's status ("none": no
 # status file). FAKE_DOCKER_VARIANT: <role>-rw-source (the source mount
-# shows read-write), volume-exists.
+# shows read-write), volume-exists; link-loader, link-desc and link-ct (the
+# build leaves a link to the true bytes outside its output directory in
+# place of loader.img, of the desc directory, of ct.status);
+# volume-create-fails, create-fails and inspect-fails (docker itself exits
+# 1, as its daemon's refusal does); <role>-exit-1 (the container ran and
+# exited 1: the build's with every output written first).
 FAKE_DOCKER = r'''#!/usr/bin/env python3
 import json, os, pathlib, shutil, sys
 state = pathlib.Path(os.environ["FAKE_DOCKER_STATE"])
@@ -95,6 +107,8 @@ if args[:2] == ["image", "inspect"]:
 if args[:2] == ["volume", "inspect"]:
     sys.exit(0 if variant == "volume-exists" or (state / "volumes" / args[2]).exists() else 1)
 if args[:2] == ["volume", "create"]:
+    if variant == "volume-create-fails":
+        sys.exit("Error response from daemon: SYNTHETIC: no space left on device")
     (state / "volumes" / args[2]).touch()
     print(args[2])
     sys.exit(0)
@@ -102,6 +116,8 @@ if args[:2] == ["volume", "rm"]:
     (state / "volumes" / args[-1]).unlink(missing_ok=True)
     sys.exit(0)
 if args[0] == "create":
+    if variant == "create-fails":
+        sys.exit("Error response from daemon: SYNTHETIC: no space left on device")
     i, name, net, wd, mounts, env = 1, None, None, None, [], []
     while args[i].startswith("-"):
         flag, val = args[i], args[i + 1]
@@ -141,6 +157,8 @@ if args[0] == "create":
     print(obj["Id"])
     sys.exit(0)
 if args[0] == "inspect":
+    if variant == "inspect-fails" and args[1] != "--format":
+        sys.exit("Error response from daemon: SYNTHETIC: the daemon is gone")
     obj = json.loads(box(args[-1]).read_text())
     print(obj["State"]["ExitCode"] if args[1] == "--format" else json.dumps([obj]))
     sys.exit(0)
@@ -153,24 +171,53 @@ if args[0] == "start":
         out = pathlib.Path(next(m["Source"] for m in obj["Mounts"] if m["Destination"] == "/work/build"))
         art = pathlib.Path(os.environ["FAKE_BUILD"])
         (state / "build-saw").write_text(" ".join(sorted(p.name for p in (out / "inputs").iterdir())))
-        shutil.copyfile(art / "loader.img", out / "loader.img")
+        if variant == "link-loader":
+            os.symlink(art / "loader.img", out / "loader.img")
+        else:
+            shutil.copyfile(art / "loader.img", out / "loader.img")
         (out / "u-boot-shipped").mkdir()
         shutil.copyfile(art / "u-boot.bin", out / "u-boot-shipped/u-boot.bin")
-        (out / "desc").mkdir()
-        shutil.copyfile(art / "boot.desc", out / "desc/boot.desc")
+        if variant == "link-desc":
+            (state / "desc").mkdir()
+            shutil.copyfile(art / "boot.desc", state / "desc/boot.desc")
+            os.symlink(state / "desc", out / "desc")
+        else:
+            (out / "desc").mkdir()
+            shutil.copyfile(art / "boot.desc", out / "desc/boot.desc")
         (out / "host/target/release").mkdir(parents=True)
         shutil.copyfile(art / "kozane-vm", out / "host/target/release/kozane-vm")
         ct = os.environ.get("FAKE_CT", "0")
-        if ct != "none":
+        if variant == "link-ct":
+            (state / "ct.status").write_text("0\n")
+            os.symlink(state / "ct.status", out / "ct.status")
+        elif ct != "none":
             (out / "ct.status").write_text(ct + "\n")
-    obj["State"] = {"Status": "exited", "ExitCode": 0}
+    code = 1 if variant == f"{role}-exit-1" else 0
+    obj["State"] = {"Status": "exited", "ExitCode": code}
     box(args[-1]).write_text(json.dumps(obj))
-    sys.exit(0)
+    sys.exit(code)
 if args[0] == "rm":
     box(args[-1]).unlink(missing_ok=True)
     sys.exit(0)
 sys.exit("fake docker: unexpected " + " ".join(args))
 '''
+
+
+# openssl on a run's PATH: the real one, but for the step FAKE_OPENSSL names.
+FAKE_OPENSSL = """#!/bin/sh
+case "$FAKE_OPENSSL:$1" in
+sign-fails:pkeyutl) echo "SYNTHETIC: the key cannot sign" >&2; exit 1;;
+short-signature:pkeyutl) while [ $# -gt 1 ]; do [ "$1" = -out ] && printf short > "$2"; shift; done; exit 0;;
+no-public-key:pkey) printf SYNTHETIC; exit 0;;
+esac
+exec {openssl} "$@"
+"""
+# git on a path: a whole archive on its output, then a failure.
+FAKE_GIT = """#!/bin/sh
+{cat} {tar}
+echo "fatal: SYNTHETIC: the pack is corrupt" >&2
+exit 3
+"""
 
 
 def run(*cmd, env=None, cwd=None) -> tuple:
@@ -228,6 +275,8 @@ class Fixture:
         self.docker = self.bin / "docker"
         self.docker.write_text(FAKE_DOCKER)
         self.docker.chmod(0o755)
+        (self.bin / "openssl").write_text(FAKE_OPENSSL.format(openssl=shutil.which("openssl")))
+        (self.bin / "openssl").chmod(0o755)
         self.x = d / "x"
         self.make_x()
         self.runs = 0
@@ -278,11 +327,11 @@ class Fixture:
         (x / rb.TAG_LIST).write_text(f"{'1' * 40} v0.absent\n{side_tag} v0.side\n")
         self.head = self.commit("x")
 
-    def release(self, name: str, commit: str, image: bytes = None, launcher: bytes = LAUNCHER,
+    def release(self, name: str, commit: str, image: bytes = None, launcher: bytes = LAUNCHER, named: str = None,
                 **override) -> pathlib.Path:
         """A release of `commit` made and logged with the test keys: its
         manifest's fields are what a build of `commit` gives, unless
-        overridden."""
+        overridden; `named`, the commit its manifest names instead."""
         rel = self.d / f"rel-{name}"
         rel.mkdir()
         image = image or self.image
@@ -295,7 +344,7 @@ class Fixture:
         fields = {
             "boot_desc_sha256": sha(desc),
             "cargo_lock_sha256": sha((ROOT / "Cargo.lock").read_bytes()),
-            "commit": commit,
+            "commit": named or commit,
             "dev_image": "dockerfile-sha256:" + sha((self.x / "docker/Dockerfile").read_bytes()),
             "firmware_sha256": sha(FIRMWARE),
             "kani": "0.68.0",
@@ -316,17 +365,21 @@ class Fixture:
              "--out", rel / "manifest.sigsum-proof")
         return rel
 
-    def rebuild(self, rel: pathlib.Path, *extra, variant="", ct="0", seams=True, image=IMAGE) -> dict:
-        """One `rebuild` run in a fresh work directory and docker state."""
+    def rebuild(self, rel: pathlib.Path, *extra, variant="", ct="0", seams=True, image=IMAGE, inputs=None, work=None,
+                keys=None, x=None, openssl="") -> dict:
+        """One `rebuild` run in a fresh work directory and docker state;
+        `openssl` names what the openssl on its PATH does wrong."""
         self.runs += 1
         state = self.d / f"docker-{self.runs}"
         for sub in ("containers", "volumes", "inspected"):
             (state / sub).mkdir(parents=True)
-        work = self.d / f"work-{self.runs}"
+        work = work or self.d / f"work-{self.runs}"
         env = dict(os.environ, FAKE_DOCKER_STATE=str(state), FAKE_DOCKER_IMAGE=IMAGE, FAKE_DOCKER_VARIANT=variant,
-                   FAKE_BUILD=str(self.truth), FAKE_CT=ct)
-        argv = [sys.executable, "-B", TOOL, "--release", rel, "--release-pub", self.keys, "--inputs", self.inputs,
-                "--image", image, "--keys", self.rbkeys, "--work", work, "--x", self.x, "--docker", self.docker]
+                   FAKE_BUILD=str(self.truth), FAKE_CT=ct, FAKE_OPENSSL=openssl,
+                   PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}")
+        argv = [sys.executable, "-B", TOOL, "--release", rel, "--release-pub", self.keys, "--inputs",
+                inputs or self.inputs, "--image", image, "--keys", keys or self.rbkeys, "--work", work, "--x",
+                x or self.x, "--docker", self.docker]
         if seams:
             argv += ["--release-bin", SEAMS_BIN]
         rc, text = run(*argv, *extra, env=env)
@@ -363,6 +416,26 @@ def resign(fx: Fixture, d: pathlib.Path, data: bytes) -> pathlib.Path:
     must("openssl", "pkeyutl", "-sign", "-inkey", fx.rbkeys / "rebuilder.pem", "-rawin", "-in", d / "attestation",
          "-out", d / "attestation.sig")
     return d
+
+
+def read_data_cases(d: pathlib.Path) -> list:
+    """rebuild's one reader of what the build container wrote."""
+    out = []
+    (d / "sub").mkdir(parents=True)
+    (d / "sub/at").write_bytes(b"x" * 8)
+    (d / "sub/over").write_bytes(b"x" * 9)
+    os.mkfifo(d / "sub/fifo")
+    (d / "sub/dir").mkdir()
+    out.append(("output allow: a regular file of exactly the bound is read", rb.read_data(d, "sub/at", 8) == b"x" * 8,
+                ""))
+    for name, rel in (("one byte past the bound", "sub/over"), ("a FIFO", "sub/fifo"), ("a directory", "sub/dir"),
+                      ("a missing file", "sub/none"), ("a file under a missing directory", "none/at")):
+        try:
+            got = rb.read_data(d, rel, 8)
+        except OSError as e:
+            got = f"raised {e}"
+        out.append((f"output deny: {name} is absent", got is None, repr(got)[:200]))
+    return out
 
 
 def rebuild_cases(fx: Fixture) -> list:
@@ -414,6 +487,13 @@ def rebuild_cases(fx: Fixture) -> list:
     r = fx.rebuild(rel, ct="pass")
     out.append(("ct: a CT status that is not an exit status refuses (T100)",
                 r["rc"] == 1 and "is not an exit status" in r["text"] and r["attestation"] is None, r["text"]))
+    r = fx.rebuild(rel, ct="echo-probe")
+    out.append(("ct deny: a CT status that is not an exit status is named by its length, its bytes not shown",
+                r["rc"] == 1 and "the CT result (11 bytes) is not an exit status" in r["text"]
+                and "echo-probe" not in r["text"] and r["attestation"] is None, r["text"]))
+    r = fx.rebuild(rel, variant="link-ct")
+    out.append(("ct deny: a ct.status that is a link to a status outside the output directory is no CT result",
+                r["rc"] == 1 and "no CT result" in r["text"] and r["attestation"] is None, r["text"]))
 
     flipped = bytearray(fx.image)
     flipped[0x10] ^= 1
@@ -429,6 +509,16 @@ def rebuild_cases(fx: Fixture) -> list:
     out.append(("tamper: a release whose shipped kozane-vm is not the one its commit builds attests "
                 "mismatch:kozane_vm_sha256", attests(r, other_launcher, fx.base, "mismatch:kozane_vm_sha256", "pass"),
                 r["text"]))
+
+    # The build container writes the output directory: a link there is not
+    # the artifact, whatever it points at.
+    r = fx.rebuild(rel, variant="link-loader")
+    out.append(("output deny: a loader.img that is a link to the true image attests mismatch:loader_img_sha256",
+                attests(r, rel, fx.base, "mismatch:loader_img_sha256", "pass"), r["text"]))
+    r = fx.rebuild(rel, variant="link-desc")
+    out.append(("output deny: a desc directory that is a link to the true descriptor's attests "
+                "mismatch:boot_desc_sha256", attests(r, rel, fx.base, "mismatch:boot_desc_sha256", "pass"), r["text"]))
+    out += read_data_cases(fx.d / "read-data")
 
     dirty = fx.x / "untracked.txt"
     dirty.write_text("x\n")
@@ -479,6 +569,148 @@ def rebuild_cases(fx: Fixture) -> list:
 
     out += shape_cases(fx, allow)
     out += verify_cases(fx, allow, rel)
+    return out, rel
+
+
+def failed(r: dict, needle: str, started: list) -> bool:
+    """Refused with `needle` once `started` had run: no attestation, and
+    neither a container nor the volume left."""
+    return (r["rc"] == 1 and needle in r["text"] and r["attestation"] is None and r["started"] == started
+            and r["left"] == [] and not (r["work"] / "attestation.sig").exists())
+
+
+def failure_cases(fx: Fixture, rel: pathlib.Path) -> list:
+    """T6: a command or a container that fails is a refusal naming it,
+    never read as success; each beside rebuild_cases' allow run of the
+    same release."""
+    out = []
+    daemon = "Error response from daemon: SYNTHETIC"
+    for variant, needle, started in (
+            ("volume-create-fails", f" volume create failed (exit 1): {daemon}", []),
+            ("create-fails", f" create --name failed (exit 1): {daemon}", []),
+            ("inspect-fails", f" failed (exit 1): {daemon}: the daemon is gone", []),
+            ("fetch-exit-1", "rebuild: the fetch container exited 1", ["fetch"]),
+            ("build-exit-1", "rebuild: the build container exited 1", ["fetch", "build"])):
+        r = fx.rebuild(rel, variant=variant)
+        out.append((f"failure deny: docker {variant}: refused by name, no attestation, nothing left behind",
+                    failed(r, needle, started), r["text"]))
+    r = fx.rebuild(rel, variant="build-exit-1")
+    wrote = sorted(p.name for p in (r["work"] / "out").iterdir()) if (r["work"] / "out").is_dir() else []
+    out.append(("failure deny: a build container that wrote every output and then exited 1 attests nothing",
+                failed(r, "the build container exited 1", ["fetch", "build"]) and "loader.img" in wrote
+                and "ct.status" in wrote, f"{r['text']} {wrote}"))
+    empty = fx.d / "not-a-repository"
+    empty.mkdir()
+    r = fx.rebuild(rel, x=empty)
+    out.append(("failure deny: git failing in X (no repository there)",
+                failed(r, f"rebuild: git -C {empty} failed (exit ", []), r["text"]))
+    r = fx.rebuild(rel, openssl="sign-fails")
+    out.append(("failure deny: openssl failing to sign: no attestation is left without its signature",
+                failed(r, "rebuild: openssl pkeyutl -sign failed (exit 1): SYNTHETIC: the key cannot sign",
+                       ["fetch", "build"]), r["text"]))
+    r = fx.rebuild(rel, openssl="short-signature")
+    out.append(("failure deny: an openssl that wrote no 64-byte signature",
+                failed(r, "rebuild: openssl wrote no 64-byte Ed25519 signature", ["fetch", "build"]), r["text"]))
+
+    # git archive: a failure after a whole archive, and one before any.
+    gitdir = fx.d / "fake-git"
+    gitdir.mkdir()
+    (gitdir / "git").write_text(FAKE_GIT.format(cat=shutil.which("cat"), tar=gitdir / "archive.tar"))
+    (gitdir / "git").chmod(0o755)
+    must("git", "-C", fx.x, "archive", "--format=tar", "-o", gitdir / "archive.tar", "HEAD", "--", "tools/package",
+         env=GIT_ENV)
+    for name, path, rev, needle in (
+            ("that fails after writing a whole archive", str(gitdir), "HEAD",
+             "rebuild: git archive HEAD failed: fatal: SYNTHETIC: the pack is corrupt"),
+            ("of a commit X does not have", None, "1" * 40, f"rebuild: git archive {'1' * 40}")):
+        git = rb.Git(fx.x)
+        git.env = dict(git.env, PATH=path or git.env["PATH"])
+        dest = fx.d / f"archive-{rev[:4]}"
+        try:
+            git.archive(rev, dest)
+            got = "archived"
+        except rb.Refused as e:
+            got = str(e)
+        out.append((f"failure deny: a git archive {name}", got.startswith(needle), got))
+    dest = fx.d / "archive-ok"
+    rb.Git(fx.x).archive("HEAD", dest, "tools/package")
+    out.append(("failure allow: git archive of X's HEAD gives the paths asked for",
+                sorted(str(p.relative_to(dest)) for p in dest.rglob("*") if p.is_file()) == ["tools/package"], ""))
+    return out
+
+
+def input_cases(fx: Fixture, rel: pathlib.Path) -> list:
+    """T6: each input guard refuses before any container starts, beside
+    rebuild_cases' allow run with the fixture's own inputs."""
+    out = []
+
+    def deny(name: str, needle: str, r: dict):
+        out.append((f"input deny: {name}", refused(r, needle) and r["left"] == [], r["text"]))
+
+    deny("a manifest of a dirty tree", "is not a commit id (a dirty release is not rebuilt)",
+         fx.rebuild(fx.release("dirty", fx.base, named=fx.base + "-dirty")))
+    deny("a manifest whose commit X's repository does not hold", f"commit {'1' * 40} is not in X's repository",
+         fx.rebuild(fx.release("absent", fx.base, named="1" * 40)))
+    bare = fx.d / "inputs-bare"
+    bare.mkdir()
+    (bare / "tls.der").write_bytes(b"\x30\x00")
+    deny("--inputs without image.toml", f"--inputs {bare} holds no image.toml", fx.rebuild(rel, inputs=bare))
+    linked = fx.d / "inputs-linked"
+    shutil.copytree(fx.inputs, linked)
+    (linked / "secret.pem").symlink_to(fx.rbkeys / "rebuilder.pem")
+    r = fx.rebuild(rel, inputs=linked)
+    deny("--inputs holding a link (to the rebuilder's key)", "--inputs holds secret.pem, which is not a regular file",
+         r)
+    out.append(("input deny: nothing the link names reached the build's inputs",
+                not (r["work"] / "out/inputs/secret.pem").exists(), r["text"]))
+    (linked / "secret.pem").unlink()
+    (linked / "sub").mkdir()
+    deny("--inputs holding a directory", "--inputs holds sub, which is not a regular file",
+         fx.rebuild(rel, inputs=linked))
+    there = fx.d / "work-there"
+    there.mkdir()
+    deny("--work that exists", f"--work {there} already exists", fx.rebuild(rel, work=there))
+    r = fx.rebuild(rel, work=fx.x / "work")
+    deny("--work inside X", f"--work {fx.x / 'work'} is inside X", r)
+    out.append(("input deny: a refused --work inside X is not made", not (fx.x / "work").exists(), r["text"]))
+    r = fx.rebuild(rel, work=fx.d / "work,1")
+    deny("--work with a comma", "has a comma, which a docker --mount cannot carry", r)
+    out.append(("input deny: a refused --work with a comma is not made", not (fx.d / "work,1").exists(), r["text"]))
+    half = fx.d / "keys-half"
+    half.mkdir()
+    shutil.copyfile(fx.rbkeys / "rebuilder.pub", half / "rebuilder.pub")
+    deny("--keys without the signing key", f"{half} has no rebuilder.pem; `rebuild init` makes it",
+         fx.rebuild(rel, keys=half))
+
+    # X's own files, each in a commit of its own on main; main is put back.
+    def x_with(path: str, *texts) -> list:
+        commits = []
+        for text in texts:
+            (fx.x / path).write_text(text)
+            commits.append(fx.commit(f"{path} changed"))
+        return commits
+    try:
+        channel = (fx.x / "host/rust-toolchain.toml").read_text()
+        x_with("host/rust-toolchain.toml", channel.replace(rb.toolchain(rb.Git(fx.x), "host/rust-toolchain.toml"),
+                                                          "not a channel"))
+        deny("X's host toolchain channel is no channel name",
+             "X's toolchain channel 'not a channel' (host/rust-toolchain.toml) is not a channel name", fx.rebuild(rel))
+        x_with("host/rust-toolchain.toml", "[toolchain]\n")
+        deny("X's host toolchain file names no channel", "X's host/rust-toolchain.toml names no channel",
+             fx.rebuild(rel))
+        fx.git("reset", "-q", "--hard", fx.head)
+        makefile = (fx.x / "Makefile").read_text()
+        for name, text in (("no", "X := 1\n"), ("two", makefile + "MICROKIT_BOARD := another_board\n")):
+            unboarded, _ = x_with("Makefile", text, makefile)
+            deny(f"a release whose Makefile names {name} MICROKIT_BOARD",
+                 "the release's Makefile names no single MICROKIT_BOARD",
+                 fx.rebuild(fx.release(f"board-{name}", unboarded)))
+            fx.git("reset", "-q", "--hard", fx.head)
+    finally:
+        fx.git("reset", "-q", "--hard", fx.head)
+    r = fx.rebuild(rel)
+    out.append(("input allow: with X's main put back the release attests a match again",
+                attests(r, rel, fx.base, "match", "pass"), r["text"]))
     return out
 
 
@@ -547,7 +779,8 @@ def verify_cases(fx: Fixture, allow: dict, rel: pathlib.Path) -> list:
     (bad / "attestation").write_bytes(data)
     (bad / "attestation.sig").write_bytes(bytes([sig[0] ^ 1]) + sig[1:])
     rc, text = fx.verify(bad)
-    out.append(("verify deny: a signature with one byte changed", rc == 1 and "verif" in text
+    out.append(("verify deny: a signature with one byte changed", rc == 1
+                and "the attestation signature does not verify under the rebuilder key" in text
                 and "a match with CT pass" not in text, text))
     no_ct = resign(fx, fx.d / "no-ct", data.replace(b"ct=pass\n", b""))
     rc, text = fx.verify(no_ct)
@@ -556,6 +789,16 @@ def verify_cases(fx: Fixture, allow: dict, rel: pathlib.Path) -> list:
     rc, text = fx.verify(allow["work"], "--manifest", fx.d / "rel-tampered" / "manifest")
     out.append(("verify deny: --manifest of another release", rc == 1 and "the attestation names manifest" in text,
                 text))
+    # The rebuilder's own attestation of this manifest at another commit:
+    # the manifest's sha256 is the one claimed, its commit is not.
+    other = resign(fx, fx.d / "other-commit", data.replace(f"commit={fx.base}".encode(), f"commit={fx.head}".encode()))
+    rc, text = fx.verify(other, "--manifest", rel / "manifest")
+    out.append(("verify deny: --manifest whose commit is not the attestation's", fx.base != fx.head and rc == 1
+                and f"the attestation's commit {fx.head} is not {rel / 'manifest'}'s" in text
+                and "a match with CT pass" not in text, text))
+    rc, text = fx.verify(other)
+    out.append(("verify allow: without --manifest that attestation verifies under the rebuilder's key",
+                rc == 0 and "a match with CT pass" in text, text))
     return out
 
 
@@ -601,8 +844,24 @@ def init_cases(fx: Fixture) -> list:
                 and oct((kd / "rebuilder.pem").stat().st_mode & 0o777) == "0o600", fx.init_text))
     rc, text = run(sys.executable, "-B", TOOL, "init", kd, "--domain", "example.org")
     out.append(("init deny: a key directory that is not empty", rc == 1 and "is not empty" in text, text))
-    rc, text = run(sys.executable, "-B", TOOL, "init", ROOT / "build" / "rebuilder-keys", "--domain", "example.org")
-    out.append(("init deny: a key directory inside the repository", rc == 1 and "inside the repository" in text, text))
+    # Under a file of this tree: were the guard gone, nothing could be made
+    # there, so no run leaves key material in the repository.
+    inside = TOOL / "rebuilder-keys"
+    rc, text = run(sys.executable, "-B", TOOL, "init", inside, "--domain", "example.org")
+    out.append(("init deny: a key directory inside the repository", rc == 1
+                and f"the key directory {inside} is inside the repository" in text and TOOL.is_file(), text))
+    plain = fx.d / "keys-file"
+    plain.write_text("SYNTHETIC\n")
+    rc, text = run(sys.executable, "-B", TOOL, "init", plain, "--domain", "example.org")
+    out.append(("init deny: a key directory that is a file", rc == 1 and f"the key directory {plain} is not a directory"
+                in text and plain.read_text() == "SYNTHETIC\n", text))
+    fresh = fx.d / "keys-no-public"
+    rc, text = run(sys.executable, "-B", TOOL, "init", fresh, "--domain", "example.org",
+                   env=dict(os.environ, FAKE_OPENSSL="no-public-key", PATH=f"{fx.bin}{os.pathsep}{os.environ['PATH']}"))
+    out.append(("init deny: an openssl that wrote no Ed25519 public key leaves no key to publish", rc == 1
+                and "rebuild: openssl wrote no Ed25519 public key" in text
+                and f"{fresh} is incomplete; remove it and run init again" in text
+                and not (fresh / "rebuilder.pub").exists(), text))
     return out
 
 
@@ -690,25 +949,51 @@ def main() -> int:
         print(f"FAIL {SEAMS_BIN} is missing; run make release-seams")
         print("REBUILD-CASES 0")
         return 1
-    results = []
-    with tempfile.TemporaryDirectory(prefix="test-rebuild-") as tmp:
-        d = pathlib.Path(tmp)
-        fx = Fixture(d)
-        results += init_cases(fx)
-        results += rebuild_cases(fx)
-        results += classification_cases(fx)
+    bad, count, broken, shared = 0, 0, False, {}
+
+    def descriptor_cases(d: pathlib.Path) -> list:
+        out = []
         for name, variant in (("descriptor-only: package's boot.desc for the same build, no secrets present", None),
                               ("descriptor-only deny: a secret given with it", "with-secrets")):
             sub = d / f"desc-{variant}"
             sub.mkdir()
             errors = descriptor_case(sub, variant)
-            results.append((name, errors == [], "\n".join(errors)))
-    bad = 0
-    for name, ok, text in results:
-        bad += not ok
-        print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f"\n  {text.strip()[:3000]}"))
-    print(f"REBUILD-CASES {len(results)}")
-    return 1 if bad else 0
+            out.append((name, errors == [], "\n".join(errors)))
+        return out
+
+    def rebuilds(fx: Fixture) -> list:
+        out, shared["rel"] = rebuild_cases(fx)
+        return out
+
+    with tempfile.TemporaryDirectory(prefix="test-rebuild-") as tmp:
+        d = pathlib.Path(tmp)
+        groups = [("init_cases", lambda: init_cases(shared["fx"])), ("rebuild_cases", lambda: rebuilds(shared["fx"])),
+                  ("failure_cases", lambda: failure_cases(shared["fx"], shared["rel"])),
+                  ("input_cases", lambda: input_cases(shared["fx"], shared["rel"])),
+                  ("classification_cases", lambda: classification_cases(shared["fx"])),
+                  ("descriptor_cases", lambda: descriptor_cases(d))]
+        # A group that raises, or a fixture step that exits, is its own FAIL
+        # line: the groups before and after it still report, and the count
+        # line is withheld, so the manifest sees the cases that never ran.
+        try:
+            shared["fx"] = Fixture(d)
+        except (Exception, SystemExit) as e:  # noqa: BLE001
+            print(f"FAIL Fixture: {type(e).__name__}: {str(e).strip()[:2000]}")
+            groups, broken = groups[-1:], True
+        for name, fn in groups:
+            try:
+                results = fn()
+            except (Exception, SystemExit) as e:  # noqa: BLE001
+                print(f"FAIL {name}: {type(e).__name__}: {str(e).strip()[:2000]}")
+                broken = True
+                continue
+            for case, ok, text in results:
+                bad += not ok
+                print(f"{'ok  ' if ok else 'FAIL'} {case}" + ("" if ok else f"\n  {text.strip()[:3000]}"))
+            count += len(results)
+    if not broken:
+        print(f"REBUILD-CASES {count}")
+    return 1 if bad or broken else 0
 
 
 if __name__ == "__main__":

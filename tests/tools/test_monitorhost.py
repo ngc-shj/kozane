@@ -51,6 +51,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/tools"))
@@ -72,7 +73,10 @@ conf = json.load(open(os.environ["FAKE_MON"]))
 with open(conf["log"], "a") as f:
     f.write(json.dumps(sys.argv[1:]) + "\n")
 if sys.argv[1] == "receive":
-    sys.exit(2 if conf.get("fail_receive") else 0)
+    if conf.get("unlink") and os.path.exists(conf["unlink"]):
+        os.unlink(conf["unlink"])
+    print("SYNTHETIC receive of", os.path.basename(sys.argv[3]))
+    sys.exit(2 if conf.get("fail_receive") or conf.get("fail_entry") == os.path.basename(sys.argv[3]) else 0)
 sys.stdout.write(conf.get("out", ""))
 sys.stdout.flush()
 if conf.get("kill"):
@@ -145,8 +149,9 @@ class World:
             shutil.copyfile(ROOT / rel, dst)
             dst.chmod(0o755 if rel.startswith("tools/") and "." not in rel else 0o644)
         for d in ("etc", "var/spool/kozane/inbox/segments", "var/spool/kozane/inbox/state", "var/lib/kozane-mon",
-                  "run/kozane-notify", "etc/kozane/notify"):
+                  "run/kozane-notify", "etc/kozane/notify", "etc/kozane/inbox"):
             (self.root / d).mkdir(parents=True, exist_ok=True)
+        self.keys("gw1")
         (self.root / "run/kozane-notify").chmod(0o750)
         (self.root / "etc/kozane/notify").chmod(0o700)
         self.bin.mkdir()
@@ -164,8 +169,19 @@ class World:
                                               f"kozane-notify:x:{UID}:{GID}::/:/bin/false\n"
                                               f"kozane-inbox:x:{inbox_uid}:{GID}::/:/bin/sh\n")
 
+    def keys(self, *gateways: str):
+        """The AuthorizedKeysFile as install writes it, one line a gateway."""
+        (self.root / "etc/kozane/inbox/authorized_keys").write_text("".join(
+            f'restrict,command="/usr/bin/python3 -I {self.tree}/tools/monitorhost receive {g}" '
+            f'{" ".join(ed25519_pub(i + 1)[0].split()[:2])} kozane-ship@{g}\n' for i, g in enumerate(gateways)))
+
     def monitor(self, **conf):
         self.mon_conf.write_text(json.dumps({"log": str(self.mon_log), **conf}))
+
+    def evidence(self) -> list:
+        """The ticks' evidence directories, oldest first."""
+        top = self.p("/var/lib/kozane-mon/evidence")
+        return sorted(p for p in top.iterdir()) if top.is_dir() else []
 
     def p(self, fixed: str) -> pathlib.Path:
         return self.root / fixed.lstrip("/")
@@ -179,7 +195,7 @@ class World:
                            env={**os.environ, "FAKE_MON": str(self.mon_conf), **(env or {})})
         return r.returncode, r.stdout.decode(errors="replace"), r.stderr.decode(errors="replace")
 
-    def tick(self, *extra, timeout: float = 5) -> tuple:
+    def tick(self, *extra, timeout: float = 30) -> tuple:
         rc, out, err = self.mh("tick", "--monitor", self.mon, "--notify-timeout", timeout, *extra)
         return rc, out + err
 
@@ -236,7 +252,7 @@ class Stub:
     the token while kozane-notify waits on it."""
 
     def __init__(self, status: int = 200, hang: bool = False):
-        self.requests, self.leaks, self.release = [], [], threading.Event()
+        self.requests, self.leaks, self.release, self.status = [], [], threading.Event(), status
         stub = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -246,7 +262,7 @@ class Stub:
                 stub.leaks += token_holders()
                 if hang:
                     stub.release.wait(30)
-                self.send_response(status)
+                self.send_response(stub.status)
                 self.end_headers()
 
             def log_message(self, *args):
@@ -467,10 +483,10 @@ def case_real_path(base) -> list:
             stub.close()
 
     w = World(base, "real-refused")
+    # Bound and never listening: the port refuses, and stays this case's.
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
     port = s.getsockname()[1]
-    s.close()
     try:
         w.http_conf(f"http://127.0.0.1:{port}/hb")
         w.notify("--adapter-timeout", 2)
@@ -479,6 +495,7 @@ def case_real_path(base) -> list:
                     rc != 0 and "ConnectionRefusedError" in text, text))
     finally:
         w.stop()
+        s.close()
 
     w = World(base, "real-foreign")
     stub = Stub()
@@ -625,12 +642,13 @@ def case_receive(base) -> list:
                 and w.entries() == ["00000000000000000001.gw1.seg"]
                 and (w.p("/var/spool/kozane/inbox/segments") / w.entries()[0]).read_bytes() == seg, so + se))
     names = []
-    for value in ("receive gw2", "tick", "; touch /tmp/monitorhost-pwned", "", "notify --deliver-file /tmp/x"):
+    pwned = w.base / "pwned"
+    for value in ("receive gw2", "tick", f"; touch {pwned}", "", f"notify --deliver-file {w.base / 'x'}"):
         rc, so, se = w.receive(seg, SSH_ORIGINAL_COMMAND=value)
         names.append((rc, so == f"stored {hashlib.sha256(seg).hexdigest()}\n"))
     out.append(("receive: each SSH_ORIGINAL_COMMAND variant is ignored (stored for gw1 as without it)",
                 names == [(0, True)] * 5 and w.entries() == [f"{n:020d}.gw1.seg" for n in range(1, 7)]
-                and not os.path.exists("/tmp/monitorhost-pwned"), repr(names) + repr(w.entries())))
+                and not pwned.exists() and not (w.base / "x").exists(), repr(names) + repr(w.entries())))
 
     w = World(base, "receive-cap")
     results = [w.receive(segment())[0] for _ in range(INBOX_MAX)]
@@ -640,6 +658,40 @@ def case_receive(base) -> list:
     out.append(("receive deny: one over the count cap is refused and counted",
                 rc == 1 and "the most it takes" in se and len(w.entries()) == INBOX_MAX
                 and w.p("/var/spool/kozane/inbox/state/refused").read_text() == "1\n", se))
+
+    # Review 1 S5: with two gateways each has half the inbox, and a full
+    # half leaves the other gateway's alone.
+    w = World(base, "receive-share")
+    w.keys("gw1", "gw2")
+    results = [w.receive(segment())[0] for _ in range(INBOX_MAX // 2)]
+    rc, so, se = w.receive(segment())
+    out.append(("receive: a gateway's share of the cap (half of it between two gateways) is taken",
+                results == [0] * (INBOX_MAX // 2) and len(w.entries()) == INBOX_MAX // 2, repr(results)))
+    out.append(("receive deny: one over a gateway's share is refused and counted",
+                rc == 1 and f"the most it takes of one ({INBOX_MAX // 2} of {INBOX_MAX})" in se
+                and len(w.entries()) == INBOX_MAX // 2, se))
+    rc, so, se = w.receive(segment("gw2"), "gw2")
+    out.append(("receive: the other gateway's segment is stored while the first one's share is full",
+                rc == 0 and w.entries()[-1].endswith(".gw2.seg") and len(w.entries()) == INBOX_MAX // 2 + 1, so + se))
+    w = World(base, "receive-keys")
+    w.keys("gw2")
+    rc, so, se = w.receive(segment())
+    w.p("/etc/kozane/inbox/authorized_keys").unlink()
+    rc2, so2, se2 = w.receive(segment())
+    out.append(("receive deny: a gateway the AuthorizedKeysFile does not name, and a missing file, are refused and "
+                "counted", rc == 1 and rc2 == 1 and "is not install's key lines" in se and "authorized_keys" in se2
+                and w.entries() == [] and w.p("/var/spool/kozane/inbox/state/refused").read_text() == "2\n", se + se2))
+
+    # Review 1 F13: a temp file a killed receive left.
+    w = World(base, "receive-temp")
+    segs = w.p("/var/spool/kozane/inbox/segments")
+    for n in range(INBOX_MAX - 1):
+        w.receive(segment())
+    (segs / f".{99:020d}.tmp").write_bytes(b"half a segment")
+    rc, so, se = w.receive(segment())
+    out.append(("receive: a dead receive's temp file is removed and takes no place in the inbox",
+                rc == 0 and len(w.entries()) == INBOX_MAX and not any(n.startswith(".") for n in os.listdir(segs)),
+                se + repr(os.listdir(segs))))
 
     w = World(base, "receive-size")
     n = CAPTURE_MAX - (len(segment(body=b"x" * CAPTURE_MAX)) - CAPTURE_MAX)
@@ -663,7 +715,8 @@ def case_receive(base) -> list:
                       ("var/log/kozane/console.log", "SYNTHETIC console line\n")):
         (lib / rel).write_text(text)
         (lib / rel).chmod(0o600)
-    ssh = w.bin / "ssh"
+    ssh = lib / "usr/bin/ssh"
+    ssh.parent.mkdir(parents=True)
     ssh.write_text(f"#!/bin/sh\nexec {sys.executable} -B {w.tree}/tools/monitorhost receive gw1 --root {w.root} "
                    f"--trusted-uid {UID}\n")
     ssh.chmod(0o755)
@@ -955,6 +1008,9 @@ def case_loopback(base) -> list:
     calls = i.calls()
     out.append(("loopback: the gate ran the launcher already at the prefix before anything else",
                 rc == 0 and i.marker.exists() and i.marker.read_text() == "--build-info\n", text))
+    if rc != 0:
+        # Nothing was installed: the cases below would run on a prefix that is not there.
+        return out + [("loopback: install --prefix, on which every later loopback case stands", False, text)]
     out.append(("loopback: the WSL check is not run under a prefix, and exactly one line says so and names the prefix",
                 rc == 0 and text.splitlines().count(mh.WSL_NOT_RUN + PREFIX) == 1 and "WSL check refuses" not in text
                 and mh.WSL_NOT_RUN.startswith("monitorhost: the WSL check"), text))
@@ -1130,7 +1186,9 @@ def case_loopback(base) -> list:
         out.append(("loopback: the tick unit's ExecStart, run as rendered, hands the inbox entry to --tick-monitor's "
                     "monitor with the prefix's state, and delivers a heartbeat",
                     r.returncode == 0 and d == ["kozane-monitor v1 kind=heartbeat exit=0 items=0 dropped=0\n"]
-                    and [c[:2] for c in i.w.mon_calls()] == [["receive", "gw1"], ["run", "--state"]]
+                    and [c[:2] for c in i.w.mon_calls()] == [["receive", "gw1"], ["run", "--record"]]
+                    and i.w.mon_calls()[1][2].startswith(str(i.at("/var/lib/kozane-mon/evidence")) + "/")
+                    and i.w.mon_calls()[1][3:] == ["--state", str(i.at("/var/lib/kozane-mon/state"))]
                     and i.w.mon_calls()[0][2:] == [str(i.at("/var/spool/kozane/inbox/segments") / stored[0]), "--state",
                                                    str(i.at("/var/lib/kozane-mon/state"))]
                     and os.listdir(i.at("/var/spool/kozane/inbox/segments")) == []
@@ -1221,19 +1279,434 @@ def case_loopback_flags(base) -> list:
     return out
 
 
+# ---------------------------------------------------------------- review 1
+
+
+def case_tick_state_durable(base) -> list:
+    """F17: tick.json's bytes, its rename, then its directory, each on
+    disk in that order."""
+    w = World(base, "durable")
+    mh = load(ROOT / "tools/monitorhost", "monitorhost_durable")
+    a = type("A", (), {"seam": mh.H.Seam(str(w.root), UID)})()
+    calls, fsync, replace = [], os.fsync, os.replace
+
+    def traced_fsync(fd):
+        calls.append(("fsync", os.path.basename(os.readlink(f"/proc/self/fd/{fd}"))))
+        fsync(fd)
+
+    def traced_replace(src, dst):
+        calls.append(("replace", os.path.basename(dst)))
+        replace(src, dst)
+
+    os.fsync, os.replace = traced_fsync, traced_replace
+    try:
+        mh.save_tick_state(a, {"notified": [], "refused": 0})
+    finally:
+        os.fsync, os.replace = fsync, replace
+    return [("tick.json is written, renamed, and its directory synced",
+             calls == [("fsync", ".tick.json.new"), ("replace", "tick.json"), ("fsync", "kozane-mon")], repr(calls))]
+
+
+def case_tick_custodian(base) -> list:
+    """F3: an entry the custodian's drop-segment took during the tick is
+    skipped, and the gateway's next entry goes on."""
+    out = []
+    w = World(base, "vanished")
+    segs = w.p("/var/spool/kozane/inbox/segments")
+    for n in (1, 2, 3):
+        w.put_entry(f"{n:020d}.gw1.seg")
+    w.monitor(unlink=str(segs / f"{2:020d}.gw1.seg"))
+    w.file_notify()
+    try:
+        rc, text = w.tick()
+        d = w.deliveries()
+    finally:
+        w.stop()
+    received = [os.path.basename(c[2]) for c in w.mon_calls() if c[0] == "receive"]
+    out.append(("tick: an entry that left the inbox during the tick is skipped, the next one received, no alert",
+                rc == 0 and received == [f"{1:020d}.gw1.seg", f"{3:020d}.gw1.seg"] and w.entries() == []
+                and "has left the inbox; skipped" in text and d and "kind=heartbeat" in d[0], text + repr(d)))
+    return out
+
+
+def case_evidence(base) -> list:
+    """F10 (VE45): each tick's evidence directory, its bounds, and what it
+    never holds."""
+    out = []
+    w = World(base, "evidence")
+    state = w.p("/var/lib/kozane-mon/state")
+    state.mkdir()
+    (state / "state.json").write_text('{"SYNTHETIC": "state"}\n')
+    w.put_entry(f"{1:020d}.gw1.seg")
+    w.monitor(out=f"FINDING {FID} unaccounted: gateway gw1: SYNTHETIC\n", exit=1)
+    stub = Stub()
+    w.http_conf(stub.url)
+    w.notify()
+    try:
+        rc, text = w.tick()
+    finally:
+        w.stop()
+        stub.close()
+    ev = w.evidence()
+    files = {p.name: p.read_bytes() for p in ev[0].iterdir() if p.is_file()} if ev else {}
+    run = [c for c in w.mon_calls() if c[0] == "run"]
+    out.append(("evidence: a tick keeps the state before and after, each receive, the run's output and exit, and "
+                "the notification",
+                rc == 0 and len(ev) == 1 and re.fullmatch(r"[0-9]{20}", ev[0].name)
+                and files.get("state-before.json") == files.get("state-after.json") == b'{"SYNTHETIC": "state"}\n'
+                and files.get("receive") == f"{1:020d}.gw1.seg exit=0\nSYNTHETIC receive of {1:020d}.gw1.seg\n".encode()
+                and files.get("run.stdout") == f"FINDING {FID} unaccounted: gateway gw1: SYNTHETIC\n".encode()
+                and files.get("run.exit") == b"1\n"
+                and files.get("notification") == (f"kozane-tick v1 exit=1 dropped=0\nfinding {FID} new gw1\n"
+                                                  "answer: delivered\n").encode()
+                and ev[0].stat().st_mode & 0o777 == 0o700, text + repr(files)))
+    out.append(("evidence: the run is told to record itself under the tick's directory",
+                len(run) == 1 and run[0][1:3] == ["--record", str(ev[0] / "run")] if ev else False, repr(run)))
+    held = b"".join(p.read_bytes() for d in ev for p in d.rglob("*") if p.is_file())
+    out.append(("evidence deny: neither the notifier's token nor its URL is in it (the stub received both)",
+                bool(held) and TOKEN.encode() not in held and b"/hb/kozane" not in held
+                and stub.requests and stub.requests[0][0] == "/hb/kozane"
+                and stub.requests[0][1].get("Authorization") == f"Bearer {TOKEN}", repr(stub.requests)[:300]))
+
+    def aged(name: str, n: int, size: int = 0) -> World:
+        w = World(base, name)
+        top = w.p("/var/lib/kozane-mon/evidence")
+        top.mkdir()
+        for i in range(n):
+            (top / f"{i + 1:020d}").mkdir()
+            (top / f"{i + 1:020d}" / "run.stdout").write_bytes(b"x" * size)
+        (top / "notes").write_text("not a tick's\n")
+        return w
+
+    def ticked(w: World, *extra) -> tuple:
+        w.file_notify()
+        try:
+            rc, text = w.tick(*extra)
+        finally:
+            w.stop()
+        return rc, text, [p.name for p in w.evidence()]
+
+    rc, text, names = ticked(aged("evidence-keep", 72))
+    out.append(("evidence: with 72 ticks kept, the oldest goes and this tick's is added",
+                rc == 0 and len(names) == 73 and f"{1:020d}" not in names and f"{2:020d}" in names and "notes" in names
+                and int(names[-2]) > 72, text + repr(names[:3])))
+    rc, text, names = ticked(aged("evidence-under", 71))
+    out.append(("evidence: with 71 kept (paired), none goes",
+                rc == 0 and len(names) == 73 and f"{1:020d}" in names, text + repr(names[:3])))
+    rc, text, names = ticked(aged("evidence-bytes", 3, 256 << 10), "--evidence-max", 600 << 10)
+    out.append(("evidence: past the byte bound the oldest go until what is left fits, before this tick's is added",
+                rc == 0 and [n for n in names if n != "notes"][:-1] == [f"{2:020d}", f"{3:020d}"], text + repr(names)))
+    rc, text, names = ticked(aged("evidence-fits", 3, 256 << 10), "--evidence-max", 1 << 20)
+    out.append(("evidence: within the byte bound (paired), none goes",
+                rc == 0 and [n for n in names if n != "notes"][:-1] == [f"{n:020d}" for n in (1, 2, 3)],
+                text + repr(names)))
+
+    w = World(base, "evidence-broken")
+    w.p("/var/lib/kozane-mon/evidence").write_text("in the way\n")
+    w.file_notify()
+    try:
+        rc, text = w.tick()
+        d = w.deliveries()
+    finally:
+        w.stop()
+    out.append(("evidence deny: evidence that cannot be kept is the tick's alert, and the tick still runs the monitor",
+                rc == 0 and len(d) == 1 and "exit=2" in d[0] and "\ncause other new -\n" in d[0]
+                and [c[0] for c in w.mon_calls()] == ["run"] and "--record" not in w.mon_calls()[0], text + repr(d)))
+    return out
+
+
+def case_ship_key_file(base) -> list:
+    """S10: the shipping key file is read as a bounded copy, no link
+    followed."""
+    out = []
+    i = Install(base, "ship-key-link")
+    real = i.w.base / "real.pub"
+    real.write_text(i.key)
+    (i.w.base / "gw1.pub").unlink()
+    (i.w.base / "gw1.pub").symlink_to(real)
+    rc, text = i.run()
+    out.append(("install deny: a shipping key file that is a link is not followed, nothing written",
+                rc == 1 and "--ship-key gw1" in text and changing(i.calls()) == [] and not i.p("/etc/kozane").exists(),
+                text))
+    i = Install(base, "ship-key-large")
+    (i.w.base / "gw1.pub").write_text(i.key.rstrip("\n") + " " * 4096 + "\n")
+    rc, text = i.run()
+    out.append(("install deny: a shipping key file over 4096 bytes, nothing written",
+                rc == 1 and "larger than 4096 bytes" in text and changing(i.calls()) == [], text))
+    i = Install(base, "ship-key-bound")
+    (i.w.base / "gw1.pub").write_text(i.key.rstrip("\n") + " " * (4096 - len(i.key)) + "\n")
+    rc, text = i.run("--dry-run")
+    out.append(("install: a shipping key file of exactly 4096 bytes (paired) is read",
+                (i.w.base / "gw1.pub").stat().st_size == 4096 and rc == 0, text))
+    i = Install(base, "ship-key-many")
+    extra = []
+    for n in range(INBOX_MAX):
+        key, fp = ed25519_pub(100 + n)
+        (i.w.base / f"more{n}.pub").write_text(key)
+        extra += ["--ship-key", f"more{n}", str(i.w.base / f"more{n}.pub"), fp]
+    rc, text = i.run(*extra)
+    out.append(("install deny: more gateways than the inbox has entries, nothing written",
+                rc == 1 and f"{INBOX_MAX + 1} gateways" in text and changing(i.calls()) == [], text))
+    rc, text = i.run(*extra[:-4], "--dry-run")
+    out.append(("install: as many gateways as the inbox has entries (paired)", rc == 0, text))
+    return out
+
+
+# ---------------------------------------------------------------- review 1: each guard's own deny
+
+
+def case_guards(base) -> list:
+    """T2: each refusal's own text and no side effect, beside the suite's
+    allow cases."""
+    out = []
+    refused = lambda w: w.p("/var/spool/kozane/inbox/state/refused")  # noqa: E731
+
+    w = World(base, "guard-receive")
+    for label, data, gateway, needle in (
+            ("no segment header line", b"not a segment\n", "gw1", "does not begin with a kozane-segment v1 header line"),
+            ("a header whose length= is one more than the bytes held",
+             segment().replace(b"length=18", b"length=19"), "gw1", "its header says length=19 and it holds 18 bytes"),
+            ("a gateway argument that is no gateway name", segment(), "GW 1", "is not a gateway name")):
+        rc, so, se = w.receive(data, gateway)
+        out.append((f"receive deny: {label} is refused, nothing stored", rc == 1 and needle in se and so == ""
+                    and w.entries() == [], se))
+    out.append(("receive: the two refused segments were counted (the bad gateway name reaches no inbox)",
+                refused(w).read_text() == "2\n", refused(w).read_text() if refused(w).exists() else "no count"))
+
+    def ticked(w: World, *extra) -> tuple:
+        w.file_notify()
+        try:
+            rc, text = w.tick(*extra)
+            return rc, text, w.deliveries()
+        finally:
+            w.stop()
+
+    w = World(base, "guard-large")
+    big = w.put_entry(f"{1:020d}.gw1.seg")
+    os.truncate(big, CAPTURE_MAX + 1)
+    rc, text, d = ticked(w)
+    out.append(("tick deny: an entry of CAPTURE_MAX + 1 bytes is never handed to sigsum-monitor, and kept",
+                rc == 0 and "is more than CAPTURE_MAX bytes; the entry stays" in text and w.mon_calls()[0][0] == "run"
+                and w.entries() == [f"{1:020d}.gw1.seg"] and len(d) == 1 and "\ncause receive-failed new gw1\n" in d[0],
+                text + repr(d)))
+    w = World(base, "guard-size")
+    os.truncate(w.put_entry(f"{1:020d}.gw1.seg"), CAPTURE_MAX)
+    rc, text, d = ticked(w)
+    out.append(("tick: an entry of exactly CAPTURE_MAX bytes (paired) is handed over and removed",
+                rc == 0 and [c[0] for c in w.mon_calls()] == ["receive", "run"] and w.entries() == [], text + repr(d)))
+
+    w = World(base, "guard-name")
+    w.put_entry("junk")
+    rc, text, d = ticked(w)
+    out.append(("tick deny: a file in the inbox that is no entry is an alert, never handed over, and kept",
+                rc == 0 and "segments/junk is not an inbox entry" in text and [c[0] for c in w.mon_calls()] == ["run"]
+                and w.entries() == ["junk"] and len(d) == 1 and "\ncause receive-failed new -\n" in d[0], text + repr(d)))
+
+    w = World(base, "guard-blocked")
+    w.keys("gw1", "gw2")
+    for n, gw in ((1, "gw1"), (2, "gw1"), (3, "gw2")):
+        w.put_entry(f"{n:020d}.{gw}.seg", segment(gw))
+    w.monitor(fail_entry=f"{1:020d}.gw1.seg")
+    rc, text, d = ticked(w)
+    handed = [os.path.basename(c[2]) for c in w.mon_calls() if c[0] == "receive"]
+    out.append(("tick deny: a gateway's later entry waits behind its failed one, is not handed over, and stays",
+                rc == 0 and f"{2:020d}.gw1.seg" not in handed and w.entries()[:2] == [f"{1:020d}.gw1.seg", f"{2:020d}.gw1.seg"]
+                and len(d) == 1 and d[0].count("cause receive-failed") == 1, text + repr(handed) + repr(w.entries())))
+    out.append(("tick: another gateway's entry in the same tick (paired) is received and removed",
+                handed == [f"{1:020d}.gw1.seg", f"{3:020d}.gw2.seg"] and len(w.entries()) == 2, repr(handed)))
+
+    w = World(base, "guard-exit2")
+    w.monitor(out="", exit=2)
+    rc, text, d = ticked(w)
+    out.append(("tick deny: exit 2 with no CAUSE line is not a heartbeat: one alert, cause other",
+                rc == 0 and d == ["kozane-monitor v1 kind=alert exit=2 items=1 dropped=0\ncause other new -\n"],
+                text + repr(d)))
+
+    w = World(base, "guard-tickstate")
+    w.p("/var/lib/kozane-mon/tick.json").write_text('{"notified": []}')
+    rc, text, d = ticked(w)
+    out.append(("tick deny: a tick.json of another shape is an alert (other), the monitor not run, the state made anew once delivered",
+                rc == 0 and len(d) == 1 and "exit=other" in d[0] and "\ncause other new -\n" in d[0]
+                and "is not the tick's state" in text and w.mon_calls() == []
+                and w.p("/var/lib/kozane-mon/tick.json").read_text() != '{"notified": []}', text + repr(d)))
+
+    # "An undelivered alert stays new": the tick's state is saved only
+    # after `delivered`.
+    w = World(base, "guard-undelivered")
+    stub = Stub(503)
+    try:
+        w.http_conf(stub.url)
+        w.notify()
+        w.monitor(out=f"FINDING {FID} unaccounted: gateway gw1: SYNTHETIC\n", exit=1)
+        rc1, text1 = w.tick()
+        stub.status = 200
+        rc2, text2 = w.tick()
+        rc3, text3 = w.tick()
+    finally:
+        w.stop()
+        stub.close()
+    bodies = [r[2] for r in stub.requests]
+    out.append(("real path deny: an alert the service refused (503) is not marked notified: the next tick says new",
+                rc1 != 0 and rc2 == 0 and len(bodies) >= 2 and f"finding {FID} new gw1" in bodies[0]
+                and f"finding {FID} new gw1" in bodies[1], text1 + text2 + repr(bodies)))
+    out.append(("real path: once delivered (paired), the tick after says standing",
+                rc3 == 0 and len(bodies) == 3 and f"finding {FID} standing gw1" in bodies[2], text3 + repr(bodies)))
+
+    w = World(base, "guard-truncated")
+    w.file_notify()
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        s.settimeout(30)
+        s.connect(str(w.p("/run/kozane-notify/notify.sock")))
+        s.send(b"kozane-tick v1 exit=0 dropped=0\n" + b"x" * (16 << 10))
+        reply = s.recv(64)
+        s.close()
+        d = w.deliveries()
+    finally:
+        w.stop()
+    out.append(("notify deny: a request cut at REQUEST_MAX is an alert (exit other, cause other), never a heartbeat",
+                reply == b"delivered\n"
+                and d == ["kozane-monitor v1 kind=alert exit=other items=1 dropped=0\ncause other new -\n"], repr(d)))
+
+    w = World(base, "guard-token-size")
+    stub = Stub()
+    try:
+        w.http_conf(stub.url)
+        w.p("/etc/kozane/notify/token").chmod(0o600)
+        w.p("/etc/kozane/notify/token").write_text("t" * 1026 + "\n")
+        w.p("/etc/kozane/notify/token").chmod(0o400)
+        w.notify()
+        rc, text = w.tick()
+    finally:
+        w.stop()
+        stub.close()
+    out.append(("notify deny: a token file over its bound is not read past it, nothing is sent, the tick exits non-zero",
+                rc != 0 and "token is larger than 1025 bytes" in text and stub.requests == [], text))
+
+    def notify_refused(name: str, prepare) -> tuple:
+        w = World(base, name)
+        prepare(w)
+        r = subprocess.run([sys.executable, "-B", str(w.tree / "tools/monitorhost"), "notify", "--deliver-file",
+                            str(w.notified), *w.seam()], capture_output=True, text=True, timeout=60)
+        return w, r.returncode, r.stdout + r.stderr
+
+    w, rc, text = notify_refused("guard-sockdir", lambda w: w.p("/run/kozane-notify").chmod(0o755))
+    out.append(("notify deny: a socket directory that is not 0750 is refused, no socket made",
+                rc == 1 and "/run/kozane-notify must be a 0750 directory" in text
+                and os.listdir(w.p("/run/kozane-notify")) == [], text))
+    w, rc, text = notify_refused("guard-sockfile", lambda w: w.p("/run/kozane-notify/notify.sock").write_text("a file\n"))
+    out.append(("notify deny: a file that is no socket at the socket's path is refused and left as it is",
+                rc == 1 and "notify.sock exists and is not a socket" in text
+                and w.p("/run/kozane-notify/notify.sock").read_text() == "a file\n", text))
+
+    for flag, value, cmd in (("--monitor", "/bin/true", "tick"), ("--monitor-arg", "x", "tick"),
+                             ("--notify-timeout", "1", "tick"), ("--evidence-max", "1", "tick"),
+                             ("--deliver-file", str(base / "unseamed"), "notify"), ("--adapter-timeout", "1", "notify")):
+        r = subprocess.run([sys.executable, "-B", str(ROOT / "tools/monitorhost"), cmd, flag, value],
+                           capture_output=True, text=True, timeout=60)
+        out.append((f"seam deny: {cmd} {flag} without --root and --trusted-uid is refused before anything runs",
+                    r.returncode == 1 and r.stdout == "" and r.stderr == f"monitorhost: {flag} are test seams; they need "
+                    "--root and --trusted-uid\n" and not (base / "unseamed").exists(), r.stdout + r.stderr))
+    return out
+
+
+def case_install_guards(base) -> list:
+    """T2: install's refusals, each with nothing written and no changing
+    command run."""
+    out = []
+
+    def refused(name: str, needle: str, prepare=lambda i: None, **kw) -> tuple:
+        i = Install(base, name)
+        extra = prepare(i) or ()
+        rc, text = i.run(*extra, **kw)
+        return (rc == 1 and needle in text and changing(i.calls()) == [] and not i.p("/etc/kozane").exists()
+                and not i.p("/etc/systemd").exists(), text)
+
+    def group_line(line: str):
+        def prepare(i):
+            with open(i.p("/etc/group"), "a") as f:
+                f.write(line)
+        return prepare
+
+    out.append(("install deny: another member in kozane-notify-clients",
+                *refused("guard-clients", "only kozane-mon may connect to the notifier",
+                         group_line("kozane-notify-clients:x:50003:kozane-mon,mallory\n"))))
+    out.append(("install deny: kozane-inbox a member of another group",
+                *refused("guard-inbox-group", "kozane-inbox is a member of group adm; it has no group but its own",
+                         group_line("adm:x:4:kozane-inbox\n"))))
+
+    def rsa(i):
+        (i.w.base / "gw1.pub").write_text("ssh-rsa " + i.key.split()[1] + " root@synthetic\n")
+
+    def short(i):
+        blob = base64.b64decode(i.key.split()[1])[:-1]
+        (i.w.base / "gw1.pub").write_text(f"ssh-ed25519 {base64.b64encode(blob).decode()} root@synthetic\n")
+
+    out.append(("install deny: a shipping key of another type", *refused("guard-key-type", "is not one ssh-ed25519 public key", rsa)))
+    out.append(("install deny: a shipping key one byte short", *refused("guard-key-short", "is not one ssh-ed25519 public key", short)))
+
+    def token(text: str):
+        return lambda i: (i.w.base / "token").write_text(text) and None
+
+    out.append(("install deny: a token with a space", *refused("guard-token-space", "is not one line of 1 to 1024 printable characters", token("two words\n"))))
+    out.append(("install deny: a token of 1025 characters", *refused("guard-token-long", "is not one line of 1 to 1024 printable characters", token("t" * 1025))))
+    i = Install(base, "guard-token-bound")
+    (i.w.base / "token").write_text("t" * 1024 + "\n")
+    rc, text = i.run("--dry-run")
+    out.append(("install: a token of 1024 characters (paired) is taken", rc == 0, text))
+
+    out.append(("install deny: one key shipping for two gateways",
+                *refused("guard-twice", "a gateway or a key is named twice",
+                         lambda i: ("--ship-key", "gw2", str(i.w.base / "gw1.pub"), i.fp))))
+    for n in (999, 60001):
+        out.append((f"install deny: --uid-base {n}", *refused(f"guard-uid-{n}", f"--uid-base {n} is outside 1000-60000", uid_base=n)))
+    for n in (1000, 60000):
+        i = Install(base, f"guard-uid-{n}")
+        rc, text = i.run("--dry-run", uid_base=n)
+        out.append((f"install: --uid-base {n} (paired) is taken", rc == 0, text))
+
+    def slow_spool(i):
+        # sigsum-monitor's own deadline, as install reads it from the tree it runs.
+        p = i.w.tree / "tools/sigsum-monitor"
+        text = p.read_text()
+        assert text.count("\nSPOOL_DEADLINE = 1800\n") == 1
+        p.write_text(text.replace("\nSPOOL_DEADLINE = 1800\n", "\nSPOOL_DEADLINE = 2520\n"))
+
+    out.append(("install deny (T86): deadlines that sum to TimeoutStartSec refuse the install",
+                *refused("guard-budget", "the tick's budget (D5): ACCOUNT_DEADLINE 900 + SPOOL_DEADLINE 2520 + "
+                         "NOTIFY_TIMEOUT 120 = 3540 s is not below TimeoutStartSec=3540", slow_spool)))
+    i = Loopback(base, "guard-budget-loop")
+    slow_spool(i)
+    before = GF.snapshot(i.root)
+    rc, text = i.install()
+    out.append(("install --prefix deny (T86): the same deadlines refuse the loopback's install, nothing written",
+                rc == 1 and "the tick's budget (D5)" in text and i.calls() == []
+                and {k: v for k, v in GF.snapshot(i.root).items() if "launcher-ran" not in k}
+                == {k: v for k, v in before.items() if "launcher-ran" not in k}, text))
+    return out
+
+
 def main() -> int:
     os.umask(0o022)
-    results = []
+    results, broken = [], False
     with tempfile.TemporaryDirectory(prefix="mh-") as d:
         base = pathlib.Path(d)
         for case in (case_matrix, case_real_path, case_causes, case_units, case_receive, case_hygiene, case_install,
-                     case_wsl, case_loopback, case_loopback_gate, case_loopback_flags):
-            results += case(base)
+                     case_wsl, case_loopback, case_loopback_gate, case_loopback_flags, case_tick_state_durable,
+                     case_tick_custodian, case_evidence, case_ship_key_file, case_guards, case_install_guards):
+            try:
+                results += case(base)
+            except Exception as e:  # a fixture that breaks is that function's failing line, not a lost suite
+                results.append((f"{case.__name__}: {type(e).__name__}: {e}", False, ""))
+                broken = True
     bad = 0
     for name, ok, text in results:
         bad += not ok
         print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f"\n  {str(text).strip()[:3000]}"))
-    print(f"MONITORHOST-CASES {len(results)}")
+    # A function that broke gave none of its cases: no count line, so the
+    # manifest's count cannot be met by the cases that did run.
+    if not broken:
+        print(f"MONITORHOST-CASES {len(results)}")
     return 1 if bad else 0
 
 

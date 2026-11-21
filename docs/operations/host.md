@@ -34,7 +34,7 @@ a non-root user can write, or a build recorded at another commit, and
 | `upgrade HANDOFF --package PKG --expect-release-pub-sha256 F` | release N+1 over a running release N: `install-release`'s steps, then a restart ("Upgrade") |
 | `write-slot FILE --status EXPORT --fleet F --keys-pub DIR` | a bundle into the slot the gateway did not last accept, then a restart ("Upgrade") |
 | `install-ship` with its ten flags | the console log's shipper: its key, its two host-key pins, its units ("Capture shipping") |
-| `reseed-gen` | the console log's generation counter, rebuilt after a refused start ("Running it") |
+| `reseed-gen`, `reseed-gen --as-generation-0` | the console log's generation counter, rebuilt after a refused start ("Running it") |
 
 `tools/host-check install` runs after `install-system`, `install-node`
 and `manufacture-tpm`; `install-release` ends with `host-check start`.
@@ -77,7 +77,7 @@ sealed (H2).
 | [HC-sleep] hibernation off | `hibernate.target` and `hybrid-sleep.target` masked | H2 |
 | [HC-unit-limits] the unit's limits | `LimitCORE=0` (no core dumps of QEMU) and `LimitMEMLOCK=infinity` (below) | H2, P14 |
 | [HC-users] the service users | `kozane-swtpm` and `kozane-qemu`, as "Users and files" says | C4 |
-| [HC-log-quota] the console log's own filesystem | `/var/log/kozane` is a filesystem of its own, at least 2 GiB (the capped log and one rotated copy) | a full log exhausts nothing else (below) |
+| [HC-log-quota] the console log's own filesystem | `/var/log/kozane` is a filesystem of its own, at least 2 GiB (the generations the monitor host has not acknowledged yet, 48 MiB each, above the 128 MiB below which the launcher stops rotating) | a full log exhausts nothing else (below) |
 - **Guest RAM is locked.** `kozane-vm` runs QEMU with
   `-overcommit mem-lock=on` and raises QEMU's `RLIMIT_MEMLOCK` itself before
   dropping privilege; the unit's `LimitMEMLOCK=infinity` keeps the launcher's
@@ -257,6 +257,7 @@ What a refusal means:
 | `host-setup: the release's release_seq <n> is below the pinned <m>; nothing is installed` | an older release; there is no flag that installs it |
 | `host-setup: /etc/kozane/release-keys differs from the release's release-pub; a key rotation is its own step, never an install` | the hand-off carries other release keys than the host trusts |
 | `host-setup: /var/log/kozane holds … but no console.gen; …` | generations without their counter: `reseed-gen` first ("Running it") |
+| `host-setup: /var/log/kozane/console.log has a generation header but there is no console.gen; …` | the log begins with the bytes that begin a generation. On a host that only ever ran release 2 the guest printed them: stop `kozane-vm`, run `reseed-gen --as-generation-0` ("Running it"), then `upgrade` again |
 | `host-setup: host-check start failed` | the files are installed and the pin is moved, but the gateway was not restarted: read `host-check`'s `FAIL` lines |
 
 There is no rollback. A bad release is fixed forward, with release N+2
@@ -467,22 +468,32 @@ each file root's and 0600:
   as replaced. `host-setup install-ship` refuses while a logrotate rule
   names `/var/log/kozane`.
 
-**A generation is capped at 1 GiB**, since the guest decides how much it
-prints. Only a refused rotation lets a generation grow that far: the
-launcher stops rotating while `/var/log/kozane` has less than 128 MiB
-free.
+**Below 128 MiB free the launcher stops rotating, and the reader caps
+the generation.** The guest decides how much it prints, and free space
+comes back only when the monitor host acknowledges what was shipped.
+- The launcher refuses the reader's request while `/var/log/kozane` has
+  less than 128 MiB free; with exactly 128 MiB it still rotates.
+- At the first refusal the reader fixes the generation's cap: its size
+  then, plus half of what is free. A generation never passes 1 GiB in
+  any case. The reader asks again at every line, and a granted rotation
+  lifts the cap.
 - At the cap, the reader writes `kozane-vm: console log full; dropping
-  console output until it is rotated` and drops console bytes. It keeps
-  counting heartbeats, so the VM keeps running.
-- When there is room again, the reader first writes
-  `kozane-vm: <n> console bytes dropped while the log was full`, then
-  resumes.
+  console output until it is rotated` and drops console bytes; the
+  generation takes nothing more. It keeps counting heartbeats, so the VM
+  keeps running.
+- Once the launcher rotates again, the next generation begins, after its
+  header line, with `kozane-vm: <n> console bytes dropped while the log
+  was full`.
 - `audit`'s seq and chain numbers in the log show which records the gap
   took. `tools/audit-verify` reports the gap; it does not pass over it.
 - `/var/log/kozane` is a filesystem of its own (HC-log-quota), so a full
-  log cannot exhaust the rest of the host. A failed write stops the
-  reader, and with it the VM. Free space comes back when the shipper's
-  segments are acknowledged: look there first.
+  log cannot exhaust the rest of the host, and the cap keeps that
+  filesystem from filling: half of what was free at the refusal stays
+  free, and a reader started again takes half of what is left, never the
+  rest. Free space comes back when the shipper's segments are
+  acknowledged: look there first.
+- A write that fails all the same (something other than the console log
+  filled the filesystem) stops the reader, and with it the VM.
 
 **A start is refused when the counter and the sidecars disagree** (a
 crash in the middle of a rotation, a deleted file). The journal shows
@@ -498,27 +509,49 @@ systemctl start kozane-vm
 
 `reseed-gen` decides every repair before it makes one, and prints each:
 `host-setup: reseed-gen: sidecar <g> from its header`, `host-setup:
+reseed-gen: sidecar 0 for release 2's log (nonce 0)`, `host-setup:
 reseed-gen: removing /var/log/kozane/console.log (empty or header only)`,
 and last `host-setup: reseed-gen: console.gen set to <n>`.
 
 | The start says | `reseed-gen` |
 |---|---|
 | `console.gen: missing`, `console.gen: corrupt (…)`, `counter <n> is behind the highest sidecar <h>`, `counter <n> is more than one ahead of the highest sidecar <h>` | sets the counter to the highest generation that has a sidecar, plus one |
-| `console.log.<g> has no sidecar` | writes sidecar `g` from that file's header line; refuses when the header does not name generation `g` |
+| `console.log.<g> has no sidecar` | writes sidecar `g` from that file's header line; refuses when the header does not name generation `g`. Generation 0 is release 2's log and has no header: its sidecar is written with nonce 0, and its bytes are not read |
 | `console.log: a generation without a sidecar` | removes a `console.log` that is empty or holds only its header, and the start then creates it; writes the sidecar from the header when it holds data; refuses when that header does not parse |
-| `console.log: missing, and the counter names generation <g>` | sets the counter one past the highest sidecar; the start then creates that generation |
+| `console.log: missing, and the counter names generation <g>` | sets the counter one past the highest sidecar; the start then creates that generation. Generation `g`'s unshipped bytes are gone, and the shipper says so when it reaches it ("Capture shipping": `generation <g> is gone`) |
 | `counter at <n> and no sidecar at all; restore the generations from the shipped copies` | refuses: `no generation has a sidecar; restore the generations from the copies the monitor received, then run reseed-gen again`. A header is never trusted to say which generation came last |
 
 `reseed-gen` refuses while the unit is neither inactive nor failed
 (`host-setup: kozane-vm.service is <state>; stop it before reseed-gen`),
-and a refusal changes nothing. Three first-start refusals also name
-`reseed-gen`, which refuses them as the last row does, because no sidecar
-exists yet: `counter 0 and no sidecar, but console.log.* exists`,
-`counter 0 and no sidecar, but console.log has a generation header`, and
-`console.log: missing, but it existed when the counter was seeded; the
-unshipped lines are gone (S81)`. No tool recovers these: they mean the
-log directory was changed by hand between `upgrade` and the first start,
-and the owner decides what the directory should hold.
+and a refusal changes nothing.
+
+**The first start after `upgrade` has no sidecar yet**, so plain
+`reseed-gen` has nothing to rebuild from and refuses as the last row
+does. Its three refusals do not name it:
+
+| The first start says | What to do |
+|---|---|
+| `counter 0 and no sidecar, but console.log has a generation header; …` | The log begins with the bytes that begin a generation. Release 2's log is the guest's from its first byte, so on a host no rotating launcher ran on, the guest printed them. `reseed-gen --as-generation-0` (below) takes the log as generation 0. `upgrade` refuses the same log the same way before it installs anything |
+| `console.log: missing, but it existed when the counter was seeded; the unshipped lines are gone (S81). …` | Find out who removed it. `reseed-gen --as-generation-0` then starts an empty generation 0; the monitor shows what is missing |
+| `counter 0 and no sidecar, but console.log.* exists; no tool repairs this: …` | A file named like a closed generation was put there by hand. Move it out of `/var/log/kozane` and start again |
+
+```
+systemctl stop kozane-vm
+host-setup reseed-gen --as-generation-0 --expect-commit X
+systemctl start kozane-vm
+```
+
+`--as-generation-0` is your statement that no rotating launcher has run
+on this host: nothing of the log is read, and whatever `console.log`
+holds now, even nothing, becomes generation 0 with nonce 0. It prints
+`host-setup: reseed-gen: /var/log/kozane/console.log as it is now is
+generation 0 (the owner's --as-generation-0)` or `… no
+/var/log/kozane/console.log; generation 0 starts empty …`, then
+`host-setup: reseed-gen: console.gen seeded with console_log=present`
+(or `absent`). It refuses when a sidecar, a closed generation or a
+counter past the seed says a rotating launcher did run (`… a rotating
+launcher ran here, and this is not its recovery; nothing was changed`):
+those are the first table's cases.
 
 Refusals print `kozane-vm: …` on stderr (the journal) and exit non-zero;
 the message names the file and the check that failed.
@@ -567,14 +600,25 @@ What a run does:
 
 - A segment is one header line (`kozane-segment v1 gateway=… gen=… nonce=…
   offset=… length=…`) and that many bytes of one generation, ending at a
-  line end, at most 64 MiB. A run sends at most 16.
+  line end, at most 64 MiB. A run sends at most 16. Only a closed
+  generation is sent past a line end: at its own end, and where 64 MiB
+  of it hold no line end at all.
 - The monitor host stores the segment durably and answers `stored
   <sha256>`. The offset in `/var/lib/kozane/ship/state` moves only on
   that answer for exactly those bytes, so a failed send is sent again and
   a second copy is harmless.
 - A closed generation acknowledged to its end is removed with its
   sidecar: `capture-ship: generation <g> acknowledged to its end;
-  removed`. The current one is sent up to its last complete line.
+  removed`. The current one is sent up to its last complete line. What
+  a run that was interrupted between the two left behind, the next run
+  removes: `capture-ship: console.log.<g> removed: generation <g> was
+  acknowledged to its end by an earlier run`.
+- `console.log` is sent only as the current generation, the one with the
+  highest sidecar, never in place of a closed one that is missing.
+- The shipper checks `ship.conf` again at every run, by the rules
+  `install-ship` wrote it under, runs `/usr/bin/ssh`, and keeps at most
+  256 bytes of what the far end answers; the unit runs under
+  `MemoryMax=512M`.
 - Each run ends with `capture-ship: <n> segment(s) sent; at generation
   <g> offset <o>` in the journal (`journalctl -u
   kozane-capture-ship.service`). The position alone, as root:
@@ -585,11 +629,35 @@ tools/capture-ship status
 
 | A run prints | Meaning |
 |---|---|
-| `capture-ship: the inbox did not acknowledge (exit <n>): …` | the hop, the monitor host or its inbox refused or was unreachable; the offset stays. The monitor raises `waiting` when this lasts |
+| `capture-ship: the inbox did not acknowledge (exit <n>): b'…'` | the hop, the monitor host or its inbox refused or was unreachable; the offset stays. The monitor raises `waiting` when this lasts. What the far end said is shown escaped, its first 256 bytes |
+| `capture-ship: generation <g> is gone: neither /var/log/kozane/console.log.<g> nor the current generation; …` | generation `g` was never closed and a later one is current: its `console.log` was deleted and `reseed-gen` moved the counter on (the row `console.log: missing` above). Nothing is sent under `g`'s name. Skip it, below |
+| `capture-ship: /var/log/kozane/console.log.<g> has no sidecar; …` | a closed generation the shipper cannot name. Nothing is sent or removed until `host-setup reseed-gen` (with `kozane-vm` stopped) has rebuilt the sidecar |
+| `capture-ship: /etc/kozane/ship.conf: <key> '<value>' is not …` | `ship.conf` was changed after `install-ship` wrote it; ssh is not run |
 | `capture-ship: generation <g> is <n> bytes, below the acknowledged offset <o>: shipped bytes were replaced` | the log was truncated or replaced after it was shipped. An incident: nothing more is sent until the owner has decided what happened |
 | `capture-ship: generation <g>'s nonce is now …, the shipped bytes were under …` | the generation was made again under the same number; as above |
 | `capture-ship: <file> is owned by uid <n>, not root's`, `… has mode <m>, not 0600`, `… is not a regular file` | a file in the log directory is not the launcher's; nothing of it is read |
 | `capture-ship: /var/log/kozane has a counter but no sidecar; kozane-vm has not started yet` | after `upgrade` seeded the counter and before the first start |
+
+**A generation that is gone is skipped by you, with a reason.** Its
+unshipped bytes cannot be sent, and the shipper does not pass it by
+itself:
+
+```
+tools/capture-ship skip-generation <g> --reason <what happened>
+```
+
+- It moves the shipper to the next generation and appends one line to
+  `/var/lib/kozane/ship/skipped` (root, 0600): `time=… gen=<g> nonce=…
+  offset=<o> next=<g+1> reason=…`, where `offset` is how far generation
+  `g` had been acknowledged. It prints, and writes to the journal,
+  `capture-ship: generation <g> skipped at offset <o> by the owner
+  (<reason>); at generation <g+1> offset 0. The monitor shows the gap`.
+- The monitor then reads generation `g+1` after an unfinished `g`, and
+  `tools/audit-verify` reports what is missing between them.
+- It refuses, changing nothing, while generation `g`'s bytes exist
+  (`generation <g>'s bytes are there (console.log.<g>): …`), when `g` is
+  the current generation, and when the shipper is at another one. The
+  reason is one line of 1 to 200 printable ASCII characters.
 
 The shipper holds the one key that reaches the monitor host from here,
 and that key can only store segments for this gateway. What root on this

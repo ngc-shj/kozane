@@ -403,8 +403,13 @@ def cases(run: Run) -> list:
          run.verify(capture(ready_boot(run.other, boot_id(7), fresh_reset)), fresh=anchor), 1,
          "the signature does not verify under the device key")
     flipped = ready_boot(k, boot_id(7), fresh_reset)
-    flipped.lines[9] = flipped.lines[9][:-8] + bytes([flipped.lines[9][-8] ^ 1]) + flipped.lines[9][-7:]
-    case("fresh-boot deny: one flipped byte", run.verify(capture(flipped), fresh=anchor), 1, "FAIL")
+    # A signature digit replaced by another of its alphabet, so the line
+    # still parses as a signed checkpoint and only its signature is wrong.
+    assert flipped.lines[12].endswith(b" seq=12") and b" sig=" in flipped.lines[12][:-8]
+    flipped.lines[12] = flipped.lines[12][:-8] + (b"1" if flipped.lines[12][-8:-7] == b"0" else b"0") \
+        + flipped.lines[12][-7:]
+    case("fresh-boot deny: one flipped byte", run.verify(capture(flipped), fresh=anchor), 1,
+         "boot 0: checkpoint seq=12: the signature does not verify under the device key")
     case("fresh-boot deny: another TPM",
          run.verify(capture(ready_boot(k, boot_id(7), fresh_reset, srk=OTHER_SRK)), fresh=anchor), 1,
          "the fresh boot is on another TPM")
@@ -447,7 +452,11 @@ def cases(run: Run) -> list:
 
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="audit-verify-") as d:
-        results = cases(Run(pathlib.Path(d)))
+        try:
+            results = cases(Run(pathlib.Path(d)))
+        except Exception as e:  # a fixture that breaks is a failing line, and no count
+            print(f"FAIL cases: {type(e).__name__}: {e}")
+            return 1
     failures = 0
     for name, (rc, text), want_rc, needle in results:
         ok = rc == want_rc and needle in text

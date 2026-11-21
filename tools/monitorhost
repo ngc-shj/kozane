@@ -31,17 +31,23 @@ the token) are never rewritten: remove one first to change it.
 
 receive GATEWAY: one segment on stdin (tools/capture-ship's), at most
 CAPTURE_MAX bytes, its header naming GATEWAY (the key line fixes it, F35).
-SSH_ORIGINAL_COMMAND is never read. Under the inbox's lock: at most
-INBOX_MAX entries, the next number of a monotonic counter, a temp file
-written and fsynced, linked to `<counter>.<gateway>.seg`, the directory
-fsynced; then `stored <sha256>` and exit 0. Anything else writes no
-segment, counts a refusal (the next tick's `inbox-refused` cause) and
-exits 1.
+SSH_ORIGINAL_COMMAND is never read. Under the inbox's lock: temp files a
+killed receive left are removed; at most this gateway's share of INBOX_MAX
+entries (INBOX_MAX divided by the gateways the AuthorizedKeysFile names, so
+one gateway's entries never take another's place); the next number of a
+monotonic counter, a temp file written and fsynced, linked to
+`<counter>.<gateway>.seg`, the directory fsynced; then `stored <sha256>`
+and exit 0. Anything else writes no segment, counts a refusal (the next
+tick's `inbox-refused` cause) and exits 1.
 
 tick: each inbox entry in counter order (opened without following a link:
 regular, one link, kozane-inbox's, at most CAPTURE_MAX) goes to
 `sigsum-monitor receive`, and leaves the inbox only when that succeeds; a
 gateway's later entries wait behind its failed one (`receive-failed`).
+The tick removes no other entry: one the monitor will never accept leaves
+by the custodian's `sigsum-monitor drop-segment`. A custodian's command
+that holds the monitor's lock just then makes a receive fail (the entry
+stays for the next tick) and the run answer the cause `busy`.
 Then `sigsum-monitor run`, and one notification to kozane-notify: a
 heartbeat for a clean run, else an alert carrying exit 1, 2 or `other`
 (a crash, a signal, an unexpected code), finding ids and cause codes, each
@@ -49,6 +55,16 @@ marked new or standing (standing: in the last delivered notification).
 The tick exits 0 only when kozane-notify answers `delivered`, after the
 service's verdict (T50); otherwise it fails its unit. `--unit-failed` is
 the OnFailure= unit's one `tick-failed` alert.
+
+Each tick keeps its evidence (VE45) in a directory of its own under
+EVIDENCE, named by its start in nanoseconds: state-before.json and
+state-after.json, `receive` (each entry's exit and output), run.stdout,
+run.stderr and run.exit, `run/` (`sigsum-monitor run --record`: what
+`sigsum-monitor replay` runs again), and `notification` (the request as
+sent to kozane-notify, and its answer). Before a tick adds its own, the
+oldest directories go until at most EVIDENCE_KEEP - 1 ticks and
+EVIDENCE_MAX bytes are left, so the whole stays within EVIDENCE_KEEP ticks
+and EVIDENCE_MAX plus one tick's record.
 
 notify: kozane-notify's server on a SOCK_SEQPACKET socket, mode 0660 in a
 0750 directory of group kozane-notify-clients (S45). A peer whose
@@ -83,8 +99,9 @@ is the tick unit's --monitor.
 --root PATH and --trusted-uid N are the test seam, as in tools/host-setup:
 fixed paths are read under PATH, every chown lands on the caller's own ids,
 and the WSL check reads PATH's /proc and /mnt (T42). Under it alone: tick
---monitor/--monitor-arg/--notify-timeout and notify --deliver-file (the
-file notifier)/--adapter-timeout. They are refused as root.
+--monitor/--monitor-arg/--notify-timeout/--evidence-max and notify
+--deliver-file (the file notifier)/--adapter-timeout. They are refused as
+root.
 """
 
 import argparse
@@ -98,6 +115,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import signal
 import socket
 import ssl
@@ -106,6 +124,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.parse
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -129,6 +148,7 @@ INBOX_IMAGE = "/var/lib/kozane-inbox.img"
 INBOX_MOUNT_UNIT = "var-spool-kozane-inbox.mount"
 INBOX_MAX = 32
 INBOX_KEYS = "/etc/kozane/inbox/authorized_keys"
+KEY_FILE_MAX = 4096
 SSHD_DROPIN = "/etc/ssh/sshd_config.d/60-kozane-inbox.conf"
 # The loopback under a rehearsal prefix (install --prefix): real accounts
 # and units under rehearsal names, which tools/rehearse-deploy puts in its
@@ -162,6 +182,14 @@ TOKEN_MAX = 1024
 CAPTURE_MAX = H.capture_const("CAPTURE_MAX")
 SEGMENT_HEADER_MAX = H.capture_const("SEGMENT_HEADER_MAX")
 ENTRY = re.compile(r"([0-9]{20})\.([a-z0-9][a-z0-9_-]{0,62})\.seg")
+ENTRY_TEMP = re.compile(r"\.[0-9]{20}\.tmp")
+# The tick's evidence (M11 plan VE45, C3 "Replay"): one directory per tick
+# under kozane-mon's own. Before a tick adds its own, the oldest go until
+# at most EVIDENCE_KEEP - 1 ticks and EVIDENCE_MAX bytes are left.
+EVIDENCE = f"{MON_DIR}/evidence"
+EVIDENCE_KEEP = 72
+EVIDENCE_MAX = 2 << 30
+EVIDENCE_NAME = re.compile(r"[0-9]{20}")
 
 # The tick's budget (M11 plan D5, T86): ACCOUNT_DEADLINE + SPOOL_DEADLINE
 # (sigsum-monitor's) + NOTIFY_TIMEOUT < TIMEOUT_START < the timer's period.
@@ -453,7 +481,10 @@ def ship_key_line(gateway: str, path: str, fingerprint: str, receive: str) -> tu
     if not H.GATEWAY_NAME.fullmatch(gateway):
         raise Refused(f"monitorhost: --ship-key {gateway!r} is not a gateway name")
     try:
-        fields = pathlib.Path(path).read_text().split()
+        # Root reads the operator's path as a copy: no link followed, a
+        # regular file, bounded (review 1 S10).
+        with tempfile.TemporaryDirectory(prefix="monitorhost-") as d:
+            fields = safecopy.copy_in(path, pathlib.Path(d) / "key", KEY_FILE_MAX).read_text().split()
         blob = base64.b64decode(fields[1], validate=True) if len(fields) in (2, 3) else b""
     except (OSError, UnicodeDecodeError, ValueError) as e:
         raise Refused(f"monitorhost: --ship-key {gateway} {path}: {e}")
@@ -693,6 +724,9 @@ def ship_keys(a, receive: str) -> tuple:
             raise Refused(f"monitorhost: --ship-key {gateway}: a gateway or a key is named twice")
         blobs[gateway] = blob
         lines.append(line)
+    if len(blobs) > INBOX_MAX:
+        raise Refused(f"monitorhost: {len(blobs)} gateways; the inbox's {INBOX_MAX} entries give each a share of at least "
+                      "one")
     return "".join(sorted(lines)).encode(), blobs
 
 
@@ -950,6 +984,28 @@ def check_segment(data: bytes, gateway: str) -> str | None:
     return None
 
 
+KEY_LINE = re.compile(rf'restrict,command="[^"\n]* ({GW})" ssh-ed25519 [A-Za-z0-9+/=]+ kozane-ship@({GW})')
+
+
+def inbox_share(seam: H.Seam, gateway: str) -> int:
+    """The entries the inbox holds of one gateway at most: an equal share
+    of INBOX_MAX for each gateway the root-owned AuthorizedKeysFile names,
+    so that no gateway's entries take another's place (review 1 S5).
+    Raises Refused with why there is none."""
+    try:
+        fd = os.open(seam.p(INBOX_KEYS), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as e:
+        raise Refused(f"{INBOX_KEYS}: {e.strerror}")
+    with os.fdopen(fd, "rb") as f:
+        text = f.read(1 << 20).decode(errors="replace") if stat.S_ISREG(os.fstat(f.fileno()).st_mode) else ""
+    lines = [KEY_LINE.fullmatch(line) for line in text.splitlines()]
+    gateways = {m[1] for m in lines if m and m[1] == m[2]}
+    if not lines or len(gateways) != len(lines) or gateway not in gateways or len(gateways) > INBOX_MAX:
+        raise Refused(f"{INBOX_KEYS} is not install's key lines, one for each of at most {INBOX_MAX} gateways, this one "
+                      "among them")
+    return INBOX_MAX // len(gateways)
+
+
 def cmd_receive(seam: H.Seam, gateway: str) -> int:
     # SSH_ORIGINAL_COMMAND is never read: the key line's forced command
     # names the gateway, and nothing the client sends chooses anything.
@@ -962,8 +1018,20 @@ def cmd_receive(seam: H.Seam, gateway: str) -> int:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX)
             why = check_segment(data, gateway)
-            if why is None and len(os.listdir(segs)) >= INBOX_MAX:
-                why = f"the inbox holds {INBOX_MAX} entries, the most it takes; the tick has not taken them"
+            names = os.listdir(segs)
+            # Every writer holds the lock while its temp file exists: one
+            # found now is a dead writer's (review 1 F13).
+            for name in names:
+                if ENTRY_TEMP.fullmatch(name):
+                    os.unlink(name, dir_fd=segs)
+            held = sum(1 for m in map(ENTRY.fullmatch, names) if m and m[2] == gateway)
+            try:
+                share = inbox_share(seam, gateway)
+            except Refused as e:
+                why, share = why or str(e), 0
+            if why is None and held >= share:
+                why = (f"the inbox holds {held} entries of this gateway, the most it takes of one ({share} of "
+                       f"{INBOX_MAX}); the tick has not taken them")
             if why:
                 write_count(state, "refused", read_count(state, "refused") + 1)
                 raise Refused(f"monitorhost: receive: gateway {gateway}: refused: {why}")
@@ -1059,14 +1127,75 @@ def read_entry(segs: int, name: str, inbox_uid: int) -> str | None:
     return None
 
 
+def evidence_size(top: pathlib.Path) -> int:
+    """The bytes on disk under `top`, a file with several names (the
+    spool's, linked into a run's record) counted once."""
+    seen, total = set(), 0
+    for root, dirs, files in os.walk(top):
+        for name in (*dirs, *files):
+            st = os.lstat(os.path.join(root, name))
+            if (st.st_dev, st.st_ino) not in seen:
+                seen.add((st.st_dev, st.st_ino))
+                total += st.st_blocks * 512
+    return total
+
+
+class Evidence:
+    """One tick's evidence directory (VE45): the state before and after,
+    what each receive and the run printed and returned, the run's own
+    record (`sigsum-monitor run --record`, which `replay` reads) and the
+    notification as sent. kozane-mon cannot read the notifier's URL or
+    token, and nothing here holds them. A part that cannot be written is
+    the tick's `other` cause; the tick goes on."""
+
+    def __init__(self, a, items: list):
+        self.dir, self.items = None, items
+        top = a.seam.p(EVIDENCE)
+        try:
+            top.mkdir(mode=0o700, exist_ok=True)
+            old = sorted(n for n in os.listdir(top) if EVIDENCE_NAME.fullmatch(n))
+            while old and (len(old) >= EVIDENCE_KEEP or evidence_size(top) > a.evidence_max):
+                shutil.rmtree(top / old.pop(0))
+            path = top / f"{time.time_ns():020d}"
+            path.mkdir(mode=0o700)
+            self.dir = path
+        except OSError as e:
+            self.failed(e)
+
+    def failed(self, e: OSError):
+        print(f"monitorhost: tick: the evidence under {EVIDENCE}: {e}", file=sys.stderr)
+        if ("cause", "other", "cause:other:-:evidence", "-") not in self.items:
+            self.items.append(("cause", "other", "cause:other:-:evidence", "-"))
+
+    def write(self, name: str, data: bytes, append: bool = False):
+        if self.dir is None:
+            return
+        try:
+            with open(self.dir / name, "ab" if append else "wb") as f:
+                f.write(data)
+        except OSError as e:
+            self.failed(e)
+
+    def state(self, a, name: str):
+        """A copy of the monitor's state.json as it is now."""
+        try:
+            self.write(name, (a.seam.p(MON_STATE) / "state.json").read_bytes())
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            self.failed(e)
+
+
 def monitor_argv(a, *args) -> list:
     return [sys.executable, "-I", str(a.monitor or MONITOR), *args, "--state", str(a.seam.p(MON_STATE)),
             *a.monitor_arg]
 
 
-def inbox(a, items: list):
+def inbox(a, items: list, ev: Evidence):
     """Each entry to `sigsum-monitor receive` in counter order; removed only
-    after it succeeds. A gateway's later entries wait behind a failure."""
+    after it succeeds. A gateway's later entries wait behind a failure. An
+    entry the monitor never accepts leaves by the custodian's
+    `sigsum-monitor drop-segment` alone."""
     segs = open_dir(a.seam.p(INBOX_SEGMENTS))
     try:
         inbox_uid = account_ids(a.seam, INBOX_USER)
@@ -1082,11 +1211,18 @@ def inbox(a, items: list):
         for _, gw, name in sorted(entries):
             if gw in blocked:
                 continue
+            try:
+                os.stat(name, dir_fd=segs, follow_symlinks=False)
+            except FileNotFoundError:
+                # `drop-segment` took it since the listing: nothing waits behind it.
+                print(f"monitorhost: tick: {name} has left the inbox; skipped")
+                continue
             why = read_entry(segs, name, inbox_uid)
             if why is None:
                 r = subprocess.run(monitor_argv(a, "receive", gw, str(a.seam.p(INBOX_SEGMENTS) / name)),
                                    capture_output=True, text=True)
                 print(r.stdout + r.stderr, end="")
+                ev.write("receive", f"{name} exit={r.returncode}\n{r.stdout}{r.stderr}".encode(), append=True)
                 if r.returncode == 0:
                     os.unlink(name, dir_fd=segs)
                     continue
@@ -1107,11 +1243,15 @@ def refusals(a) -> int:
         os.close(state)
 
 
-def run_monitor(a, items: list) -> str:
+def run_monitor(a, items: list, ev: Evidence) -> str:
     """`sigsum-monitor run`: its exit as the payload's, and its findings and
     causes as items."""
-    r = subprocess.run(monitor_argv(a, "run"), capture_output=True, text=True)
+    record = ["--record", str(ev.dir / "run")] if ev.dir is not None else []
+    r = subprocess.run(monitor_argv(a, "run", *record), capture_output=True, text=True)
     print(r.stdout + r.stderr, end="")
+    ev.write("run.stdout", r.stdout.encode())
+    ev.write("run.stderr", r.stderr.encode())
+    ev.write("run.exit", f"{r.returncode}\n".encode())
     for line in r.stdout.splitlines():
         f, c = FINDING_LINE.fullmatch(line), CAUSE_LINE.fullmatch(line)
         if f:
@@ -1149,6 +1289,11 @@ def save_tick_state(a, s: dict):
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, p)
+    fd = os.open(p.parent, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def send(a, request: bytes) -> tuple:
@@ -1173,26 +1318,33 @@ def cmd_tick(a) -> int:
         print(f"monitorhost: tick-failed alert: {answer}")
         return 0 if ok else 1
     items, exit_code, prev, refused = [], "other", {"notified": [], "refused": 0}, None
+    ev = Evidence(a, items)
+    ev.state(a, "state-before.json")
     try:
         prev = load_tick_state(a)
-        inbox(a, items)
+        inbox(a, items, ev)
         refused = refusals(a)
         if refused != prev["refused"]:
             items.append(("cause", "inbox-refused", f"cause:inbox-refused:{refused}", "-"))
-        exit_code = run_monitor(a, items)
+        exit_code = run_monitor(a, items, ev)
         if exit_code == "0" and items:
             exit_code = "2"
     except Exception as e:  # noqa: BLE001  R4: the tick still ends in an alert
         print(f"monitorhost: tick: {type(e).__name__}: {e}", file=sys.stderr)
         items.append(("cause", "other", "cause:other:-:-", "-"))
         exit_code = "other"
+    ev.state(a, "state-after.json")
+    if exit_code == "0" and items:
+        exit_code = "2"
     seen, request_items, idents = set(prev["notified"]), [], []
     for kind, code, ident, gw in items:
         if ident in idents:
             continue
         idents.append(ident)
         request_items.append((kind, code, "standing" if ident in seen else "new", gw))
-    ok, answer = send(a, render_request(exit_code, request_items))
+    request = render_request(exit_code, request_items)
+    ok, answer = send(a, request)
+    ev.write("notification", request + f"answer: {answer}\n".encode())
     print(f"monitorhost: tick: {'heartbeat' if exit_code == '0' else 'alert'} exit={exit_code} "
           f"items={len(request_items)}: {answer}")
     if not ok:
@@ -1350,6 +1502,7 @@ def main(argv=None) -> int:
     t.add_argument("--monitor", help=argparse.SUPPRESS)
     t.add_argument("--monitor-arg", action="append", default=[], help=argparse.SUPPRESS)
     t.add_argument("--notify-timeout", type=float, help=argparse.SUPPRESS)
+    t.add_argument("--evidence-max", type=int, help=argparse.SUPPRESS)
     n = sub.add_parser("notify")
     n.add_argument("--deliver-file", help=argparse.SUPPRESS)
     n.add_argument("--adapter-timeout", type=float, help=argparse.SUPPRESS)
@@ -1362,6 +1515,7 @@ def main(argv=None) -> int:
         seams = [f for f, v in (("--monitor", getattr(a, "monitor", None)),
                                 ("--monitor-arg", getattr(a, "monitor_arg", None)),
                                 ("--notify-timeout", getattr(a, "notify_timeout", None)),
+                                ("--evidence-max", getattr(a, "evidence_max", None)),
                                 ("--deliver-file", getattr(a, "deliver_file", None)),
                                 ("--adapter-timeout", getattr(a, "adapter_timeout", None))) if v]
         if seams and not a.seam.seamed:
@@ -1381,6 +1535,7 @@ def main(argv=None) -> int:
             return cmd_receive(a.seam, a.gateway)
         if a.cmd == "tick":
             a.notify_timeout = a.notify_timeout or NOTIFY_TIMEOUT
+            a.evidence_max = EVIDENCE_MAX if a.evidence_max is None else a.evidence_max
             return cmd_tick(a)
         a.adapter_timeout = a.adapter_timeout or ADAPTER_TIMEOUT
         return cmd_notify(a)

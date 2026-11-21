@@ -119,6 +119,42 @@ SHIP_CONF_KEYS = ("gateway", "island", "island_port", "hop_user", "inbox_user", 
 SHIP_KEY = f"{ETC}/ship/id"
 SHIP_KNOWN_HOSTS = f"{ETC}/ship/known_hosts"
 SHIP_STATE = f"{VAR}/ship/state"
+# The owner's `capture-ship skip-generation` commands, one line each.
+SHIP_SKIPPED = f"{VAR}/ship/skipped"
+# ship.conf's values go into ssh's argv and its ProxyCommand, which a shell
+# reads: install-ship checks them when it writes the file and the shipper
+# again each time it reads it, by the same expressions.
+SHIP_USER = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
+SHIP_HOST = re.compile(r"[A-Za-z0-9]([A-Za-z0-9-]{0,62})(\.[A-Za-z0-9]([A-Za-z0-9-]{0,62}))*")
+SHIP_PORT = re.compile(r"[1-9][0-9]{0,4}")
+SSH = "/usr/bin/ssh"
+
+
+def ship_island(text: str) -> str | None:
+    """The island as ship.conf holds it: an address in its canonical form
+    or a host name, else None. A scoped address is none: `%` is a token in
+    a ProxyCommand."""
+    if "%" in text:
+        return None
+    try:
+        return str(ipaddress.ip_address(text))
+    except ValueError:
+        return text if SHIP_HOST.fullmatch(text) else None
+
+
+def ship_conf_problem(conf: dict) -> str | None:
+    """Why `conf` (SHIP_CONF_KEYS to text) is no ship.conf, naming the key."""
+    if not GATEWAY_NAME.fullmatch(conf["gateway"]):
+        return f"gateway {conf['gateway']!r} is not a gateway name"
+    if ship_island(conf["island"]) is None:
+        return f"island {conf['island']!r} is not an address or host name"
+    for key in ("hop_user", "inbox_user"):
+        if not SHIP_USER.fullmatch(conf[key]):
+            return f"{key} {conf[key]!r} is not a user name"
+    for key in ("island_port", "inbox_port"):
+        if not SHIP_PORT.fullmatch(conf[key]) or int(conf[key]) > 65535:
+            return f"{key} {conf[key]!r} is not a port"
+    return None
 
 
 def layout_const(module: str, name: str) -> int:
@@ -327,8 +363,10 @@ def read_manifest(path: str, seam: Seam, tool: str) -> dict:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError as e:
         raise TeardownError(f"{tool}: {path}: {e.strerror}")
-    with os.fdopen(fd, "rb") as f:
-        st = os.fstat(f.fileno())
+    # Checked on the descriptor before a file object is made of it: Python
+    # refuses a directory there with an error of its own.
+    try:
+        st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise TeardownError(f"{tool}: {path} is not a regular file")
         if st.st_uid != seam.trusted_uid:
@@ -337,7 +375,10 @@ def read_manifest(path: str, seam: Seam, tool: str) -> dict:
         if stat.S_IMODE(st.st_mode) & 0o022:
             raise TeardownError(f"{tool}: {path} has mode {stat.S_IMODE(st.st_mode):04o}; another user could "
                                 "write it")
-        data = f.read(MANIFEST_MAX + 1)
+        with os.fdopen(os.dup(fd), "rb") as f:
+            data = f.read(MANIFEST_MAX + 1)
+    finally:
+        os.close(fd)
     try:
         if len(data) > MANIFEST_MAX:
             raise ValueError(f"larger than {MANIFEST_MAX} bytes")
@@ -561,11 +602,14 @@ def read_root_only(path: pathlib.Path, seam: Seam, tool: str, limit: int = TRUST
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
     except OSError as e:
         raise GateError(f"{tool}: {path}: {e.strerror}")
-    with os.fdopen(fd, "rb") as f:
-        st = os.fstat(f.fileno())
+    try:
+        st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_uid not in (0, seam.trusted_uid) or stat.S_IMODE(st.st_mode) & 0o022:
             raise GateError(f"{tool}: {path} is not a regular file of root's that only root can write")
-        data = f.read(limit + 1)
+        with os.fdopen(os.dup(fd), "rb") as f:
+            data = f.read(limit + 1)
+    finally:
+        os.close(fd)
     if len(data) > limit:
         raise GateError(f"{tool}: {path} is larger than {limit} bytes")
     return data
@@ -588,10 +632,13 @@ def verified_status(status: pathlib.Path, signers: bytes, gateway: str, seen: in
             fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except OSError as e:
             raise GateError(f"{tool}: --status {src}: {e.strerror}")
-        with os.fdopen(fd, "rb") as f:
-            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise GateError(f"{tool}: --status {src} is not a regular file")
-            copies[name] = f.read(STATUS_MAX + 1)
+            with os.fdopen(os.dup(fd), "rb") as f:
+                copies[name] = f.read(STATUS_MAX + 1)
+        finally:
+            os.close(fd)
         if len(copies[name]) > STATUS_MAX:
             raise GateError(f"{tool}: --status {src} is larger than {STATUS_MAX} bytes")
     with tempfile.TemporaryDirectory(prefix=f"{tool}-status-") as d:

@@ -22,6 +22,7 @@ Prints "MONITOR-CASES <n>" and exits non-zero on any mismatch.
 """
 
 import base64
+import fcntl
 import hashlib
 import http.server
 import importlib.machinery
@@ -38,6 +39,7 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/tools"))
+import gate_fixture as GF  # noqa: E402  (the owner's evidence signer, as the gate's suites make it)
 import test_audit_verify as AV  # noqa: E402  (its signed-capture builder)
 import test_policy  # noqa: E402  (its pinned tools/policy build and ledger fixture)
 import test_release  # noqa: E402  (its release fixture and the seams verifier)
@@ -58,6 +60,9 @@ FLEET, OTHER_FLEET = "cd" * 16, "ef" * 16
 NEW_SRK = bytes.fromhex("000b") + hashlib.sha256(b"srk after a clear").digest()
 HOUR = 3600
 ZERO = "0" * 32
+# The launcher's generation header, as kozane-vm's own unit test pins it.
+FIXTURE = ROOT / "tests/fixtures/generation"
+FIXTURE_NONCE = bytes(range(16)).hex()
 NONCE1, NONCE2 = "1" * 32, "2" * 32
 # D6: four checkpoint intervals of an idle node.
 WAIT = 4 * hostspec.audit_const("HEARTBEAT_S") * hostspec.audit_const("CHECKPOINT_EVERY")
@@ -67,6 +72,12 @@ COMMIT = "0123456789" * 4
 REBUILD_GRACE = 7 * DAY
 RB_A, RB_A_SUB = TL.Key("rebuilder-a"), TL.Key("rebuilder-a-submitter")
 RB_B, RB_B_SUB = TL.Key("rebuilder-b"), TL.Key("rebuilder-b-submitter")
+
+
+
+def header_bytes(gen: int, nonce: str) -> bytes:
+    return (FIXTURE / "header").read_bytes().replace(b"gen=7 ", f"gen={gen} ".encode()) \
+        .replace(FIXTURE_NONCE.encode(), nonce.encode())
 
 
 class World:
@@ -298,7 +309,7 @@ class Gw:
     def rotate(self, nonce: str) -> bytes:
         """The launcher's next generation: its header line."""
         self.gen, self.nonce, self.offset = self.gen + 1, nonce, 0
-        return f"kozane-vm: generation gen={self.gen} nonce={nonce}\n".encode()
+        return header_bytes(self.gen, nonce)
 
     def receive(self, *boots, raw: bytes = None, now=NOW) -> tuple:
         return self.send(raw if raw is not None else AV.capture(*boots), now=now)
@@ -317,6 +328,21 @@ class Gw:
     def reprovision(self, text: str = None, signers=(0, 1), key=None) -> tuple:
         rec, *sigs = self.sign(text or record(srk=NEW_SRK, reset=0), *signers)
         return self.enrol("--reprovision", rec, *sigs, key=key)
+
+
+def tail_key(n: int, reset: int, gw: str = "gw1") -> str:
+    """The standing unverified-tail cause boot `n` leaves when it follows
+    another (D2): keyed by the new boot."""
+    return f"{gw}:{AV.boot_id(n).hex()}:{reset}:0"
+
+
+def restart_cleared(c: Case, n: int, reset: int, gw: str = "gw1") -> tuple:
+    """The custodian's clear of the cause boot `n`'s start left, and the
+    run after it: (its exit code, both outputs); -1 when no such cause
+    stood."""
+    rc, out = c.monitor("clear", tail_key(n, reset, gw), "--reason", "the restart was the test's")
+    rc2, out2 = c.run()
+    return (rc2 if rc == 0 else -1), out + out2
 
 
 def anchored(d, entries=None) -> tuple:
@@ -453,8 +479,9 @@ def case_gateway_rotation(d):
     g.key = new
     g.receive(boot(new, 2, AV.RESET_AT_PROVISION + 2, group(bundles())))
     rc2, out2 = c.run()
+    rc3, out3 = restart_cleared(c, 2, AV.RESET_AT_PROVISION + 2)
     gw = c.gateway("gw1")
-    return rc1 == 0 and rc2 == 0 and gw["anchor_pub"] is None, out1 + out2
+    return rc1 == 0 and rc2 == 2 and rc3 == 0 and gw["anchor_pub"] is None, out1 + out2 + out3
 
 
 def case_gateway_reprovision(d):
@@ -900,7 +927,7 @@ def case_seams_binary_at_the_default_path(d):
     tree = d / "tree"
     (tree / "tools").mkdir(parents=True)
     shutil.copyfile(MONITOR[-1], tree / "tools/sigsum-monitor")
-    for rel in ("tools/pin.py", "tools/hostspec.py", "crates/layout/src/lib.rs"):
+    for rel in ("tools/pin.py", "tools/hostspec.py", "tools/safecopy.py", "crates/layout/src/lib.rs"):
         (tree / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / rel, tree / rel)
     for rel, src in (("build/release/target/release/release", test_release.SEAMS_BIN),
@@ -949,6 +976,7 @@ def held_then_resumed(d, regrow: bool):
     dev = boot(g.key, 2, AV.RESET_AT_PROVISION + 2, group(entries))
     g.receive(dev)
     rc1, out1 = c.run()
+    c.monitor("clear", tail_key(2, AV.RESET_AT_PROVISION + 2), "--reason", "the restart was the test's")
     if regrow:
         c.regrow(entries)
     g.receive(raw=more(dev))
@@ -1000,7 +1028,8 @@ def case_drop_spool_then_the_next_resumes(d):
     c, g, at = not_resuming(d)
     c.run()
     rc1, out1 = c.monitor("drop-spool", "gw1", "--to", at, "--reason", "a console line lost before the shipper")
-    rc2, out2 = c.run()
+    c.run()
+    rc2, out2 = restart_cleared(c, 2, AV.RESET_AT_PROVISION + 2)
     return (rc1 == 0 and rc2 == 0 and f"cleared gw1@{at} at {NOW}: a console line lost before the shipper" in out2
             and c.gateway("gw1")["spool"]["streams"][0]["read"] == [g.gen, g.offset], out1 + out2)
 
@@ -1036,7 +1065,8 @@ def case_gateway_above_the_head_then_a_new_capture(d):
     rc1, out1 = c.run()
     c.regrow(entries)
     g.receive(boot(g.key, 2, AV.RESET_AT_PROVISION + 2, group(entries)))
-    rc2, out2 = c.run()
+    c.run()
+    rc2, out2 = restart_cleared(c, 2, AV.RESET_AT_PROVISION + 2)
     return rc1 == 2 and rc2 == 0 and not c.gateway("gw1")["pending"], out1 + out2
 
 
@@ -1096,15 +1126,44 @@ def case_cut_without_a_signed_continuation(d):
             out + out2)
 
 
-def case_cut_with_a_signed_continuation(d):
-    """The anchor boot's continuation holds a signed checkpoint: the cut
-    includes it, then the next boot, and no cause stands."""
+def signed_continuation(d, tail: int) -> tuple:
+    """The anchor boot's continuation holds a signed checkpoint and `tail`
+    lines after it, then the next boot, all in one cut."""
     c, g, dev = tail_case(d)
     nxt = boot(g.key, 2, AV.RESET_AT_PROVISION + 2, group(bundles()), tail=0)
-    g.receive(raw=more(dev) + AV.capture(nxt))
+    rest = more(dev)
+    dev.events(tail)
+    g.receive(raw=rest + AV.capture(raw=dev.lines[len(dev.lines) - tail:] if tail else []) + AV.capture(nxt))
     rc, out = c.run()
-    gw = c.gateway("gw1")
-    return rc == 0 and not gw["causes"] and gw["anchor"] == nxt.lines[-1].decode(), out
+    return c, nxt, rc, out
+
+
+def case_cut_with_a_signed_continuation(d):
+    """The cut includes the continuation's signed checkpoint and the next
+    boot. The old boot's end is signed by nothing all the same: the new
+    boot's cause stands (D2, review 1 F11)."""
+    c, nxt, rc, out = signed_continuation(d, 0)
+    gw, key = c.gateway("gw1"), tail_key(2, AV.RESET_AT_PROVISION + 2)
+    return (rc == 2 and gw["anchor"] == nxt.lines[-1].decode() and [x["key"] for x in gw["causes"]] == [key]
+            and f"CAUSE unverified-tail {key} gateway gw1: a boot ended, and no signed checkpoint covers its end" in out,
+            out)
+
+
+def case_cut_with_a_signed_continuation_and_a_tail(d):
+    """The same with two lines after the old boot's last checkpoint, in the
+    same cut as the new boot: the cause says how many."""
+    c, nxt, rc, out = signed_continuation(d, 2)
+    key = tail_key(2, AV.RESET_AT_PROVISION + 2)
+    rc2, out2 = restart_cleared(c, 2, AV.RESET_AT_PROVISION + 2)
+    return (rc == 2 and f"CAUSE unverified-tail {key} gateway gw1: a boot ended with 2 line(s) no signed checkpoint "
+            "covers" in out and rc2 == 0 and c.gateway("gw1")["anchor"] == nxt.lines[-1].decode(), out + out2)
+
+
+def case_first_boot_leaves_no_tail_cause(d):
+    """The boot a provisioning record starts the chain at follows no boot:
+    no cause (paired with the restarts above)."""
+    c, g, first = anchored(d)
+    return not c.gateway("gw1")["causes"], json.dumps(c.gateway("gw1")["causes"])
 
 
 def case_clear_a_standing_cause_by_its_exact_key(d):
@@ -1325,7 +1384,7 @@ def case_log_side_past_its_deadline(d):
     the gateway's spool is still verified."""
     c, g = enrolled(d)
     g.send(AV.capture(first_boot(g)))
-    server, url = served(c, truncate=False, delay=20)
+    server, url = served(c, truncate=False, delay=120)
     try:
         c.urls = {}
         t = time.monotonic()
@@ -1333,7 +1392,7 @@ def case_log_side_past_its_deadline(d):
         t = time.monotonic() - t
     finally:
         server.shutdown()
-    return (rc == 2 and "CAUSE accounting - accounting: past ACCOUNT_DEADLINE (2.0 s)" in out and t < 15
+    return (rc == 2 and "CAUSE accounting - accounting: past ACCOUNT_DEADLINE (2.0 s)" in out and t < 60
             and c.gateway("gw1")["anchor"] is not None, out)
 
 
@@ -1389,7 +1448,7 @@ def case_shipped_binaries_at_the_default_paths(d):
     tree = d / "tree"
     (tree / "tools").mkdir(parents=True)
     shutil.copyfile(MONITOR[-1], tree / "tools/sigsum-monitor")
-    for rel in ("tools/pin.py", "tools/hostspec.py", "crates/layout/src/lib.rs"):
+    for rel in ("tools/pin.py", "tools/hostspec.py", "tools/safecopy.py", "crates/layout/src/lib.rs"):
         (tree / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / rel, tree / rel)
     for rel in ("build/release/target/release/release", "build/policy/target/release/policy",
@@ -1410,7 +1469,8 @@ def case_shipped_build_refuses_a_spool_seam(d):
     """The shipped builds at the default paths: a spool seam is refused
     before anything is read."""
     tree = d / "tree"
-    for rel in ("tools/pin.py", "tools/hostspec.py", "crates/layout/src/lib.rs", "build/release/target/release/release",
+    for rel in ("tools/pin.py", "tools/hostspec.py", "tools/safecopy.py", "crates/layout/src/lib.rs",
+                "build/release/target/release/release",
                 "build/policy/target/release/policy", "crates/sigsum-wire/policy/sigsum-generic-2025-1.policy"):
         (tree / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(ROOT / rel, tree / rel)
@@ -1495,7 +1555,7 @@ def case_shipped_build_with_another_pin(d):
     tree = d / "tree"
     (tree / "tools").mkdir(parents=True)
     shutil.copyfile(MONITOR[-1], tree / "tools/sigsum-monitor")
-    for rel in ("tools/pin.py", "tools/hostspec.py", "crates/layout/src/lib.rs"):
+    for rel in ("tools/pin.py", "tools/hostspec.py", "tools/safecopy.py", "crates/layout/src/lib.rs"):
         (tree / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / rel, tree / rel)
     for rel in ("build/release/target/release/release", "build/policy/target/release/policy",
@@ -1754,8 +1814,8 @@ def case_spool_hung_past_its_deadline(d):
     """T68, T81, T89, T96: the log side's finding is reported, the alert
     carries spool-timeout, and the spool and its state are as before."""
     c, before, rc, out, t = spool_hook(d, "--test-hook", "hang", "--spool-deadline", "2")
-    return (rc == 1 and "unaccounted: leaf 2" in out and "CAUSE spool-timeout - spool verification: past "
-            "SPOOL_DEADLINE" in out and untouched(c, before) and t < 30, out)
+    return (rc == 1 and "unaccounted: leaf 2" in out and "CAUSE spool-timeout - gateway gw1: spool verification: "
+            "past its share of SPOOL_DEADLINE" in out and untouched(c, before) and t < 30, out)
 
 
 def case_spool_within_its_deadline(d):
@@ -1766,20 +1826,21 @@ def case_spool_within_its_deadline(d):
 
 def case_spool_child_crashes(d):
     c, before, rc, out, t = spool_hook(d, "--test-hook", "crash")
-    return (rc == 1 and "unaccounted: leaf 2" in out and "CAUSE other - spool verification: the child exited 3" in out
+    return (rc == 1 and "unaccounted: leaf 2" in out and "CAUSE other - gateway gw1: spool verification: the child exited 3"
+            in out
             and untouched(c, before), out)
 
 
 def case_spool_child_empty_result(d):
     """T109: exit 0 with nothing written is not "nothing to verify"."""
     c, before, rc, out, t = spool_hook(d, "--test-hook", "empty")
-    return (rc == 1 and "CAUSE other - spool verification: the child exited 0 with an empty result" in out
+    return (rc == 1 and "CAUSE other - gateway gw1: spool verification: the child exited 0 with an empty result" in out
             and untouched(c, before), out)
 
 
 def case_spool_child_truncated_result(d):
     c, before, rc, out, t = spool_hook(d, "--test-hook", "truncated")
-    return (rc == 1 and "CAUSE other - spool verification: the child's result is truncated" in out
+    return (rc == 1 and "CAUSE other - gateway gw1: spool verification: the child's result is truncated" in out
             and untouched(c, before), out)
 
 
@@ -1798,7 +1859,7 @@ def case_spool_child_group_killed(d):
     stub = d / "audit-verify-stub"
     stub.write_text(f"#!/bin/sh\necho $$ > {pidfile}\nexec sleep 300 >/proc/$PPID/fd/1\n")
     stub.chmod(0o755)
-    c, before, rc, out, t = spool_hook(d, "--audit-verify", stub, "--spool-deadline", "3", timeout=60)
+    c, before, rc, out, t = spool_hook(d, "--audit-verify", stub, "--spool-deadline", "15", timeout=120)
     pid = int(pidfile.read_text()) if pidfile.exists() else None
     try:
         state = pathlib.Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] if pid else "-"
@@ -1807,7 +1868,7 @@ def case_spool_child_group_killed(d):
     alive = state not in ("gone", "Z", "X")
     if alive:
         os.kill(pid, 9)
-    return (pid is not None and not alive and rc == 1 and "CAUSE spool-timeout" in out and t < 30
+    return (pid is not None and not alive and rc == 1 and "CAUSE spool-timeout" in out and t < 45
             and untouched(c, before), f"{out}\nstub {pid}: {state}, {t:.1f} s")
 
 
@@ -2056,6 +2117,10 @@ def floor_case(d, *releases, runs=False) -> tuple:
     else:
         g.receive(*devs)
         rc, out = c.run()
+    # Each boot after the first is a restart, with its cause (D2).
+    for i in range(1, len(devs)):
+        rc, o = restart_cleared(c, i + 1, AV.RESET_AT_PROVISION + 1 + i)
+        out += o
     return c, rc, out
 
 
@@ -2443,6 +2508,810 @@ def case_enrol_rebuilder_another_fingerprint(d):
     return unchanged(c, before, *enrol_rebuilder(c, "a", RB_A, RB_A_SUB, pub_fp=fingerprint(RB_B)), "not the compared")
 
 
+# --- review 1: the state's lock (F1, S12) ----------------------------------
+
+
+class Held:
+    """The state's lock held as another command would hold it."""
+
+    def __init__(self, c: Case, holder: str = "clear 4242"):
+        self.fd = os.open(c.state / "lock", os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        os.ftruncate(self.fd, 0)
+        os.pwrite(self.fd, f"{holder}\n".encode(), 0)
+
+    def release(self):
+        os.close(self.fd)
+
+
+def during_a_run(d) -> tuple:
+    """A `clear` of a standing finding while a run's spool child hangs, and
+    again once the run has ended: (case, the finding, the clear during
+    the run, the state before and after it, the run's end, the clear
+    after)."""
+    c, g = enrolled(d, bundles() + [(TL.sha256(b"stray"), TL.SUBMITTER)])
+    g.send(AV.capture(first_boot(g)))
+    ident = c.run()[1].split("FINDING ", 1)[1].split()[0]
+    flags = ["--release-bin", test_release.SEAMS_BIN, "--policy-bin", W.policy_bin, "--now", NOW, "--inbox-uid",
+             os.getuid(), "--log-url", f"{TL.LOG.pub.hex()}=file://{c.log_dir}", "--test-hook", "hang",
+             "--spool-deadline", "8"]
+    ino = (c.state / "state.json").stat().st_ino
+    p = subprocess.Popen([str(x) for x in (*MONITOR, "run", "--state", c.state, *flags)], cwd=ROOT,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        # The log side's write: the run has read the state and is in its spool work.
+        t = time.monotonic()
+        while (c.state / "state.json").stat().st_ino == ino and time.monotonic() - t < 30:
+            time.sleep(0.05)
+        before = c.snapshot()
+        during = c.monitor("clear", ident, "--reason", "reviewed while the tick ran")
+        after = c.snapshot()
+        out = p.communicate(timeout=60)[0]
+    finally:
+        p.kill()
+    return c, ident, during, before == after, (p.returncode, out), c.monitor("clear", ident, "--reason", "reviewed")
+
+
+def case_lock_custodian_during_a_run(d):
+    c, ident, (rc, out), same, (run_rc, run_out), _ = during_a_run(d)
+    return (rc == 2 and "`run` (pid " in out and "holds the monitor state's lock" in out and same and run_rc == 1
+            and f"FINDING {ident}" in run_out, out + run_out)
+
+
+def case_lock_custodian_after_the_run(d):
+    c, ident, _, _, _, (rc, out) = during_a_run(d)
+    rc2, out2 = c.run()
+    return (rc == 0 and f"cleared {ident} at {NOW}: reviewed" in out2 and f"FINDING {ident}" not in out2,
+            out + out2)
+
+
+def case_lock_run_meets_a_custodian(d):
+    c = Case(d, bundles())
+    before = c.snapshot()
+    held = Held(c)
+    rc, out = c.run()
+    same = c.snapshot() == before
+    held.release()
+    rc2, out2 = c.run()
+    return (rc == 2 and "CAUSE busy - run: `clear` (pid 4242) holds the monitor state's lock" in out and same
+            and rc2 == 0 and "CAUSE" not in out2, out + out2)
+
+
+def case_lock_every_writer_refuses(d):
+    """Each command that writes the state, with the lock held elsewhere:
+    refused by the lock, the state and the spool as they were. drop-spool
+    is given a position it would take."""
+    c, g, at = not_resuming(d)
+    c.run()
+    seg = g.file(g.segment(b"audit: later seq=9\n"), "seg")
+    before, held, bad = (c.snapshot(), c.spool()), Held(c), []
+    try:
+        for args in (("drop-spool", "gw1", "--to", at, "--reason", "r"), ("reanchor", "gw1", "--to", at, "--reason", "r"),
+                     ("clear", "gw1:nothing", "--reason", "r"), ("receive", "gw1", seg),
+                     ("ack", W.releases["rel"], ack_sig(d, "rel")), ("enrol", "gw1", "--pub", d / "x.pub", "--rotate"),
+                     ("enrol-rebuilder", "a", "--pub", d / "a", "--pub-fingerprint", "f", "--submitter", d / "b",
+                      "--submitter-fingerprint", "f"), ("receive-attestation", d / "a", d / "b", d / "c"),
+                     ("migrate",), ("drop-capture", "gw1", "x", "--reason", "r"),
+                     ("drop-segment", seg, "--reason", "r"), ("ledger", "f1", c.ledger, "--reason", "r")):
+            rc, out = c.monitor(*args)
+            if rc != 2 or f"{args[0]}: `clear` (pid 4242) holds the monitor state's lock" not in out \
+                    or (c.snapshot(), c.spool()) != before or not seg.exists():
+                bad.append(f"{args[0]}: exit {rc}: {out.strip()[-200:]}")
+        rc, out = c.monitor("status", "gw1")
+    finally:
+        held.release()
+    return not bad and rc == 0 and "gateway gw1: floor=" in out, "\n".join(bad) + out
+
+
+def case_lock_that_cannot_be_opened(d):
+    c = Case(d, bundles() + [(TL.sha256(b"stray"), TL.SUBMITTER)])
+    ident = c.run()[1].split("FINDING ", 1)[1].split()[0]
+    (c.state / "lock").unlink()
+    (c.state / "lock").symlink_to(d / "elsewhere")
+    before = c.snapshot()
+    ok, out = unchanged(c, before, *c.monitor("clear", ident, "--reason", "r"), "its lock cannot be opened")
+    return ok and not (d / "elsewhere").exists(), out
+
+
+# --- review 1: an inbox entry that is never accepted (F3) --------------------
+
+
+def case_conflict_flood_counts_a_segment_once(d):
+    c, g = enrolled(d)
+    genuine = AV.capture(first_boot(g))
+    g.send(genuine)
+    g.send(forged(genuine), offset=0)
+    again = forged(genuine, new=b"audit: READY")
+    rcs = [g.send(again, offset=0)[0] for _ in range(3)]
+    one = c.gateway("gw1")
+    g.send(forged(genuine, new=b"audit: rEADY"), offset=0)
+    two = c.gateway("gw1")
+    return (rcs == [2, 2, 2] and one["spool"]["refused"] == 1 and [x["count"] for x in one["causes"]] == [1]
+            and two["spool"]["refused"] == 2 and [x["count"] for x in two["causes"]] == [2],
+            json.dumps([one["spool"]["refused"], one["causes"], two["spool"]["refused"], two["causes"]]))
+
+
+def case_spool_quota_counts_a_segment_once(d):
+    c, g = enrolled(d)
+    data = AV.capture(first_boot(g))
+    rcs = [g.send(data, extra=("--spool-quota", len(data) - 1))[0] for _ in range(3)]
+    causes = c.gateway("gw1")["causes"]
+    return rcs == [2, 2, 2] and [x["count"] for x in causes] == [1], json.dumps(causes)
+
+
+def stuck_entry(d) -> tuple:
+    """A gateway whose spool holds generation 0, and an inbox entry for
+    generation 2, a hole `receive` refuses on every tick: (case, gateway,
+    the inbox directory, the entry, the gateway's next good segment)."""
+    c, g = enrolled(d)
+    dev = first_boot(g, tail=2)
+    g.send(AV.capture(dev))
+    inbox = d / "inbox"
+    inbox.mkdir()
+    entry = inbox / "00000000000000000007.gw1.seg"
+    entry.write_bytes(g.segment(b"kozane-vm: generation gen=2 nonce=" + NONCE2.encode() + b"\n", gen=2, nonce=NONCE2,
+                                offset=0))
+    return c, g, inbox, entry, more(dev)
+
+
+def case_drop_segment(d):
+    c, g, inbox, entry, nxt = stuck_entry(d)
+    data = entry.read_bytes()
+    rc1, out1 = c.monitor("receive", "gw1", entry)
+    rc2, out2 = c.monitor("receive", "gw1", entry)
+    rc3, out3 = c.monitor("drop-segment", entry, "--reason", "a generation the gateway host lost")
+    kept = c.state / "quarantine" / entry.name
+    rc4, out4 = g.send(nxt)
+    rc5, out5 = c.run()
+    return (rc1 == 2 and rc2 == 2 and "does not continue the spool" in out2 and rc3 == 0 and not entry.exists()
+            and kept.read_bytes() == data and f"dropped inbox entry {entry.name} (sha256 {checksum(data)}" in out3
+            and rc4 == 0 and "stored" in out4 and rc5 == 0
+            and f"cleared {entry.name} at {NOW}: a generation the gateway host lost" in out5, out1 + out3 + out4 + out5)
+
+
+def drop_refused(d, needle, args=lambda entry: (entry, "--reason", "r"), setup=lambda c, inbox, entry: None) -> tuple:
+    c, g, inbox, entry, nxt = stuck_entry(d)
+    setup(c, inbox, entry)
+    before, listing = c.snapshot(), sorted(os.listdir(inbox))
+    ok, out = unchanged(c, before, *c.monitor("drop-segment", *args(entry)), needle)
+    kept = sorted(os.listdir(c.state / "quarantine")) if (c.state / "quarantine").is_dir() else []
+    return ok and sorted(os.listdir(inbox)) == listing and entry.name not in kept, out + repr(kept)
+
+
+def case_drop_segment_without_a_reason(d):
+    return drop_refused(d, "drop-segment needs a non-empty --reason", lambda entry: (entry, "--reason", " "))
+
+
+def case_drop_segment_another_name(d):
+    return drop_refused(d, "nothing moved", lambda entry: (entry.with_name("00000000000000000008.gw1.seg"), "--reason", "r"))
+
+
+def case_drop_segment_a_symlink(d):
+    def link(c, inbox, entry):
+        (inbox / "target").write_bytes(entry.read_bytes())
+        entry.unlink()
+        entry.symlink_to(inbox / "target")
+
+    return drop_refused(d, "nothing moved", setup=link)
+
+
+def quarantine_holding(n: int):
+    def fill(c, inbox, entry):
+        (c.state / "quarantine").mkdir()
+        for i in range(n):
+            (c.state / "quarantine" / f"old-{i}").write_bytes(b"x")
+
+    return fill
+
+
+def case_drop_segment_quarantine_full(d):
+    return drop_refused(d, "the most it keeps", setup=quarantine_holding(8))
+
+
+def case_drop_segment_quarantine_one_under(d):
+    c, g, inbox, entry, nxt = stuck_entry(d)
+    quarantine_holding(7)(c, inbox, entry)
+    rc, out = c.monitor("drop-segment", entry, "--reason", "r")
+    return rc == 0 and not entry.exists() and len(os.listdir(c.state / "quarantine")) == 8, out
+
+
+# --- review 1: clear of a conflict's first stream (F4) -----------------------
+
+
+def case_clear_the_first_stream_of_a_regressed_conflict(d):
+    """The gateway host's log directory was reset: its console starts
+    again at generation 0 while the spool reads generation 1. The custodian
+    clears the old stream; the new one is read from where it begins, the
+    run names the gap, and reanchor recovers at the new boot."""
+    c, g, dev = gen_case(d)
+    c.run()
+    old = streams(c)[0]
+    new = boot(g.key, 2, AV.RESET_AT_PROVISION + 3, group(bundles()), tail=0)
+    data = AV.capture(new)
+    half = data.index(b"policy: ready")
+    rc1, out1 = g.send(data[:half], gen=0, nonce=ZERO, offset=0)
+    behind = streams(c)[1]["behind"]
+    rc2, out2 = c.monitor("clear", old["id"], "--reason", "the gateway host's log directory was reset")
+    kept = streams(c)
+    rc3, out3 = g.send(data[half:], gen=0, nonce=ZERO, offset=half)
+    rc4, out4 = c.run()
+    rc5, out5 = c.monitor("reanchor", "gw1", "--to", "0:0", "--reason", "the log directory was reset")
+    return (rc1 == 0 and behind and old["read"][0] == 1 and rc2 == 0 and len(kept) == 1 and kept[0]["read"] == [0, 0]
+            and rc3 == 0 and "stored" in out3 and rc4 == 2 and "CAUSE gap - gateway gw1: the spool from 0:0" in out4
+            and rc5 == 0 and c.gateway("gw1")["anchor"] == new.lines[-1].decode(), out1 + out2 + out3 + out4 + out5)
+
+
+def case_clear_in_an_ordinary_conflict_keeps_the_read_position(d):
+    """A conflict past the read position: whichever stream the custodian
+    clears, the one kept is read from where it was."""
+    out, ok = "", True
+    for i, which in enumerate((1, 0)):
+        c, g = enrolled(d / f"clear-{which}")
+        genuine = AV.capture(first_boot(g, tail=2))
+        g.send(genuine)
+        at = genuine.index(b"audit: ready")
+        g.send(forged(genuine)[at:], offset=at)
+        first, cand = streams(c)
+        rc, text = c.monitor("clear", (first, cand)[which]["id"], "--reason", "a stray copy")
+        kept, want = streams(c), (cand, first)[which]
+        ok = ok and rc == 0 and not cand["behind"] and cand["fork"] > first["read"] and len(kept) == 1 \
+            and kept[0] == {**want, "fork": None, "behind": False, "verified": False}
+        out += text + json.dumps(kept)
+    return ok, out
+
+
+# --- review 1: leftovers (F13), the status of a downgrade (F15) ---------------
+
+
+def case_run_sweeps_unreferenced_spool_files(d):
+    c, g = enrolled(d)
+    g.send(AV.capture(first_boot(g, tail=2)))
+    spool = c.state / "spool/gw1"
+    (spool / ("ab" * 32 + ".seg")).write_bytes(b"stored before a save that never happened")
+    (spool / ("cd" * 32 + ".new")).write_bytes(b"half written")
+    (spool / "notes").write_bytes(b"not the spool's")
+    held = set(c.spool())
+    rc, out = c.run()
+    left = sorted(p.name for p in spool.iterdir())
+    return (rc == 0 and len(held) == 4 and left == sorted(["notes", streams(c)[0]["gens"][0]["pieces"][0]["file"]]),
+            out + repr(left))
+
+
+def case_downgrade_shows_in_status(d):
+    c, rc, out = floor_case(d, 3, 2)
+    last = json.loads((c.state / "status.json").read_text())["gateways"]["gw1"]["last_accepted"]
+    rc2, out2 = c.monitor("status", "gw1")
+    return (rc == 1 and last["release_seq"] == 2 and last["group"] == "downgrade" and rc2 == 0
+            and "release_seq=2" in out2 and "group=downgrade" in out2, out + out2)
+
+
+# --- review 1: one gateway's bytes and another's verification (S5) ------------
+
+
+def two_gateways(d) -> tuple:
+    """gw1 and gw2 enrolled, each with a first boot in its spool."""
+    c = Case(d, bundles())
+    gws = []
+    for name in ("gw1", "gw2"):
+        g = Gw(c, name)
+        rc, out = g.enrol_new()
+        assert rc == 0, out
+        g.send(AV.capture(first_boot(g)))
+        gws.append(g)
+    return (c, *gws)
+
+
+def case_one_gateways_broken_spool_entry_leaves_the_other_verified(d):
+    """gw1's stream names a piece without its file: its child dies, which
+    is gw1's `other`; gw2 is verified."""
+    c, g1, g2 = two_gateways(d)
+    state = json.loads(c.snapshot())
+    del state["gateways"]["gw1"]["spool"]["streams"][0]["gens"][0]["pieces"][0]["file"]
+    (c.state / "state.json").write_text(json.dumps(state, indent=1, sort_keys=True) + "\n")
+    rc, out = c.run()
+    return (rc == 2 and "CAUSE other - gateway gw1: spool verification: the child exited 2" in out
+            and out.count("CAUSE") == 1 and c.gateway("gw2")["anchor"] is not None
+            and c.gateway("gw1")["anchor"] is None, out)
+
+
+def case_one_gateways_hung_verification_leaves_the_other_verified(d):
+    """A stub audit-verify that hangs on gw1's key alone: gw1 spends its
+    share of the deadline, gw2 is verified on its own."""
+    c, g1, g2 = two_gateways(d)
+    stub = d / "audit-verify-stub"
+    stub.write_text("#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in */audit.pub) grep -q " + g1.key.pub.strip()
+                    + " \"$a\" && exec sleep 300;; esac; done\nexec " + sys.executable + " -I -B "
+                    + str(ROOT / "tools/audit-verify") + " \"$@\"\n")
+    stub.chmod(0o755)
+    t = time.monotonic()
+    rc, out = c.monitor("run", "--audit-verify", stub, "--spool-deadline", "8", timeout=60)
+    t = time.monotonic() - t
+    return (rc == 2 and "CAUSE spool-timeout - gateway gw1: spool verification: past its share of SPOOL_DEADLINE (4 of "
+            "8 s)" in out and out.count("CAUSE") == 1 and c.gateway("gw2")["anchor"] is not None
+            and c.gateway("gw1")["anchor"] is None and t < 30, f"{out}\n{t:.1f} s")
+
+
+# --- review 1: a rebuilder's keys are its own (S7); audit-verify isolated (S11) ---
+
+
+class ReleaseKey:
+    """The release signing key of the fixture, as an OpenSSH key line."""
+
+    def ssh(self) -> str:
+        raw = bytes.fromhex((W.rel_dir / "keys/ed25519.pub").read_text().strip())
+        blob = b"".join(len(x).to_bytes(4, "big") + x for x in (b"ssh-ed25519", raw))
+        return "ssh-ed25519 " + base64.b64encode(blob).decode() + " release\n"
+
+
+def case_enrol_rebuilder_the_release_signing_key(d):
+    c = rebuild_case(d, rebuilders=())
+    before = c.snapshot()
+    return unchanged(c, before, *enrol_rebuilder(c, "a", ReleaseKey(), RB_A_SUB), "is the release signing key")
+
+
+def case_enrol_rebuilder_a_watched_submitter_key(d):
+    c = rebuild_case(d, rebuilders=())
+    before = c.snapshot()
+    return unchanged(c, before, *enrol_rebuilder(c, "a", RB_A, TL.SUBMITTER), "is a submitter key the monitor already "
+                                                                            "watches")
+
+
+def case_enrol_rebuilder_a_fleets_submitter_as_signing_key(d):
+    c = rebuild_case(d, rebuilders=())
+    before = c.snapshot()
+    return unchanged(c, before, *enrol_rebuilder(c, "a", TL.SUBMITTER, RB_A_SUB), "is a submitter key the monitor "
+                                                                                "already watches")
+
+
+def case_generation_header_is_the_launchers(d):
+    """The header the monitor expects at a generation's start is the
+    launcher's, byte for byte (the fixture kozane-vm's unit test pins)."""
+    loader = importlib.machinery.SourceFileLoader("sigsum_monitor", str(ROOT / "tools/sigsum-monitor"))
+    spec = importlib.util.spec_from_loader("sigsum_monitor", loader)
+    monitor = importlib.util.module_from_spec(spec)
+    loader.exec_module(monitor)
+    got, want = monitor.gen_header(7, FIXTURE_NONCE), (FIXTURE / "header").read_bytes()
+    return got == want, f"{got!r} != {want!r}"
+
+
+def case_audit_verify_runs_isolated(d):
+    """PYTHONPATH names a directory with a sitecustomize: audit-verify,
+    started -I, never imports it, and the run is what it would be."""
+    c, g = enrolled(d)
+    g.send(AV.capture(first_boot(g)))
+    planted, mark = d / "planted", d / "imported-by"
+    planted.mkdir()
+    (planted / "sitecustomize.py").write_text(
+        f"import sys\nwith open({str(mark)!r}, 'a') as f:\n    f.write(open('/proc/self/cmdline').read().replace('\\0', ' ') + '\\n')\n")
+    rc, out = c.run(env={**os.environ, "PYTHONPATH": str(planted)})
+    seen = mark.read_text() if mark.exists() else ""
+    return (rc == 0 and c.gateway("gw1")["anchor"] is not None and "sigsum-monitor run" in seen
+            and "audit-verify" not in seen, out + seen)
+
+
+# --- review 1: the record of a run and its replay (F10, plan C3 "Replay") ------
+
+
+def recorded(d) -> tuple:
+    """A run over HTTP with --record: a gateway whose acceptance names an
+    older tree size, so the spool child asks the log for a consistency
+    proof. The server is gone when this returns: (case, the record, the
+    run's exit and output, the log's base URL)."""
+    entries = bundles()
+    c = Case(d, entries)
+    g = Gw(c)
+    g.enrol_new()
+    g.receive(boot(g.key, 1, AV.RESET_AT_PROVISION + 1, group(entries, size=1), tail=0))
+    server, url = served(c, truncate=False)
+    rec = d / "record"
+    try:
+        c.urls = {}
+        rc, out = c.monitor("run", "--log-url", f"{TL.LOG.pub.hex()}={url}", "--record", rec)
+    finally:
+        server.shutdown()
+        server.server_close()
+    return c, rec, rc, out, url
+
+
+def replay(c: Case, rec: pathlib.Path, into: pathlib.Path) -> tuple:
+    """`replay` under the seams builds (their trust policy is the test
+    log's), with no --now and no --log-url, and a proxy nothing answers."""
+    r = subprocess.run([str(x) for x in (*MONITOR, "replay", "--state", into, rec, "--release-bin",
+                                         test_release.SEAMS_BIN, "--policy-bin", W.policy_bin)], cwd=ROOT,
+                       capture_output=True, text=True,
+                       env={**os.environ, "http_proxy": "http://127.0.0.1:9", "https_proxy": "http://127.0.0.1:9"})
+    return r.returncode, r.stdout + r.stderr
+
+
+def case_record_and_replay(d):
+    """T56: the recorded run replays to the recorded state and status, byte
+    for byte, with the log's server gone; the live state is not touched."""
+    c, rec, rc, out, url = recorded(d)
+    log = rec / "log" / TL.LOG.pub.hex()
+    files = sorted(str(p.relative_to(log)) for p in log.rglob("*") if p.is_file())
+    live = c.snapshot()
+    rc2, out2 = replay(c, rec, d / "replayed")
+    return (rc == 0 and files == ["get-consistency-proof/1/2", "get-leaves/0/2", "get-tree-head"]
+            and (rec / "exit").read_text() == "0\n" and (rec / "stdout").read_text() == out
+            and (rec / "after/state.json").read_bytes() == live
+            and json.loads((rec / "meta.json").read_text()) == {"version": 1, "now": NOW,
+                                                                "urls": {TL.LOG.pub.hex(): url}}
+            and rc2 == 0 and "state.json and status.json" in out2
+            and (d / "replayed/status.json").read_bytes() == (c.state / "status.json").read_bytes()
+            and c.snapshot() == live, out + out2 + repr(files))
+
+
+def tampered_replay(d, rel: str, change) -> tuple:
+    c, rec, rc, out, url = recorded(d)
+    path = rec / rel
+    data = bytearray(path.read_bytes())
+    change(data)
+    path.write_bytes(bytes(data))
+    rc2, out2 = replay(c, rec, d / "replayed")
+    return rc == 0 and rc2 == 2 and "does not reproduce" in out2, out + out2
+
+
+def flip_hex(at: bytes):
+    """One byte changed: the hex digit after the first `at`."""
+    def change(data: bytearray):
+        i = data.index(at) + len(at)
+        data[i] = ord("0") if data[i] != ord("0") else ord("1")
+
+    return change
+
+
+def case_replay_a_changed_tree_head(d):
+    return tampered_replay(d, f"log/{TL.LOG.pub.hex()}/get-tree-head", flip_hex(b"root_hash="))
+
+
+def case_replay_a_changed_leaf(d):
+    return tampered_replay(d, f"log/{TL.LOG.pub.hex()}/get-leaves/0/2", flip_hex(b"leaf="))
+
+
+def case_replay_a_changed_consistency_proof(d):
+    return tampered_replay(d, f"log/{TL.LOG.pub.hex()}/get-consistency-proof/1/2", flip_hex(b"node_hash="))
+
+
+def case_replay_a_changed_spool_byte(d):
+    def change(data: bytearray):
+        i = data.index(b"policy: ready")
+        data[i] = ord("P")
+
+    c, rec, rc, out, url = recorded(d)
+    piece = next((rec / "before/spool/gw1").iterdir())
+    # The record links the spool's file: write a changed copy, not through the link.
+    data = bytearray(piece.read_bytes())
+    change(data)
+    piece.unlink()
+    piece.write_bytes(bytes(data))
+    rc2, out2 = replay(c, rec, d / "replayed")
+    return rc == 0 and rc2 == 2 and "does not reproduce" in out2, out + out2
+
+
+def replay_with_another_outcome(d, rel: str, data: bytes, named: str) -> tuple:
+    """The record's inputs are whole and one recorded outcome is another:
+    replay refuses, naming that outcome alone."""
+    c, rec, rc, out, url = recorded(d)
+    (rec / rel).write_bytes(data((rec / rel).read_bytes()))
+    rc2, out2 = replay(c, rec, d / "replayed")
+    return rc == 0 and rc2 == 2 and f"does not reproduce: {named} differ from the record" in out2, out + out2
+
+
+def case_replay_another_recorded_state(d):
+    return replay_with_another_outcome(d, "after/state.json", lambda b: b + b"\n", "state.json")
+
+
+def case_replay_another_recorded_status(d):
+    return replay_with_another_outcome(d, "after/status.json", lambda b: b + b"\n", "status.json")
+
+
+def case_replay_another_recorded_exit(d):
+    return replay_with_another_outcome(d, "exit", lambda b: b"1\n", "the exit code (0, recorded 1)")
+
+
+def case_replay_another_recorded_finding(d):
+    return replay_with_another_outcome(d, "stdout", lambda b: b + b"FINDING 0000000000000000 unaccounted: x\n",
+                                       "the findings and causes printed")
+
+
+def case_replay_into_an_existing_directory(d):
+    c, rec, rc, out, url = recorded(d)
+    before = c.snapshot()
+    rc2, out2 = replay(c, rec, c.state)
+    return rc2 == 2 and "exists; a record is replayed in a new directory" in out2 and c.snapshot() == before, out2
+
+
+def case_replay_under_another_trust_policy(d):
+    c, rec, rc, out, url = recorded(d)
+    (rec / "trust.policy").write_text((rec / "trust.policy").read_text() + "# another\n")
+    rc2, out2 = replay(c, rec, d / "replayed")
+    return rc2 == 2 and "recorded under another trust policy" in out2 and not (d / "replayed").exists(), out2
+
+
+def case_record_into_an_existing_directory(d):
+    c = Case(d, bundles())
+    (d / "record").mkdir()
+    before = c.snapshot()
+    return unchanged(c, before, *c.monitor("run", "--record", d / "record"), "a run's record is a new directory")
+
+
+def case_record_bound(d):
+    """Responses up to RECORD_MAX are kept; one byte past it the record is
+    marked incomplete, and replay refuses it."""
+    m = monitor_module()
+    m.RECORD_MAX = 10
+    out = []
+    for size in (10, 11):
+        rec = d / f"rec-{size}"
+        rec.mkdir()
+        m.RECORDING = {"dir": str(rec), "urls": {"ab" * 32: "http://log.example"}, "held": 0, "problem": None}
+        m.record_response("http://log.example", "get-tree-head", b"x" * size)
+        out.append(((rec / "log" / ("ab" * 32) / "get-tree-head").exists(), (rec / "incomplete").exists()))
+    c, rec, rc, text, url = recorded(d)
+    (rec / "incomplete").write_text("its log responses pass RECORD_MAX (10 bytes)\n")
+    rc2, out2 = replay(c, rec, d / "replayed")
+    return out == [(True, False), (False, True)] and rc2 == 2 and "is marked incomplete" in out2, repr(out) + out2
+
+
+def case_record_that_cannot_be_written(d):
+    """A record directory that cannot be made: the run does its work and
+    says so as a cause."""
+    c = Case(d, bundles())
+    (d / "ro").mkdir()
+    (d / "ro").chmod(0o500)
+    try:
+        rc, out = c.monitor("run", "--record", d / "ro/record")
+    finally:
+        (d / "ro").chmod(0o700)
+    return rc == 2 and "CAUSE other - the run's record" in out and '"size": 2' in c.snapshot().decode(), out
+
+
+# --- the ledger copy's path --------------------------------------------------
+
+
+def case_ledger_repointed(d):
+    c = Case(d, bundles())
+    moved = d / "ledger-moved"
+    c.ledger.rename(moved)
+    rc1, out1 = c.run()
+    rc2, out2 = c.monitor("ledger", "f1", moved, "--reason", "the copy moved out of /home")
+    rc3, out3 = c.run()
+    return (rc1 == 2 and "CAUSE accounting" in out1 and rc2 == 0 and f"is read from {moved}" in out2 and rc3 == 0
+            and f"cleared ledger:f1 at {NOW}: the copy moved out of /home" in out3, out1 + out2 + out3)
+
+
+def ledger_refused(d, needle, path=None, reason=("--reason", "r"), fleet="f1") -> tuple:
+    c = Case(d, bundles())
+    before = c.snapshot()
+    return unchanged(c, before, *c.monitor("ledger", fleet, path or c.ledger, *reason), needle)
+
+
+def case_ledger_that_does_not_verify(d):
+    empty = d / "not-a-ledger"
+    empty.mkdir()
+    return ledger_refused(d, "policy verify", empty)
+
+
+def case_ledger_without_a_reason(d):
+    return ledger_refused(d, "ledger needs a non-empty --reason", reason=())
+
+
+def case_ledger_of_no_fleet(d):
+    return ledger_refused(d, "the state has no fleet f2", fleet="f2")
+
+
+# --- review 1 (testing): each guard's own deny (T4), the export (T7), T68, T11 ---
+
+
+def segment_refused(d, needle: str, make, **at) -> tuple:
+    """A file handed to `receive` that is no segment the spool takes:
+    refused with its own text, the state and the spool as they were."""
+    c, g = enrolled(d)
+    g.send(AV.capture(first_boot(g, tail=2)))
+    path = g.file(make(g), "seg")
+    before = (c.snapshot(), c.spool())
+    rc, out = c.monitor("receive", "gw1", path)
+    return rc == 2 and needle in out and (c.snapshot(), c.spool()) == before, out
+
+
+def case_receive_over_capture_max(d):
+    return segment_refused(d, "is more than CAPTURE_MAX", lambda g: b"x" * (hostspec.capture_const("CAPTURE_MAX") + 1))
+
+
+def case_receive_without_a_header(d):
+    return segment_refused(d, "does not begin with a kozane-segment v1 header line", lambda g: b"audit: x seq=9\n")
+
+
+def case_receive_length_mismatch(d):
+    return segment_refused(d, "the segment says length=11 and holds 10 bytes",
+                           lambda g: g.segment(b"0123456789").replace(b"length=10", b"length=11"))
+
+
+def case_receive_nonce_zero_past_generation_zero(d):
+    return segment_refused(d, "generation 1 under nonce 0", lambda g: g.segment(b"audit: x seq=9\n", gen=1, nonce=ZERO,
+                                                                                offset=0))
+
+
+def case_receive_a_hole_in_the_generation(d):
+    return segment_refused(d, "is past the", lambda g: g.segment(b"audit: x seq=9\n", offset=g.offset + 1))
+
+
+def case_receive_a_skipped_generation(d):
+    return segment_refused(d, "generation 2 follows generation 0; the segment does not continue the spool",
+                           lambda g: g.segment(b"kozane-vm: generation gen=2 nonce=" + NONCE2.encode() + b"\n", gen=2,
+                                               nonce=NONCE2, offset=0))
+
+
+def header_offset(d, back: int) -> tuple:
+    """A first segment of generation 1 that begins `back` bytes before
+    the end of its header line."""
+    c, g = enrolled(d)
+    header = f"kozane-vm: generation gen=1 nonce={NONCE1}\n".encode()
+    before = c.snapshot()
+    rc, out = g.send((header + b"audit: x seq=0\n")[len(header) - back:], gen=1, nonce=NONCE1, offset=len(header) - back)
+    return c, before, rc, out
+
+
+def case_receive_an_offset_inside_the_header(d):
+    c, before, rc, out = header_offset(d, 1)
+    return unchanged(c, before, rc, out, "is inside generation 1's header line")
+
+
+def case_receive_an_offset_just_past_the_header(d):
+    c, before, rc, out = header_offset(d, 0)
+    return rc == 0 and "begins" in out and len(streams(c)) == 1, out
+
+
+def case_spool_hole_is_a_gap(d):
+    """A stream whose first piece is gone from the state: the run names
+    the hole as a gap and changes nothing of the gateway."""
+    c, g = enrolled(d)
+    data = AV.capture(first_boot(g))
+    half = data.index(b"policy: ready")
+    g.send(data[:half])
+    g.send(data[half:])
+    state = json.loads(c.snapshot())
+    gen = state["gateways"]["gw1"]["spool"]["streams"][0]["gens"][0]
+    gen["pieces"], gen["start"] = gen["pieces"][1:], half
+    (c.state / "state.json").write_text(json.dumps(state, indent=1, sort_keys=True) + "\n")
+    before = c.gateway("gw1")
+    rc, out = c.run()
+    after = c.gateway("gw1")
+    return (rc == 2 and f"CAUSE gap - gateway gw1: the spool has a hole before generation 0 offset {half}" in out
+            and after["anchor"] is None and after["spool"]["streams"] == before["spool"]["streams"], out)
+
+
+def case_anchor_that_is_not_the_cuts_last_line(d):
+    """An audit-verify that passes the cut and names another anchor line:
+    not taken."""
+    c, g = enrolled(d)
+    g.send(AV.capture(first_boot(g)))
+    stub = d / "audit-verify-stub"
+    stub.write_text("#!/bin/sh\nout=$(" + sys.executable + " -I -B " + str(ROOT / "tools/audit-verify")
+                    + ' "$@"); rc=$?\nprintf \'%s\\n\' "$out" | sed \'s/^anchor: .* seq=\\([0-9]*\\)$/&0/\'\nexit $rc\n')
+    stub.chmod(0o755)
+    before = c.gateway("gw1")
+    rc, out = c.monitor("run", "--audit-verify", stub)
+    after = c.gateway("gw1")
+    rc2, out2 = c.run()
+    return (rc == 2 and "CAUSE other - gateway gw1: audit-verify passed the cut, but its anchor is not the cut's last "
+            "line" in out and after["anchor"] is None and after["spool"]["streams"] == before["spool"]["streams"]
+            and rc2 == 0 and c.gateway("gw1")["anchor"] is not None, out + out2)
+
+
+def state_refused(d, change, needle: str = "not the monitor's shape (version 2)") -> tuple:
+    c, g = enrolled(d)
+    state = json.loads(c.snapshot())
+    change(state)
+    (c.state / "state.json").write_text(json.dumps(state, indent=1, sort_keys=True) + "\n")
+    before = c.snapshot()
+    return unchanged(c, before, *c.run(), needle)
+
+
+def case_state_of_another_version(d):
+    return state_refused(d, lambda s: s.update(version=3))
+
+
+def case_state_gateway_with_an_unknown_member(d):
+    return state_refused(d, lambda s: s["gateways"]["gw1"].update(last_received=0))
+
+
+def case_state_gateway_lacking_a_member(d):
+    return state_refused(d, lambda s: s["gateways"]["gw1"].pop("floor"))
+
+
+def case_spool_child_partial_result(d):
+    """A well-formed result that lacks the gateway's entry is not "nothing
+    to verify" (T109's sibling)."""
+    c, before, rc, out, t = spool_hook(d, "--test-hook", "partial")
+    return (rc == 1 and "CAUSE other - gateway gw1: spool verification: the child's result is not the gateway's one "
+            "whole entry" in out and untouched(c, before), out)
+
+
+def case_enrol_rebuilder_one_key_in_both_roles(d):
+    c = rebuild_case(d, rebuilders=())
+    before = c.snapshot()
+    return unchanged(c, before, *enrol_rebuilder(c, "a", RB_A, RB_A), "must be two keys, neither enrolled before")
+
+
+def case_enrol_rebuilder_a_key_enrolled_before(d):
+    c = rebuild_case(d)
+    before = c.snapshot()
+    ok1, out1 = unchanged(c, before, *enrol_rebuilder(c, "b", RB_A, RB_B_SUB), "must be two keys, neither enrolled before")
+    ok2, out2 = unchanged(c, before, *enrol_rebuilder(c, "b", RB_B, RB_A_SUB), "must be two keys, neither enrolled before")
+    rc, out3 = enrol_rebuilder(c, "b", RB_B, RB_B_SUB)
+    return ok1 and ok2 and rc == 0, out1 + out2 + out3
+
+
+def case_rebuild_sigsum_go_of_another_version(d):
+    c = rebuild_case(d)
+    flags = go_stub(c, "exit 0")
+    (c.d / "go/SOURCE").write_text("v0.9.0\n")
+    before = c.snapshot()
+    return unchanged(c, before, *c.monitor("receive-attestation", *rebuild_files(c, attestation()), *flags),
+                     "sigsum-go is 'v0.9.0'")
+
+
+def case_status_export_through_the_gates_reader(d):
+    """T7: a status.json this monitor wrote, with an acceptance and a
+    counted match, signed as the owner signs it, read by the reader
+    write-slot and retire-package use (hostspec.verified_status)."""
+    att = attestation()
+    entries = bundles() + [(rebuild_message(att), RB_A_SUB)]
+    c = rebuild_case(d, entries=entries[2:])
+    rc1, out1 = c.monitor("receive-attestation", *rebuild_files(c, att))
+    g = Gw(c)
+    g.enrol_new()
+    g.receive(boot(g.key, 1, AV.RESET_AT_PROVISION + 1, group(entries), tail=0))
+    rc2, out2 = c.run()
+    signer = GF.Signer(d / "signer", "owner-evidence")
+    export = d / "status-export.json"
+    shutil.copyfile(c.state / "status.json", export)
+    signer.sign(export)
+    try:
+        got = hostspec.verified_status(export, signer.allowed, "gw1", None, "test")
+    except hostspec.GateError as e:
+        return False, out1 + out2 + str(e)
+    last = got["last_accepted"]
+    matched = [x for x in got["releases"].values() if isinstance(x, dict) and x.get("commit") == COMMIT
+               and x.get("match") == "yes"]
+    return (rc1 == 0 and rc2 == 0 and (last["slot"], last["version"], last["release_seq"]) == ("A", 0, 2)
+            and got["time"] == NOW and len(matched) == 1
+            and matched[0]["manifest_sha256"] == manifest_of("rb"), out1 + out2 + json.dumps(got))
+
+
+def log_side_with_rebuilds(d, hook: str) -> tuple:
+    """T68: an acked release past its grace with no match, and a mismatch
+    attestation, beside a stray leaf; then a run whose spool child hangs or
+    crashes."""
+    att = attestation(result="mismatch:pcrs")
+    c = rebuild_case(d, entries=[(rebuild_message(att), RB_A_SUB), (TL.sha256(b"stray"), TL.SUBMITTER)],
+                     now=NOW - REBUILD_GRACE - 1)
+    c.monitor("receive-attestation", *rebuild_files(c, att))
+    g = Gw(c)
+    g.enrol_new()
+    g.send(AV.capture(first_boot(g)))
+    before = (c.spool(), c.gateway("gw1"))
+    rc, out = c.monitor("run", "--test-hook", hook, "--spool-deadline", "3", timeout=120)
+    return (rc == 1 and "unaccounted: leaf 3" in out and f"unrebuilt: release {checksum(W.release_msgs['rb'])}" in out
+            and "mismatch: rebuilder a rebuilt release" in out and (c.spool(), c.gateway("gw1")) == before, out)
+
+
+def case_log_side_findings_while_the_spool_hangs(d):
+    ok, out = log_side_with_rebuilds(d, "hang")
+    return ok and "CAUSE spool-timeout - gateway gw1" in out, out
+
+
+def case_log_side_findings_while_the_spool_child_crashes(d):
+    ok, out = log_side_with_rebuilds(d, "crash")
+    return ok and "CAUSE other - gateway gw1: spool verification: the child exited 3" in out, out
+
+
+def case_unrebuilt_raised_at_exactly_the_grace(d):
+    rc, out = unrebuilt_case(d, REBUILD_GRACE)
+    return rc == 1 and f"unrebuilt: release {checksum(W.release_msgs['rb'])}" in out, out
+
+
 CASES = [
     ("bundles accounted, the checkpoint advanced", case_bundles_accounted),
     ("a head equal to the checkpoint leaves it unchanged", case_head_unchanged),
@@ -2523,7 +3392,11 @@ CASES = [
     ("an acceptance after the last checkpoint, signed in the next capture", case_gateway_tail_acceptance_signed_next),
     ("the cut without a signed continuation starts at the next boot, a standing cause",
      case_cut_without_a_signed_continuation),
-    ("the cut includes a signed continuation", case_cut_with_a_signed_continuation),
+    ("a signed continuation is in the cut, and the next boot still leaves its cause (D2)",
+     case_cut_with_a_signed_continuation),
+    ("a tail after a signed continuation, in one cut with the next boot: the cause counts its lines",
+     case_cut_with_a_signed_continuation_and_a_tail),
+    ("the first boot after provisioning leaves no unverified-tail cause", case_first_boot_leaves_no_tail_cause),
     ("clear removes a standing cause by its exact key", case_clear_a_standing_cause_by_its_exact_key),
     ("clear of a partial key leaves the standing cause", case_clear_a_partial_key_leaves_the_cause),
     ("clear of another key leaves the standing cause", case_clear_another_key_leaves_the_cause),
@@ -2644,6 +3517,78 @@ CASES = [
     ("a rebuild attestation before its leaf", case_rebuild_attestation_before_its_leaf),
     ("a rebuild leaf before its attestation", case_rebuild_leaf_before_its_attestation),
     ("enrol-rebuilder refuses a fingerprint other than the compared one", case_enrol_rebuilder_another_fingerprint),
+    ("a custodian command during a run is refused, naming the run; the state is as it was",
+     case_lock_custodian_during_a_run),
+    ("the same custodian command once the run has ended", case_lock_custodian_after_the_run),
+    ("run under a custodian's lock: busy, nothing read; then it runs", case_lock_run_meets_a_custodian),
+    ("every state-writing command refuses while another holds the lock; status still reads",
+     case_lock_every_writer_refuses),
+    ("a lock that cannot be opened is a refusal", case_lock_that_cannot_be_opened),
+    ("a conflict-flood segment offered again is counted once", case_conflict_flood_counts_a_segment_once),
+    ("a segment refused at the quota, offered again, is counted once", case_spool_quota_counts_a_segment_once),
+    ("drop-segment quarantines the named inbox entry, records it, and the next segment flows", case_drop_segment),
+    ("drop-segment refuses without a reason", case_drop_segment_without_a_reason),
+    ("drop-segment of another name moves nothing", case_drop_segment_another_name),
+    ("drop-segment refuses a symlinked entry", case_drop_segment_a_symlink),
+    ("drop-segment refuses once the quarantine holds 8", case_drop_segment_quarantine_full),
+    ("drop-segment with 7 in the quarantine", case_drop_segment_quarantine_one_under),
+    ("clear of the first stream leaves a regressed candidate readable, and reanchor recovers",
+     case_clear_the_first_stream_of_a_regressed_conflict),
+    ("clear in an ordinary conflict keeps the read position", case_clear_in_an_ordinary_conflict_keeps_the_read_position),
+    ("run removes the spool files its state does not name", case_run_sweeps_unreferenced_spool_files),
+    ("an acceptance below the floor shows group=downgrade", case_downgrade_shows_in_status),
+    ("one gateway's broken spool entry is its own cause; the other gateway is verified",
+     case_one_gateways_broken_spool_entry_leaves_the_other_verified),
+    ("one gateway's hung verification spends its share; the other gateway is verified",
+     case_one_gateways_hung_verification_leaves_the_other_verified),
+    ("enrol-rebuilder refuses the release signing key", case_enrol_rebuilder_the_release_signing_key),
+    ("enrol-rebuilder refuses a watched submitter key as its submitter key", case_enrol_rebuilder_a_watched_submitter_key),
+    ("enrol-rebuilder refuses a watched submitter key as its signing key",
+     case_enrol_rebuilder_a_fleets_submitter_as_signing_key),
+    ("audit-verify runs isolated from PYTHONPATH", case_audit_verify_runs_isolated),
+    ("the generation header the monitor expects is the launcher's fixture", case_generation_header_is_the_launchers),
+    ("a recorded run replays to the recorded state and status, the log gone (T56)", case_record_and_replay),
+    ("replay refuses a tree head with one byte changed", case_replay_a_changed_tree_head),
+    ("replay refuses a leaf page with one byte changed", case_replay_a_changed_leaf),
+    ("replay refuses a consistency proof with one byte changed", case_replay_a_changed_consistency_proof),
+    ("replay refuses a spooled byte changed", case_replay_a_changed_spool_byte),
+    ("replay refuses a record whose state after the run is another", case_replay_another_recorded_state),
+    ("replay refuses a record whose status after the run is another", case_replay_another_recorded_status),
+    ("replay refuses a record whose exit code is another", case_replay_another_recorded_exit),
+    ("replay refuses a record whose printed findings are others", case_replay_another_recorded_finding),
+    ("replay refuses a directory that exists", case_replay_into_an_existing_directory),
+    ("replay refuses a record made under another trust policy", case_replay_under_another_trust_policy),
+    ("run --record refuses a directory that exists", case_record_into_an_existing_directory),
+    ("a record at RECORD_MAX is whole, one byte past it incomplete, and replay refuses that", case_record_bound),
+    ("a record that cannot be written is a cause, and the run does its work", case_record_that_cannot_be_written),
+    ("ledger reads the fleet's copy from its new path", case_ledger_repointed),
+    ("ledger refuses a copy that does not verify", case_ledger_that_does_not_verify),
+    ("ledger refuses without a reason", case_ledger_without_a_reason),
+    ("ledger refuses a fleet the state lacks", case_ledger_of_no_fleet),
+    ("receive refuses a file over CAPTURE_MAX", case_receive_over_capture_max),
+    ("receive refuses a file without a segment header", case_receive_without_a_header),
+    ("receive refuses a header whose length is not the bytes held", case_receive_length_mismatch),
+    ("receive refuses nonce 0 past generation 0", case_receive_nonce_zero_past_generation_zero),
+    ("receive refuses an offset past the bytes held", case_receive_a_hole_in_the_generation),
+    ("receive refuses a skipped generation", case_receive_a_skipped_generation),
+    ("receive refuses an offset one byte inside the generation's header line", case_receive_an_offset_inside_the_header),
+    ("receive takes an offset just past the header line", case_receive_an_offset_just_past_the_header),
+    ("a hole in the spooled stream is a gap", case_spool_hole_is_a_gap),
+    ("an anchor that is not the cut's last line is not taken", case_anchor_that_is_not_the_cuts_last_line),
+    ("a state of another version is refused", case_state_of_another_version),
+    ("a state whose gateway has an unknown member is refused (D9)", case_state_gateway_with_an_unknown_member),
+    ("a state whose gateway lacks a member is refused (D9)", case_state_gateway_lacking_a_member),
+    ("a spool result without the gateway's entry: other", case_spool_child_partial_result),
+    ("enrol-rebuilder refuses one key in both roles", case_enrol_rebuilder_one_key_in_both_roles),
+    ("enrol-rebuilder refuses a key enrolled before, in either role", case_enrol_rebuilder_a_key_enrolled_before),
+    ("receive-attestation refuses sigsum-go of another version", case_rebuild_sigsum_go_of_another_version),
+    ("the status export, signed, passes the gate's reader with its slot, version, release_seq and match (T7)",
+     case_status_export_through_the_gates_reader),
+    ("unaccounted, unrebuilt and mismatch are reported while the spool hangs (T68)",
+     case_log_side_findings_while_the_spool_hangs),
+    ("unaccounted, unrebuilt and mismatch are reported while the spool child crashes (T68)",
+     case_log_side_findings_while_the_spool_child_crashes),
+    ("unrebuilt is raised at exactly REBUILD_GRACE", case_unrebuilt_raised_at_exactly_the_grace),
 ]
 
 

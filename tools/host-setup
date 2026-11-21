@@ -14,7 +14,7 @@ Usage (every subcommand also takes --expect-commit X and --dry-run):
   host-setup install-release HANDOFF_DIR --package PKG --expect-release-pub-sha256 F
   host-setup upgrade HANDOFF_DIR --package PKG --expect-release-pub-sha256 F [--prefix P]
   host-setup write-slot FILE --status EXPORT --fleet F --keys-pub DIR [--prefix P]
-  host-setup reseed-gen
+  host-setup reseed-gen [--as-generation-0]
   host-setup install-ship --gateway NAME --island ADDR --island-port N --hop-user U --inbox-user U
              --inbox-port N --island-host-key F --island-fingerprint SHA256:B64
              --monitor-host-key F --monitor-fingerprint SHA256:B64 [--prefix P]
@@ -104,7 +104,12 @@ owner's recovery for a start kozane-vm refuses, with kozane-vm stopped):
 a generation file without its sidecar gets one from its header, an empty
 or header-only console.log is removed, and the counter is set to the
 highest sidecar's generation plus one; an unparsable header, or no
-sidecar at all, refuses. install-ship (M11 plan C1): the shipper, as
+sidecar at all, refuses. A renamed generation 0 is release 2's log and
+gets nonce 0, its bytes unread. --as-generation-0 is for a host no
+rotating launcher has run on, whose console.log the first start or
+`upgrade` refused (its first bytes, the guest's, read like a generation
+header; or it is gone): the owner says the log as it is now, even absent,
+is generation 0, and the counter is seeded for that. install-ship (M11 plan C1): the shipper, as
 root's timer: /etc/kozane/ship.conf from the flags, ul9c-island's and
 ul9c's ed25519 host keys pinned in /etc/kozane/ship/known_hosts under the
 aliases capture-ship names, each only after its SHA256 fingerprint is the
@@ -182,6 +187,8 @@ DELETE_KEYS = "/run/kozane-delete-keys"
 # What teardown-rehearsal may stop, and the one item outside the prefix it
 # may remove: rehearse-deploy's build in this tree (its REHEARSAL_BUILD).
 REHEARSAL_BUILD = ROOT / "build/rehearsal"
+# The most an operator-named key or digest file holds.
+NAMED_MAX = 4096
 # A pin-file name rides in the build container's environment, never in a
 # command line (S7).
 PIN_NAME = re.compile(r"[A-Za-z0-9._-]+")
@@ -1010,6 +1017,17 @@ def manufacture_inner(host: Host, a):
 # ---------------------------------------------------------------- provision
 
 
+def read_named(path: str, flag: str, limit: int) -> bytes:
+    """A file the operator names, read as root from wherever it lies: one
+    private copy (safecopy), so never through a link, never a FIFO or a
+    device, and at most `limit` bytes."""
+    with tempfile.TemporaryDirectory(prefix="kozane-named-") as d:
+        try:
+            return safecopy.copy_in(path, pathlib.Path(d) / "copy", limit).read_bytes()
+        except (safecopy.CopyError, OSError) as e:
+            raise Refused(f"host-setup: {flag} {e}")
+
+
 def copy_in(src: pathlib.Path, dst: pathlib.Path):
     """A regular file, or a tree of them, copied without following any link
     (deploy plan D4; tools/safecopy.py, shared with tools/provision)."""
@@ -1327,8 +1345,9 @@ def expected_release_pub(path: str) -> dict:
     public keys, carried from the key host apart from the hand-off (S5);
     check_args has refused its absence."""
     try:
-        return H.parse_sha256sums(pathlib.Path(path).read_text(), H.RELEASE_KEY_FILES)
-    except (OSError, UnicodeDecodeError, ValueError) as e:
+        return H.parse_sha256sums(read_named(path, "--expect-release-pub-sha256", NAMED_MAX).decode(),
+                                  H.RELEASE_KEY_FILES)
+    except (UnicodeDecodeError, ValueError) as e:
         raise Refused(f"host-setup: --expect-release-pub-sha256 {path}: {e}")
 
 
@@ -1337,7 +1356,17 @@ GEN_COUNTER = f"{H.LOG_DIR}/console.gen"
 GEN_LOG = f"{H.LOG_DIR}/console.log"
 GEN_HEADER = re.compile(rb"kozane-vm: generation gen=(0|[1-9][0-9]{0,19}) nonce=([0-9a-f]{32})\n")
 GEN_SIDE = re.compile(r"console\.side\.(0|[1-9][0-9]{0,19})")
+GEN_SIDE_TEXT = re.compile(rb"gen=(0|[1-9][0-9]{0,19})\nnonce=([0-9a-f]{32})\n")
 GEN_RENAMED = re.compile(r"console\.log\.(0|[1-9][0-9]{0,19})")
+# What begins every generation but 0. A release-2 log is the guest's from
+# its first byte, so these bytes at its start decide nothing by themselves
+# (S9): they are compared, and the owner says which it is.
+GEN_HEADER_HEAD = b"kozane-vm: generation "
+# Generation 0 is release 2's headerless log: its sidecar is these bytes.
+GEN_SIDE_0 = b"gen=0\nnonce=" + b"0" * 32 + b"\n"
+GEN_SEEDS = {True: b"gen=0\nconsole_log=present\n", False: b"gen=0\nconsole_log=absent\n"}
+AS_GENERATION_0 = ("if no rotating launcher ran on this host, the guest printed those bytes into release 2's log: "
+                   "stop kozane-vm and run `host-setup reseed-gen --as-generation-0`")
 
 
 def log_names(host: Host, prefix: str = "") -> list:
@@ -1347,11 +1376,17 @@ def log_names(host: Host, prefix: str = "") -> list:
 
 def read_head(path: pathlib.Path, n: int) -> bytes:
     """Up to `n` bytes from the start of `path`, never through a link."""
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as f:
-        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as e:
+        raise Refused(f"host-setup: {path.name}: {e.strerror}")
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise Refused(f"host-setup: {path.name} is not a regular file")
-        return f.read(n)
+        with os.fdopen(os.dup(fd), "rb") as f:
+            return f.read(n)
+    finally:
+        os.close(fd)
 
 
 def generation_seed(host: Host, prefix: str = "") -> bytes | None:
@@ -1366,10 +1401,10 @@ def generation_seed(host: Host, prefix: str = "") -> bytes | None:
                       "`host-setup reseed-gen` rebuilds the counter")
     log = host.p(prefixed(prefix, GEN_LOG))
     present = os.path.lexists(log)
-    if present and read_head(log, 22) == b"kozane-vm: generation ":
+    if present and read_head(log, len(GEN_HEADER_HEAD)) == GEN_HEADER_HEAD:
         raise Refused(f"host-setup: {GEN_LOG} has a generation header but there is no console.gen; "
-                      "`host-setup reseed-gen` rebuilds the counter")
-    return f"gen=0\nconsole_log={'present' if present else 'absent'}\n".encode()
+                      f"{AS_GENERATION_0}, then this command again")
+    return GEN_SEEDS[present]
 
 
 def seed_generations(host: Host, seed: bytes | None, prefix: str = ""):
@@ -1496,7 +1531,33 @@ def install(host: Host, a, commit: str, prefix: str = ""):
 # ---------------------------------------------------------------- reseed-gen
 
 
-def cmd_reseed_gen(host: Host):
+def reseed_as_generation_0(host: Host, names: list, sides: dict, renamed: dict):
+    """The owner's word that no rotating launcher ran here: console.log as
+    it is now, even absent, is generation 0. Nothing of the log is read
+    (S9); every trace of a rotation refuses."""
+    log_dir = host.p(H.LOG_DIR)
+    traces = sorted({*sides.values(), *renamed.values(),
+                     *(n for n in names if GEN_SIDE.fullmatch(n) and n != "console.side.0")})
+    if traces:
+        raise Refused(f"host-setup: --as-generation-0 with {', '.join(traces)} in {H.LOG_DIR}: a rotating launcher "
+                      "ran here, and this is not its recovery; nothing was changed")
+    counter = log_dir / "console.gen"
+    if os.path.lexists(counter) and read_head(counter, 256) not in GEN_SEEDS.values():
+        raise Refused(f"host-setup: --as-generation-0 with a {GEN_COUNTER} that is not the seed: a rotating "
+                      "launcher ran here, and this is not its recovery; nothing was changed")
+    present = os.path.lexists(log_dir / "console.log")
+    if present:
+        read_head(log_dir / "console.log", 0)
+        print(f"host-setup: reseed-gen: {GEN_LOG} as it is now is generation 0 (the owner's --as-generation-0)")
+        host.write(f"{H.LOG_DIR}/console.side.0", GEN_SIDE_0, 0o600)
+    else:
+        print(f"host-setup: reseed-gen: no {GEN_LOG}; generation 0 starts empty (the owner's --as-generation-0)")
+        host.remove(f"{H.LOG_DIR}/console.side.0")
+    host.write(GEN_COUNTER, GEN_SEEDS[present], 0o600)
+    print(f"host-setup: reseed-gen: console.gen seeded with console_log={'present' if present else 'absent'}")
+
+
+def cmd_reseed_gen(host: Host, a):
     """C1's recovery column: every repair decided first, then made."""
     state = host.unit_value(H.UNIT, "ActiveState")
     if state not in ("inactive", "failed"):
@@ -1508,16 +1569,20 @@ def cmd_reseed_gen(host: Host):
         m = GEN_SIDE.fullmatch(n)
         if m:
             text = read_head(log_dir / n, 256)
-            s = re.fullmatch(rb"gen=(0|[1-9][0-9]{0,19})\nnonce=[0-9a-f]{32}\n", text)
+            s = GEN_SIDE_TEXT.fullmatch(text)
             # A torn sidecar counts as none (S71) and is replaced.
             if s and int(s[1]) == int(m[1]):
                 sides[int(m[1])] = n
     renamed = {int(m[1]): n for n in names if (m := GEN_RENAMED.fullmatch(n))}
+    if a.as_generation_0:
+        return reseed_as_generation_0(host, names, sides, renamed)
     if not sides:
         # Row 9 (T115): a header is never trusted to say which generation
         # came last.
         raise Refused("host-setup: no generation has a sidecar; restore the generations from the copies the "
-                      "monitor received, then run reseed-gen again")
+                      "monitor received, then run reseed-gen again. On a host no rotating launcher ran on, "
+                      "`host-setup reseed-gen --as-generation-0` takes console.log as it is now, even absent, "
+                      "for generation 0")
     writes, removes = {}, []
 
     def from_header(name: str, want: int | None):
@@ -1530,7 +1595,12 @@ def cmd_reseed_gen(host: Host):
         writes[g] = f"gen={g}\nnonce={m[2].decode()}\n".encode()
 
     for g, name in sorted(renamed.items()):
-        if g not in sides:
+        if g == 0 and g not in sides:
+            # Release 2's log, renamed at the first rotation (F14): it has
+            # no header to read and its nonce is 0.
+            read_head(log_dir / name, 0)
+            writes[0] = GEN_SIDE_0
+        elif g not in sides:
             from_header(name, g)
     high = max([*sides, *writes])
     # console.log after the highest generation was renamed: the next one,
@@ -1543,7 +1613,7 @@ def cmd_reseed_gen(host: Host):
             from_header("console.log", high + 1)
     high = max([*sides, *writes])
     for g, data in sorted(writes.items()):
-        print(f"host-setup: reseed-gen: sidecar {g} from its header")
+        print(f"host-setup: reseed-gen: sidecar {g} " + ("from its header" if g else "for release 2's log (nonce 0)"))
         host.write(f"{H.LOG_DIR}/console.side.{g}", data, 0o600)
     for fixed in removes:
         print(f"host-setup: reseed-gen: removing {fixed} (empty or header only)")
@@ -1737,6 +1807,8 @@ SHIP_LIB = "/usr/local/lib/kozane/ship"
 # ../tools, and hostspec reads CAPTURE_MAX from ../crates/layout.
 SHIP_FILES = (("tools/capture-ship", 0o755), ("tools/hostspec.py", 0o644), ("crates/layout/src/lib.rs", 0o644))
 SHIP_SERVICE = "kozane-capture-ship.service"
+# The shipper holds one segment (CAPTURE_MAX, 64 MiB) and ssh's copy of it.
+SHIP_MEMORY_MAX = "512M"
 SHIP_TIMER = "kozane-capture-ship.timer"
 
 
@@ -1759,6 +1831,7 @@ PrivateTmp=yes
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+MemoryMax={SHIP_MEMORY_MAX}
 TimeoutStartSec=1h
 """
 
@@ -1775,8 +1848,6 @@ OnUnitActiveSec=1min
 WantedBy=timers.target
 """
 LOGROTATE = ("/etc/logrotate.conf", "/etc/logrotate.d")
-USER_NAME = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
-HOST_NAME = re.compile(r"[A-Za-z0-9]([A-Za-z0-9-]{0,62})(\.[A-Za-z0-9]([A-Za-z0-9-]{0,62}))*")
 
 
 def ssh_fingerprint(blob: bytes) -> str:
@@ -1787,9 +1858,9 @@ def host_key(path: str, fingerprint: str, flag: str) -> str:
     """`ssh-ed25519 <base64>` from a .pub file (one line, a comment
     allowed), refused unless its fingerprint is `fingerprint`."""
     try:
-        fields = pathlib.Path(path).read_text().split()
+        fields = read_named(path, flag, NAMED_MAX).decode().split()
         blob = base64.b64decode(fields[1], validate=True) if len(fields) in (2, 3) else b""
-    except (OSError, UnicodeDecodeError, ValueError) as e:
+    except (UnicodeDecodeError, ValueError) as e:
         raise Refused(f"host-setup: {flag} {path}: {e}")
     if fields[:1] != ["ssh-ed25519"] or blob[:15] != b"\0\0\0\x0bssh-ed25519" or len(blob) != 51:
         raise Refused(f"host-setup: {flag} {path} is not one ssh-ed25519 public key")
@@ -1826,20 +1897,22 @@ def pinned(host: Host, fixed: str, data: bytes):
 def ship_conf(a) -> bytes:
     if not H.GATEWAY_NAME.fullmatch(a.gateway):
         raise Refused(f"host-setup: --gateway {a.gateway!r} is not a gateway name")
-    try:
-        island = str(ipaddress.ip_address(a.island))
-    except ValueError:
-        if not HOST_NAME.fullmatch(a.island):
-            raise Refused(f"host-setup: --island {a.island!r} is not an address or host name")
-        island = a.island
+    island = H.ship_island(a.island)
+    if island is None:
+        raise Refused(f"host-setup: --island {a.island!r} is not an address or host name (a scoped address, "
+                      "`%`, is none)")
     for flag, user in (("--hop-user", a.hop_user), ("--inbox-user", a.inbox_user)):
-        if not USER_NAME.fullmatch(user):
+        if not H.SHIP_USER.fullmatch(user):
             raise Refused(f"host-setup: {flag} {user!r} is not a user name")
     for flag, port in (("--island-port", a.island_port), ("--inbox-port", a.inbox_port)):
-        if not re.fullmatch(r"[1-9][0-9]{0,4}", port) or int(port) > 65535:
+        if not H.SHIP_PORT.fullmatch(port) or int(port) > 65535:
             raise Refused(f"host-setup: {flag} {port!r} is not a port")
-    values = (a.gateway, island, a.island_port, a.hop_user, a.inbox_user, a.inbox_port)
-    return "".join(f"{k}={v}\n" for k, v in zip(H.SHIP_CONF_KEYS, values)).encode()
+    conf = dict(zip(H.SHIP_CONF_KEYS, (a.gateway, island, a.island_port, a.hop_user, a.inbox_user, a.inbox_port)))
+    # What the shipper itself will refuse is never written.
+    problem = H.ship_conf_problem(conf)
+    if problem:
+        raise Refused(f"host-setup: ship.conf: {problem}")
+    return "".join(f"{k}={v}\n" for k, v in conf.items()).encode()
 
 
 def cmd_install_ship(host: Host, a):
@@ -2011,6 +2084,7 @@ def main(argv=None) -> int:
     for flag in ("--status", "--fleet", "--keys-pub"):
         ws.add_argument(flag, required=True)
     rg = sub.add_parser("reseed-gen")
+    rg.add_argument("--as-generation-0", action="store_true")
     sh = sub.add_parser("install-ship")
     for flag in ("--gateway", "--island", "--island-port", "--hop-user", "--inbox-user", "--inbox-port",
                  "--island-host-key", "--island-fingerprint", "--monitor-host-key", "--monitor-fingerprint"):
@@ -2050,7 +2124,7 @@ def main(argv=None) -> int:
          "install-release": lambda: cmd_install_release(host, a, commit),
          "upgrade": lambda: cmd_upgrade(host, a, commit),
          "write-slot": lambda: cmd_write_slot(host, a, commit),
-         "reseed-gen": lambda: cmd_reseed_gen(host),
+         "reseed-gen": lambda: cmd_reseed_gen(host, a),
          "install-ship": lambda: cmd_install_ship(host, a),
          "teardown-rehearsal": lambda: cmd_teardown(host, a)}[a.cmd]()
     except (Refused, H.GateError) as e:

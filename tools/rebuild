@@ -84,6 +84,7 @@ import pathlib
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -118,6 +119,10 @@ BUILD = f"{SRC}/build"
 IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
 COMMIT = re.compile(r"[0-9a-f]{40}")
 CT_STATUS = re.compile(r"(0|[1-9][0-9]{0,2})\n")
+# The most one rebuilt artifact holds (tools/safecopy's bound for a
+# release's files), and the most a CT status does.
+ARTIFACT_MAX = 64 << 20
+CT_STATUS_MAX = 16
 # crates/release-seq's constant, as tools/release.py reads it.
 RELEASE_SEQ = re.compile(r"^pub const RELEASE_SEQ: u32 = (0|[1-9][0-9]*);$", re.M)
 BOARD = re.compile(r"^MICROKIT_BOARD := ([a-z0-9_]+)$", re.M)
@@ -202,8 +207,36 @@ class Git:
             raise Refused(f"rebuild: git archive {rev} failed: {err.decode(errors='replace').strip()}")
 
 
-def sha256(path: pathlib.Path):
-    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+def read_data(top: pathlib.Path, rel: str, limit: int = ARTIFACT_MAX):
+    """`rel` under `top`, read only as data (D14's containment): the build
+    container writes WORK/out, so every component is opened through its
+    parent without following a link, and only a regular file of at most
+    `limit` bytes is read. Anything else is None, absent."""
+    *dirs, name = pathlib.PurePosixPath(rel).parts
+    try:
+        fd = os.open(top, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        for part in dirs:
+            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+        f = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if not stat.S_ISREG(os.fstat(f).st_mode):
+        os.close(f)
+        return None
+    with os.fdopen(f, "rb") as f:
+        data = f.read(limit + 1)
+    return data if len(data) <= limit else None
+
+
+def sha256(data):
+    return None if data is None else hashlib.sha256(data).hexdigest()
 
 
 def ssh_fingerprint(line: str) -> str:
@@ -454,23 +487,23 @@ def stage_inputs(inputs: pathlib.Path, dest: pathlib.Path) -> None:
 def rebuilt_fields(src: pathlib.Path, out: pathlib.Path, commit: str) -> dict:
     """The COMPARED fields from the rebuilt tree and outputs; None where an
     output is missing or unreadable."""
-    desc, loader = out / "desc/boot.desc", out / "loader.img"
+    desc, loader = read_data(out, "desc/boot.desc"), read_data(out, "loader.img")
     pcrs = None
-    if desc.is_file() and loader.is_file():
+    if desc is not None and loader is not None:
         try:
-            pcrs = ",".join(p.hex() for p in measure.expected_pcrs(desc.read_bytes(), loader.read_bytes()))
+            pcrs = ",".join(p.hex() for p in measure.expected_pcrs(desc, loader))
         except measure.DescriptorError:
             pcrs = None
-    seq_src = src / "crates/release-seq/src/lib.rs"
-    seq = RELEASE_SEQ.findall(seq_src.read_text()) if seq_src.is_file() else []
-    dockerfile = sha256(src / "docker/Dockerfile")
+    seq_src = read_data(src, "crates/release-seq/src/lib.rs")
+    seq = RELEASE_SEQ.findall(seq_src.decode(errors="replace")) if seq_src is not None else []
+    dockerfile = sha256(read_data(src, "docker/Dockerfile"))
     return {
         "boot_desc_sha256": sha256(desc),
-        "cargo_lock_sha256": sha256(src / "Cargo.lock"),
+        "cargo_lock_sha256": sha256(read_data(src, "Cargo.lock")),
         "commit": commit,
         "dev_image": dockerfile and "dockerfile-sha256:" + dockerfile,
-        "firmware_sha256": sha256(out / "u-boot-shipped/u-boot.bin"),
-        "kozane_vm_sha256": sha256(out / "host/target/release/kozane-vm"),
+        "firmware_sha256": sha256(read_data(out, "u-boot-shipped/u-boot.bin")),
+        "kozane_vm_sha256": sha256(read_data(out, "host/target/release/kozane-vm")),
         "loader_img_sha256": sha256(loader),
         "pcrs": pcrs,
         "release_seq": seq[0] if len(seq) == 1 else None,
@@ -480,22 +513,31 @@ def rebuilt_fields(src: pathlib.Path, out: pathlib.Path, commit: str) -> dict:
 def ct_result(out: pathlib.Path) -> str:
     """`make ct`'s exit status as the build recorded it: pass or fail;
     anything else refuses (T100)."""
-    try:
-        text = (out / "ct.status").read_text()
-    except (OSError, UnicodeDecodeError) as e:
-        raise Refused(f"rebuild: no CT result from the build: {e}")
+    data = read_data(out, "ct.status", CT_STATUS_MAX)
+    if data is None:
+        raise Refused(f"rebuild: no CT result from the build: ct.status is not a regular file of at most "
+                      f"{CT_STATUS_MAX} bytes")
+    text = data.decode(errors="replace")
     if not CT_STATUS.fullmatch(text):
-        raise Refused(f"rebuild: the CT result {text!r} is not an exit status")
+        # The build wrote these bytes: only their count is shown.
+        raise Refused(f"rebuild: the CT result ({len(data)} bytes) is not an exit status")
     return "pass" if text == "0\n" else "fail"
 
 
 def sign(keys: pathlib.Path, work: pathlib.Path, data: bytes) -> None:
     att, sig = work / "attestation", work / "attestation.sig"
     att.write_bytes(data)
-    run(["openssl", "pkeyutl", "-sign", "-inkey", keys / "rebuilder.pem", "-rawin", "-in", att, "-out", sig])
-    if len(sig.read_bytes()) != 64:
-        raise Refused("rebuild: openssl wrote no 64-byte Ed25519 signature")
-    release.tool("check-rebuild-sig", "--pub", str(keys / "rebuilder.pub"), "--attestation", str(att), "--sig", str(sig))
+    try:
+        run(["openssl", "pkeyutl", "-sign", "-inkey", keys / "rebuilder.pem", "-rawin", "-in", att, "-out", sig])
+        if len(sig.read_bytes()) != 64:
+            raise Refused("rebuild: openssl wrote no 64-byte Ed25519 signature")
+        release.tool("check-rebuild-sig", "--pub", str(keys / "rebuilder.pub"), "--attestation", str(att), "--sig",
+                     str(sig))
+    except (Refused, release.Refused, OSError):
+        # WORK holds an attestation only beside the signature that verifies.
+        att.unlink(missing_ok=True)
+        sig.unlink(missing_ok=True)
+        raise
     att.chmod(0o644)
     sig.chmod(0o644)
 

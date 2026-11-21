@@ -15,6 +15,9 @@ use std::process::{Command, Output};
 const BIN: &str = env!("CARGO_BIN_EXE_kozane-vm");
 const MEDIA: [&str; 8] =
     ["published.img", "boot.desc", "secrets.env", "pq_secrets.env", "tls_secrets.env", "audit_secrets.env", "slot-a.bin", "slot-b.bin"];
+/// The counter as install-release seeds it on a fresh host: the bytes
+/// host-setup's own suite holds it to (tests/fixtures/generation).
+const SEED_ABSENT: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../tests/fixtures/generation/seed-absent"));
 const FIRMWARE: &[u8] = b"u-boot stand-in for the launcher's pin\n";
 
 fn crate_dir() -> PathBuf {
@@ -91,7 +94,7 @@ fn node(name: &str) -> Node {
     }
     // The generation counter as install-release seeds it on a fresh host
     // (M11 plan D3).
-    write(&root.join("var/log/kozane/console.gen"), b"gen=0\nconsole_log=absent\n", 0o600);
+    write(&root.join("var/log/kozane/console.gen"), SEED_ABSENT, 0o600);
     root
 }
 
@@ -303,4 +306,54 @@ fn the_launcher_rotates_the_log_the_reader_fills() {
     assert_eq!(numbered.len(), 300);
     // `lines()` takes the console's CRLF off.
     assert!(numbered.iter().enumerate().all(|(i, l)| *l == format!("stand-in line {i:05}")));
+}
+
+/// A directory on /dev/shm, removed on drop.
+struct Shm(PathBuf);
+
+impl Drop for Shm {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn free_bytes(dir: &Path) -> u64 {
+    let out = Command::new("df").args(["-B1", "--output=avail"]).arg(dir).output().unwrap();
+    String::from_utf8_lossy(&out.stdout).lines().nth(1).and_then(|l| l.trim().parse().ok()).unwrap_or(0)
+}
+
+#[test]
+fn below_the_free_space_floor_the_log_stops_before_its_filesystem_is_full() {
+    // Review 1 F2, on a filesystem smaller than the launcher's floor: the
+    // dev container's /dev/shm (64 MiB). Every rotation is refused there,
+    // and the console is more than the filesystem holds. Elsewhere the
+    // case has no such filesystem and proves nothing (rotate/tests.rs
+    // holds the same case over a counted one).
+    let shm = Shm(PathBuf::from(format!("/dev/shm/kozane-vm-it-{}-floor", std::process::id())));
+    let _ = std::fs::remove_dir_all(&shm.0);
+    let free = free_bytes(Path::new("/dev/shm"));
+    if std::fs::create_dir_all(shm.0.join("kozane")).is_err() || !(8 << 20..layout::capture::CAPTURE_MAX * 2).contains(&free) {
+        eprintln!("skipped: /dev/shm is no filesystem below the free-space floor ({free} bytes free)");
+        return;
+    }
+    set_tree_modes(&shm.0);
+    let root = node("floor");
+    std::fs::remove_dir_all(root.join("var/log")).unwrap();
+    std::os::unix::fs::symlink(&shm.0, root.join("var/log")).unwrap();
+    let logs = shm.0.join("kozane");
+    write(&logs.join("console.gen"), SEED_ABSENT, 0o600);
+    // 21 bytes a line and more: a quarter over what is free.
+    write(&root.join("stubs/console-lines"), (free / 21 + free / 84).to_string().as_bytes(), 0o644);
+    write(&root.join("stubs/console-last-heartbeat"), b"", 0o644);
+
+    let out = boot(&root);
+    let log = text(&out);
+    assert!(out.status.success(), "the boot failed on a full log:\n{log}");
+    let console = std::fs::read(logs.join("console.log")).unwrap();
+    assert!((console.len() as u64) < free, "the log took all {free} bytes: {}", console.len());
+    assert!(console.len() as u64 > free / 4, "{} bytes of {free}", console.len());
+    assert!(console.ends_with(b"\nkozane-vm: console log full; dropping console output until it is rotated\n"));
+    assert!(!logs.join("console.log.0").exists());
+    // The heartbeat after the dropped lines is counted.
+    assert!(log.contains("kozane-vm: 2 heartbeats"), "{log}");
 }

@@ -304,6 +304,53 @@ CASES_FOR_GATE = {
              "check-pins-p48-seq-outside-seed", "check-pins-p48-seq-other-tool", "check-pins-p48-seq-floor-only", "check-pins-p48-setdefault",
              "check-pins-p48-load-state-present", "check-pins-p48-result-match-spelled", "check-pins-p48-match-literal", "check-pins-p48-match-one-path",
              "check-pins-p48-token-argv", "check-pins-p48-token-env", "check-pins-p49-verify", "check-pins-p49-present",
+             # M11 review 1: the fixes' controls.
+             "monitorhost-receive-share-cap", "monitorhost-receive-share-own", "monitorhost-receive-share-split", "monitorhost-receive-keys",
+             "monitorhost-receive-temp", "monitorhost-ship-key-copy", "monitorhost-ship-key-gateways", "monitorhost-tick-state-dirsync",
+             "monitorhost-evidence-keep", "monitorhost-evidence-bytes", "monitorhost-evidence-record", "monitorhost-evidence-loud",
+             "monitorhost-tick-vanished", "monitorhost-receive-header", "monitorhost-receive-length", "monitorhost-receive-capture-max",
+             "monitorhost-receive-gateway-name", "monitorhost-tick-entry-size", "monitorhost-tick-not-an-entry", "monitorhost-tick-blocked",
+             "monitorhost-tick-exit2-other", "monitorhost-tick-state-shape", "monitorhost-tick-saved-after-delivery", "monitorhost-notify-truncated",
+             "monitorhost-notify-exit", "monitorhost-notify-private-size", "monitorhost-notify-socket-dir", "monitorhost-notify-socket-file",
+             "monitorhost-seam-options", "monitorhost-install-clients-members", "monitorhost-install-inbox-groups", "monitorhost-install-key-shape",
+             "monitorhost-install-token-shape", "monitorhost-install-key-twice", "monitorhost-install-uid-base", "monitorhost-install-budget",
+             "monitorhost-loopback-budget", "capture-ship-current-only", "capture-ship-closed-midline", "capture-ship-sweep",
+             "capture-ship-nonce", "capture-ship-sidecar-gone", "capture-ship-orphan", "capture-ship-conf-check",
+             "capture-ship-answer-bound", "capture-ship-answer-escaped", "capture-ship-ssh-absolute", "capture-ship-ssh-seam",
+             "capture-ship-skip-unsent", "capture-ship-skip-current", "capture-ship-skip-record", "capture-ship-skip-reason",
+             "capture-ship-mode", "capture-ship-nofollow", "capture-ship-sidecar-reader", "hostspec-ship-scoped",
+             "hostspec-ship-user", "hostspec-ship-port", "hostspec-ship-island", "hostspec-trust-file",
+             "hostspec-trust-file-nofollow", "hostspec-status-regular", "hostspec-status-bound", "hostspec-status-last",
+             "hostspec-status-shape", "hostspec-slot-fields", "hostspec-client-state", "hostspec-parse-kv-lf",
+             "hostspec-parse-kv-count", "hostspec-parse-kv-key", "hostspec-parse-kv-value", "host-setup-reseed-gen0",
+             "host-setup-as-gen0-traces", "host-setup-as-gen0-counter", "host-setup-as-gen0-sidecar", "host-setup-named-safecopy",
+             "host-setup-ship-memory", "host-setup-ship-island", "host-setup-slot-version", "host-setup-slot-policy-seams",
+             "host-setup-slot-gateway", "host-setup-write-slot-gate", "host-setup-upgrade-sha256", "host-setup-release-pub-set",
+             "host-setup-header-reader", "fixture-header-byte", "fixture-sidecar-byte", "suite-crash-capture-ship",
+             "suite-crash-host-setup", "rehearse-owned-nofollow", "rehearse-owned-dir-nofollow", "rehearse-owned-regular",
+             "rehearse-owned-owner", "rehearse-owned-bound", "rehearse-state-as-data", "rehearse-export-as-data",
+             "rehearse-log-api-pub", "rehearse-root-copy-links", "rehearse-root-copy-group", "rehearse-clear-key-option",
+             "rehearse-boot-seen-shape", "rehearse-monitor-user", "rehearse-monitor-published", "rehearse-user-own-account",
+             "rehearse-feed-mode", "rehearse-stub-cap", "rehearse-stub-length", "rehearse-stub-dynamic-user",
+             "rehearse-stub-record-shape", "rehearse-generations-seeded", "rehearse-counter-grammar", "rehearse-generations-first-seed",
+             "rehearse-generations-first-alone", "rehearse-generations-rotated-counter", "rehearse-generations-rotated-gen1", "rehearse-generations-nonce1",
+             "rehearse-generations-header", "rehearse-boot-start-cut", "rehearse-boot-start-nofollow", "rehearse-boot-start-counter",
+             "rehearse-console-since", "rehearse-console-signed-wait", "rehearse-n-boot-signed-wait", "rehearse-signed-checkpoint",
+             "rehearse-signed-after", "rehearse-prereq-commands", "rehearse-prereq-files", "rehearse-prereq-sshd-dir",
+             "rehearse-prereq-own-account", "rehearse-prereq-home", "rehearse-prereq-readable", "rehearse-prereq-cryptography",
+             "rehearse-prereq-docker-user", "rehearse-prereq-sigsum-verify", "rehearse-prereq-sigsum-version", "rehearse-prereq-ports",
+             "rehearse-prereq-accounts", "rehearse-prereq-units", "rehearse-prereq-network", "rehearse-prereq-foreign-id",
+             "rehearse-prereq-port-free", "rehearse-prepare-prerequisites", "rehearse-preflight-refuses", "rehearse-image-no-network",
+             "rehearse-image-readonly", "rehearse-attestation-in-image", "rehearse-later-boot-receipt", "rehearse-reboot-cut-shape",
+             "rehearse-reboot-cut-waits-later-boot", "rehearse-reboot-cut-wait-bound", "rehearse-tail-key-boot", "rehearse-clear-every-cause",
+             "rehearse-clear-refusal-stops", "rehearse-custodian-waits-tick", "rehearse-ticks-clear-causes", "rehearse-console-wait-bound",
+             "rehearse-suite-crash-is-fail", "rebuild-output-nofollow", "rebuild-output-dir-nofollow", "rebuild-output-regular",
+             "rebuild-output-bound", "rebuild-ct-bytes-shown", "rebuild-run-exit-status", "rebuild-container-exit",
+             "rebuild-archive-exit", "rebuild-verify-manifest-commit", "rebuild-commit-id", "rebuild-commit-in-x",
+             "rebuild-channel-name", "rebuild-inputs-image-toml", "rebuild-inputs-regular", "rebuild-signature-length",
+             "rebuild-sign-leaves-nothing", "rebuild-keys-present", "rebuild-work-exists", "rebuild-work-inside-x",
+             "rebuild-work-comma", "rebuild-single-board", "rebuild-init-keydir-kind", "rebuild-init-public-key",
+             "rebuild-suite-crash-is-fail",
              # M11 plan D5: audit-verify --fresh-boot, reanchor's mode.
              "audit-verify-fresh-srk", "audit-verify-fresh-reset", "audit-verify-fresh-seq0",
              "pins-shipped-after-suites", "release-file-truncated", "policy-tool-key-only-with-proofs", "policy-tool-proof-replaced", "audit-verify-logged-interleave",
@@ -418,6 +465,24 @@ CASES_FOR_GATE = {
                      # M10 plan OWN: the owner's proofs in the oracle.
                      "own-oracle-leaf-signature", "own-oracle-quorum", "own-oracle-missing",
                      # The key host (D-29): tools/keyhost.
+                     # M11 review 1: the fixes' controls.
+                     "monitor-lock-run", "monitor-lock-drop-spool", "monitor-lock-unopenable", "monitor-lock-busy-cause",
+                     "monitor-flood-once", "monitor-stand-mark", "monitor-quota-once", "monitor-drop-segment-reason",
+                     "monitor-drop-segment-nofollow", "monitor-drop-segment-cap", "monitor-drop-segment-kept", "monitor-drop-segment-recorded",
+                     "monitor-clear-behind", "monitor-clear-keeps-read", "monitor-tail-every-boot", "monitor-tail-first-boot",
+                     "monitor-sweep", "monitor-sweep-keeps-referenced", "monitor-sweep-spool-names", "monitor-downgrade-group",
+                     "monitor-gateway-isolated", "monitor-gateway-share", "monitor-rebuilder-release-key", "monitor-rebuilder-watched-key",
+                     "monitor-audit-verify-isolated", "monitor-record-responses", "monitor-replay-no-network", "monitor-replay-compares",
+                     "monitor-replay-state", "monitor-replay-new-dir", "monitor-replay-policy", "monitor-record-exists",
+                     "monitor-record-bound", "monitor-record-bound-edge", "monitor-replay-incomplete", "monitor-record-loud",
+                     "monitor-ledger-verified", "monitor-ledger-reason", "monitor-receive-capture-max", "monitor-receive-header",
+                     "monitor-receive-length", "monitor-receive-nonce-zero", "monitor-receive-header-offset", "monitor-receive-header-offset-edge",
+                     "monitor-receive-hole", "monitor-spool-hole-gap", "monitor-anchor-last-line", "monitor-state-version",
+                     "monitor-state-gateway-keys", "monitor-child-partial", "monitor-rebuilder-two-keys", "monitor-rebuilder-enrolled-once",
+                     "monitor-sigsum-go-version", "monitor-status-slot", "monitor-unrebuilt-at-grace", "monitor-zero-items",
+                     "monitor-log-side-first", "monitor-replay-status", "monitor-replay-exit", "monitor-replay-findings",
+                     "monitor-fixture-header", "nodehost-retire-nothing", "nodehost-package-head-moved", "nodehost-commit-file",
+                     "suite-crash-nodehost",
                      "keyhost-release-pub-sums", "keyhost-release-pub-names", "handoff-constant-windows", "keyhost-config-public", "keyhost-log-release-handoff-first", "keyhost-log-release-once", "keyhost-docker-dotdot", "keyhost-docker-portable", "nodehost-docker-portable", "keyhost-record-keys-sha-kept",
                      "keyhost-docker-eq", "keyhost-abbrev", "nodehost-docker-eq", "nodehost-abbrev",
                      "nodehost-provisioned-regular", "nodehost-srk-record",
@@ -516,6 +581,11 @@ CASES_FOR_GATE = {
                "client-ship-seams", "client-ship-root-prefix"},
     "host": {"vm-launcher-pin", "host-unit", "host-lint",
              # Deviation D-20: the test-seams build and I4.1-I4.3.
+             # M11 review 1: the fixes' controls.
+             "rotate-floor-cap-follows-refusal", "rotate-floor-drop-marker", "rotate-floor-keeps-half", "rotate-floor-full-is-final",
+             "rotate-floor-grant-lifts-cap", "rotate-floor-grant-resumes", "rotate-floor-asks-while-dropping", "rotate-floor-boundary",
+             "rotate-answer-dontwait", "rotate-empty-datagram", "rotate-fixture-header", "rotate-fixture-counter",
+             "rotate-fixture-sidecar", "rotate-floor-ignored",
              "host-seams-shipped", "vm-launcher-argv", "vm-launcher-seals", "pin-firmware-unsigned",
              "pin-firmware-older",
              # M10 plan C5: verify_release's proof and media checks, as
@@ -2277,7 +2347,7 @@ CASES = {
     "rehearse-own-gap": (["pins"], lambda t: edit(
         t, "tools/rehearse-deploy", '    if ev["rehearsal_ok"] != ev["commit"] and (ev["rehearsal_ok"], ev["commit"]) not in gaps:',
         '    if False:'),
-        "FAIL own deny: the rehearsal at another commit without the owner's REHEARSAL-GAP line"),
+        "FAIL deny: evidence the rehearsal at another commit (T24)"),
     "rehearse-own-console-seq": (["pins"], lambda t: edit(
         t, "tools/rehearse-deploy", '    "console_policy": r"policy: accepted version=0 slot=A lost=0( seq=\\d+)?",',
         '    "console_policy": r"policy: accepted version=0 slot=A lost=0",'),
@@ -2500,7 +2570,7 @@ CASES = {
         'FAIL allow: console verdict: the transcript holds only policy lines'),
     "rehearse-host-clean-rc": (["pins"], lambda t: edit(
         t, "tools/rehearse-deploy", '    if rc != 0:\n        raise Failed(f"exit {rc}"', '    if False:\n        raise Failed(f"exit {rc}"'),
-        'FAIL deny: host-check clean: exit 1 with every check ok'),
+        'FAIL deny: host-check clean: a FAIL line, exit 1'),
     "rehearse-host-clean-zero": (["pins"], lambda t: edit(
         t, "tools/rehearse-deploy", 'if not any(re.fullmatch(r"checks=[1-9]\\d*", line) for line in lines):',
         'if not any(re.fullmatch(r"checks=\\d+", line) for line in lines):'),
@@ -2522,7 +2592,7 @@ CASES = {
     "rehearse-log-mode": (["pins"], lambda t: edit(
         t, "tools/rehearse-deploy", '    if stat.S_IMODE(st.st_mode) & 0o022:\n        raise Refused(f"rehearse-deploy: {shown} has mode',
         '    if False:\n        raise Refused(f"rehearse-deploy: {shown} has mode'),
-        'FAIL deny: a group-writable state.json'),
+        'FAIL deny: a group-writable log'),
     "rehearse-log-nofollow": (["pins"], lambda t: edit(
         t, "tools/rehearse-deploy", '                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)',
         '                fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK, dir_fd=dfd)'),
@@ -2608,7 +2678,7 @@ CASES = {
     "monitor-pin-unchecked": (["transparency"], lambda t: edit(
         t, "tools/sigsum-monitor", "    if got != want:\n        raise Unexaminable(f\"{a.policy_bin_path} carries",
         "    if False:\n        raise Unexaminable(f\"{a.policy_bin_path} carries"),
-                              "FAIL run refuses a policy build whose pin is not the state's (D6)"),
+                              "FAIL init refuses a policy build with another pin (D6)"),
     # check-pins P43 over the real PD: a decode of another blob.
     "pins-trust-reader": (["pins"], lambda t: edit(
         t, "crates/pds/policy/src/main.rs", "let trust = sigsum_wire::blob::decode(&TRUST).ok();",
@@ -2647,7 +2717,7 @@ CASES = {
     "audit-verify-logged-interleave": (["pins"], lambda t: edit(
         t, "tools/audit-verify", '        why = g.take(seq, body) if logged else "interleaved"',
         '        why = g.take(seq, body) if logged else ""'),
-                                       "FAIL deny: another line inside a policy logged group"),
+                                       "FAIL deny: a policy logged group missing its last root line"),
     # M10 plan C7 (deviation D-4): sigsum-wire without sigsum-go's R check
     # accepts a small-order R that sigsum-verify refuses; the oracle names it.
     # M10 plan C6: each of the monitor's rules dropped reddens its fixture.
@@ -2676,7 +2746,7 @@ CASES = {
         t, "tools/sigsum-monitor",
         '        state["findings"] += [f for f in found if f["id"] not in known]\n',
         '        print("".join(f"FINDING {f[\'id\']}\\n" for f in found if f["id"] not in known), end="")\n'),
-                                      "FAIL a finding is reported again until cleared"),
+                                      "FAIL a release logged, monitored, then acked: its findings in both logs go"),
     "monitor-window": (["transparency"], lambda t: edit(
         t, "tools/sigsum-monitor", "        if name is None or not now - WINDOW_PAST <= t <= now + WINDOW_FUTURE:\n",
         "        if name is None:\n"),
@@ -2688,7 +2758,7 @@ CASES = {
     "monitor-rotation-successor": (["transparency"], lambda t: edit(
         t, "tools/audit-verify", "        elif cp is not None and (why := successor(after, cp)):\n",
         "        elif False:\n"),
-                                   "FAIL a rotation whose first boot is reset + 2 is not examinable"),
+                                   "FAIL a continuity gap is not examinable"),
     "monitor-anchor-new-key": (["transparency"], lambda t: edit(
         t, "tools/audit-verify", "        if not line.verifies(anchor_key):\n", "        if not line.verifies(key):\n"),
                                "FAIL a rotation, then a new-key capture at reset + 1"),
@@ -2699,7 +2769,7 @@ CASES = {
         t, "tools/sigsum-monitor",
         "            prov.verify_record(record.encode(), a.record_sigs, pinned, [], pathlib.Path(s))\n",
         "            pass\n"),
-                                 "FAIL reprovision refuses a record signed by another fleet's keys"),
+                                 "FAIL reprovision refuses a record with one signature"),
     "monitor-srk-differ": (["transparency"], lambda t: edit(
         t, "tools/sigsum-monitor", "    if fields[\"srk_name\"] == anchor_srk(g):\n", "    if False:\n"),
                            "FAIL reprovision refuses the anchor's srk"),
@@ -2748,7 +2818,7 @@ CASES = {
     "monitor-enrol-record-signature": (["transparency"], lambda t: edit(
         t, "tools/sigsum-monitor", "            prov.verify_record(record.encode(), a.record_sigs, pinned, [], pathlib.Path(s))\n",
         "            pass\n"),
-        "FAIL enrol --from-provisioning refuses a record naming another fleet"),
+        "FAIL reprovision refuses a record with one signature"),
     "monitor-enrol-record-sigs-needed": (["transparency"], lambda t: edit(
         t, "tools/sigsum-monitor", '    if not a.record_sigs:\n        raise Unexaminable(f"enrol {what} needs --record-sigs")\n',
         ""),
@@ -2780,7 +2850,7 @@ CASES = {
     "monitor-default-path-shipped": (["transparency"], lambda t: edit(
         t, "tools/sigsum-monitor", '        want = "SEAMS=1" if given else "SEAMS=0"\n',
         '        want = "SEAMS=1"\n'),
-        "FAIL the shipped builds at the default paths pass the build check"),
+        "FAIL a seams binary at a default path is refused"),
     # M11 plan C3: the spool, its child, the clock, the floor and the custodian's commands.
     "monitor-first-wins": (["transparency"], lambda t: edit(
         t, "tools/sigsum-monitor", '        win = verdicts.index("verified")\n',
@@ -2831,7 +2901,7 @@ CASES = {
         '            if release_seq < M10_RELEASE_SEQ:\n'),
         'FAIL floor: 3 then 2 in one capture is a downgrade'),
     "monitor-spool-deadline": (["transparency"], lambda t: edit(
-        t, "tools/sigsum-monitor", '        out, err = p.communicate(job, timeout=a.spool_deadline)\n',
+        t, "tools/sigsum-monitor", '        out, err = p.communicate(job, timeout=deadline)\n',
         '        out, err = p.communicate(job, timeout=None)\n'),
         'FAIL a hung spool child: spool-timeout, the log side reported, the spool as before'),
     "monitor-reanchor-fresh": (["transparency"], lambda t: edit(
@@ -3756,8 +3826,8 @@ CASES = {
         '    if False:'),
         'FAIL receive deny: key A (gw1) shipping a segment naming gateway B is refused, no file, counted'),
     "monitorhost-receive-count-cap": (["pins"], lambda t: edit(
-        t, "tools/monitorhost", 'len(os.listdir(segs)) >= INBOX_MAX',
-        'len(os.listdir(segs)) > INBOX_MAX'),
+        t, "tools/monitorhost", 'held >= share',
+        'held > share'),
         "FAIL matrix: a count-cap refusal since the last tick is the next tick's exit-2 alert"),
     "monitorhost-tick-entry-links": (["pins"], lambda t: edit(
         t, "tools/monitorhost", '    if st.st_nlink != 1:',
@@ -4156,16 +4226,16 @@ CASES = {
         ':'),
         'FAIL deny: ship-rotations: the monitor behind the shipper'),
     "rehearse-reboot-cut-boot": (["pins"], lambda t: edit(
-        t, 'tools/rehearse-deploy', 'int(after) > int(before)',
-        'int(after) >= int(before)'),
+        t, 'tools/rehearse-deploy', '    return after[0] != before[0] and after[1] > before[1]',
+        '    return after[1] > before[1]'),
         'FAIL deny: ship-reboot-cut: the same boot'),
     "rehearse-reboot-cut-gap": (["pins"], lambda t: edit(
         t, 'tools/rehearse-deploy', 'if c in ("gap", "failed", "conflict")]',
         'if c in ()]'),
         'FAIL deny: ship-reboot-cut: a gap'),
     "rehearse-cleared-arose": (["pins"], lambda t: edit(
-        t, 'tools/rehearse-deploy', '    if not key or f"CAUSE unverified-tail {key} " not in f.get("before", "") + " ":\n',
-        '    if False:\n'),
+        t, 'tools/rehearse-deploy', 'if not key or key != tail_key(f.get("before", ""), gateway, f.get("boot", "")):',
+        'if not key:'),
         'FAIL deny: ship-cleared: no standing cause arose'),
     "rehearse-cleared-gone": (["pins"], lambda t: edit(
         t, 'tools/rehearse-deploy', '    if f"CAUSE unverified-tail {key} " in f.get("after", "") + " ":\n',
@@ -4248,9 +4318,9 @@ CASES = {
         'for name in sorted(set(os.listdir(node)) - {"image.toml"}):'),
         'FAIL deny: rebuild inputs: nothing of the node directory'),
     "rehearse-stub-token": (["pins"], lambda t: edit(
-        t, 'tools/rehearse-deploy', '        token = self.headers.get("Authorization") == "Bearer " + (d / "token").read_text().strip()\n',
-        '        token = True\n'),
-        'FAIL allow: the stub records each notification'),
+        t, 'tools/rehearse-deploy', 'out.append({"token": r["auth"] == want,',
+        'out.append({"token": True,'),
+        'FAIL allow: the stub prints one record for each notification'),
     "rehearse-shim-hold": (["pins"], lambda t: edit(
         t, 'tools/rehearse-deploy', 'if os.path.exists({hold!r}):\n',
         'if False:\n'),
@@ -4709,6 +4779,1047 @@ CASES = {
         t, 'tools/check-pins', '        out.append(f"P49 {TAG_LIST}: cannot read the list or its .sig ({e})")\n',
         ''),
         'FAIL P49 the tag list without its signature'),
+    # M11 review 1: the fixes' controls.
+    "monitor-lock-run": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', 'LOCKED = ("enrol", "receive", "run", "ack",',
+        'LOCKED = ("enrol", "receive", "ack",'),
+        'FAIL a custodian command during a run is refused, naming the run'),
+    "monitor-lock-drop-spool": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '"clear", "drop-spool", "reanchor", "migrate", "drop-capture",\n          "enrol-rebuilder"',
+        '"clear", "reanchor", "migrate", "drop-capture",\n          "enrol-rebuilder"'),
+        'FAIL every state-writing command refuses while another holds the lock'),
+    "monitor-lock-unopenable": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '        raise Unexaminable(f"the monitor state {d}: its lock cannot be opened ({e.strerror}); {d}/state.json was not "\n                           "read")\n',
+        '        return -1\n'),
+        'FAIL a lock that cannot be opened is a refusal'),
+    "monitor-lock-busy-cause": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '                if a.command != "run":\n                    raise\n',
+        '                if True:\n                    raise\n'),
+        "FAIL run under a custodian's lock: busy"),
+    "monitor-flood-once": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '            sp["refused"] += not marked(g, f"{gw}:conflict-flood", sha256(data).hex())\n',
+        '            sp["refused"] += 1\n'),
+        'FAIL a conflict-flood segment offered again is counted once'),
+    "monitor-stand-mark": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '            if mark is None or c.get("mark") != mark:\n',
+        '            if True:\n'),
+        'FAIL a conflict-flood segment offered again is counted once'),
+    "monitor-quota-once": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '                                                     f"of its {a.spool_quota}", now, sha256(data).hex())\n',
+        '                                                     f"of its {a.spool_quota}", now)\n'),
+        'FAIL a segment refused at the quota, offered again, is counted once'),
+    "monitor-drop-segment-reason": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '        raise Unexaminable("drop-segment needs a non-empty --reason")\n',
+        '        pass\n'),
+        'FAIL drop-segment refuses without a reason'),
+    "monitor-drop-segment-nofollow": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)\n',
+        '            fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK, dir_fd=parent)\n'),
+        'FAIL drop-segment refuses a symlinked entry'),
+    "monitor-drop-segment-cap": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '            elif len(kept) >= QUARANTINE_MAX:\n',
+        '            elif len(kept) > QUARANTINE_MAX:\n'),
+        'FAIL drop-segment refuses once the quarantine holds 8'),
+    "monitor-drop-segment-kept": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '                write_durable(q / name, data)\n',
+        '                pass\n'),
+        'FAIL drop-segment quarantines the named inbox entry'),
+    "monitor-drop-segment-recorded": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '        state["cleared"] += [entry]\n',
+        ''),
+        'FAIL drop-segment quarantines the named inbox entry'),
+    "monitor-clear-behind": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '        if kept["fork"] is not None and not holds(kept, kept["read"]):\n',
+        '        if False:\n'),
+        'FAIL clear of the first stream leaves a regressed candidate readable'),
+    "monitor-clear-keeps-read": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '        if kept["fork"] is not None and not holds(kept, kept["read"]):\n',
+        '        if kept["fork"] is not None:\n'),
+        'FAIL clear in an ordinary conflict keeps the read position'),
+    "monitor-tail-every-boot": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '        if seq != "0" or (i == 0 and (g["anchor"] is None or fresh)):\n',
+        '        if seq != "0" or not (i == 0 and skipped):\n'),
+        'FAIL a rotation, then a new-key capture at reset + 1'),
+    "monitor-tail-first-boot": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '        if seq != "0" or (i == 0 and (g["anchor"] is None or fresh)):\n',
+        '        if seq != "0" or (i == 0 and fresh):\n'),
+        'FAIL a new gateway from its record, then its first capture at reset 1'),
+    "monitor-sweep": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    for gw in examined:\n        sweep(d, gw, state["gateways"][gw])\n',
+        ''),
+        'FAIL a spool child within its deadline consumes the spool'),
+    "monitor-sweep-keeps-referenced": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '        if name not in keep and name.endswith((".seg", ".new")):\n',
+        '        if name.endswith((".seg", ".new")):\n'),
+        'FAIL a size above the head, cosigned before receipt: exit 2, then 0'),
+    "monitor-sweep-spool-names": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '        if name not in keep and name.endswith((".seg", ".new")):\n',
+        '        if name not in keep:\n'),
+        'FAIL run removes the spool files its state does not name'),
+    "monitor-downgrade-group": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '                verdict = "downgrade"\n',
+        '                verdict = "pending"\n'),
+        'FAIL an acceptance below the floor shows group=downgrade'),
+    "monitor-gateway-isolated": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '            causes.append(failed)\n            continue\n',
+        '            causes.append(failed)\n            break\n'),
+        "FAIL one gateway's broken spool entry is its own cause"),
+    "monitor-gateway-share": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', 'max(0.0, end - time.monotonic()) / (len(todo) - i))',
+        'max(0.0, end - time.monotonic()))'),
+        "FAIL one gateway's hung verification spends its share"),
+    "monitor-rebuilder-release-key": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '        if raw.hex() == release_key:\n',
+        '        if False:\n'),
+        'FAIL enrol-rebuilder refuses the release signing key'),
+    "monitor-rebuilder-watched-key": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '        if sha256(raw).hex() in watched:\n',
+        '        if False:\n'),
+        'FAIL enrol-rebuilder refuses a watched submitter key as its submitter key'),
+    "monitor-audit-verify-isolated": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '[sys.executable, "-I", "-B", str(AUDIT_VERIFY)]',
+        '[sys.executable, "-B", str(AUDIT_VERIFY)]'),
+        'FAIL audit-verify runs isolated from PYTHONPATH'),
+    "monitor-record-responses": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    record_response(base, path, body)\n',
+        ''),
+        'FAIL a recorded run replays to the recorded state and status, the log gone (T56)'),
+    "monitor-replay-no-network": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    a.log_url = [f"{k}=file://{(rec / \'log\' / k).resolve()}" for k in sorted(meta["urls"])]\n',
+        '    a.log_url = [f"{k}={v}" for k, v in sorted(meta["urls"].items())]\n'),
+        'FAIL a recorded run replays to the recorded state and status, the log gone (T56)'),
+    "monitor-replay-compares": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    if differs:\n',
+        '    if False:\n'),
+        'FAIL replay refuses a tree head with one byte changed'),
+    "monitor-replay-state": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '        ("state.json", (d / "state.json").read_bytes() == want["state.json"]),\n',
+        ''),
+        'FAIL replay refuses a record whose state after the run is another'),
+    "monitor-replay-new-dir": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '        raise Unexaminable(f"replay: {d} exists; a record is replayed in a new directory")\n',
+        '        pass\n'),
+        'FAIL replay refuses a directory that exists'),
+    "monitor-replay-policy": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    if policy != a.policy_text:\n',
+        '    if False:\n'),
+        'FAIL replay refuses a record made under another trust policy'),
+    "monitor-record-exists": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '        raise Unexaminable(f"run --record: {rec} exists; a run\'s record is a new directory")\n',
+        '        pass\n'),
+        'FAIL run --record refuses a directory that exists'),
+    "monitor-record-bound": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '        if rec["held"] > RECORD_MAX:\n',
+        '        if False:\n'),
+        'FAIL a record at RECORD_MAX is whole, one byte past it incomplete, and replay refuses that'),
+    "monitor-record-bound-edge": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '        if rec["held"] > RECORD_MAX:\n',
+        '        if rec["held"] >= RECORD_MAX:\n'),
+        'FAIL a record at RECORD_MAX is whole, one byte past it incomplete, and replay refuses that'),
+    "monitor-replay-incomplete": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    if (rec / "incomplete").exists():\n',
+        '    if False:\n'),
+        'FAIL a record at RECORD_MAX is whole, one byte past it incomplete, and replay refuses that'),
+    "monitor-record-loud": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    causes += [("other", None, f"the run\'s record {a.record}: {why}") for why in record_problems()\n               if not why.startswith(RECORD_BOUND)]\n',
+        ''),
+        'FAIL a record that cannot be written is a cause, and the run does its work'),
+    "monitor-ledger-verified": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    out = run_tool(a.policy_bin_path, ["verify", "--ledger", new, "--keys-pub", str(d / "fleets" / name / "keys-pub")])\n',
+        '    out = "policy: ledger verifies\\n"\n'),
+        'FAIL ledger refuses a copy that does not verify'),
+    "monitor-ledger-reason": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '        raise Unexaminable("ledger needs a non-empty --reason")\n',
+        '        pass\n'),
+        'FAIL ledger refuses without a reason'),
+    "monitorhost-receive-share-cap": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '            if why is None and held >= share:\n',
+        '            if why is None and held > share:\n'),
+        "FAIL matrix: a count-cap refusal since the last tick is the next tick's exit-2 alert"),
+    "monitorhost-receive-share-own": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', 'if m and m[2] == gateway)\n',
+        'if m)\n'),
+        "FAIL receive: the other gateway's segment is stored while the first one's share is full"),
+    "monitorhost-receive-share-split": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '    return INBOX_MAX // len(gateways)\n',
+        '    return INBOX_MAX\n'),
+        "FAIL receive: a gateway's share of the cap (half of it between two gateways) is taken"),
+    "monitorhost-receive-keys": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '    if not lines or len(gateways) != len(lines) or gateway not in gateways or len(gateways) > INBOX_MAX:\n',
+        '    if not lines:\n'),
+        'FAIL receive deny: a gateway the AuthorizedKeysFile does not name, and a missing file, are refused'),
+    "monitorhost-receive-temp": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '                if ENTRY_TEMP.fullmatch(name):\n                    os.unlink(name, dir_fd=segs)\n',
+        '                pass\n'),
+        "FAIL receive: a dead receive's temp file is removed and takes no place in the inbox"),
+    "monitorhost-ship-key-copy": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', 'safecopy.copy_in(path, pathlib.Path(d) / "key", KEY_FILE_MAX).read_text().split()',
+        'pathlib.Path(path).read_text().split()'),
+        'FAIL install deny: a shipping key file that is a link is not followed'),
+    "monitorhost-ship-key-gateways": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '    if len(blobs) > INBOX_MAX:\n',
+        '    if False:\n'),
+        'FAIL install deny: more gateways than the inbox has entries'),
+    "monitorhost-tick-state-dirsync": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '    os.replace(tmp, p)\n    fd = os.open(p.parent, os.O_RDONLY)\n    try:\n        os.fsync(fd)\n    finally:\n        os.close(fd)\n',
+        '    os.replace(tmp, p)\n'),
+        'FAIL tick.json is written, renamed, and its directory synced'),
+    "monitorhost-evidence-keep": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', 'len(old) >= EVIDENCE_KEEP or',
+        'len(old) > EVIDENCE_KEEP or'),
+        "FAIL evidence: with 72 ticks kept, the oldest goes and this tick's is added"),
+    "monitorhost-evidence-bytes": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', 'evidence_size(top) > a.evidence_max',
+        'False'),
+        'FAIL evidence: past the byte bound the oldest go until what is left fits'),
+    "monitorhost-evidence-record": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '    record = ["--record", str(ev.dir / "run")] if ev.dir is not None else []\n',
+        '    record = []\n'),
+        "FAIL loopback: the tick unit's ExecStart, run as rendered, hands the inbox entry"),
+    "monitorhost-evidence-loud": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '        if ("cause", "other", "cause:other:-:evidence", "-") not in self.items:\n            self.items.append(("cause", "other", "cause:other:-:evidence", "-"))\n',
+        ''),
+        "FAIL evidence deny: evidence that cannot be kept is the tick's alert"),
+    "monitorhost-tick-vanished": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '            except FileNotFoundError:\n                # `drop-segment` took it since the listing: nothing waits behind it.\n',
+        '            except IsADirectoryError:\n'),
+        'FAIL tick: an entry that left the inbox during the tick is skipped'),
+    "monitor-receive-capture-max": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    if len(data) > CAPTURE_MAX:\n        raise Unexaminable(f"receive: {path} is more than',
+        '    if False:\n        raise Unexaminable(f"receive: {path} is more than'),
+        'FAIL receive refuses a file over CAPTURE_MAX'),
+    "monitor-receive-header": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    if not m:\n        raise Unexaminable(f"receive: {path} does not begin',
+        '    if False:\n        raise Unexaminable(f"receive: {path} does not begin'),
+        'FAIL receive refuses a file without a segment header'),
+    "monitor-receive-length": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    if len(body) != length:\n',
+        '    if False:\n'),
+        'FAIL receive refuses a header whose length is not the bytes held'),
+    "monitor-receive-nonce-zero": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    if nonce == ZERO_NONCE and gen != 0:\n',
+        '    if False:\n'),
+        'FAIL receive refuses nonce 0 past generation 0'),
+    "monitor-receive-header-offset": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    if 0 < offset < header_len(gen, nonce):\n',
+        '    if False:\n'),
+        "FAIL receive refuses an offset one byte inside the generation's header line"),
+    "monitor-receive-header-offset-edge": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    if 0 < offset < header_len(gen, nonce):\n',
+        '    if 0 < offset <= header_len(gen, nonce):\n'),
+        'FAIL receive takes an offset just past the header line'),
+    "monitor-receive-hole": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '        if "hole" in kinds:\n',
+        '        if False:\n'),
+        'FAIL drop-segment quarantines the named inbox entry, records it, and the next segment flows'),
+    "monitor-spool-hole-gap": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '        if e["start"] > lo or (prev is not None and e["gen"] != prev + 1):\n',
+        '        if False:\n'),
+        'FAIL a hole in the spooled stream is a gap'),
+    "monitor-anchor-last-line": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    if anchor is None or anchor != lines_of(data[:end], start)[-1][2].decode(errors="replace"):\n',
+        '    if anchor is None:\n'),
+        "FAIL an anchor that is not the cut's last line is not taken"),
+    "monitor-state-version": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    if state["version"] != STATE_VERSION or not all(set(g) == GATEWAY_KEYS for g in state["gateways"].values()):\n',
+        '    if not all(set(g) == GATEWAY_KEYS for g in state["gateways"].values()):\n'),
+        'FAIL a state of another version is refused'),
+    "monitor-state-gateway-keys": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    if state["version"] != STATE_VERSION or not all(set(g) == GATEWAY_KEYS for g in state["gateways"].values()):\n',
+        '    if state["version"] != STATE_VERSION:\n'),
+        'FAIL a state whose gateway has an unknown member is refused (D9)'),
+    "monitor-child-partial": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', 'set(result) != {"gateways"} or set(result["gateways"]) != {gw} \\\n',
+        'set(result) != {"gateways"} \\\n'),
+        "FAIL a spool result without the gateway's entry: other"),
+    "monitor-rebuilder-two-keys": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    if pub == submitter or {pub, submitter} & enrolled:\n',
+        '    if {pub, submitter} & enrolled:\n'),
+        'FAIL enrol-rebuilder refuses one key in both roles'),
+    "monitor-rebuilder-enrolled-once": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    if pub == submitter or {pub, submitter} & enrolled:\n',
+        '    if pub == submitter:\n'),
+        'FAIL enrol-rebuilder refuses a key enrolled before, in either role'),
+    "monitor-sigsum-go-version": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    if version != SIGSUM_GO_VERSION:\n',
+        '    if False:\n'),
+        'FAIL receive-attestation refuses sigsum-go of another version'),
+    "monitor-status-slot": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '"version": int(acc[1]), "slot": acc[2],',
+        '"version": int(acc[1]), "slot_": acc[2],'),
+        "FAIL reanchor's boot updates the status (F55)"),
+    "monitor-unrebuilt-at-grace": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '        if not matched(state, c) and now - r["time"] >= REBUILD_GRACE:\n',
+        '        if not matched(state, c) and now - r["time"] > REBUILD_GRACE:\n'),
+        'FAIL unrebuilt is raised at exactly REBUILD_GRACE'),
+    "monitor-zero-items": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    for gw in sorted(state["gateways"]):\n        g = state["gateways"][gw]\n        causes += [(c["code"]',
+        '    causes += [] if todo else [("other", None, "spool verification: nothing was verified")]\n    for gw in sorted(state["gateways"]):\n        g = state["gateways"][gw]\n        causes += [(c["code"]'),
+        'FAIL bundles accounted, the checkpoint advanced'),
+    "monitor-log-side-first": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    add_findings(state, unrebuilt(state, now))\n    save_state(d, state)\n',
+        '    save_state(d, state)\n'),
+        'FAIL unrebuilt is raised a second after REBUILD_GRACE'),
+    "monitorhost-receive-header": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '    if not m:\n        return "it does not begin with a kozane-segment v1 header line"\n',
+        '    if False:\n        return ""\n'),
+        'FAIL receive deny: no segment header line is refused, nothing stored'),
+    "monitorhost-receive-length": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '    if int(m[5]) != len(data) - nl - 1:\n',
+        '    if False:\n'),
+        'FAIL receive deny: a header whose length= is one more than the bytes held is refused, nothing stored'),
+    "monitorhost-receive-capture-max": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '    if len(data) > CAPTURE_MAX:\n        return f"more than CAPTURE_MAX',
+        '    if False:\n        return f"more than CAPTURE_MAX'),
+        'FAIL receive deny: CAPTURE_MAX + 1 bytes leaves no file and no temp'),
+    "monitorhost-receive-gateway-name": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '        raise Refused(f"monitorhost: receive: {gateway!r} is not a gateway name")\n',
+        '        pass\n'),
+        'FAIL receive deny: a gateway argument that is no gateway name is refused, nothing stored'),
+    "monitorhost-tick-entry-size": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '    if st.st_size > CAPTURE_MAX:\n',
+        '    if False:\n'),
+        'FAIL tick deny: an entry of CAPTURE_MAX + 1 bytes is never handed to sigsum-monitor, and kept'),
+    "monitorhost-tick-not-an-entry": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '                items.append(("cause", "receive-failed", f"cause:receive-failed:-:{name}", "-"))\n',
+        ''),
+        'FAIL tick deny: a file in the inbox that is no entry is an alert'),
+    "monitorhost-tick-blocked": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '            blocked.add(gw)\n',
+        ''),
+        "FAIL tick deny: a gateway's later entry waits behind its failed one"),
+    "monitorhost-tick-exit2-other": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '    if r.returncode == 2 and not any(i[0] == "cause" for i in items):\n',
+        '    if False:\n'),
+        'FAIL tick deny: exit 2 with no CAUSE line is not a heartbeat'),
+    "monitorhost-tick-state-shape": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '    if set(s) != {"notified", "refused"}:\n',
+        '    if False:\n'),
+        'FAIL tick deny: a tick.json of another shape is an alert'),
+    "monitorhost-tick-saved-after-delivery": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '    if not ok:\n        return 1\n    save_tick_state(a, {"notified": idents, "refused": prev["refused"] if refused is None else refused})\n    return 0\n',
+        '    save_tick_state(a, {"notified": idents, "refused": prev["refused"] if refused is None else refused})\n    if not ok:\n        return 1\n    return 0\n'),
+        'FAIL real path deny: an alert the service refused (503) is not marked notified'),
+    "monitorhost-notify-truncated": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '    head = REQUEST_HEAD.fullmatch(lines[0]) if lines and not truncated else None\n',
+        '    head = REQUEST_HEAD.fullmatch(lines[0]) if lines else None\n'),
+        'FAIL notify deny: a request cut at REQUEST_MAX is an alert'),
+    "monitorhost-notify-exit": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '        exit_code = head[1] if head[1] in EXITS else "other"\n',
+        '        exit_code = head[1]\n'),
+        'FAIL real path: kozane-notify normalises an out-of-range exit and an over-long cause to other'),
+    "monitorhost-notify-private-size": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '    if len(data) > limit:\n        raise Refused(f"{path.name} is larger than {limit} bytes")\n',
+        ''),
+        'FAIL notify deny: a token file over its bound is not read past it'),
+    "monitorhost-notify-socket-dir": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_gid != clients \\\n            or stat.S_IMODE(st.st_mode) != 0o750:\n',
+        '    if False:\n'),
+        'FAIL case_guards: TimeoutExpired'),
+    "monitorhost-notify-socket-file": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '        if not stat.S_ISSOCK(os.lstat(path).st_mode):\n',
+        '        if False:\n'),
+        'FAIL case_guards: TimeoutExpired'),
+    "monitorhost-seam-options": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '        if seams and not a.seam.seamed:\n',
+        '        if False:\n'),
+        'FAIL seam deny: tick --monitor without --root and --trusted-uid is refused before anything runs'),
+    "monitorhost-install-clients-members": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '        if name == clients and members - {mon}:\n',
+        '        if False:\n'),
+        'FAIL install deny: another member in kozane-notify-clients'),
+    "monitorhost-install-inbox-groups": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '        if inbox in members:\n',
+        '        if False:\n'),
+        'FAIL install deny: kozane-inbox a member of another group'),
+    "monitorhost-install-key-shape": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '        raise Refused(f"monitorhost: --ship-key {gateway} {path} is not one ssh-ed25519 public key")\n',
+        '        pass\n'),
+        'FAIL install deny: a shipping key of another type'),
+    "monitorhost-install-token-shape": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '    if not text or len(text) > TOKEN_MAX or not all(0x21 <= ord(ch) < 0x7F for ch in text):\n',
+        '    if False:\n'),
+        'FAIL install deny: a token with a space'),
+    "monitorhost-install-key-twice": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '        if blob in blobs.values() or gateway in blobs:\n',
+        '        if False:\n'),
+        'FAIL install deny: one key shipping for two gateways'),
+    "monitorhost-install-uid-base": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '        raise Refused(f"monitorhost: --uid-base {a.uid_base} is outside 1000-60000")\n    plan = accounts(a.uid_base)\n',
+        '        pass\n    plan = accounts(a.uid_base)\n'),
+        'FAIL install deny: --uid-base 999'),
+    "monitorhost-install-budget": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '    why = budget_problem(units["kozane-monitor.service"], units["kozane-monitor.timer"], consts["ACCOUNT_DEADLINE"],\n                         consts["SPOOL_DEADLINE"], NOTIFY_TIMEOUT)\n',
+        '    why = None\n'),
+        'FAIL install deny (T86): deadlines that sum to TimeoutStartSec refuse the install'),
+    "monitorhost-loopback-budget": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '    why = budget_problem(units[REHEARSAL_TICK_UNIT], unit_files()["kozane-monitor.timer"], consts["ACCOUNT_DEADLINE"],\n                         consts["SPOOL_DEADLINE"], NOTIFY_TIMEOUT)\n',
+        '    why = None\n'),
+        "FAIL install --prefix deny (T86): the same deadlines refuse the loopback's install"),
+    "monitor-replay-status": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '        ("status.json", (d / "status.json").read_bytes() == want["status.json"]),\n',
+        ''),
+        'FAIL replay refuses a record whose status after the run is another'),
+    "monitor-replay-exit": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '        (f"the exit code ({rc}, recorded {want_rc.strip()})", f"{rc}\\n" == want_rc),\n',
+        ''),
+        'FAIL replay refuses a record whose exit code is another'),
+    "monitor-replay-findings": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '        ("the findings and causes printed", outline(out.getvalue()) == outline(want_out))) if not same]\n',
+        '        ) if not same]\n'),
+        'FAIL replay refuses a record whose printed findings are others'),
+    "monitor-fixture-header": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    return f"kozane-vm: generation gen={gen} nonce={nonce}\\n".encode()\n',
+        '    return f"kozane-vm: generation  gen={gen} nonce={nonce}\\n".encode()\n'),
+        "FAIL the generation header the monitor expects is the launcher's fixture"),
+    "rotate-floor-cap-follows-refusal": (["host"], lambda t: edit(
+        t, 'host/crates/kozane-vm/src/serial.rs', '        let max = self.limit.map_or(LOG_MAX, |l| l.min(LOG_MAX));\n',
+        '        let max = LOG_MAX;\n'),
+        'a_refused_rotation_caps_the_generation_short_of_the_free_space_and_marks_the_drop ... FAILED'),
+    "rotate-floor-drop-marker": (["host"], lambda t: edit(
+        t, 'host/crates/kozane-vm/src/serial.rs', '        if first && len.saturating_add(mark) <= max { FULL_MARK.to_vec() } else { Vec::new() }\n',
+        '        let _ = (first, mark);\n        Vec::new()\n'),
+        'a_refused_rotation_caps_the_generation_short_of_the_free_space_and_marks_the_drop ... FAILED'),
+    "rotate-floor-keeps-half": (["host"], lambda t: edit(
+        t, 'host/crates/kozane-vm/src/serial.rs', '            self.limit = Some(len.saturating_add((self.free)(&self.log)? / 2));\n',
+        '            self.limit = Some(len.saturating_add((self.free)(&self.log)?));\n'),
+        'a_refused_rotation_caps_the_generation_short_of_the_free_space_and_marks_the_drop ... FAILED'),
+    "rotate-floor-full-is-final": (["host"], lambda t: edit(
+        t, 'host/crates/kozane-vm/src/serial.rs', '        if self.full {\n            self.dropped =',
+        '        if self.full && chunk.is_empty() {\n            self.dropped ='),
+        'a_full_generation_takes_nothing_more_however_small ... FAILED'),
+    "rotate-floor-grant-lifts-cap": (["host"], lambda t: edit(
+        t, 'host/crates/kozane-vm/src/serial.rs', '        self.limit = None;\n        self.cap.rotated();\n',
+        '        self.cap.rotated();\n'),
+        'a_granted_rotation_lifts_the_cap_and_the_next_generation_counts_the_dropped_bytes ... FAILED'),
+    "rotate-floor-grant-resumes": (["host"], lambda t: edit(
+        t, 'host/crates/kozane-vm/src/serial.rs', '        self.limit = None;\n        self.cap.rotated();\n',
+        '        self.limit = None;\n'),
+        'a_granted_rotation_lifts_the_cap_and_the_next_generation_counts_the_dropped_bytes ... FAILED'),
+    "rotate-floor-asks-while-dropping": (["host"], lambda t: edit(
+        t, 'host/crates/kozane-vm/src/serial.rs', '            if let Some(next) = ask()? {\n                self.granted(next);\n            }\n',
+        ''),
+        'a_granted_rotation_lifts_the_cap_and_the_next_generation_counts_the_dropped_bytes ... FAILED'),
+    "rotate-floor-boundary": (["host"], lambda t: edit(
+        t, 'host/crates/kozane-vm/src/rotate.rs', '    if len < at || dir.free()? < floor {',
+        '    if len < at || dir.free()? <= floor {'),
+        'one_byte_below_the_floor_is_refused_and_exactly_the_floor_rotates ... FAILED'),
+    "rotate-answer-dontwait": (["host"], lambda t: edit(
+        t, 'host/crates/kozane-vm/src/rotate.rs', 'libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT',
+        'libc::MSG_NOSIGNAL'),
+        'a_reader_that_takes_no_answer_fails_instead_of_holding_the_launcher ... FAILED'),
+    "rotate-empty-datagram": (["host"], lambda t: edit(
+        t, 'host/crates/kozane-vm/src/rotate.rs', ' && hung_up(sock)? {',
+        ' {'),
+        'an_empty_datagram_from_a_live_reader_fails_the_reader ... FAILED'),
+    "rotate-fixture-header": (["host"], lambda t: edit(
+        t, 'host/crates/kozane-vm/src/rotate.rs', '    format!("{HEADER}gen={generation} nonce={}\\n", hex(nonce))',
+        '    format!("{HEADER}gen={generation}  nonce={}\\n", hex(nonce))'),
+        'the_fixture_files_are_what_the_launcher_writes_and_reads ... FAILED'),
+    "rotate-fixture-counter": (["host"], lambda t: edit(
+        t, 'host/crates/kozane-vm/src/rotate.rs', '    format!("gen={generation}\\n")\n}\n\npub fn sidecar_text',
+        '    format!("gen={generation}\\n\\n")\n}\n\npub fn sidecar_text'),
+        'the_fixture_files_are_what_the_launcher_writes_and_reads ... FAILED'),
+    "rotate-fixture-sidecar": (["host"], lambda t: edit(
+        t, 'host/crates/kozane-vm/src/rotate.rs', '    format!("gen={generation}\\nnonce={}\\n", hex(nonce))',
+        '    format!("gen={generation}\\nnonce: {}\\n", hex(nonce))'),
+        'the_fixture_files_are_what_the_launcher_writes_and_reads ... FAILED'),
+    "rotate-floor-ignored": (["host"], lambda t: edit(
+        t, 'host/crates/kozane-vm/src/rotate.rs', '    if len < at || dir.free()? < floor {',
+        '    if len < at {'),
+        'below_the_free_space_floor_the_launcher_refuses ... FAILED'),
+    "capture-ship-current-only": (["pins"], lambda t: edit(
+        t, 'tools/capture-ship', '    if not got and not current:\n',
+        '    if False:\n'),
+        'FAIL ship deny F5: a lost generation below the current one'),
+    "capture-ship-closed-midline": (["pins"], lambda t: edit(
+        t, 'tools/capture-ship', '    if not data and closed:\n',
+        '    if False:\n'),
+        "FAIL ship F12: a closed generation's bytes without a newline"),
+    "capture-ship-sweep": (["pins"], lambda t: edit(
+        t, 'tools/capture-ship', '            sweep(logs, gen)\n',
+        '            pass\n'),
+        "FAIL ship F13: generations below the state's"),
+    "capture-ship-nonce": (["pins"], lambda t: edit(
+        t, 'tools/capture-ship', '        if sides[gen] != state["nonce"]:\n',
+        '        if False:\n'),
+        "FAIL ship deny F13: a state whose nonce is not this directory's"),
+    "capture-ship-sidecar-gone": (["pins"], lambda t: edit(
+        t, 'tools/capture-ship', '        if gen not in sides:\n',
+        '        if False:\n'),
+        "FAIL ship deny T3: the shipped generation's sidecar gone"),
+    "capture-ship-orphan": (["pins"], lambda t: edit(
+        t, 'tools/capture-ship', '    if orphans:\n',
+        '    if False:\n'),
+        'FAIL ship deny F13: a renamed generation without its sidecar (no state yet)'),
+    "capture-ship-conf-check": (["pins"], lambda t: edit(
+        t, 'tools/capture-ship', '    if problem:\n',
+        '    if False:\n'),
+        "FAIL ship deny S8: ship.conf's island '192.0.2.13;id'"),
+    "capture-ship-answer-bound": (["pins"], lambda t: edit(
+        t, 'tools/capture-ship', '                        kept[key.fileobj] = (kept[key.fileobj] + b)[:ANSWER_MAX + 1]\n',
+        '                        kept[key.fileobj] = kept[key.fileobj] + b\n'),
+        'FAIL ship S8: of megabytes on either stream 257 bytes are held'),
+    "capture-ship-answer-escaped": (["pins"], lambda t: edit(
+        t, 'tools/capture-ship', '{(err or out)[:ANSWER_MAX]!r}',
+        "{(err or out)[:ANSWER_MAX].decode(errors='replace')}"),
+        'FAIL ship deny S8: megabytes after the right answer'),
+    "capture-ship-ssh-absolute": (["pins"], lambda t: edit(
+        t, 'tools/capture-ship', 'SSH = H.SSH\n',
+        'SSH = "ssh"\n'),
+        "FAIL ship S8: outside the CLI's test seam both hops run /usr/bin/ssh"),
+    "capture-ship-ssh-seam": (["pins"], lambda t: edit(
+        t, 'tools/capture-ship', '            SSH = str(seam.p(H.SSH))\n',
+        '            SSH = "ssh"\n'),
+        'FAIL ship: generation 0 whole'),
+    "capture-ship-skip-unsent": (["pins"], lambda t: edit(
+        t, 'tools/capture-ship', '    if got:\n        os.close(got[0])\n        raise Refused(',
+        '    if False:\n        os.close(got[0])\n        raise Refused('),
+        'FAIL skip-generation deny: a generation whose bytes are there'),
+    "capture-ship-skip-current": (["pins"], lambda t: edit(
+        t, 'tools/capture-ship', '    if not later:\n        raise Refused(f"capture-ship: generation {gen} is the current one',
+        '    if False:\n        raise Refused(f"capture-ship: generation {gen} is the current one'),
+        'FAIL skip-generation deny: the current generation'),
+    "capture-ship-skip-record": (["pins"], lambda t: edit(
+        t, 'tools/capture-ship', '        f.write(record)\n',
+        '        pass\n'),
+        'FAIL skip-generation F5: the lost generation is passed with a record'),
+    "capture-ship-skip-reason": (["pins"], lambda t: edit(
+        t, 'tools/capture-ship', '        if skipping and not REASON.fullmatch(a.reason):\n',
+        '        if False:\n'),
+        'FAIL skip-generation deny: a reason of two lines'),
+    "capture-ship-mode": (["pins"], lambda t: edit(
+        t, 'tools/capture-ship', '    if stat.S_IMODE(st.st_mode) != 0o600:\n',
+        '    if False:\n'),
+        'FAIL ship deny: a log of mode 0644'),
+    "capture-ship-nofollow": (["pins"], lambda t: edit(
+        t, 'tools/capture-ship', '        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)\n    except FileNotFoundError:',
+        '        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)\n    except FileNotFoundError:'),
+        'FAIL ship deny: a symlinked log'),
+    "capture-ship-sidecar-reader": (["pins"], lambda t: edit(
+        t, 'tools/capture-ship', 'SIDE_TEXT = re.compile(rb"gen=(0|[1-9][0-9]{0,19})\\nnonce=([0-9a-f]{32})\\n")',
+        'SIDE_TEXT = re.compile(rb"gen=(0|[1-9][0-9]{0,19})\\nnonce=([0-9a-f]{31})\\n")'),
+        'FAIL ship: generation 0 whole'),
+    "hostspec-ship-scoped": (["pins"], lambda t: edit(
+        t, 'tools/hostspec.py', '    if "%" in text:\n        return None\n',
+        ''),
+        'FAIL install-ship deny S8: a scoped address'),
+    "hostspec-ship-user": (["pins"], lambda t: edit(
+        t, 'tools/hostspec.py', '        if not SHIP_USER.fullmatch(conf[key]):\n',
+        '        if False:\n'),
+        "FAIL ship deny S8: ship.conf's hop_user"),
+    "hostspec-ship-port": (["pins"], lambda t: edit(
+        t, 'tools/hostspec.py', '        if not SHIP_PORT.fullmatch(conf[key]) or int(conf[key]) > 65535:\n',
+        '        if False:\n'),
+        "FAIL ship deny S8: ship.conf's island_port"),
+    "hostspec-ship-island": (["pins"], lambda t: edit(
+        t, 'tools/hostspec.py', '    if ship_island(conf["island"]) is None:\n',
+        '    if False:\n'),
+        "FAIL ship deny S8: ship.conf's island '192.0.2.13;id'"),
+    "hostspec-trust-file": (["pins"], lambda t: edit(
+        t, 'tools/hostspec.py', '            raise GateError(f"{tool}: {path} is not a regular file of root\'s that only root can write")\n',
+        '            pass\n'),
+        'FAIL write-slot deny T5: a group-writable allowed_signers'),
+    "hostspec-trust-file-nofollow": (["pins"], lambda t: edit(
+        t, 'tools/hostspec.py', '        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)\n',
+        '        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)\n'),
+        'FAIL write-slot deny T5: a symlinked allowed_signers'),
+    "hostspec-status-regular": (["pins"], lambda t: edit(
+        t, 'tools/hostspec.py', '            if not stat.S_ISREG(os.fstat(fd).st_mode):\n                raise GateError(f"{tool}: --status {src} is not a regular file")\n',
+        ''),
+        'FAIL write-slot deny T5: an export that is a directory'),
+    "hostspec-status-bound": (["pins"], lambda t: edit(
+        t, 'tools/hostspec.py', '        if len(copies[name]) > STATUS_MAX:\n',
+        '        if False:\n'),
+        'FAIL write-slot deny T5: an export past STATUS_MAX'),
+    "hostspec-status-last": (["pins"], lambda t: edit(
+        t, 'tools/hostspec.py', '        if last is not None and not (isinstance(last.get("version"), int) and last.get("slot") in ("A", "B")\n                                     and isinstance(last.get("release_seq"), int)):\n',
+        '        if False:\n'),
+        'FAIL write-slot deny T5: a signed export whose last acceptance names no slot'),
+    "hostspec-status-shape": (["pins"], lambda t: edit(
+        t, 'tools/hostspec.py', '        if not isinstance(when, int) or not isinstance(releases, dict) or not isinstance(gateways, dict):\n',
+        '        if False:\n'),
+        'FAIL write-slot deny T5: a signed export whose time is a string'),
+    "hostspec-slot-fields": (["pins"], lambda t: edit(
+        t, 'tools/hostspec.py', '    if len(version) != 1 or len(digests) != 1:\n',
+        '    if False:\n'),
+        'FAIL write-slot deny T5: a current slot the policy tool prints no version for'),
+    "hostspec-client-state": (["pins"], lambda t: edit(
+        t, 'tools/hostspec.py', 'also=CLIENT_STATE)',
+        'also=())'),
+        "FAIL gate deny T119: a prefix under client-setup's state"),
+    "hostspec-parse-kv-lf": (["pins"], lambda t: edit(
+        t, 'tools/hostspec.py', '    if not text.endswith("\\n"):\n        raise ValueError("does not end with LF")\n',
+        ''),
+        'FAIL parse_kv deny T13: no final LF'),
+    "hostspec-parse-kv-count": (["pins"], lambda t: edit(
+        t, 'tools/hostspec.py', '    if len(lines) != len(keys):\n',
+        '    if False:\n'),
+        'FAIL deny: HC-pin an M9 pin'),
+    "hostspec-parse-kv-key": (["pins"], lambda t: edit(
+        t, 'tools/hostspec.py', '        if not sep or k != key:\n',
+        '        if False:\n'),
+        'FAIL parse_kv deny T13: keys out of order'),
+    "hostspec-parse-kv-value": (["pins"], lambda t: edit(
+        t, 'tools/hostspec.py', '        if not v or not all(0x21 <= ord(c) < 0x7F for c in v):\n',
+        '        if False:\n'),
+        'FAIL parse_kv deny T13: an empty value'),
+    "host-setup-reseed-gen0": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', '        if g == 0 and g not in sides:\n',
+        '        if False:\n'),
+        'FAIL reseed-gen: F14: a renamed generation 0 whose sidecar was lost gets nonce 0'),
+    "host-setup-as-gen0-traces": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', '    if traces:\n',
+        '    if False:\n'),
+        'FAIL reseed-gen: S9 deny: --as-generation-0 where generations exist'),
+    "host-setup-as-gen0-counter": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', '    if os.path.lexists(counter) and read_head(counter, 256) not in GEN_SEEDS.values():\n',
+        '    if False:\n'),
+        'FAIL reseed-gen: S9 deny: --as-generation-0 under a counter past the seed'),
+    "host-setup-as-gen0-sidecar": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', '        host.write(f"{H.LOG_DIR}/console.side.0", GEN_SIDE_0, 0o600)\n',
+        '        pass\n'),
+        'FAIL reseed-gen: S9: --as-generation-0 takes a log that begins like a header'),
+    "host-setup-named-safecopy": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', '            return safecopy.copy_in(path, pathlib.Path(d) / "copy", limit).read_bytes()\n',
+        '            return pathlib.Path(path).read_bytes()\n'),
+        'FAIL install-ship deny S10: --island-host-key naming a symlink to the key'),
+    "host-setup-ship-memory": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', 'MemoryMax={SHIP_MEMORY_MAX}\n',
+        ''),
+        "FAIL install-ship: without --prefix the service is production's own text"),
+    "host-setup-ship-island": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', '    if island is None:\n',
+        '    if False:\n        island = a.island\n    if False:\n'),
+        'FAIL install-ship deny S8: a scoped address'),
+    "host-setup-slot-version": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', '        if cur["version"] != last["version"]:\n',
+        '        if False:\n'),
+        "FAIL write-slot deny T5: a current slot of another version than the export's"),
+    "host-setup-slot-policy-seams": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', '        if info != "SEAMS=0\\n":\n',
+        '        if False:\n'),
+        'FAIL write-slot deny T5: a policy tool that reports SEAMS=1'),
+    "host-setup-slot-gateway": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', '    if not H.GATEWAY_NAME.fullmatch(conf["gateway"]):\n        raise Refused(f"host-setup: {fixed} names no gateway")\n',
+        ''),
+        'FAIL write-slot deny T5: a ship.conf naming no gateway'),
+    "host-setup-write-slot-gate": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', '        gate(host, prefix, trust_files=(H.ALLOWED_SIGNERS, H.SHIP_CONF))\n',
+        '        pass\n'),
+        'FAIL write-slot gate deny: the real release build (SEAMS=0)'),
+    "host-setup-upgrade-sha256": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', '        if digest != want:\n',
+        '        if False:\n'),
+        'FAIL install-release: kozane-vm is not the signed one'),
+    "host-setup-release-pub-set": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', '        if names != sorted(H.RELEASE_KEY_FILES):\n',
+        '        if False:\n'),
+        'FAIL install-release deny T5: a release-pub holding another file'),
+    "host-setup-header-reader": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', 'GEN_HEADER = re.compile(rb"kozane-vm: generation gen=',
+        'GEN_HEADER = re.compile(rb"kozane-vm: generation  gen='),
+        'FAIL reseed-gen: row 4'),
+    "fixture-header-byte": (["pins"], lambda t: edit(
+        t, 'tests/fixtures/generation/header', 'gen=7 nonce',
+        'gen=7  nonce'),
+        'FAIL reseed-gen: row 4'),
+    "fixture-sidecar-byte": (["pins"], lambda t: edit(
+        t, 'tests/fixtures/generation/sidecar', 'nonce=',
+        'nonce:'),
+        'FAIL reseed-gen: row 3'),
+    "nodehost-retire-nothing": (["transparency"], lambda t: edit(
+        t, 'tools/nodehost', '    if not any(os.path.lexists(p) for p in old):\n',
+        '    if False:\n'),
+        'FAIL retire-package keep/deny: T5: no package set aside'),
+    "nodehost-package-head-moved": (["transparency"], lambda t: edit(
+        t, 'tools/nodehost', '    if clean_head() != head:\n',
+        '    if False:\n'),
+        'FAIL deny T13: a commit made during the build'),
+    "nodehost-commit-file": (["transparency"], lambda t: edit(
+        t, 'tools/nodehost', '    if not re.fullmatch(r"[0-9a-f]{40}\\n", text):\n',
+        '    if False:\n'),
+        'FAIL retire-package keep/deny: T5: a current package whose commit file is no commit'),
+    "suite-crash-capture-ship": (["pins"], lambda t: edit(
+        t, 'tests/tools/test_capture_ship.py', 'def prefix_cases(base: pathlib.Path) -> list:\n    """M11 plan C8 leg 4: --prefix, past hostspec\'s prefix gate."""\n',
+        'def prefix_cases(base: pathlib.Path) -> list:\n    raise RuntimeError("planted")\n'),
+        'FAIL prefix_cases: RuntimeError: planted'),
+    "suite-crash-host-setup": (["pins"], lambda t: edit(
+        t, 'tests/tools/test_host_setup.py', 'def case_dry_run(base) -> list:\n',
+        'def case_dry_run(base) -> list:\n    raise RuntimeError("planted")\n'),
+        'FAIL case_dry_run: RuntimeError: planted'),
+    "suite-crash-nodehost": (["transparency"], lambda t: edit(
+        t, 'tests/tools/test_nodehost.py', 'def config_cases(w: World) -> list:\n',
+        'def config_cases(w: World) -> list:\n    raise RuntimeError("planted")\n'),
+        'FAIL config_cases: RuntimeError: planted'),
+    "rehearse-owned-nofollow": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'f = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)',
+        'f = os.open(name, os.O_RDONLY | os.O_NONBLOCK, dir_fd=fd)'),
+        "FAIL deny: the monitor's status export, the invoking user's file, is never read through a link"),
+    "rehearse-owned-dir-nofollow": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)',
+        'nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)'),
+        "FAIL deny: an account's file under a directory swapped for a link"),
+    "rehearse-owned-regular": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'if not stat.S_ISREG(st.st_mode):',
+        'if False:'),
+        "FAIL deny: an account's file that is not a plain file"),
+    "rehearse-owned-owner": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'if st.st_uid != uid:',
+        'if False:'),
+        "FAIL deny: an account's file owned by another uid"),
+    "rehearse-owned-bound": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'if len(data) > limit:',
+        'if False:'),
+        "FAIL deny: an account's file one byte over the bound"),
+    "rehearse-state-as-data": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    state = read_json(run, fixed, loop_ids(MH.REHEARSAL_MON)[0])\n',
+        '    state = json.loads(run.host.p(run.state["prefix"] + fixed).read_text())\n'),
+        'FAIL deny: a state.json that is a link is a refusal naming it, never a state (S1)'),
+    "rehearse-export-as-data": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'dst.write_bytes(read_owned(run, f"{MONITOR_DIR}/state/status.json", run.user()[0], H.STATUS_MAX))',
+        'dst.write_bytes((under(run, MONITOR_DIR) / "state/status.json").read_bytes())'),
+        "FAIL deny: the monitor's status export, the invoking user's file, is never read through a link"),
+    "rehearse-log-api-pub": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'root_copy(work / "testlog/api", under(run, PUB) / "log-api")',
+        'root_copy(work / "testlog/api", run.host.p(pp(run, MH.MON_DIR)) / "log-api")'),
+        "FAIL deny: root writes nothing under the monitor account's directory"),
+    "rehearse-root-copy-links": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'copy_in(src, new)',
+        'shutil.copytree(src, new) if src.is_dir() else shutil.copyfile(src, new)'),
+        'FAIL deny: root never copies through a link an account planted'),
+    "rehearse-root-copy-group": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'dmode, fmode = (0o755, 0o644) if gid is None else (0o750, 0o640)',
+        'dmode, fmode = (0o755, 0o644)'),
+        "FAIL allow: root's copy for one account's group alone: 0750 and 0640"),
+    "rehearse-clear-key-option": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', ' or k.startswith("-")]',
+        ']'),
+        'FAIL deny: a state.json whose cause key would be an option of `clear`'),
+    "rehearse-boot-seen-shape": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'if not (isinstance(boot, str) and BOOT_ID.fullmatch(boot) and type(receipt) is int and receipt >= 0):',
+        'if False:'),
+        'FAIL deny: a state.json whose last acceptance names a boot by number'),
+    "rehearse-monitor-user": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    return as_user(ids, cmd, env=dict(os.environ, HOME=str(home)), capture=True, check=False)',
+        '    return sh(cmd, capture=True, check=False)'),
+        'FAIL deny: the monitor of legs 1-3 never runs as root'),
+    "rehearse-monitor-published": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '*(published(run, a) for a in args),',
+        '*args,'),
+        "FAIL deny: the monitor is handed root's public copy, never a path of the work directory"),
+    "rehearse-user-own-account": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'if ids[0] in (0, 65534) and not self.seam.seamed:',
+        'if False:'),
+        'FAIL deny: no monitor and no rebuild as root'),
+    "rehearse-feed-mode": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '            os.fchown(f.fileno(), -1, run.user()[1])\n            os.fchmod(f.fileno(), 0o640)\n',
+        '            os.fchmod(f.fileno(), 0o644)\n'),
+        'FAIL deny: a segment of the console is never for other accounts'),
+    "rehearse-stub-cap": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '        if int(length) > limit:\n            return self.answer(413)\n',
+        ''),
+        'FAIL deny: a notification longer than PAYLOAD_MAX is refused on its Content-Length'),
+    "rehearse-stub-length": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '        if not (length.isascii() and length.isdigit() and len(length) <= 9):\n            return self.answer(411)\n',
+        ''),
+        'FAIL deny: a notification whose Content-Length is absent, no number or longer than nine digits'),
+    "rehearse-stub-dynamic-user": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '"--collect", "--quiet", "--property=DynamicUser=yes", "--",',
+        '"--collect", "--quiet", "--",'),
+        "FAIL deny: the stub's unit never runs as root"),
+    "rehearse-stub-record-shape": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '            raise Refused(f"rehearse-deploy: {STUB_UNIT} printed a line that is no delivery record: {line[:200]!r}")',
+        '            continue'),
+        "FAIL deny: a marked line of the stub's journal not JSON is refused"),
+    "rehearse-generations-seeded": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'COUNTER = re.compile(rf"gen={GEN}\\n(?:console_log=(present|absent)\\n)?")',
+        'COUNTER = re.compile(rf"gen={GEN}\\n(x)?")'),
+        "FAIL allow: generations() over the launcher's first-start directory"),
+    "rehearse-counter-grammar": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if not m or (m[1] == "0") != (m[2] is not None):',
+        '    if not m:'),
+        'FAIL deny: a counter the launcher refuses (gen=0 without its seed line) names no generation'),
+    "rehearse-generations-first-seed": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'if (f.get("counter"), f.get("seeded")) != ("0", "present"):',
+        'if False:'),
+        'FAIL deny: generations: a counter past the seed after a first start'),
+    "rehearse-generations-first-alone": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'if sides != ["0"] or renamed != [""]:',
+        'if False:'),
+        'FAIL deny: generations: a first start that left generation 1'),
+    "rehearse-generations-rotated-counter": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'if not re.fullmatch(r"[1-9]\\d*", f.get("counter", "")) or f.get("seeded"):',
+        'if False:'),
+        "FAIL deny: generations: the first start's directory where a rotation is due"),
+    "rehearse-generations-rotated-gen1": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'if sides[:2] != ["0", "1"] or renamed[:1] != ["0"]:',
+        'if False:'),
+        'FAIL deny: generations, rotated: no generation 1'),
+    "rehearse-generations-nonce1": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'if not re.fullmatch(r"[0-9a-f]{32}", f.get("side1_nonce", "")) or f["side1_nonce"] == "0" * 32:',
+        'if False:'),
+        'FAIL deny: generations, rotated: generation 1 under the zero nonce'),
+    "rehearse-generations-header": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'if f.get("header1") != "yes":',
+        'if False:'),
+        'FAIL deny: generations, rotated: generation 1 without its header'),
+    "rehearse-boot-start-cut": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    return f"{counter[0]}:{size + (len(cut_marker()) if cut else 0)}"',
+        '    return f"{counter[0]}:{size}"'),
+        'FAIL allow: the next boot begins past the cut marker'),
+    "rehearse-boot-start-nofollow": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'fd = os.open(logs / "console.log", os.O_RDONLY | os.O_NOFOLLOW)',
+        'fd = os.open(logs / "console.log", os.O_RDONLY)'),
+        "FAIL deny: the next boot's start is never read through a link"),
+    "rehearse-boot-start-counter": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if counter is None:\n        raise Refused(f"rehearse-deploy: {logs}/console.gen names no current generation")\n',
+        '    if counter is None:\n        return f"0:{size}"\n'),
+        'FAIL deny: a counter the launcher refuses (gen=0 without its seed line) names no generation'),
+    "rehearse-console-since": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '        raw = console_from(log, since)\n',
+        '        raw = console_from(log, 0)\n'),
+        "FAIL deny: an earlier boot's lines are not the boot's that was just started"),
+    "rehearse-console-signed-wait": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '(signed_after(console_view(raw), "policy: release_seq=") or time.monotonic() > signed_by)',
+        'True'),
+        "FAIL allow: the console wait goes on to the boot's signed checkpoint"),
+    "rehearse-n-boot-signed-wait": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'signed_by = time.monotonic() + (CHECKPOINT_WAIT_S if signed else 0)',
+        'signed_by = time.monotonic()'),
+        "FAIL allow: N's boot the monitor reads runs on for a signed checkpoint"),
+    "rehearse-signed-checkpoint": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'SIGNED_CHECKPOINT = re.compile(r"audit: checkpoint srk=[0-9a-f]{68} .* sig=[0-9a-f]{128}")',
+        'SIGNED_CHECKPOINT = re.compile(r"audit: checkpoint .*")'),
+        'FAIL deny: an unsigned checkpoint is no signed checkpoint after the policy lines'),
+    "rehearse-signed-after": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'any(SIGNED_CHECKPOINT.fullmatch(line) for line in lines[at + 1:])',
+        'any(SIGNED_CHECKPOINT.fullmatch(line) for line in lines)'),
+        'FAIL deny: a checkpoint before them only is no signed checkpoint after the policy lines'),
+    "rehearse-prereq-commands": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'if not p.which(name)]',
+        'if False]'),
+        'FAIL deny: prerequisites: docker not on PATH'),
+    "rehearse-prereq-files": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'for f in PREREQ_FILES if not p.exists(f)]',
+        'for f in PREREQ_FILES if False]'),
+        'FAIL deny: prerequisites: no sshd'),
+    "rehearse-prereq-sshd-dir": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'for d in PREREQ_DIRS if not p.exists(d, directory=True)]',
+        'for d in PREREQ_DIRS if False]'),
+        'FAIL deny: prerequisites: no /run/sshd'),
+    "rehearse-prereq-own-account": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if p.user[0] in (0, 65534):',
+        '    if False:'),
+        'FAIL deny: prerequisites: run as root itself'),
+    "rehearse-prereq-home": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if home:',
+        '    if False:'),
+        'FAIL deny: prerequisites: the tree under /home'),
+    "rehearse-prereq-readable": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if rc != 0 or text:',
+        '    if False:'),
+        'FAIL deny: prerequisites: a tree other accounts cannot read'),
+    "rehearse-prereq-cryptography": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if rc != 0:\n        out.append("python3 -I cannot import',
+        '    if False:\n        out.append("python3 -I cannot import'),
+        'FAIL deny: prerequisites: no cryptography for python3 -I'),
+    "rehearse-prereq-docker-user": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if rc != 0:\n        out.append(f"the invoking user cannot ask docker',
+        '    if False:\n        out.append(f"the invoking user cannot ask docker'),
+        'FAIL deny: prerequisites: docker closed to the invoking user, or no dev image'),
+    "rehearse-prereq-sigsum-verify": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '        if rc != 0 or text.strip() != m.SIGSUM_GO_VERSION:',
+        '        if False:'),
+        'FAIL deny: prerequisites: a dev image without sigsum-verify'),
+    "rehearse-prereq-sigsum-version": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '        if rc != 0 or text.strip() != m.SIGSUM_GO_VERSION:',
+        '        if rc != 0:'),
+        'FAIL deny: prerequisites: a dev image with another sigsum-go'),
+    "rehearse-prereq-ports": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'if not p.port_free(port)]',
+        'if False]'),
+        "FAIL deny: prerequisites: the loopback sshd's port taken"),
+    "rehearse-prereq-accounts": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    why = p.accounts(prefix)\n    if why:',
+        '    why = p.accounts(prefix)\n    if False:'),
+        "FAIL deny: prerequisites: the loopback's ids taken"),
+    "rehearse-prereq-units": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '            if p.unit_active(unit)]',
+        '            if False]'),
+        'FAIL deny: prerequisites: a unit left by an earlier rehearsal'),
+    "rehearse-prereq-network": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'if not p.reachable(name, port)]',
+        'if False]'),
+        'FAIL deny: prerequisites: the registry unreachable'),
+    "rehearse-prereq-foreign-id": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '                if int(f[2]) in ids and name not in MH.REHEARSAL_GROUPS:',
+        '                if False:'),
+        "FAIL deny: prerequisites: /etc/passwd holds games at one of the loopback's ids"),
+    "rehearse-prereq-port-free": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '        try:\n            s.bind(("127.0.0.1", port))\n        except OSError:\n            return False\n',
+        '        pass\n'),
+        'FAIL allow: a port nothing listens on is free; deny: one a listener holds'),
+    "rehearse-prepare-prerequisites": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    refuse_production_active(run)\n    check_prerequisites(run.seam, run.host, a.prefix)\n',
+        '    refuse_production_active(run)\n'),
+        "FAIL deny: prepare refuses on a later phase's missing prerequisite before it makes anything"),
+    "rehearse-preflight-refuses": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '        raise Refused("rehearse-deploy: a later phase would stop here; nothing was made:\\n  " + "\\n  ".join(problems))',
+        '        print("\\n".join(problems))'),
+        "FAIL deny: prepare refuses on a later phase's missing prerequisite before it makes anything"),
+    "rehearse-image-no-network": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '"--network", "none", "--user"',
+        '"--network", "host", "--user"'),
+        'FAIL allow: receive-attestation runs in the dev image'),
+    "rehearse-image-readonly": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'for x in ("--mount", f"type=bind,src={path},dst={path}{ro}")]',
+        'for x in ("--mount", f"type=bind,src={path},dst={path}")]'),
+        'FAIL allow: receive-attestation runs in the dev image'),
+    "rehearse-attestation-in-image": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '                      work / "rebuild/proof", image=True)',
+        '                      work / "rebuild/proof")'),
+        "FAIL deny: leg 3 receives the attestation where sigsum-go's verifier is"),
+    "rehearse-later-boot-receipt": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    return after[0] != before[0] and after[1] > before[1]',
+        '    return after[0] != before[0]'),
+        'FAIL deny: ship-reboot-cut: another boot ID under the same receipt'),
+    "rehearse-reboot-cut-shape": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'if not all(BOOT_ID.fullmatch(b) and re.fullmatch(r"0|[1-9]\\d*", r) for b, r in (before, after)) \\\n            or not later_boot(',
+        'if not later_boot('),
+        "FAIL deny: ship-reboot-cut: a boot numbered like release 2's captures"),
+    "rehearse-reboot-cut-waits-later-boot": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '        if later_boot(boot, after) or time.monotonic() > deadline:',
+        '        if after > boot or time.monotonic() > deadline:'),
+        'FAIL allow: leg 4 waits past a later acceptance of the same boot and ends at the next boot'),
+    "rehearse-reboot-cut-wait-bound": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '        if later_boot(boot, after) or time.monotonic() > deadline:',
+        '        if later_boot(boot, after):'),
+        "FAIL deny: leg 4's wait ends after LOOP_WAIT_S"),
+    "rehearse-tail-key-boot": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'rf"CAUSE unverified-tail ({re.escape(gateway)}:{re.escape(boot)}:\\d+:\\d+) "',
+        'r"CAUSE unverified-tail (\\S+) "'),
+        "FAIL deny: ship-cleared: the key cleared is an earlier restart's"),
+    "rehearse-clear-every-cause": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'keys = [f["id"] for f in g["findings"]] + [c["key"] for c in g["causes"]]',
+        'keys = [f["id"] for f in g["findings"]]'),
+        "FAIL allow: the monitor's state read as data"),
+    "rehearse-clear-refusal-stops": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '        if r.returncode != 0:\n            raise Refused(f"rehearse-deploy: sigsum-monitor clear {key} exited',
+        '        if False:\n            raise Refused(f"rehearse-deploy: sigsum-monitor clear {key} exited'),
+        'FAIL deny: a clear the monitor refuses stops the phase'),
+    "rehearse-custodian-waits-tick": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    wait_for("the tick\'s unit is still running",\n             lambda: run.host.unit_value(MH.REHEARSAL_TICK_UNIT, "ActiveState") not in ACTIVE, 300)\n',
+        ''),
+        "FAIL deny: a custodian command is never issued while the tick's unit runs"),
+    "rehearse-ticks-clear-causes": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '        cleared += clear_standing(run, "rehearsal: the legs\' findings and restarts, read before the ticks")',
+        '        pass'),
+        "FAIL allow: leg 7's judged tick is a heartbeat"),
+    "rehearse-console-wait-bound": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '                or time.monotonic() > deadline or run.host.unit_value(VM_UNIT, "ActiveState") not in ACTIVE:\n            break\n        time.sleep(2)\n    run.transcript',
+        '                or run.host.unit_value(VM_UNIT, "ActiveState") not in ACTIVE:\n            break\n        time.sleep(2)\n    run.transcript'),
+        'FAIL deny: a console that never shows the acceptance fails after CONSOLE_WAIT_S'),
+    "rehearse-suite-crash-is-fail": (["pins"], lambda t: edit(
+        t, 'tests/tools/test_rehearse_deploy.py', '    work = base / "pins"\n',
+        '    raise RuntimeError("planted")\n'),
+        'FAIL pin_cases: RuntimeError: planted'),
+    "rebuild-output-nofollow": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', 'f = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)',
+        'f = os.open(name, os.O_RDONLY | os.O_NONBLOCK, dir_fd=fd)'),
+        'FAIL ct deny: a ct.status that is a link to a status outside the output directory is no CT result'),
+    "rebuild-output-dir-nofollow": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', 'nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)',
+        'nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)'),
+        "FAIL output deny: a desc directory that is a link to the true descriptor's attests"),
+    "rebuild-output-regular": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', 'if not stat.S_ISREG(os.fstat(f).st_mode):',
+        'if False:'),
+        'FAIL output deny: a FIFO is absent'),
+    "rebuild-output-bound": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', '    return data if len(data) <= limit else None',
+        '    return data'),
+        'FAIL output deny: one byte past the bound is absent'),
+    "rebuild-ct-bytes-shown": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', 'raise Refused(f"rebuild: the CT result ({len(data)} bytes) is not an exit status")',
+        'raise Refused(f"rebuild: the CT result {text!r} is not an exit status")'),
+        'FAIL ct deny: a CT status that is not an exit status is named by its length, its bytes not shown'),
+    "rebuild-run-exit-status": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', '    if r.returncode != 0:\n        raise Refused(f"rebuild: {\' \'.join(str(c) for c in cmd[:3])} failed',
+        '    if False:\n        raise Refused(f"rebuild: {\' \'.join(str(c) for c in cmd[:3])} failed'),
+        'FAIL failure deny: docker volume-create-fails'),
+    "rebuild-container-exit": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', '        if code != "0":',
+        '        if False:'),
+        'FAIL failure deny: docker fetch-exit-1'),
+    "rebuild-archive-exit": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', '        if p.returncode != 0:',
+        '        if False:'),
+        'FAIL failure deny: a git archive that fails after writing a whole archive'),
+    "rebuild-verify-manifest-commit": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', '        if parse_manifest(manifest).get("commit") != fields["commit"]:',
+        '        if False:'),
+        "FAIL verify deny: --manifest whose commit is not the attestation's"),
+    "rebuild-commit-id": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', '    if not COMMIT.fullmatch(commit):',
+        '    if False:'),
+        'FAIL input deny: a manifest of a dirty tree'),
+    "rebuild-commit-in-x": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', '    if not git.ok("cat-file", "-e", f"{commit}^{{commit}}"):',
+        '    if False:'),
+        "FAIL input deny: a manifest whose commit X's repository does not hold"),
+    "rebuild-channel-name": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', '    if not re.fullmatch(r"[a-z0-9.-]{1,64}", channel):',
+        '    if False:'),
+        "FAIL input deny: X's host toolchain channel is no channel name"),
+    "rebuild-inputs-image-toml": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', '    if not (inputs / "image.toml").is_file():',
+        '    if False:'),
+        'FAIL input deny: --inputs without image.toml'),
+    "rebuild-inputs-regular": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', '        if p.is_symlink() or not p.is_file():',
+        '        if False:'),
+        "FAIL input deny: --inputs holding a link (to the rebuilder's key)"),
+    "rebuild-signature-length": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', '        if len(sig.read_bytes()) != 64:',
+        '        if False:'),
+        'FAIL failure deny: an openssl that wrote no 64-byte signature'),
+    "rebuild-sign-leaves-nothing": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', '        att.unlink(missing_ok=True)\n        sig.unlink(missing_ok=True)\n        raise\n',
+        '        raise\n'),
+        'FAIL failure deny: openssl failing to sign'),
+    "rebuild-keys-present": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', '        if not (keys / name).is_file():',
+        '        if False:'),
+        'FAIL input deny: --keys without the signing key'),
+    "rebuild-work-exists": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', '    if os.path.lexists(work):',
+        '    if False:'),
+        'FAIL input deny: --work that exists'),
+    "rebuild-work-inside-x": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', '    if work == x or x in work.parents:',
+        '    if False:'),
+        'FAIL input deny: --work inside X'),
+    "rebuild-work-comma": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', '    if "," in str(work):',
+        '    if False:'),
+        'FAIL input deny: --work with a comma'),
+    "rebuild-single-board": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', '    if len(board) != 1:',
+        '    if False:'),
+        'FAIL input deny: a release whose Makefile names no MICROKIT_BOARD'),
+    "rebuild-init-keydir-kind": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', '    if kd.is_symlink() or (kd.exists() and not kd.is_dir()):',
+        '    if False:'),
+        'FAIL init deny: a key directory that is a file'),
+    "rebuild-init-public-key": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', '        if len(der) != len(ED25519_SPKI) + 32 or not der.startswith(ED25519_SPKI):',
+        '        if False:'),
+        'FAIL init deny: an openssl that wrote no Ed25519 public key'),
+    "rebuild-suite-crash-is-fail": (["pins"], lambda t: edit(
+        t, 'tests/tools/test_rebuild.py', '    ref = rb.parse_manifest((fx.d / "rel-r" / "manifest").read_bytes())\n',
+        '    raise RuntimeError("planted")\n'),
+        'FAIL classification_cases: RuntimeError: planted'),
     "capture-ship-ack-ignored": (["pins"], lambda t: edit(t, "tools/capture-ship", "            if not send(conf, seam, seg):\n                return 1\n",
                                                         "            send(conf, seam, seg)\n"),
                                  "FAIL ship: a failed acknowledgement keeps the offset"),

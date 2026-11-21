@@ -402,6 +402,16 @@ shipped, runs the monitor, and sends the owner a heartbeat or an alert
 below run on that host as `kozane-mon`, from the root-owned checkout the
 units run, with `--state /var/lib/kozane-mon/state` (`<dir>` below).
 
+One command at a time writes the state. Every command but `init`,
+`status` and `replay` takes `<dir>/lock` before it reads anything, and the
+tick's `run` holds it for as long as it runs (up to 45 minutes). A command
+that finds it held changes nothing and exits 2: ``clear: `run` (pid <n>)
+holds the monitor state's lock; nothing was read or changed. Try again
+when it has ended``. Wait for the tick's last journal line (`monitorhost:
+tick: …`), then run the command again. The other way round, a tick that
+meets a custodian's command still running reports the cause `busy` (or
+`receive-failed` for an inbox entry) and does that work an hour later.
+
 - **Set up, once:**
   `tools/sigsum-monitor init --state <dir> --release-keys <release keys> --ack-signers <allowed signers> --record-keys <record-keys> --roster-sha256 <roster.sha256> --fleet <name> <keys> <ledger copy> [--fleet ...]`.
   Every input is a copy from the key host's `public/` (and `keyhost
@@ -456,14 +466,20 @@ units run, with `--state /var/lib/kozane-mon/state` (`<dir>` below).
     start a second stream, and the run keeps the one `audit-verify`
     accepts (`conflict` below);
   - a segment that leaves a hole, one past the two streams, and one past
-    the spool's quota (256 MiB per gateway) are refused.
+    the spool's quota (256 MiB per gateway) are refused. A refused entry
+    stays in the inbox, the node's later entries wait behind it, and
+    every tick alerts `receive-failed` until the cause is gone or the
+    custodian drops the entry (`drop-segment`, below).
 - **Each run** (the tick's `tools/sigsum-monitor run --state <dir>`):
   - **The logs first**, within 15 minutes, written before any spool
     work. For every log it requires a tree head cosigned by a quorum
     within the last 24 h, checks consistency with its stored checkpoint
     and accounts for every leaf under a watched submitter key, the
     rebuilders' included.
-  - **Then every gateway's spool**, within 30 minutes, from the node's
+  - **Then every gateway's spool**, within 30 minutes in all, each
+    gateway in a process of its own with an equal share of that time, so
+    that one node's spool cannot cost another its verification. It is
+    read from the node's
     chain anchor up to the last signed checkpoint. A stretch that passes
     `audit-verify` moves the anchor; the bytes after it wait for the next
     run. Each acceptance's `policy logged` root is checked against the
@@ -477,10 +493,14 @@ units run, with `--state /var/lib/kozane-mon/state` (`<dir>` below).
   tools/sigsum-monitor status --state <dir> <node>
   ```
 
-  It prints `gateway <node>: floor=<n>`, then `last_accepted: boot=<i>
-  seq=<n> version=<v> slot=<A|B> release_seq=<n> receipt=<n> group=<…>`
-  (or `last_accepted: none`), then per acked release `release
-  <checksum>: manifest_sha256=<…> match=<yes|no>`. Each run also writes
+  It prints `gateway <node>: floor=<n>`, then `last_accepted: boot=<32
+  hex digits> seq=<n> version=<v> slot=<A|B> release_seq=<n> receipt=<n>
+  group=<…>` (or `last_accepted: none`), then per acked release `release
+  <checksum>: manifest_sha256=<…> match=<yes|no>`. `boot` is the boot's
+  ID, not a count: two boots are told apart by it, and ordered by
+  `receipt`. `group` is the verdict on the acceptance's logged root:
+  `consistent`, `pending`, `split-view`, or `downgrade` for an acceptance
+  below the floor. Each run also writes
   the same as `<dir>/status.json`: the export that `host-setup
   write-slot` and `nodehost retire-package` take once the owner has
   signed it.
@@ -530,19 +550,21 @@ Exit codes and what to do:
   | `unaligned` | a migrated gateway's anchor line is not in its spool yet | it waits for the line; if the line was never shipped, `reanchor` |
   | `gap` | the spool does not resume at the chain anchor: a boot outside the capture, lost generations | `drop-spool` or `reanchor` (below) |
   | `failed` | `audit-verify` FAILED the stretch: an edited, deleted or forged line, or a line cut at a rotation | an incident unless the cut is explained; it stays, and everything after it waits. `drop-spool` past it, `reanchor`, or re-provision |
-  | `unverified-tail` | standing, key `<node>:<boot>:<reset>:<restart>`: a boot ended with lines no signed checkpoint covers, and a later boot began | every restart leaves one. Check that the restart was yours, then `clear` its key. Unexplained, it is RM11-1's shape |
+  | `unverified-tail` | standing, key `<node>:<boot>:<reset>:<restart>` of the boot that began: the boot before it ended, and no signed checkpoint covers its end (its last lines, or lines that never arrived) | every restart leaves one, once the new boot's first signed checkpoint is verified. Check that the restart was yours, then `clear` its key. Unexplained, it is RM11-1's shape |
   | `conflict` | two streams differ and neither alone verifies yet; the key is the second stream's id | the run decides it when one verifies; `clear` removes an unverified stream |
   | `conflict-flood` | standing, key `<node>:conflict-flood`: conflicting segments past the two streams, refused | someone is sending with the shipping key: an incident. `clear` the key afterwards |
   | `spool-quota` | standing, key `<node>:spool-quota`: a segment refused at the quota | the spool is not being read: resolve the `failed` or `gap` before it, then `clear` the key |
-  | `spool-timeout` | spool verification passed 30 minutes and was stopped; the spool is unchanged | the next tick tries again |
+  | `spool-timeout` | a node's spool verification passed its share of the 30 minutes and was stopped; that node's spool is unchanged, the other nodes were verified | the next tick tries again; if it stays, the node ships more than can be verified: `status`, then the gateway host |
+  | `busy` | a custodian's command held `<dir>/lock` when the tick's run began; the run did nothing | the next tick runs. If it stays, a command is hung: the journal names its pid |
   | `anchor` | the stored anchor does not verify under the node's `audit.pub` | the audit key changed: enrol it (below) |
   | `policy-unavailable` | standing, key `<node>:policy-unavailable:<boot>:<seq>`: a verified `policy: unavailable` with another reason than BelowFloor | "Recovery", then `clear` the key |
-  | `receive-failed`, `inbox-refused`, `tick-failed` | the tick's own: an inbox entry the monitor refused (it stays, and the gateway's later ones wait behind it); a segment the inbox refused; a tick that ended without its notification | the tick's journal names the entry and the reason |
-  | `other` | anything else: a crash, a signal, an unexpected exit | the tick's journal |
+  | `receive-failed` | the tick's own: an inbox entry the monitor refused. It stays, and the gateway's later ones wait behind it | the tick's journal names the entry and the reason. `spool-quota`, a state not migrated, a node not enrolled and a held lock pass once their cause is gone. A hole (`does not continue the spool`), a rejected header and `conflict-flood` never pass: `drop-segment` (below) |
+  | `inbox-refused`, `tick-failed` | the tick's own: a segment the inbox refused (not a segment, another gateway's, or past the gateway's share of the inbox's 32 entries); a tick that ended without its notification | the tick's journal names the reason |
+  | `other` | anything else: a crash, a signal, an unexpected exit, one node's verification that died (`gateway <node>: spool verification: …`), a tick's evidence that could not be written | the tick's journal |
 
-#### `clear`, `drop-spool` and `reanchor`
+#### `clear`, `drop-spool`, `reanchor`, `drop-segment` and `ledger`
 
-The custodian's three decisions. Each needs `--reason`, which is kept in
+The custodian's decisions. Each needs `--reason`, which is kept in
 the cleared log that every run prints; without one each refuses
 (`clear needs a non-empty --reason`).
 
@@ -550,6 +572,8 @@ the cleared log that every run prints; without one each refuses
 tools/sigsum-monitor clear --state <dir> <key> --reason "<text>"
 tools/sigsum-monitor drop-spool --state <dir> <node> --to <gen>:<offset> --reason "<text>"
 tools/sigsum-monitor reanchor --state <dir> <node> --to <gen>:<offset> --reason "<text>"
+tools/sigsum-monitor drop-segment --state <dir> /var/spool/kozane/inbox/segments/<entry> --reason "<text>"
+tools/sigsum-monitor ledger --state <dir> <fleet> <ledger copy> --reason "<text>"
 ```
 
 - **`clear <key>`** removes one finding (its id), one pending acceptance
@@ -562,6 +586,11 @@ tools/sigsum-monitor reanchor --state <dir> <node> --to <gen>:<offset> --reason 
   - `clear: stream <id> of gateway <node> verified past the conflict;
     only an unverified stream is cleared`: the run decides between
     verified streams, never the custodian.
+  - Clearing a conflict's first stream keeps the second. When the second
+    began behind the read position (a console that started again at a
+    lower generation, after the gateway host's log directory was reset),
+    it is read from where it began to differ. The next run then reports
+    `gap`, and `reanchor` at that boot recovers it.
   - A cleared `unrebuilt` is not raised again.
 - **`drop-spool <node> --to <gen>:<offset>`** moves the node's read
   position forward to the start of a line the spool holds. The bytes
@@ -596,6 +625,34 @@ tools/sigsum-monitor reanchor --state <dir> <node> --to <gen>:<offset> --reason 
     it does not verify. Nothing changed.
   - `reanchor: gateway <node> has no anchor line yet`: nothing of this
     node was ever verified; there is no gap to recover.
+- **`drop-segment <entry file>`** takes one inbox entry that `receive`
+  will never accept out of the inbox, by its path. Nothing else removes
+  an entry: the tick keeps it, and alerts `receive-failed`, until this.
+  - The entry's bytes are copied to `<dir>/quarantine/<entry>`, the
+    cleared log takes the reason, the entry's sha256 and its length, and
+    only then is the entry removed. The node's later entries are received
+    by the next tick.
+  - It prints `sigsum-monitor: dropped inbox entry <entry> (sha256 <…>,
+    <n> bytes), kept as <dir>/quarantine/<entry>`.
+  - What the entry held is lost to the chain: the next run reports `gap`
+    where the bytes are missing, and `reanchor` or `drop-spool` recovers
+    it.
+  - `drop-segment: <path>: No such file or directory; nothing moved`: the
+    name is wrong, or a tick has taken the entry since.
+  - `… is not a regular file, so the inbox did not store it`: `receive`
+    stores regular files only. A link or a directory among the entries is
+    an incident: examine it, then remove it by hand.
+  - `drop-segment: <dir>/quarantine holds 8 entries, the most it keeps`:
+    remove the ones you have examined. Each is at most 64 MiB.
+- **`ledger <fleet> <ledger copy>`** makes the monitor read a fleet's
+  ledger copy from another path. `init` recorded the copy's absolute
+  path and `migrate` keeps it, so a copy that moved (out of `/home`, which
+  the tick cannot read) is named again here.
+  - The copy must verify under the fleet's keys in the state, or it is
+    refused (`ledger: policy verify …`). Every run verifies it again, and a
+    copy that lacks a logged bundle shows as that run's `unaccounted`.
+  - It prints `sigsum-monitor: fleet <fleet>'s ledger copy is read from
+    <path> (was <path>)`.
 - **`<gen>:<offset>`** is a generation of the gateway's console log and a
   byte offset in that generation's file, header line included
   ([host.md](host.md), "Running it"). A `gap` or `failed` cause prints the
@@ -603,6 +660,55 @@ tools/sigsum-monitor reanchor --state <dir> <node> --to <gen>:<offset> --reason 
   holds yet: find the line that starts the boot (its `seq=0` line) in the
   generation's file on the gateway host, or in the bytes under
   `<dir>/spool/<node>/`.
+
+#### The tick's evidence, and `replay`
+
+Each tick keeps what it did in a directory of its own,
+`/var/lib/kozane-mon/evidence/<tick>/`, named by its start time in
+nanoseconds (20 digits). The owner hands these over when a step's result
+has to be checked on another host.
+
+| File | Content |
+|---|---|
+| `state-before.json`, `state-after.json` | the monitor's `state.json` when the tick began and when it ended |
+| `receive` | each inbox entry handed to `receive`: its name, exit code and output |
+| `run.stdout`, `run.stderr`, `run.exit` | what `run` printed, and its exit code |
+| `notification` | the request as sent to `kozane-notify` (the exit and the items), and its answer |
+| `run/` | the run's own record, written by `run --record`: `before/` (the state as loaded, the keys, each ledger copy, the spooled bytes), `trust.policy`, `meta.json` (the time and each log's URL), `log/<log>/<request>` (each answer of a log, as received), `after/` (`state.json` and `status.json`), `stdout` and `exit` |
+
+- **No secret is in it.** `kozane-mon` cannot read the notifier's URL or
+  token, and neither is written here.
+- **Its size is bounded.** Before a tick adds its directory, the oldest
+  are removed until at most 71 are left and they hold at most 2 GiB. The
+  whole therefore stays within 72 ticks (three days) and 2 GiB plus one
+  tick's record. One record holds at most the spools (256 MiB per
+  gateway, as hard links while the spool still has the bytes) and 256 MiB
+  of log answers. A run whose log answers pass that keeps none past it
+  and marks the record (`run/incomplete`); the first run on a large
+  public log does this, and its record cannot be replayed.
+- **Copy a directory before a later tick removes it** if it is evidence
+  for a step: three days is all that is kept.
+- **`replay` runs a recorded run again**, anywhere the same tag is built,
+  from the record alone:
+
+  ```
+  tools/sigsum-monitor replay --state <new directory> <tick>/run
+  ```
+
+  - It copies the record's `before/` to the new directory and runs
+    there, with the recorded time and the logs' recorded answers. It
+    uses no network and never touches a monitor's own state.
+  - It prints `sigsum-monitor: replayed <record>: exit <n>, state.json
+    and status.json (sha256 <…>) are the recorded ones` when the exit
+    code, `state.json` and `status.json` come out byte for byte as
+    recorded and the same findings and causes are printed.
+  - `replay: <record> does not reproduce: … differ from the record`: the
+    record was changed after the run, or the tools differ from the ones
+    that ran. What the replay wrote stays in the new directory.
+  - `replay: <record> was recorded under another trust policy than this
+    build's`: build the same tag, with the same `policy` and `release`
+    builds as the monitor host's.
+  - `replay: <record> is marked incomplete: …`: see the size bound above.
 
 A node re-keyed or re-provisioned is enrolled again ("Moving a fleet to
 M10" and "Provisioning a node"):

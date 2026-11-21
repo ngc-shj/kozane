@@ -1,7 +1,7 @@
 """tools/capture-ship (M11 plan D4, C1) under its test seam: a host tree
-under --root owned by the test's uid (--trusted-uid), and an `ssh` on PATH
-that stands in for the inbox's forced command: it stores each segment it
-reads and answers `stored <sha256>` (or fails, as told).
+under --root owned by the test's uid (--trusted-uid), and at its
+/usr/bin/ssh a stand-in for the inbox's forced command: it stores each
+segment it reads and answers `stored <sha256>` (or fails, as told).
 
 Cases: the shipped segments reassemble each generation's bytes; a rename
 between the shipper's open and its read loses nothing; regrowth past an
@@ -14,6 +14,11 @@ allowed shape; ssh's argv pins both hops and names no other identity.
 --prefix (M11 plan C8 leg 4): past the prefix gate the prefix's log ships
 with the prefix's state, key and pins; each gate denial sends nothing and
 leaves the state as it was; the test hook is the CLI seam's alone.
+Review 1: console.log never stands in for a generation below the current
+one, and skip-generation is that state's recorded exit; a closed
+generation is never removed with bytes unsent; an interrupted run's
+leftovers are removed, never a generation without a sidecar; ship.conf is
+checked again by the shipper; the far end's answer is bounded.
 
 Usage: python3 tests/tools/test_capture_ship.py
 Prints "CAPTURE-SHIP-CASES <n>" and exits non-zero on any mismatch.
@@ -28,15 +33,31 @@ import json
 import os
 import pathlib
 import re
+import stat
 import subprocess
 import sys
 import tempfile
+import traceback
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/tools"))
 import gate_fixture as GF  # noqa: E402
 
 TOOL = ROOT / "tools/capture-ship"
+# The sidecar and header bytes kozane-vm writes (its own test holds the
+# fixture to its writers): this suite's generations are made from them.
+FIXTURE = ROOT / "tests/fixtures/generation"
+FIXTURE_NONCE = bytes(range(16)).hex()
+
+
+def side_bytes(g: int, nonce: str) -> bytes:
+    return (FIXTURE / "sidecar").read_bytes().replace(b"gen=7\n", f"gen={g}\n".encode()).replace(
+        FIXTURE_NONCE.encode(), nonce.encode())
+
+
+def header_bytes(g: int, nonce: str) -> bytes:
+    return (FIXTURE / "header").read_bytes().replace(b"gen=7 ", f"gen={g} ".encode()).replace(
+        FIXTURE_NONCE.encode(), nonce.encode())
 LOG_DIR = "var/log/kozane"
 NONCE = "ab" * 16
 
@@ -52,6 +73,13 @@ fail = box.parent / "fail-next"
 if fail.exists():
     fail.unlink()
     sys.exit(255)
+flood = box.parent / "flood-next"
+if flood.exists():
+    # The right answer first, then far more than anyone should keep.
+    flood.unlink()
+    sys.stdout.write(f"stored {hashlib.sha256(data).hexdigest()}\n" + "x" * (8 << 20))
+    sys.stderr.write("e\x1b[2J" * (1 << 20))
+    sys.exit(0)
 other = box.parent / "ack-other-next"
 if other.exists():
     other.unlink()
@@ -73,7 +101,8 @@ class Host:
         self.seam_root = self.base / "root"
         self.prefix = prefix
         self.root = self.seam_root / prefix.lstrip("/")
-        self.bin, self.box = self.base / "bin", self.base / "inbox"
+        self.box = self.base / "inbox"
+        self.bin = self.seam_root / "usr/bin"
         for d in (self.root / LOG_DIR, self.root / "etc/kozane/ship", self.root / "var/lib/kozane/ship", self.bin,
                   self.box):
             d.mkdir(parents=True)
@@ -83,6 +112,12 @@ class Host:
             d.chmod(0o755)
         (self.bin / "ssh").write_text(FAKE_SSH)
         (self.bin / "ssh").chmod(0o755)
+        # An ssh that PATH finds first is not the one that runs; were it
+        # run, it says so and stores nothing, at once.
+        self.path = self.base / "path"
+        self.path.mkdir()
+        (self.path / "ssh").write_text(f"#!/bin/sh\ntouch {self.base}/path-ssh-ran\nexit 1\n")
+        (self.path / "ssh").chmod(0o755)
         self.put("etc/kozane/ship.conf", b"gateway=gw1\nisland=192.0.2.13\nisland_port=22\nhop_user=kozane-hop\n"
                                          b"inbox_user=kozane-inbox\ninbox_port=3843\n")
         self.put("etc/kozane/ship/id", b"SYNTHETIC key\n")
@@ -101,18 +136,30 @@ class Host:
             f.write(data)
 
     def side(self, g: int, nonce: str = NONCE):
-        self.log(f"console.side.{g}", f"gen={g}\nnonce={nonce}\n".encode())
+        self.log(f"console.side.{g}", side_bytes(g, nonce))
 
     def has(self, name: str) -> bool:
         return os.path.lexists(self.root / LOG_DIR / name)
 
-    def ship(self, command: str = "run", **env) -> tuple:
-        r = subprocess.run([sys.executable, "-B", str(TOOL), command, *(["--prefix", self.prefix] if self.prefix else []),
+    def ship(self, command: str = "run", *args, **env) -> tuple:
+        r = subprocess.run([sys.executable, "-B", str(TOOL), command, *args,
+                            *(["--prefix", self.prefix] if self.prefix else []),
                             "--root", str(self.seam_root), "--trusted-uid", str(os.getuid())],
                            capture_output=True, text=True,
-                           env={**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "SHIP_INBOX": str(self.box),
+                           env={**os.environ, "PATH": f"{self.path}:{os.environ['PATH']}", "SHIP_INBOX": str(self.box),
                                 **env})
         return r.returncode, r.stdout + r.stderr
+
+    def state(self):
+        p = self.root / "var/lib/kozane/ship/state"
+        return json.loads(p.read_text()) if p.exists() else None
+
+    def set_state(self, gen: int, nonce: str, offset: int):
+        self.put("var/lib/kozane/ship/state", json.dumps({"gen": gen, "nonce": nonce, "offset": offset}).encode())
+
+    def logs(self) -> dict:
+        d = self.root / LOG_DIR
+        return {n: (d / n).read_bytes() for n in sorted(os.listdir(d))}
 
     def segments(self) -> list:
         """(header fields, bytes) of every stored segment, in order."""
@@ -139,7 +186,7 @@ def rotated(h: Host):
     h.log("console.gen", b"gen=1\n")
     h.log("console.log.0", b"release 2 one\nrelease 2 two\n")
     h.side(0, "0" * 32)
-    h.log("console.log", f"kozane-vm: generation gen=1 nonce={NONCE}\nline a\npartial".encode())
+    h.log("console.log", header_bytes(1, NONCE) + b"line a\npartial")
     h.side(1)
 
 
@@ -227,7 +274,7 @@ def cases(base: pathlib.Path) -> list:
             h.log("console.log", b"x\n")
             r = subprocess.run([sys.executable, "-B", str(TOOL), "run", "--root", str(h.root), "--trusted-uid",
                                 str(os.getuid() + 1)], capture_output=True, text=True,
-                               env={**os.environ, "PATH": f"{h.bin}:{os.environ['PATH']}", "SHIP_INBOX": str(h.box)})
+                               env={**os.environ, "SHIP_INBOX": str(h.box)})
             rc, text = r.returncode, r.stdout + r.stderr
         out.append((f"ship deny: {name} is refused, nothing sent", rc == 1 and needle in text and h.segments() == [], text))
     h = Host(base, "allow-shape")
@@ -237,14 +284,341 @@ def cases(base: pathlib.Path) -> list:
     rc, text = h.ship()
     out.append(("ship allow: a root-owned 0600 regular log is sent", rc == 0 and h.received(0) == b"x\n", text))
 
-    argv = json.loads((h.base / "ssh-argv.json").read_text())
+    argv = json.loads((h.base / "ssh-argv.json").read_text()) if (h.base / "ssh-argv.json").exists() else []
     joined = " ".join(argv)
+    hop = next((a for a in argv if a.startswith("ProxyCommand=")), "")
+    out.append(("ship S8: under the seam both hops run the seam root's /usr/bin/ssh, never one PATH finds",
+                rc == 0 and hop.startswith(f"ProxyCommand={h.bin}/ssh ") and not (h.base / "path-ssh-ran").exists(),
+                hop))
     out.append(("ship: ssh pins both hops against the root-owned known_hosts, one identity, no agent",
                 "StrictHostKeyChecking=yes" in argv and "HostKeyAlias=ul9c" in argv
                 and "HostKeyAlias=ul9c-island" in joined and "IdentityAgent=none" in argv
                 and argv.count("-i") == 1 and "StrictHostKeyChecking=no" not in joined
                 and "UserKnownHostsFile=/dev/null" not in joined, joined))
     return out
+
+
+N3, N4 = "3" * 32, "4" * 32
+
+
+def row8(h: Host, offset: int = 10):
+    """C1 row 8 after its recovery: generation 3's console.log was deleted
+    with the shipper at `offset` in it, reseed-gen set the counter to 4 and
+    the start made generation 4."""
+    h.log("console.gen", b"gen=4\n")
+    h.side(3, N3)
+    h.side(4, N4)
+    h.log("console.log", header_bytes(4, N4) + b"boot line seq=0\n")
+    h.set_state(3, N3, offset)
+
+
+def review_cases(base: pathlib.Path) -> list:
+    """Review 1: F5, F12, F13, S8."""
+    out = []
+    skipped = "var/lib/kozane/ship/skipped"
+
+    # F5: console.log is generation 4's; the shipper is at generation 3.
+    h = Host(base, "row8")
+    row8(h)
+    before = h.logs()
+    rc, text = h.ship()
+    out.append(("ship deny F5: a lost generation below the current one is refused by name, nothing sent under its "
+                "label, state and files as they were",
+                rc == 1 and "generation 3 is gone" in text and "capture-ship skip-generation 3 --reason" in text
+                and h.segments() == [] and h.state() == {"gen": 3, "nonce": N3, "offset": 10} and h.logs() == before, text))
+    h = Host(base, "row8-past")
+    row8(h, offset=4096)
+    rc, text = h.ship()
+    out.append(("ship deny F5: with the offset past the current generation's size the refusal is the same one",
+                rc == 1 and "generation 3 is gone" in text and "shipped bytes were replaced" not in text
+                and h.segments() == [], text))
+
+    h = Host(base, "skip")
+    row8(h)
+    rc, text = h.ship("skip-generation", "3", "--reason", "console.log deleted 2026-11-20, reseeded")
+    record = (h.root / skipped).read_text() if (h.root / skipped).exists() else ""
+    out.append(("skip-generation F5: the lost generation is passed with a record of its nonce, offset and reason",
+                rc == 0 and h.state() == {"gen": 4, "nonce": N4, "offset": 0} and not h.has("console.side.3")
+                and re.fullmatch(rf"time=[0-9]+ gen=3 nonce={N3} offset=10 next=4 "
+                                 r"reason=console\.log deleted 2026-11-20, reseeded\n", record)
+                and "generation 3 skipped at offset 10 by the owner" in text
+                and stat.S_IMODE((h.root / skipped).stat().st_mode) == 0o600, text + record))
+    rc, text = h.ship()
+    out.append(("skip-generation F5: the next run ships generation 4 from its first byte under its own label",
+                rc == 0 and [(f["gen"], f["nonce"], f["offset"]) for f, _ in h.segments()] == [("4", N4, "0")]
+                and h.received(4) == f"kozane-vm: generation gen=4 nonce={N4}\nboot line seq=0\n".encode(), text))
+
+    for name, setup, args, needle in (
+            ("a generation whose bytes are there", lambda h: h.log("console.log.3", b"unsent\n"), ("3",),
+             "generation 3's bytes are there"),
+            ("the current generation", lambda h: h.set_state(4, N4, 0), ("4",), "generation 4 is the current one"),
+            ("a generation the shipper is not at", lambda h: None, ("4",), "the shipper is at generation 3, not 4"),
+            ("no reason", lambda h: None, ("3", None), "takes a generation and --reason"),
+            ("a reason of two lines", lambda h: None, ("3", "one\ntwo"), "--reason is 1 to 200 printable ASCII"),
+            ("a generation that is no number", lambda h: None, ("03",), "is not a generation number")):
+        h = Host(base, f"skip-deny-{name.split()[-1]}-{len(out)}")
+        row8(h)
+        setup(h)
+        before, state = h.logs(), h.state()
+        reason = [] if args[1:] == (None,) else ["--reason", args[1] if len(args) > 1 else "why"]
+        rc, text = h.ship("skip-generation", args[0], *reason)
+        out.append((f"skip-generation deny: {name}: refused, state, files and record untouched",
+                    rc == 1 and needle in text and h.state() == state and h.logs() == before
+                    and not (h.root / skipped).exists(), text))
+    h = Host(base, "run-extra")
+    row8(h)
+    rc, text = h.ship("run", "3")
+    out.append(("ship deny: run takes no generation", rc == 1 and "run and status take neither" in text, text))
+
+    # F12: a closed generation with a segment's worth of bytes and no newline.
+    cs = load_tool()
+    conf = {"gateway": "gw1"}
+    # A segment's room made 64 bytes.
+    cs.capture_max = lambda: (64 + 512, 512)
+    fd = os.memfd_create("gen")
+    os.write(fd, b"x" * 200)
+    segs, offset = [], 0
+    try:
+        while (seg := cs.segment_for(conf, 2, N3, offset, fd, 200, True)) is not None and len(segs) < 9:
+            segs.append(seg.split(b"\n", 1)[1])
+            offset += len(segs[-1])
+    except cs.Refused as e:
+        segs.append(str(e).encode())
+    out.append(("ship F12: a closed generation's bytes without a newline go in segment-sized pieces to its end, "
+                "none left unsent", b"".join(segs) == b"x" * 200 and [len(s) for s in segs] == [64, 64, 64, 8],
+                repr([len(s) for s in segs])))
+    try:
+        cs.segment_for(conf, 2, N3, 0, fd, 200, False)
+        refused = ""
+    except cs.Refused as e:
+        refused = str(e)
+    os.close(fd)
+    out.append(("ship F12 pair: the current generation with no newline in a segment's worth is still refused",
+                "with no newline" in refused, refused))
+    h = Host(base, "closed-long")
+    h.log("console.gen", b"gen=1\n")
+    h.side(0, "0" * 32)
+    h.side(1)
+    h.log("console.log.0", b"a line\n" + b"y" * 50)
+    h.log("console.log", f"kozane-vm: generation gen=1 nonce={NONCE}\n".encode())
+    rc, text = h.ship()
+    out.append(("ship F12: a closed generation is removed only once its last byte, newline or not, was acknowledged",
+                rc == 0 and h.received(0) == b"a line\n" + b"y" * 50 and not h.has("console.log.0"), text))
+
+    # F13: a run that stopped between the state and the two removals.
+    h = Host(base, "sweep")
+    rotated(h)
+    h.set_state(1, NONCE, 0)
+    rc, text = h.ship()
+    out.append(("ship F13: generations below the state's are an interrupted run's leftovers and are removed",
+                rc == 0 and not h.has("console.log.0") and not h.has("console.side.0") and h.has("console.side.1")
+                and "console.log.0 removed" in text and [f["gen"] for f, _ in h.segments()] == ["1"], text))
+    h = Host(base, "sweep-foreign")
+    rotated(h)
+    h.set_state(1, "9" * 32, 0)
+    before = h.logs()
+    rc, text = h.ship()
+    out.append(("ship deny F13: a state whose nonce is not this directory's removes nothing",
+                rc == 1 and "nonce is now" in text and h.logs() == before and h.segments() == [], text))
+    for name, state in (("no state yet", None), ("the state past it", (1, NONCE, 0))):
+        h = Host(base, f"orphan-{'fresh' if state is None else 'past'}")
+        rotated(h)
+        (h.root / LOG_DIR / "console.side.0").unlink()
+        if state:
+            h.set_state(*state)
+        before = h.logs()
+        rc, text = h.ship()
+        out.append((f"ship deny F13: a renamed generation without its sidecar ({name}) is never passed over or "
+                    "removed: refused, nothing sent",
+                    rc == 1 and "console.log.0 has no sidecar" in text and "host-setup reseed-gen" in text
+                    and h.logs() == before and h.segments() == [], text))
+
+    # S8: ship.conf is checked by the shipper too.
+    good = {"gateway": "gw1", "island": "192.0.2.13", "island_port": "22", "hop_user": "kozane-hop",
+            "inbox_user": "kozane-inbox", "inbox_port": "3843"}
+    for key, value, needle in (
+            ("island", "192.0.2.13;id", "island '192.0.2.13;id' is not an address or host name"),
+            ("island", "fe80::1%eth0", "island 'fe80::1%eth0' is not an address or host name"),
+            ("hop_user", "hop$(id)", "hop_user 'hop$(id)' is not a user name"),
+            ("inbox_user", "-oProxyCommand=id", "inbox_user '-oProxyCommand=id' is not a user name"),
+            ("island_port", "22;id", "island_port '22;id' is not a port"),
+            ("inbox_port", "70000", "inbox_port '70000' is not a port"),
+            ("gateway", "GW", "gateway 'GW' is not a gateway name")):
+        h = Host(base, f"conf-{key}-{len(out)}")
+        rotated(h)
+        h.put("etc/kozane/ship.conf", "".join(f"{k}={v}\n" for k, v in {**good, key: value}.items()).encode())
+        rc, text = h.ship()
+        out.append((f"ship deny S8: ship.conf's {key} {value!r} is refused before ssh runs",
+                    rc == 1 and needle in text and not (h.base / "ssh-argv.json").exists() and h.state() is None, text))
+    h = Host(base, "conf-v6")
+    rotated(h)
+    h.put("etc/kozane/ship.conf", "".join(f"{k}={v}\n" for k, v in {**good, "island": "2001:db8::13"}.items()).encode())
+    rc, text = h.ship()
+    argv = " ".join(json.loads((h.base / "ssh-argv.json").read_text())) if (h.base / "ssh-argv.json").exists() else ""
+    out.append(("ship allow S8: an unscoped IPv6 island and a host-name-shaped one reach ssh",
+                rc == 0 and "kozane-hop@2001:db8::13" in argv, text + argv))
+
+    # S8: the answer is bounded.
+    h = Host(base, "flood")
+    rotated(h)
+    (h.base / "flood-next").write_text("")
+    rc, text = h.ship()
+    out.append(("ship deny S8: megabytes after the right answer are no acknowledgement; what is shown of them is "
+                "bounded and escaped",
+                rc == 1 and h.state() is None and h.has("console.log.0") and "did not acknowledge" in text
+                and len(text) < 2048 and "\x1b" not in text and "\\x1b" in text, text[:600]))
+    rc, text = h.ship()
+    out.append(("ship allow S8: the 72-byte answer still acknowledges", rc == 0 and h.received(0) != b"", text))
+    cs = load_tool()
+    loud = [sys.executable, "-c", "import sys; sys.stdout.write('o' * (4 << 20)); sys.stderr.write('e' * (4 << 20)); "
+                                  "sys.exit(len(sys.stdin.buffer.read()))"]
+    got = cs.exchange(loud, b"12345")
+    out.append(("ship S8: of megabytes on either stream 257 bytes are held, the segment reaches stdin whole",
+                got == (5, b"o" * 257, b"e" * 257), repr((got[0], len(got[1]), len(got[2])))))
+    argv = cs.ssh_argv(good, cs.H.Seam(str(h.seam_root), os.getuid()))
+    out.append(("ship S8: outside the CLI's test seam both hops run /usr/bin/ssh",
+                argv[0] == "/usr/bin/ssh" and any(a.startswith("ProxyCommand=/usr/bin/ssh ") for a in argv), repr(argv)))
+
+    # A3: the sidecar reader against the bytes kozane-vm writes.
+    s = cs.SIDE_TEXT.fullmatch((FIXTURE / "sidecar").read_bytes())
+    out.append(("formats: capture-ship's sidecar reader takes kozane-vm's own bytes (fixture)",
+                s is not None and (s[1], s[2]) == (b"7", FIXTURE_NONCE.encode()), repr(s)))
+    h = Host(base, "fixture")
+    h.log("console.gen", (FIXTURE / "counter").read_bytes())
+    h.log("console.side.7", (FIXTURE / "sidecar").read_bytes())
+    h.log("console.log", (FIXTURE / "header").read_bytes() + b"line\n")
+    rc, text = h.ship()
+    out.append(("formats: a generation of kozane-vm's own counter, sidecar and header bytes ships under its nonce",
+                rc == 0 and [(f["gen"], f["nonce"]) for f, _ in h.segments()] == [("7", FIXTURE_NONCE)]
+                and h.received(7) == (FIXTURE / "header").read_bytes() + b"line\n", text))
+    return out
+
+
+AS_ROOT = ("import os, runpy, sys\nos.geteuid = lambda: 0\nsys.argv = sys.argv[1:]\n"
+           "runpy.run_path(sys.argv[0], run_name='__main__')\n")
+
+
+def refusal_cases(base: pathlib.Path) -> list:
+    """Review 1 T3: each refusal by its own text, exit 1, nothing sent and
+    the state file as it was, on a host whose first run shipped (the allow
+    side of every one of them)."""
+    out = []
+
+    def shipped(name: str) -> Host:
+        h = Host(base, name)
+        rotated(h)
+        rc, text = h.ship()
+        h.sent = len(h.segments()) if rc == 0 else -1
+        return h
+
+    def side1(h, data: bytes):
+        h.log("console.side.1", data)
+
+    def fifo(h):
+        (h.root / LOG_DIR / "console.log").unlink()
+        os.mkfifo(h.root / LOG_DIR / "console.log", 0o600)
+
+    def unterminated(h):
+        # A segment's worth of bytes with no newline (a hole: no disk).
+        with open(h.root / LOG_DIR / "console.log", "ab") as f:
+            f.truncate(f.tell() + (64 << 20))
+
+    state = "var/lib/kozane/ship/state"
+    faults = (
+        ("a generation made again under another nonce", lambda h: side1(h, side_bytes(1, "9" * 32)),
+         f"generation 1's nonce is now {'9' * 32}, the shipped bytes were under {NONCE}"),
+        ("the shipped generation's sidecar gone, a later one there",
+         lambda h: ((h.root / LOG_DIR / "console.side.1").unlink(), h.side(2)), "generation 1 (offset 74) has no sidecar any more"),
+        ("a counter and no sidecar", lambda h: (h.root / LOG_DIR / "console.side.1").unlink(),
+         "has a counter but no sidecar"),
+        ("a sidecar naming another generation", lambda h: side1(h, side_bytes(2, NONCE)),
+         "console.side.1 is no sidecar of generation 1"),
+        ("a sidecar past 256 bytes", lambda h: side1(h, side_bytes(1, NONCE) + b"x" * 256),
+         "console.side.1 is larger than 256 bytes"),
+        ("a state file of another shape", lambda h: h.put(state, b'{"gen": 1}'), "state: not a shipper state"),
+        ("a state file with a negative offset",
+         lambda h: h.put(state, json.dumps({"gen": 1, "nonce": NONCE, "offset": -1}).encode()), "state: not a shipper state"),
+        ("a state file that holds no object", lambda h: h.put(state, b"5"), "state: not a shipper state"),
+        ("a console.log that is a FIFO", fifo, "console.log is not a regular file"),
+        ("a sidecar that is a directory",
+         lambda h: ((h.root / LOG_DIR / "console.side.1").unlink(), (h.root / LOG_DIR / "console.side.1").mkdir()),
+         "console.side.1 is not a regular file"),
+        ("a sidecar that is a symbolic link",
+         lambda h: ((h.root / LOG_DIR / "console.side.1").rename(h.base / "side"),
+                    (h.root / LOG_DIR / "console.side.1").symlink_to(h.base / "side")),
+         "console.side.1: Too many levels of symbolic links"),
+        ("no console.log and no console.log.1", lambda h: (h.root / LOG_DIR / "console.log").unlink(),
+         "console.log.1 nor"),
+        ("a current generation with a segment's worth of bytes and no newline", unterminated,
+         "with no newline; the launcher's cut should have ended the line"),
+    )
+    for name, fault, needle in faults:
+        h = shipped(f"refusal-{len(out)}")
+        fault(h)
+        before, files = (h.root / state).read_bytes(), sorted(os.listdir(h.root / LOG_DIR))
+        rc, text = h.ship()
+        out.append((f"ship deny T3: {name}: refused by name, nothing sent, the state file byte-identical",
+                    h.sent == 2 and rc == 1 and needle in text and len(h.segments()) == h.sent
+                    and (h.root / state).read_bytes() == before and sorted(os.listdir(h.root / LOG_DIR)) == files,
+                    text))
+
+    # The header bound has no input that reaches it (a gateway name is at
+    # most 63 characters): held to the function itself.
+    cs = load_tool()
+    cs.capture_max = lambda: (4096, 16)
+    fd = os.memfd_create("gen")
+    os.write(fd, b"line\n")
+    try:
+        cs.segment_for({"gateway": "gw1"}, 1, NONCE, 0, fd, 5, True)
+        got = "a segment"
+    except cs.Refused as e:
+        got = str(e)
+    cs.capture_max = lambda: (4096, 512)
+    seg = cs.segment_for({"gateway": "gw1"}, 1, NONCE, 0, fd, 5, True)
+    os.close(fd)
+    out.append(("ship deny T3: a segment header past SEGMENT_HEADER_MAX is refused; within it the segment is made",
+                "longer than SEGMENT_HEADER_MAX" in got and seg is not None and seg.endswith(b"\nline\n"), got))
+
+    # Another owner, by the log itself: release 2's layout (no counter, no
+    # sidecar) is the one where console.log is the first file checked, and
+    # the conf is given, since a foreign uid refuses ship.conf first.
+    h = Host(base, "owner-log")
+    h.log("console.log", b"x\n")
+    cs = load_tool()
+    sent = []
+    cs.send = lambda conf, seam, segment: sent.append(segment) or True
+    cs.load_conf = lambda seam: {"gateway": "gw1"}
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            cs.run(cs.H.Seam(str(h.root), os.getuid() + 1))
+        got = "shipped"
+    except cs.Refused as e:
+        got = str(e)
+    with contextlib.redirect_stdout(io.StringIO()):
+        rc = cs.run(cs.H.Seam(str(h.root), os.getuid()))
+    out.append(("ship deny T3: a console.log of another owner is refused by its own name; root's is sent",
+                got.endswith(f"console.log is owned by uid {os.getuid()}, not root's") and rc == 0 and len(sent) == 1, got))
+
+    # Who may run it.
+    h = shipped("who")
+    before = (h.root / state).read_bytes()
+    r = subprocess.run([sys.executable, "-B", str(TOOL), "run"], capture_output=True, text=True)
+    out.append(("ship deny T3: without the seam and not as root it is refused before anything is read",
+                os.geteuid() != 0 and r.returncode == 1 and r.stderr == "capture-ship: run it as root\n", r.stdout + r.stderr))
+    r = subprocess.run([sys.executable, "-B", "-c", AS_ROOT, str(TOOL), "run", "--root", str(h.seam_root),
+                        "--trusted-uid", str(os.getuid())], capture_output=True, text=True,
+                       env={**os.environ, "SHIP_INBOX": str(h.box)})
+    out.append(("ship deny T3: as root the test seam is refused, nothing sent, the state file byte-identical",
+                r.returncode == 1 and "--root and --trusted-uid are the test seam; refused as root" in r.stderr
+                and len(h.segments()) == h.sent and (h.root / state).read_bytes() == before, r.stdout + r.stderr))
+    return out
+
+
+def load_tool():
+    loader = importlib.machinery.SourceFileLoader("capture_ship", str(TOOL))
+    cs = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(cs)
+    return cs
 
 
 PREFIX_STATE = b'{"gen": 0, "nonce": "' + b"0" * 32 + b'", "offset": 4}'
@@ -330,12 +704,20 @@ def prefix_cases(base: pathlib.Path) -> list:
 def main() -> int:
     os.umask(0o022)
     with tempfile.TemporaryDirectory(prefix="capture-ship-") as d:
-        results = cases(pathlib.Path(d)) + prefix_cases(pathlib.Path(d))
+        results, broken = [], False
+        for case in (cases, prefix_cases, review_cases, refusal_cases):
+            try:
+                results += case(pathlib.Path(d))
+            except Exception as e:  # a fixture that breaks is a failing case, not a crash
+                broken = True
+                results.append((f"{case.__name__}: {type(e).__name__}: {e}", False, traceback.format_exc()))
     bad = 0
     for name, ok, text in results:
         bad += not ok
         print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f"\n  {text.strip()[:3000]}"))
-    print(f"CAPTURE-SHIP-CASES {len(results)}")
+    # No count for a run that lost cases: the manifest then misses its line.
+    if not broken:
+        print(f"CAPTURE-SHIP-CASES {len(results)}")
     return 1 if bad else 0
 
 

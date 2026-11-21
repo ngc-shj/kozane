@@ -3,8 +3,17 @@
 //! with the owner the test's own euid.
 
 use super::*;
-use crate::serial::{Split, Writer, split};
+use crate::serial::{FULL_MARK, Free, Split, Writer, pump, split};
 use std::os::unix::fs::PermissionsExt;
+
+/// tests/fixtures/generation: the bytes this crate writes, which the
+/// Python readers' suites read too (tools/host-setup, tools/capture-ship,
+/// tools/sigsum-monitor, tools/rehearse-deploy keep twins of the formats).
+macro_rules! fixture {
+    ($name:literal) => {
+        &include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../tests/fixtures/generation/", $name))[..]
+    };
+}
 
 /// A log directory, removed on drop.
 struct Logs(PathBuf);
@@ -58,8 +67,7 @@ impl Logs {
     /// release-2 console.log when given.
     fn seeded(name: &str, log: Option<&[u8]>) -> Self {
         let l = logs(name);
-        let present = if log.is_some() { "present" } else { "absent" };
-        l.put(COUNTER, format!("gen=0\nconsole_log={present}\n").as_bytes());
+        l.put(COUNTER, if log.is_some() { fixture!("seed-present") } else { fixture!("seed-absent") });
         if let Some(b) = log {
             l.put(LOG, b);
         }
@@ -114,6 +122,20 @@ fn a_sidecar_round_trips_and_a_torn_one_does_not_parse() {
     let text = sidecar_text(5, &[0xab; 16]);
     assert_eq!(parse_sidecar(text.as_bytes()), Some((5, "ab".repeat(16))));
     assert_eq!(parse_sidecar(&text.as_bytes()[..text.len() - 3]), None);
+}
+
+#[test]
+fn the_fixture_files_are_what_the_launcher_writes_and_reads() {
+    let nonce: [u8; 16] = std::array::from_fn(|i| i as u8);
+    assert_eq!(header_line(7, &nonce).as_bytes(), fixture!("header"));
+    assert_eq!(sidecar_text(7, &nonce).as_bytes(), fixture!("sidecar"));
+    assert_eq!(parse_sidecar(fixture!("sidecar")), Some((7, hex(&nonce))));
+    assert!(has_header(fixture!("header")));
+    // The counter as a rotation to generation 8 writes it, and host-setup's two seeds.
+    assert_eq!(counter_text(8).as_bytes(), fixture!("counter"));
+    assert_eq!(parse_counter(fixture!("counter")).unwrap(), Counter { generation: 8, seeded_with_log: None });
+    assert_eq!(parse_counter(fixture!("seed-present")).unwrap(), Counter { generation: 0, seeded_with_log: Some(true) });
+    assert_eq!(parse_counter(fixture!("seed-absent")).unwrap(), Counter { generation: 0, seeded_with_log: Some(false) });
 }
 
 // ---------------------------------------------------------------- the first start
@@ -174,7 +196,24 @@ fn a_log_the_seed_saw_is_refused_when_it_is_gone_at_the_first_start() {
 #[test]
 fn counter_0_with_a_header_bearing_log_is_refused() {
     let l = Logs::seeded("hdr", Some(header_line(4, &[1; 16]).as_bytes()));
-    assert!(refused(&l.dir()).contains("generation header"));
+    let e = refused(&l.dir());
+    assert!(e.contains("generation header"));
+    // S9: plain reseed-gen has no sidecar to work from here.
+    assert!(e.contains("`host-setup reseed-gen --as-generation-0`") && !e.contains(RESEED), "{e}");
+}
+
+#[test]
+fn a_log_that_begins_like_a_header_resumes_as_generation_0_once_sidecar_0_names_it() {
+    // What `reseed-gen --as-generation-0` leaves: the guest's bytes are
+    // content, and sidecar 0 says which generation holds them.
+    let log = [header_line(4, &[1; 16]).as_bytes(), b"release 2 line\n"].concat();
+    let l = Logs::seeded("hdr0", Some(&log));
+    l.put("console.side.0", sidecar_text(0, &[0; 16]).as_bytes());
+    let d = l.dir();
+    let mut cur = start(&d).unwrap();
+    assert_eq!((cur.generation, l.get(LOG).unwrap()), (0, log.clone()));
+    assert!(rotate(&d, &mut cur, 1, 0).unwrap().is_some());
+    assert_eq!((cur.generation, l.get("console.log.0").unwrap()), (1, log));
 }
 
 #[test]
@@ -231,7 +270,7 @@ fn a_renamed_generation_without_a_sidecar_is_refused() {
 // ---------------------------------------------------------------- the crash table (T65)
 
 // The crash hook is the test-seams build's (resolve.rs); the plain run
-// skips these.
+// reports these as ignored.
 mod crash_table {
 use super::*;
 
@@ -259,23 +298,18 @@ fn next_rotation_makes(d: &Dir, l: &Logs, cur: &mut Current) {
     assert!(l.has(&format!("console.log.{g}")) && l.has(&format!("console.side.{}", g + 1)));
 }
 
-#[test]
+resolve::seams_test! {
 fn crash_after_the_counter_resumes_and_rewrites_the_same_count() {
-    if !resolve::SEAMS {
-        return;
-    }
     let (l, d) = crashed_after("row1", 1);
     assert_eq!(l.counter(), 2);
     let mut cur = start(&d).unwrap();
     assert_eq!(cur.generation, 1);
     next_rotation_makes(&d, &l, &mut cur);
 }
+}
 
-#[test]
+resolve::seams_test! {
 fn crash_after_the_rename_creates_the_counted_generation() {
-    if !resolve::SEAMS {
-        return;
-    }
     let (l, d) = crashed_after("row2", 2);
     assert!(!l.has(LOG));
     let mut cur = start(&d).unwrap();
@@ -283,43 +317,35 @@ fn crash_after_the_rename_creates_the_counted_generation() {
     assert!(l.get(LOG).unwrap().starts_with(b"kozane-vm: generation gen=2 "));
     next_rotation_makes(&d, &l, &mut cur);
 }
+}
 
-#[test]
+resolve::seams_test! {
 fn crash_after_the_open_is_refused_as_a_generation_without_a_sidecar() {
-    if !resolve::SEAMS {
-        return;
-    }
     let (l, d) = crashed_after("row3", 3);
     assert_eq!(l.get(LOG).unwrap(), b"");
     assert!(refused(&d).contains("a generation without a sidecar"));
 }
+}
 
-#[test]
+resolve::seams_test! {
 fn crash_after_the_header_is_refused_as_a_generation_without_a_sidecar() {
-    if !resolve::SEAMS {
-        return;
-    }
     let (l, d) = crashed_after("row4", 4);
     assert!(l.get(LOG).unwrap().starts_with(b"kozane-vm: generation gen=2 "));
     assert!(refused(&d).contains("a generation without a sidecar"));
 }
+}
 
-#[test]
+resolve::seams_test! {
 fn crash_after_the_sidecar_resumes_the_new_generation() {
-    if !resolve::SEAMS {
-        return;
-    }
     let (l, d) = crashed_after("row5", 5);
     let mut cur = start(&d).unwrap();
     assert_eq!(cur.generation, 2);
     next_rotation_makes(&d, &l, &mut cur);
 }
+}
 
-#[test]
+resolve::seams_test! {
 fn data_in_a_generation_whose_sidecar_was_deleted_is_refused() {
-    if !resolve::SEAMS {
-        return;
-    }
     let (l, d) = crashed_after("row6", 5);
     let mut cur = start(&d).unwrap();
     append(&mut cur, b"data\n");
@@ -327,22 +353,18 @@ fn data_in_a_generation_whose_sidecar_was_deleted_is_refused() {
     l.rm("console.side.2");
     assert!(refused(&d).contains("a generation without a sidecar"));
 }
+}
 
-#[test]
+resolve::seams_test! {
 fn a_torn_sidecar_counts_as_none() {
-    if !resolve::SEAMS {
-        return;
-    }
     let (l, d) = crashed_after("row7", 5);
     l.put("console.side.2", b"gen=2\nnonce=12");
     assert!(refused(&d).contains("a generation without a sidecar"));
 }
+}
 
-#[test]
+resolve::seams_test! {
 fn an_absent_log_with_the_counter_at_the_highest_sidecar_is_refused() {
-    if !resolve::SEAMS {
-        return;
-    }
     let (l, d) = crashed_after("row8", 5);
     l.rm(LOG);
     assert!(refused(&d).contains("missing, and the counter names generation 2"));
@@ -350,12 +372,10 @@ fn an_absent_log_with_the_counter_at_the_highest_sidecar_is_refused() {
     l.put(COUNTER, b"gen=3\n");
     assert_eq!(start(&d).unwrap().generation, 3);
 }
+}
 
-#[test]
+resolve::seams_test! {
 fn a_positive_counter_with_no_sidecar_at_all_is_refused() {
-    if !resolve::SEAMS {
-        return;
-    }
     // Row 9: console.log keeps a parseable header and data, so only the
     // no-sidecar refusal decides it (T115).
     let (l, d) = crashed_after("row9", 5);
@@ -365,6 +385,7 @@ fn a_positive_counter_with_no_sidecar_at_all_is_refused() {
         l.rm(&n);
     }
     assert!(refused(&d).contains("no sidecar at all"));
+}
 }
 }
 
@@ -406,6 +427,18 @@ fn below_the_free_space_floor_the_launcher_refuses() {
     let (l, mut cur) = at_generation_1("floor", 64);
     assert!(rotate(&l.dir(), &mut cur, 64, u64::MAX).unwrap().is_none());
     assert_eq!(cur.generation, 1);
+}
+
+#[test]
+fn one_byte_below_the_floor_is_refused_and_exactly_the_floor_rotates() {
+    let (l, mut cur) = at_generation_1("flooreq", 64);
+    let d = l.dir();
+    d.free.set(Some(999));
+    assert!(rotate(&d, &mut cur, 64, 1000).unwrap().is_none());
+    assert_eq!(cur.generation, 1);
+    d.free.set(Some(1000));
+    assert!(rotate(&d, &mut cur, 64, 1000).unwrap().is_some());
+    assert_eq!(cur.generation, 2);
 }
 
 /// The launcher's end served on a thread, as `supervise` would, until the
@@ -467,6 +500,49 @@ fn a_request_carrying_a_control_message_fails_the_reader() {
     assert_eq!(served, 0);
     assert!(e.contains("not the one request byte"), "{e}");
     assert_eq!(cur.generation, 1);
+}
+
+#[test]
+fn an_empty_datagram_from_a_live_reader_fails_the_reader() {
+    let (l, cur) = at_generation_1("empty", 64);
+    let (reader, h) = serving(&l, cur, 64);
+    // SAFETY: send of no bytes.
+    assert_eq!(unsafe { libc::send(reader.as_raw_fd(), b"".as_ptr().cast(), 0, 0) }, 0);
+    // The reader's end stays open: nothing here is its exit.
+    let (served, e, cur) = h.join().unwrap();
+    assert_eq!(served, 0);
+    assert!(e.contains("not the one request byte"), "{e}");
+    assert_eq!(cur.generation, 1);
+    drop(reader);
+}
+
+#[test]
+fn a_reader_that_takes_no_answer_fails_instead_of_holding_the_launcher() {
+    let (l, cur) = at_generation_1("noread", 4);
+    let (launcher, reader) = channel().unwrap();
+    let d = l.dir();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut cur = cur;
+        let end = loop {
+            match serve(&launcher, &d, &mut cur, 1 << 20, 0) {
+                Ok(true) => {}
+                Ok(false) => break "closed".to_string(),
+                Err(e) => break e,
+            }
+        };
+        let _ = tx.send(end);
+    });
+    // Requests and never a read, until the launcher's end closes.
+    let asking = std::thread::spawn(move || {
+        // SAFETY: send of one byte from a local.
+        while unsafe { libc::send(reader.as_raw_fd(), [REQUEST].as_ptr().cast(), 1, libc::MSG_NOSIGNAL) } == 1 {}
+    });
+    // The wait is the failing side's alone: a launcher that blocks in its
+    // answer never reports.
+    let end = rx.recv_timeout(std::time::Duration::from_secs(60)).expect("the launcher waits on a reader that reads nothing");
+    assert!(end.contains("not taking its answers"), "{end}");
+    asking.join().unwrap();
 }
 
 // ---------------------------------------------------------------- the reader over the real pair
@@ -550,6 +626,98 @@ fn a_line_with_no_newline_is_cut_and_rotated_at_max_line() {
     assert!(g0.ends_with(CUT_MARKER));
     assert_eq!(g0.len() as u64, 10 + MAX_LINE + CUT_MARKER.len() as u64);
     assert!(w.log().metadata().unwrap().len() > 0);
+}
+
+// ---------------------------------------------------------------- below the floor (F22, review 1 F2)
+
+/// A filesystem of `capacity` bytes that holds the current generation and
+/// nothing else.
+fn free_in(capacity: u64) -> Free {
+    Box::new(move |f| Ok(capacity.saturating_sub(f.metadata().map_err(|e| e.to_string())?.len())))
+}
+
+/// Console lines, every tenth a heartbeat: the bytes and the heartbeats.
+fn console(lines: usize) -> (Vec<u8>, usize) {
+    let line = |i: usize| if i.is_multiple_of(10) { format!("audit: Heartbeat ticks={i}\r\n") } else { format!("audit: line {i:04} seq={i}\n") };
+    ((0..lines).flat_map(|i| line(i).into_bytes()).collect(), lines.div_ceil(10))
+}
+
+#[test]
+fn a_refused_rotation_caps_the_generation_short_of_the_free_space_and_marks_the_drop() {
+    const CAPACITY: u64 = 20_000;
+    let l = Logs::seeded("capped", Some(b""));
+    let d = l.dir();
+    let mut cur = start(&d).unwrap();
+    d.free.set(Some(0));
+    let (input, heartbeats) = console(2000);
+    assert!(input.len() as u64 > 2 * CAPACITY);
+    let mut beats = Vec::new();
+    let mut w = Writer::with_free(cur.file.try_clone().unwrap(), 300, free_in(CAPACITY));
+    pump(&mut &input[..], &mut w, &mut beats, &mut || rotate(&d, &mut cur, 300, 1)).unwrap();
+    let log = l.get(LOG).unwrap();
+    // Half of what was free at the refusal stays free.
+    assert!(log.len() as u64 <= CAPACITY * 3 / 4, "the generation took {} of {CAPACITY} bytes", log.len());
+    assert!(log.ends_with(FULL_MARK), "no marker where the drop began");
+    assert!(input.starts_with(&log[..log.len() - FULL_MARK.len()]));
+    // Dropped lines still count: the VM is alive.
+    assert_eq!(beats.len(), heartbeats);
+    assert_eq!((cur.generation, l.has("console.log.0")), (0, false));
+
+    // A restarted reader knows nothing of the cap: it takes half of what
+    // is left, never the rest.
+    let mut w = Writer::with_free(cur.file.try_clone().unwrap(), 300, free_in(CAPACITY));
+    pump(&mut &input[..], &mut w, &mut beats, &mut || rotate(&d, &mut cur, 300, 1)).unwrap();
+    let again = l.get(LOG).unwrap();
+    assert!(again.len() > log.len() && (again.len() as u64) < CAPACITY, "{} then {}", log.len(), again.len());
+    assert!(again.ends_with(FULL_MARK));
+    assert_eq!(beats.len(), 2 * heartbeats);
+}
+
+#[test]
+fn a_granted_rotation_lifts_the_cap_and_the_next_generation_counts_the_dropped_bytes() {
+    let l = Logs::seeded("lifted", Some(b""));
+    let d = l.dir();
+    let mut cur = start(&d).unwrap();
+    d.free.set(Some(99));
+    let (all, _) = console(900);
+    let (input, again) = all.split_at(all.len() * 2 / 3);
+    let (low, back) = input.split_at(input.len() / 2);
+    let free = std::rc::Rc::new(std::cell::Cell::new(4000));
+    let reader_free = free.clone();
+    let mut w = Writer::with_free(cur.file.try_clone().unwrap(), 300, Box::new(move |_| Ok(reader_free.get())));
+    for chunk in low.chunks(37) {
+        w.feed(chunk, &mut || rotate(&d, &mut cur, 300, 100)).unwrap();
+    }
+    assert!(l.get(LOG).unwrap().ends_with(FULL_MARK) && cur.generation == 0);
+    // Exactly the floor is room enough.
+    d.free.set(Some(100));
+    for chunk in back.chunks(37) {
+        w.feed(chunk, &mut || rotate(&d, &mut cur, 300, 100)).unwrap();
+    }
+    assert!(cur.generation >= 3, "generation {}", cur.generation);
+    assert!(l.get("console.log.1").unwrap()[header_line(1, &[0; 16]).len()..].starts_with(b"\nkozane-vm: "));
+
+    // The stream is the console with one gap, marked where it begins and
+    // counted where it ends; after it no byte is missing.
+    let got = stream(&l);
+    let at = got.windows(FULL_MARK.len()).position(|x| x == FULL_MARK).unwrap();
+    let (kept, rest) = (&got[..at], &got[at + FULL_MARK.len()..]);
+    let rest = rest.strip_prefix(b"\nkozane-vm: ").unwrap();
+    let digits = rest.iter().position(|b| !b.is_ascii_digit()).unwrap();
+    let dropped: usize = std::str::from_utf8(&rest[..digits]).unwrap().parse().unwrap();
+    let rest = rest[digits..].strip_prefix(b" console bytes dropped while the log was full\n").unwrap();
+    assert!(dropped > 0);
+    assert_eq!((kept, rest), (&input[..at], &input[at + dropped..]));
+
+    // The next refusal caps anew, from what is free then.
+    d.free.set(Some(99));
+    free.set(1000);
+    let g = cur.generation;
+    for chunk in again.chunks(37) {
+        w.feed(chunk, &mut || rotate(&d, &mut cur, 300, 100)).unwrap();
+    }
+    let last = l.get(LOG).unwrap();
+    assert!(cur.generation == g && last.ends_with(FULL_MARK) && last.len() < 1000, "{} bytes", last.len());
 }
 
 // ---------------------------------------------------------------- the threshold (T117)

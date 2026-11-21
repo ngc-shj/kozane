@@ -32,6 +32,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import traceback
 import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -95,7 +96,15 @@ if "package" in args:
         sys.exit(2)
     if os.environ.get("NH_OTHER_NODE"):
         (out / "node.sha256").write_text("00" * 32 + "\\n")
+    if os.environ.get("NH_MOVE_HEAD"):
+        # A commit made while the package was being built.
+        subprocess.run(["git", "-C", args[args.index("-C") + 1], "-c", "user.name=t", "-c",
+                        "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "moved"], check=True)
 """
+
+
+AS_ROOT = ("import os, runpy, sys\nos.geteuid = lambda: 0\nsys.argv = sys.argv[1:]\n"
+           "runpy.run_path(sys.argv[0], run_name='__main__')\n")
 
 
 def git_env() -> dict:
@@ -391,6 +400,49 @@ def package_cases(w: World) -> list:
     rc, text, _ = w.package(nd, NH_CT_RECORDED="1", NH_PLANT=str(nd / "node/pqkey-secrets.bin"))
     out.append(("deny: package's pkg-public holding a secrets blob", rc == 1 and "holds a secret's bytes" in text
                 and "published.img" in text, text))
+
+    # Review 1 T13: the package path's input guards, each fault put back,
+    # and the commit a package names (M11: pkg-public/commit).
+    def faulted(path: pathlib.Path, data):
+        """`path` holding `data` (None: absent) for one package run."""
+        keep = path.read_bytes()
+        path.unlink()
+        if data is not None:
+            path.write_bytes(data)
+        shutil.rmtree(nd / "pkg", ignore_errors=True)
+        shutil.rmtree(pub, ignore_errors=True)
+        try:
+            return w.package(nd, NH_CT_RECORDED="1")
+        finally:
+            path.write_bytes(keep)
+
+    ed = (w.keys_pub / "ed25519.pub").read_bytes()
+    for name, path, data, needle in (
+            ("an ed25519.pub one digit short", w.keys_pub / "ed25519.pub", ed.strip()[:-1] + b"\n",
+             "ed25519.pub is not 64 lowercase hex digits"),
+            ("an ml-dsa-65.pub of another length", w.keys_pub / "ml-dsa-65.pub", b"00" * 16 + b"\n",
+             "ml-dsa-65.pub holds 16 bytes"),
+            ("a submitter key that is no ssh-ed25519 line", w.keys_pub / "sigsum-submitter.pub", b"ssh-rsa AAAA x\n",
+             "sigsum-submitter.pub is not one ssh-ed25519 public key line"),
+            ("no srk.pub in --provisioned", w.prov / "srk.pub", None, "holds no srk.pub"),
+            ("an srk.pub that is no TPM2B_PUBLIC", w.prov / "srk.pub", b"\x00\x09srk!", "srk.pub is not one TPM2B_PUBLIC"),
+            ("a node directory missing a secrets blob", nd / "node/secrets.bin", None, "holds no mksecrets output"),
+            ("a fleet.toml naming two nodes", nd / "fleet/fleet.toml",
+             (nd / "fleet/fleet.toml").read_bytes() + b'\n[[node]]\nname = "gw2"\n',
+             "does not name one fleet_id and one node")):
+        rc, text, calls = faulted(path, data)
+        out.append((f"deny T13: package with {name}: refused before any build, no package",
+                    rc == 1 and needle in text and calls == [] and not (nd / "pkg").exists() and not pub.exists(), text))
+    shutil.rmtree(nd / "pkg", ignore_errors=True)
+    shutil.rmtree(pub, ignore_errors=True)
+    rc, text, _ = w.package(nd, NH_CT_RECORDED="1", NH_MOVE_HEAD="1")
+    subprocess.run(["git", "-C", str(w.tree), "reset", "-q", "--soft", w.head], env=git_env(), check=True)
+    out.append(("deny T13: a commit made during the build: the package names no single commit and is not handed on",
+                rc == 1 and f"HEAD moved from {w.head} during the build" in text and not pub.exists(), text))
+    shutil.rmtree(nd / "pkg", ignore_errors=True)
+    rc, text, _ = w.package(nd, NH_CT_RECORDED="1")
+    out.append(("allow T13: with every input back and HEAD still, the same node packages at HEAD",
+                rc == 0 and (pub / "commit").read_text() == w.head + "\n", text))
     return out
 
 
@@ -654,6 +706,48 @@ def retire_cases(w: World) -> list:
             local.symlink_to("local.real")
         GF.export(status, w.test_signer, releases=matched())
         deny(f"gate: {name}", nd, root, needle, GF.PREFIX, w.base / f"{tag}-marker" if setup else None)
+    # Review 1 T5, T13: the trust file and retire-package's own guards.
+    def aside(path: pathlib.Path, make):
+        kept = path.with_name(path.name + ".aside")
+        path.rename(kept)
+        make(path, kept)
+        return kept
+
+    for name, fault, needle in (
+            ("a group-writable allowed_signers", lambda nd, s: s.chmod(0o664),
+             "allowed_signers is not a regular file of root's that only root can write"),
+            ("a symlinked allowed_signers", lambda nd, s: aside(s, lambda p, kept: p.symlink_to(kept)),
+             "allowed_signers: Too many levels of symbolic links"),
+            ("an allowed_signers that is a directory", lambda nd, s: aside(s, lambda p, kept: p.mkdir()),
+             "allowed_signers is not a regular file of root's that only root can write"),
+            ("no package set aside", lambda nd, s: [shutil.rmtree(nd / d) for d in ("pkg.old", "pkg-public.old")],
+             "no package set aside"),
+            ("a set-aside package that is a symbolic link",
+             lambda nd, s: aside(nd / "pkg.old", lambda p, kept: p.symlink_to(kept)), "pkg.old is not a directory"),
+            ("a current package whose commit file is no commit",
+             lambda nd, s: (nd / "pkg-public/commit").write_text(NEW_COMMIT[:-1] + "\n"),
+             "pkg-public/commit is not a commit (40 hex digits and LF)"),
+            ("a fleet.toml naming two nodes",
+             lambda nd, s: (nd / "fleet/fleet.toml").write_text(
+                 f'fleet_id = "{FLEET_ID}"\n\n[[node]]\nname = "gw1"\n\n[[node]]\nname = "gw2"\n'),
+             "does not name one fleet_id and one node")):
+        nd, root = retire_world(w, f"t5-{len(out)}")
+        fault(nd, root / H.ALLOWED_SIGNERS.lstrip("/"))
+        GF.export(status, w.owner, releases=matched())
+        deny(f"T5: {name}", nd, root, needle)
+    nd, root = retire_world(w, "t5-root")
+    GF.export(status, w.owner, releases=matched())
+    before = GF.snapshot(nd)
+    r = subprocess.run([sys.executable, "-B", "-c", AS_ROOT, str(w.tree / "tools/nodehost"), "retire-package", str(nd),
+                        "--status", str(status), "--root", str(root), "--trusted-uid", str(os.getuid())],
+                       capture_output=True, text=True, env=git_env())
+    out.append(("retire-package keep/deny: T5: as root the test seam is refused, NODEDIR byte-identical",
+                r.returncode == 1 and "--root and --trusted-uid are the test seam; refused as root" in r.stderr
+                and GF.snapshot(nd) == before, r.stdout + r.stderr))
+    rc, text = retire(w, nd, root, status)
+    out.append(("retire-package allow: T5: the same world, as the seam's user, retires",
+                rc == 0 and not (nd / "pkg.old").exists(), text))
+
     nd, root = retire_world(w, "g-ok")
     GF.export(status, w.test_signer, releases=matched())
     rc, text = retire(w, nd, root, status, GF.PREFIX)
@@ -667,13 +761,20 @@ def main() -> int:
     results = []
     with tempfile.TemporaryDirectory(prefix="nodehost-") as d:
         w = World(pathlib.Path(d))
+        broken = False
         for cases in (template_cases, config_cases, package_cases, client_conf_cases, docker_cases, retire_cases):
-            results += cases(w)
+            try:
+                results += cases(w)
+            except Exception as e:  # a fixture that breaks is a failing case, not a crash
+                broken = True
+                results.append((f"{cases.__name__}: {type(e).__name__}: {e}", False, traceback.format_exc()))
     bad = 0
     for name, ok, text in results:
         bad += not ok
         print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f"\n  {text.strip()}"))
-    print(f"NODEHOST-CASES {len(results)}")
+    # No count for a run that lost cases: the manifest then misses its line.
+    if not broken:
+        print(f"NODEHOST-CASES {len(results)}")
     return 1 if bad else 0
 
 

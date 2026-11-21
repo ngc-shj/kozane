@@ -52,6 +52,19 @@ pub fn set_crash_after(k: u32) {
     let _ = k;
 }
 
+/// A test that needs the test-seams build (the crash hook): the plain
+/// run reports it as ignored, never as passed.
+#[cfg(test)]
+macro_rules! seams_test {
+    ($test:item) => {
+        #[test]
+        #[cfg_attr(not(feature = "test-seams"), ignore = "needs the test-seams build")]
+        $test
+    };
+}
+#[cfg(test)]
+pub(crate) use seams_test;
+
 /// The unprivileged users the launcher starts its children as.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Service {

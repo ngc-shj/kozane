@@ -200,22 +200,46 @@ Sigsum test log, a monitor of its own, and a prefix of its own on the
 gateway host, with release N (v0.3.0) installed, upgraded to X and fenced
 (M11 plan C8). `tools/rehearse-deploy` prints each next command. The
 client phases are not rehearsed: the client is unchanged since M10.
-Production stays stopped throughout, and `host-setup build` has run at X.
+`host-setup build` has run at X.
 
-On the gateway host, as root, from its root-owned checkout:
+On the gateway host, from its root-owned checkout, through `sudo` from
+your own account (the one that runs docker), while production still runs:
+
+```
+rehearse-deploy preflight
+```
+
+- It changes nothing. It refuses, naming each one, when something a
+  later phase needs is missing: a command; `/run/sshd`; docker or the dev
+  image (`kozane-dev:latest`, with sigsum-go's `sigsum-verify`) for your
+  account; `python3-cryptography`; 127.0.0.1 ports 51822 and 51823; the
+  account ids 59980 to 59984; a unit an earlier rehearsal left; the
+  network the rebuild fetches over (crates.io, github.com); a checkout
+  under `/home`, `/root` or `/run/user`, or one other accounts cannot
+  read.
+- When it passes, stop production (`systemctl stop kozane-vm`). It stays
+  stopped until `teardown` has passed.
+
+Then, the same way:
 
 ```
 rehearse-deploy prepare --log <rehearsal log> --expect-commit X --template <NODEDIR>/gateway-template.toml
 ```
 
+- `prepare` asks the same questions again before it makes anything.
 - Give `--log` a path that does not exist, under parents only root can
   write (for example `/root/<name>`).
-- Run every phase through `sudo` from the account that runs docker: the
-  `rebuild` phase runs `tools/rebuild` as that account. The `loopback`
-  phase adds `kozane-rehearsal-*` accounts and an sshd on 127.0.0.1 port
-  51822, which `teardown` removes.
+- Run every phase through `sudo` from that account, never from a root
+  shell: the rehearsal's monitor (legs 1 to 3) and `tools/rebuild` run as
+  that account, and a phase refuses when there is none.
+- The `loopback` phase adds `kozane-rehearsal-*` accounts, an sshd on
+  127.0.0.1 port 51822 and a stub of the alert service on port 51823,
+  which `teardown` removes.
 - Follow what each phase prints. It ends with `finish`, which prints
   `REHEARSAL-OK <commit>`; that commit must be X. Keep the log.
+- A phase that fails names its check and stops. Run `teardown` with the
+  same log, then start again from `preflight` with a new log: a failed
+  check stays in its log.
 - The rehearsal removes itself (`teardown`), and checks that nothing of it
   is left. To check again, this must print no `FAIL`:
 
@@ -453,7 +477,9 @@ monitorhost install --uid-base <n> --notify-url https://<alert service>/<path> -
   no account of the host has held, a removed one included.
 - `--ship-key` takes the gateway's name, its key file and the
   fingerprint read across; another fingerprint is refused. Repeat it for
-  each gateway.
+  each gateway. The inbox holds 32 entries, shared equally between the
+  gateways named here, so one gateway's backlog never takes another's
+  place.
 - `--notify-token` names a file holding the token on one line. The token
   is copied to `/etc/kozane/notify/token`, readable by `kozane-notify`
   alone; it is never on a command line.
@@ -478,7 +504,8 @@ monitorhost install --uid-base <n> --notify-url https://<alert service>/<path> -
 - **A new deployment:** step 11's `init`, `enrol` and `ack`, with that
   `--state`. `init` records each ledger copy's absolute path: keep the
   copies where `kozane-mon` can read them, and not under `/home` (the
-  unit runs with `ProtectHome=yes`).
+  unit runs with `ProtectHome=yes`). A copy that has to move is named
+  again with `tools/sigsum-monitor ledger` (runbook).
 - **A state made by hand in step 11 (M10):** copy it to that path, owned
   by `kozane-mon`. Then compare what it trusts with the key host's public
   files, sha256 by sha256, each read on its own host: `release-keys/`,
@@ -508,6 +535,12 @@ systemctl start kozane-monitor.service
   above it are the monitor's own (runbook, "The monitor").
 - Any other answer than `delivered` fails the unit, and
   `kozane-monitor-failed.service` sends one `tick-failed` alert.
+- The tick leaves its evidence in a new directory under
+  `/var/lib/kozane-mon/evidence/` (runbook, "The tick's evidence, and
+  `replay`"): at most 72 ticks and about 2 GiB are kept, so copy a
+  directory that a later step needs.
+- Run the custodian's commands between ticks. While a tick runs they
+  refuse, naming it; they wait for nothing.
 
 **12.8 Probes.** From the gateway host, as root, with the shipping key:
 asking the monitor host for a shell, a terminal or a port forward must

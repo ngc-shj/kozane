@@ -17,7 +17,8 @@
 //!
 //! The reader asks with one byte over a SOCK_SEQPACKET pair and blocks; the
 //! launcher answers `y` with the new generation's fd (SCM_RIGHTS) or `n`
-//! with none. Everything else the reader sends fails the boot.
+//! with none. Everything else the reader sends fails the boot, and so does
+//! a reader that does not take its answers.
 
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -40,8 +41,8 @@ pub const REQUEST: u8 = b'r';
 pub const GRANTED: u8 = b'y';
 pub const REFUSED: u8 = b'n';
 /// Below this much free space in the log directory the launcher stops
-/// rotating, and the reader's cap (serial.rs) bounds the generation: a gap
-/// the monitor sees, never a full disk.
+/// rotating, and the reader caps the generation where it is refused
+/// (serial.rs): a gap the monitor sees, never a full disk.
 pub const FREE_FLOOR: u64 = 2 * CAPTURE_MAX;
 const SMALL_MAX: u64 = 256;
 const HEADER: &str = "kozane-vm: generation ";
@@ -79,6 +80,20 @@ pub struct Dir {
     fd: OwnedFd,
     owner: u32,
     shown: PathBuf,
+    /// The free space a test gives the directory.
+    #[cfg(test)]
+    free: std::cell::Cell<Option<u64>>,
+}
+
+/// The bytes an unprivileged writer may still use on `fd`'s filesystem.
+pub fn free_space(fd: RawFd, shown: &str) -> Result<u64, String> {
+    // SAFETY: statvfs is plain data that fstatvfs fills in.
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid fd and a pointer to `s`.
+    if unsafe { libc::fstatvfs(fd, &mut s) } == -1 {
+        return Err(format!("statvfs {shown}: {}", errno()));
+    }
+    Ok(s.f_bavail.saturating_mul(s.f_frsize))
 }
 
 impl Dir {
@@ -90,7 +105,13 @@ impl Dir {
             .map_err(|e| format!("{}: {e}", path.display()))?;
         let meta = f.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
         files::check_meta(path, &meta, owner, Mode::NotShared, true)?;
-        Ok(Self { fd: f.into(), owner, shown: path.to_path_buf() })
+        Ok(Self {
+            fd: f.into(),
+            owner,
+            shown: path.to_path_buf(),
+            #[cfg(test)]
+            free: std::cell::Cell::new(None),
+        })
     }
 
     fn shown(&self, name: &str) -> String {
@@ -152,13 +173,11 @@ impl Dir {
     }
 
     fn free(&self) -> Result<u64, String> {
-        // SAFETY: statvfs is plain data that fstatvfs fills in.
-        let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
-        // SAFETY: a valid fd and a pointer to `s`.
-        if unsafe { libc::fstatvfs(self.fd.as_raw_fd(), &mut s) } == -1 {
-            return Err(format!("statvfs {}: {}", self.shown.display(), errno()));
+        #[cfg(test)]
+        if let Some(free) = self.free.get() {
+            return Ok(free);
         }
-        Ok(s.f_bavail.saturating_mul(s.f_frsize))
+        free_space(self.fd.as_raw_fd(), &self.shown.display().to_string())
     }
 
     fn names(&self) -> Result<Vec<String>, String> {
@@ -200,6 +219,11 @@ pub fn parse_counter(text: &[u8]) -> Result<Counter, String> {
         _ => return Err("not `gen=<n>` (n > 0) or a seeded `gen=0` with console_log=".into()),
     };
     Ok(Counter { generation, seeded_with_log })
+}
+
+/// The counter once a rotation has made `generation` (never the seed).
+fn counter_text(generation: u64) -> String {
+    format!("gen={generation}\n")
 }
 
 pub fn sidecar_text(generation: u64, nonce: &[u8; 16]) -> String {
@@ -321,6 +345,10 @@ fn close_cut(dir: &Dir, f: &mut File) -> Result<(), String> {
 }
 
 const RESEED: &str = "the owner's recovery is `host-setup reseed-gen` with kozane-vm stopped";
+/// The first start's refusals: no sidecar exists yet, so plain
+/// `reseed-gen` has nothing to rebuild from and the owner says what the
+/// directory holds.
+const AS_GENERATION_0: &str = "with kozane-vm stopped, `host-setup reseed-gen --as-generation-0` takes the log as it is now, even absent, for generation 0";
 
 /// The current generation at a start (D3, C1's crash table), or why the
 /// start is refused. Any refusal leaves the directory as it was.
@@ -363,18 +391,26 @@ pub fn start(dir: &Dir) -> Result<Current, String> {
 /// and no sidecar. The headerless log becomes generation 0.
 fn first_start(dir: &Dir, counter: &Counter, l: &Listing, log: Option<File>) -> Result<Current, String> {
     if !l.renamed.is_empty() {
-        return Err(format!("counter 0 and no sidecar, but {}.* exists; {RESEED}", dir.shown(LOG)));
+        return Err(format!(
+            "counter 0 and no sidecar, but {}.* exists; no tool repairs this: a renamed generation was put there by hand before the first rotating start, and the owner removes it",
+            dir.shown(LOG)
+        ));
     }
     let mut file = match log {
         Some(f) => {
             if has_header(&first_bytes(&f)?) {
-                return Err(format!("counter 0 and no sidecar, but {} has a generation header; {RESEED}", dir.shown(LOG)));
+                // The log's first bytes are the guest's (S9): they are
+                // compared, never believed.
+                return Err(format!(
+                    "counter 0 and no sidecar, but {} has a generation header; if no rotating launcher ran here before, the guest printed it: {AS_GENERATION_0}",
+                    dir.shown(LOG)
+                ));
             }
             f
         }
         None if counter.seeded_with_log == Some(true) => {
             return Err(format!(
-                "{}: missing, but it existed when the counter was seeded; the unshipped lines are gone (S81). {RESEED}",
+                "{}: missing, but it existed when the counter was seeded; the unshipped lines are gone (S81). {AS_GENERATION_0}",
                 dir.shown(LOG)
             ));
         }
@@ -395,7 +431,7 @@ pub fn rotate(dir: &Dir, cur: &mut Current, at: u64, floor: u64) -> Result<Optio
         return Ok(None);
     }
     let next = cur.generation.checked_add(1).ok_or("generation counter overflow")?;
-    dir.write_atomic(COUNTER, format!("gen={next}\n").as_bytes())?;
+    dir.write_atomic(COUNTER, counter_text(next).as_bytes())?;
     step_done(1)?;
     dir.rename(LOG, &format!("{LOG}.{}", cur.generation), true)?;
     dir.sync()?;
@@ -419,7 +455,8 @@ pub fn channel() -> Result<(OwnedFd, OwnedFd), String> {
 
 /// The launcher's side: reads one request, rotates if it may, answers.
 /// Ok(false) when the reader's end has closed (it exited). An Err is a
-/// reader failure: anything but the one plain request byte.
+/// reader failure: anything but the one plain request byte, an empty
+/// datagram included, or an answer the reader has no room for.
 pub fn serve(sock: &OwnedFd, dir: &Dir, cur: &mut Current, at: u64, floor: u64) -> Result<bool, String> {
     let mut buf = [0u8; 2];
     let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
@@ -432,7 +469,7 @@ pub fn serve(sock: &OwnedFd, dir: &Dir, cur: &mut Current, at: u64, floor: u64) 
     if n == -1 {
         return Err(format!("rotation request: {}", errno()));
     }
-    if n == 0 && msg.msg_flags & libc::MSG_CTRUNC == 0 {
+    if n == 0 && msg.msg_flags & libc::MSG_CTRUNC == 0 && hung_up(sock)? {
         return Ok(false);
     }
     if msg.msg_flags & (libc::MSG_CTRUNC | libc::MSG_TRUNC) != 0 || n != 1 || buf[0] != REQUEST {
@@ -445,6 +482,20 @@ pub fn serve(sock: &OwnedFd, dir: &Dir, cur: &mut Current, at: u64, floor: u64) 
     Ok(true)
 }
 
+/// Whether the other end is closed. A read of no bytes is also what an
+/// empty datagram from a live reader gives, and that is no request.
+fn hung_up(sock: &OwnedFd) -> Result<bool, String> {
+    let mut p = libc::pollfd { fd: sock.as_raw_fd(), events: 0, revents: 0 };
+    // SAFETY: one valid pollfd, no wait.
+    if unsafe { libc::poll(&mut p, 1, 0) } == -1 {
+        return Err(format!("rotation request: poll: {}", errno()));
+    }
+    Ok(p.revents & libc::POLLHUP != 0)
+}
+
+/// Never waits for the reader (S4): the pair's queue holds the one answer
+/// a reader that asks and then reads is owed, and a full queue is a reader
+/// that stopped reading.
 fn send(sock: &OwnedFd, byte: u8, fd: Option<RawFd>) -> Result<(), String> {
     let mut b = [byte];
     let mut iov = libc::iovec { iov_base: b.as_mut_ptr().cast(), iov_len: 1 };
@@ -468,8 +519,12 @@ fn send(sock: &OwnedFd, byte: u8, fd: Option<RawFd>) -> Result<(), String> {
         }
     }
     // SAFETY: sendmsg with `msg`, whose buffers outlive the call.
-    if unsafe { libc::sendmsg(sock.as_raw_fd(), &msg, libc::MSG_NOSIGNAL) } != 1 {
-        return Err(format!("rotation answer: {}", errno()));
+    if unsafe { libc::sendmsg(sock.as_raw_fd(), &msg, libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT) } != 1 {
+        let e = errno();
+        if e.kind() == std::io::ErrorKind::WouldBlock {
+            return Err("rotation answer: the reader is not taking its answers".into());
+        }
+        return Err(format!("rotation answer: {e}"));
     }
     Ok(())
 }

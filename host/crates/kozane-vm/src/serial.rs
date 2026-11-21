@@ -10,16 +10,20 @@
 //! the rest into the new generation. With no newline it waits up to
 //! `capture::MAX_LINE` past the threshold, then cuts the line with `CUT_MARKER`.
 //!
-//! The guest chooses how much it prints, so a generation is capped at
-//! `LOG_MAX`, which only a refused rotation (the launcher's free-space
-//! floor) lets it reach. Past the cap the reader drops console bytes, never
-//! heartbeats, and says so in the log: one line when it starts dropping,
-//! and one with the count when there is room again. `audit`'s own seq and
-//! chain numbers show which records the gap took.
+//! The guest chooses how much it prints, so a generation is capped. A
+//! refused rotation (the launcher's free-space floor) sets the cap: the
+//! generation's size then, plus half of what the reader's own `fstatvfs`
+//! says is free, so the cap is reached before the filesystem is full
+//! (`LOG_MAX` bounds it in any case). The reader asks again at every line
+//! after a refusal, and a granted rotation lifts the cap. Past the cap the
+//! reader drops console bytes, never heartbeats, and says so in the log:
+//! one line when it starts dropping, and one with the count at the head of
+//! the next generation. `audit`'s own seq and chain numbers show which
+//! records the gap took.
 
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 use layout::capture::{self, CUT_MARKER, READ_BUF};
 
@@ -32,11 +36,12 @@ pub const ROTATE_FD: i32 = 5;
 /// A console line longer than this is passed through but never counted.
 const MAX_LINE: usize = 4096;
 
-/// The console log's size cap, markers included.
+/// The most a generation holds whatever the filesystem has free, markers
+/// included.
 pub const LOG_MAX: u64 = 1 << 30;
 /// Room kept below the cap for the two marker lines.
 const MARK_ROOM: u64 = 256;
-const FULL_MARK: &[u8] = b"\nkozane-vm: console log full; dropping console output until it is rotated\n";
+pub(crate) const FULL_MARK: &[u8] = b"\nkozane-vm: console log full; dropping console output until it is rotated\n";
 
 /// `audit`'s heartbeat line (C3), as `audit` prints it:
 /// `audit: Heartbeat ticks=<n>`, then the console's line ending.
@@ -76,27 +81,45 @@ impl Lines {
 #[derive(Default)]
 pub struct Cap {
     dropped: u64,
+    /// The generation is full: it takes nothing more, however small, so it
+    /// ends at the one marker.
+    full: bool,
 }
 
 impl Cap {
-    /// The bytes to append for `chunk` to a log `len` bytes long: the chunk
-    /// (after the count of what was dropped before it, if anything was), the
-    /// marker that dropping started, or nothing.
-    pub fn admit(&mut self, len: u64, chunk: &[u8]) -> Vec<u8> {
+    /// Whether the generation takes no more.
+    pub fn dropping(&self) -> bool {
+        self.full
+    }
+
+    /// The next chunk goes to a new generation.
+    pub fn rotated(&mut self) {
+        self.full = false;
+    }
+
+    /// The bytes to append for `chunk` to a log `len` bytes long that may
+    /// hold `max`: the chunk (after the count of what was dropped before
+    /// it, if anything was), the marker that dropping started, or nothing.
+    pub fn admit(&mut self, len: u64, max: u64, chunk: &[u8]) -> Vec<u8> {
+        if self.full {
+            self.dropped = self.dropped.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+            return Vec::new();
+        }
         let mut out = Vec::new();
         if self.dropped != 0 {
             out.extend_from_slice(format!("\nkozane-vm: {} console bytes dropped while the log was full\n", self.dropped).as_bytes());
         }
         out.extend_from_slice(chunk);
         let size = u64::try_from(out.len()).unwrap_or(u64::MAX);
-        if len.saturating_add(size) <= LOG_MAX.saturating_sub(MARK_ROOM) {
+        if len.saturating_add(size) <= max.saturating_sub(MARK_ROOM) {
             self.dropped = 0;
             return out;
         }
         let first = self.dropped == 0;
+        self.full = true;
         self.dropped = self.dropped.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
         let mark = u64::try_from(FULL_MARK.len()).unwrap_or(u64::MAX);
-        if first && len.saturating_add(mark) <= LOG_MAX { FULL_MARK.to_vec() } else { Vec::new() }
+        if first && len.saturating_add(mark) <= max { FULL_MARK.to_vec() } else { Vec::new() }
     }
 }
 
@@ -128,14 +151,26 @@ pub struct Writer {
     /// The threshold the launcher rotates at.
     base: u64,
     /// The size at which the next request is made: `base` in a fresh
-    /// generation, pushed on by `base` after a refusal.
+    /// generation, the size it has after a refusal (every later line asks
+    /// again).
     at: u64,
+    /// The size this generation stops at, from its first refused rotation
+    /// until a granted one.
+    limit: Option<u64>,
+    /// The bytes free where the log is.
+    free: Free,
     cap: Cap,
 }
 
+pub(crate) type Free = Box<dyn Fn(&File) -> Result<u64, String>>;
+
 impl Writer {
     pub fn new(log: File, base: u64) -> Self {
-        Self { log, base, at: base, cap: Cap::default() }
+        Self::with_free(log, base, Box::new(|f| rotate::free_space(f.as_raw_fd(), "console log")))
+    }
+
+    pub(crate) fn with_free(log: File, base: u64, free: Free) -> Self {
+        Self { log, base, at: base, limit: None, free, cap: Cap::default() }
     }
 
     fn len(&self) -> Result<u64, String> {
@@ -149,25 +184,50 @@ impl Writer {
             return Ok(());
         }
         let len = self.len()?;
-        self.log.write_all(&self.cap.admit(len, bytes)).map_err(|e| format!("console log: {e}"))
+        let max = self.limit.map_or(LOG_MAX, |l| l.min(LOG_MAX));
+        self.log.write_all(&self.cap.admit(len, max, bytes)).map_err(|e| format!("console log: {e}"))
+    }
+
+    fn granted(&mut self, next: File) {
+        self.log = next;
+        self.at = self.base;
+        self.limit = None;
+        self.cap.rotated();
+    }
+
+    /// The cap follows the first refusal: half of what is free now stays
+    /// free, whatever a restarted reader finds, so the launcher can still
+    /// close the generation and the next start is not refused for space.
+    fn refused(&mut self) -> Result<(), String> {
+        let len = self.len()?;
+        self.at = len;
+        if self.limit.is_none() {
+            self.limit = Some(len.saturating_add((self.free)(&self.log)? / 2));
+        }
+        Ok(())
     }
 
     /// One chunk, with `ask` the launcher's answer to a request: the next
     /// generation, or None when it refused.
     pub fn feed(&mut self, chunk: &[u8], ask: &mut dyn FnMut() -> Result<Option<File>, String>) -> Result<(), String> {
+        if self.cap.dropping() {
+            // The generation ends at the full marker, a line boundary, and
+            // grows no more: each chunk asks, and nothing is split or cut.
+            if let Some(next) = ask()? {
+                self.granted(next);
+            }
+            return self.append(chunk);
+        }
         let s = split(self.len()?, chunk, self.at);
         let (now, rest) = chunk.split_at(s.now);
         self.append(now)?;
         if s.rotate {
-            if s.cut {
+            if s.cut && !self.cap.dropping() {
                 self.log.write_all(CUT_MARKER).map_err(|e| format!("console log: {e}"))?;
             }
             match ask()? {
-                Some(next) => {
-                    self.log = next;
-                    self.at = self.base;
-                }
-                None => self.at = self.len()?.saturating_add(self.base),
+                Some(next) => self.granted(next),
+                None => self.refused()?,
             }
         }
         self.append(rest)
@@ -194,18 +254,28 @@ pub fn reader_main(rotate_at: u64) -> Result<(), String> {
     let mut writer = Writer::new(inherited(LOG_FD)?, rotate_at);
     let mut heartbeat = inherited(HEARTBEAT_FD)?;
     let sock = OwnedFd::from(inherited(ROTATE_FD)?);
-    let mut stdin = std::io::stdin().lock();
+    pump(&mut std::io::stdin().lock(), &mut writer, &mut heartbeat, &mut || rotate::request(&sock))
+}
+
+/// The console to its end: every chunk to the log, as far as the cap lets
+/// it, and one byte to the launcher per heartbeat line, dropped or not.
+pub fn pump(
+    console: &mut dyn Read,
+    writer: &mut Writer,
+    heartbeat: &mut dyn Write,
+    ask: &mut dyn FnMut() -> Result<Option<File>, String>,
+) -> Result<(), String> {
     let mut lines = Lines::default();
     let mut buf = [0u8; READ_BUF];
     loop {
-        let n = match stdin.read(&mut buf) {
+        let n = match console.read(&mut buf) {
             Ok(0) => return Ok(()),
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(format!("console: {e}")),
         };
         let chunk = buf.get(..n).unwrap_or_default();
-        writer.feed(chunk, &mut || rotate::request(&sock))?;
+        writer.feed(chunk, ask)?;
         for _ in 0..lines.feed(chunk) {
             heartbeat.write_all(b"h").map_err(|e| format!("heartbeat pipe: {e}"))?;
         }
@@ -218,29 +288,40 @@ mod tests {
 
     #[test]
     fn a_chunk_below_the_cap_is_appended_as_it_is() {
-        assert_eq!(Cap::default().admit(0, b"pq: ready\n"), b"pq: ready\n");
+        assert_eq!(Cap::default().admit(0, LOG_MAX, b"pq: ready\n"), b"pq: ready\n");
     }
 
     #[test]
     fn at_the_cap_the_first_chunk_becomes_the_full_marker_and_later_ones_nothing() {
         let mut c = Cap::default();
         let near = LOG_MAX - MARK_ROOM - 2;
-        assert_eq!(c.admit(near, b"abc"), FULL_MARK);
-        assert_eq!(c.admit(near + FULL_MARK.len() as u64, b"defg"), b"");
+        assert_eq!(c.admit(near, LOG_MAX, b"abc"), FULL_MARK);
+        assert_eq!(c.admit(near + FULL_MARK.len() as u64, LOG_MAX, b"defg"), b"");
     }
 
     #[test]
     fn after_a_rotation_the_dropped_count_comes_before_the_next_chunk() {
         let mut c = Cap::default();
-        let _ = c.admit(LOG_MAX, b"abc");
-        let _ = c.admit(LOG_MAX, b"defg");
-        assert_eq!(c.admit(0, b"x\n"), b"\nkozane-vm: 7 console bytes dropped while the log was full\nx\n");
-        assert_eq!(c.admit(100, b"y\n"), b"y\n");
+        let _ = c.admit(LOG_MAX, LOG_MAX, b"abc");
+        let _ = c.admit(LOG_MAX, LOG_MAX, b"defg");
+        c.rotated();
+        assert_eq!(c.admit(0, LOG_MAX, b"x\n"), b"\nkozane-vm: 7 console bytes dropped while the log was full\nx\n");
+        assert_eq!(c.admit(100, LOG_MAX, b"y\n"), b"y\n");
+    }
+
+    #[test]
+    fn a_full_generation_takes_nothing_more_however_small() {
+        let mut c = Cap::default();
+        // A chunk too large for what is left, then one that would fit.
+        assert_eq!(c.admit(0, 1000, &[b'x'; 2000]), FULL_MARK);
+        assert_eq!(c.admit(FULL_MARK.len() as u64, 1000, b"d"), b"");
+        c.rotated();
+        assert_eq!(c.admit(0, LOG_MAX, b"e\n"), b"\nkozane-vm: 2001 console bytes dropped while the log was full\ne\n");
     }
 
     #[test]
     fn a_log_already_past_the_cap_gets_no_marker_beyond_it() {
-        assert_eq!(Cap::default().admit(LOG_MAX, b"abc"), b"");
+        assert_eq!(Cap::default().admit(LOG_MAX, LOG_MAX, b"abc"), b"");
     }
 
     #[test]

@@ -43,6 +43,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import traceback
 import types
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -1332,14 +1334,21 @@ def case_install_release(base) -> list:
 
 
 NONCE = "5a" * 16
+# The bytes kozane-vm writes (its own test holds the fixture to its
+# writers): this suite's generations and seeds are made from them.
+FIXTURE = ROOT / "tests/fixtures/generation"
+FIXTURE_NONCE = bytes(range(16)).hex()
+SEED = {True: (FIXTURE / "seed-present").read_bytes(), False: (FIXTURE / "seed-absent").read_bytes()}
 
 
 def header(g: int) -> bytes:
-    return f"kozane-vm: generation gen={g} nonce={NONCE}\n".encode()
+    return (FIXTURE / "header").read_bytes().replace(b"gen=7 ", f"gen={g} ".encode()).replace(
+        FIXTURE_NONCE.encode(), NONCE.encode())
 
 
 def side(g: int, nonce: str = NONCE) -> bytes:
-    return f"gen={g}\nnonce={nonce}\n".encode()
+    return (FIXTURE / "sidecar").read_bytes().replace(b"gen=7\n", f"gen={g}\n".encode()).replace(
+        FIXTURE_NONCE.encode(), nonce.encode())
 
 
 def log_files(w: World) -> dict:
@@ -1375,7 +1384,7 @@ def case_generations(base) -> list:
     steps = full(w)
     counter = w.p("/var/log/kozane/console.gen")
     out.append(("generations: a fresh install seeds gen 0 with console.log absent, root-only",
-                all(rc == 0 for _, rc, _ in steps) and counter.read_bytes() == b"gen=0\nconsole_log=absent\n"
+                all(rc == 0 for _, rc, _ in steps) and counter.read_bytes() == SEED[False]
                 and (counter.stat().st_mode & 0o777) == 0o600, "\n".join(o for _, _, o in steps)))
 
     w = fresh(base, "gen-present")
@@ -1385,7 +1394,7 @@ def case_generations(base) -> list:
     (w.p(H.LOG_DIR) / "console.log").chmod(0o600)
     rc, text = w.install_release()
     out.append(("generations: a release-2 console.log is witnessed as present (S81)",
-                rc == 0 and w.p("/var/log/kozane/console.gen").read_bytes() == b"gen=0\nconsole_log=present\n", text))
+                rc == 0 and w.p("/var/log/kozane/console.gen").read_bytes() == SEED[True], text))
     w.p("/var/log/kozane/console.gen").write_bytes(b"gen=5\n")
     rel = w.handoff / "release"
     with open(rel / "kozane-vm", "a") as f:
@@ -1414,9 +1423,9 @@ def case_generations(base) -> list:
     steps = full(w)
     out.append(("generations: reseed-gen's host", all(rc == 0 for _, rc, _ in steps), "\n".join(o for _, _, o in steps)))
 
-    def reseed(name: str, files: dict, want: dict | None, needle: str):
+    def reseed(name: str, files: dict, want: dict | None, needle: str, *flags):
         put_logs(w, files)
-        rc, text = w.setup("reseed-gen")
+        rc, text = w.setup("reseed-gen", *flags)
         got = log_files(w)
         ok = (rc == 0 and got == want) if want is not None else (rc == 1 and got == files)
         out.append((f"reseed-gen: {name}", ok and needle in text, f"{text}\n{got}"))
@@ -1445,10 +1454,89 @@ def case_generations(base) -> list:
     rows = two_rotations(header(5) + b"data\n", 2)
     reseed("deny: a header naming another generation is refused, nothing changed",
            rows, None, "no header naming generation 2")
+    # Review 1 F14: release 2's log, renamed at the first rotation, has no
+    # header to rebuild its sidecar from; its nonce is 0 whatever it holds.
+    zero = side(0, "00" * 16)
+    rows = two_rotations(header(2) + b"data\n", 3, sides=(1, 2))
+    reseed("F14: a renamed generation 0 whose sidecar was lost gets nonce 0",
+           rows, {**rows, "console.side.0": zero}, "sidecar 0 for release 2's log (nonce 0)")
+    rows = {**rows, "console.log.0": header(0) + b"the guest printed that\n"}
+    reseed("F14: a generation 0 that begins like a header still gets nonce 0, its bytes unread",
+           rows, {**rows, "console.side.0": zero}, "sidecar 0 for release 2's log (nonce 0)")
+    rows = {**two_rotations(header(2) + b"data\n", 3, sides=(0, 2)), "console.log.1": b"no header\n"}
+    reseed("F14 deny: any later generation without its header is still refused",
+           rows, None, "no header naming generation 1")
+
+    # Review 1 S9: a host no rotating launcher ran on. The log's first bytes
+    # are the guest's, and plain reseed-gen has no sidecar to work from.
+    seed = SEED
+    headed = header(4) + b"release 2 line\n"
+    rows = {"console.gen": seed[True], "console.log": headed}
+    reseed("S9 deny: without the flag a header-like log and no sidecar is refused, naming --as-generation-0",
+           rows, None, "`host-setup reseed-gen --as-generation-0`")
+    reseed("S9: --as-generation-0 takes a log that begins like a header for generation 0, its bytes untouched",
+           rows, {**rows, "console.side.0": zero}, "is generation 0 (the owner's --as-generation-0)", "--as-generation-0")
+    rows = {"console.log": headed}
+    reseed("S9: --as-generation-0 with no counter seeds it for the log that is there",
+           rows, {**rows, "console.side.0": zero, "console.gen": seed[True]}, "console.gen seeded with console_log=present",
+           "--as-generation-0")
+    rows = {"console.gen": seed[True]}
+    reseed("S9: --as-generation-0 with the log gone (S81) seeds an empty generation 0",
+           rows, {"console.gen": seed[False]}, "generation 0 starts empty", "--as-generation-0")
+    rows = two_rotations(header(2) + b"data\n", 3, sides=(0, 1, 2))
+    reseed("S9 deny: --as-generation-0 where generations exist is refused, nothing changed",
+           rows, None, f"in {H.LOG_DIR}: a rotating launcher ran here", "--as-generation-0")
+    rows = {"console.gen": b"gen=5\n", "console.log": headed}
+    reseed("S9 deny: --as-generation-0 under a counter past the seed is refused, nothing changed",
+           rows, None, "console.gen that is not the seed", "--as-generation-0")
+    rows = {"console.gen": seed[True], "console.log": headed, "console.side.3": b"gen=3\nnonce=12"}
+    reseed("S9 deny: --as-generation-0 beside a torn sidecar of a later generation is refused",
+           rows, None, f"in {H.LOG_DIR}: a rotating launcher ran here", "--as-generation-0")
+
     st = w.state()
     st.setdefault("units", {})[H.UNIT] = {"ActiveState": "active"}
     (w.base / "state.json").write_text(json.dumps(st))
     reseed("deny: refused while kozane-vm runs", two_rotations(b"", 2), None, "stop it before reseed-gen")
+    reseed("deny: --as-generation-0 is refused while kozane-vm runs", {"console.log": headed}, None,
+           "stop it before reseed-gen", "--as-generation-0")
+
+    # S9 end to end: the refused install names the command, the command
+    # repairs, and the install then keeps what it wrote.
+    w = fresh(base, "gen-s9")
+    steps = full(w, release=False)
+    w.p(H.LOG_DIR).mkdir(parents=True, exist_ok=True)
+    put_logs(w, {"console.log": headed})
+    rc, text = w.install_release()
+    rc2, text2 = w.setup("reseed-gen", "--as-generation-0")
+    rc3, text3 = w.install_release()
+    out.append(("S9: an install refused for a header-like release-2 log names --as-generation-0, which lets it through",
+                all(r == 0 for _, r, _ in steps) and rc == 1 and "`host-setup reseed-gen --as-generation-0`" in text
+                and (rc2, rc3) == (0, 0) and w.p(H.LAUNCHER).exists()
+                and log_files(w) == {"console.log": headed, "console.side.0": zero, "console.gen": seed[True]},
+                text + text2 + text3))
+
+    # Review 1 A3: this file's readers against the bytes kozane-vm writes
+    # (its own test holds the fixture to its writers).
+    hs = host_setup()
+    fx = {n: (FIXTURE / n).read_bytes() for n in ("header", "sidecar", "counter", "seed-present", "seed-absent")}
+    nonce = FIXTURE_NONCE.encode()
+    h, s = hs.GEN_HEADER.fullmatch(fx["header"]), hs.GEN_SIDE_TEXT.fullmatch(fx["sidecar"])
+    out.append(("formats: host-setup's header, sidecar and seed readers take kozane-vm's own bytes (fixture)",
+                h is not None and (h[1], h[2]) == (b"7", nonce) and fx["header"].startswith(hs.GEN_HEADER_HEAD)
+                and s is not None and (s[1], s[2]) == (b"7", nonce)
+                and hs.GEN_SEEDS == {True: fx["seed-present"], False: fx["seed-absent"]}
+                and hs.GEN_SIDE_0 == fx["sidecar"].replace(b"gen=7", b"gen=0").replace(nonce, b"0" * 32), repr(fx)))
+    # The counter a rotation wrote (the fixture's, generation 8) with the
+    # sidecars below it missing one: reseed-gen reads it and writes it back.
+    w = fresh(base, "gen-fixture")
+    steps = full(w)
+    rows = {**two_rotations(header(2) + b"data\n", 3, sides=(0, 1)), "console.gen": fx["counter"]}
+    put_logs(w, rows)
+    rc, text = w.setup("reseed-gen")
+    out.append(("formats: reseed-gen over kozane-vm's own counter bytes writes a counter and sidecar of the same form",
+                all(r == 0 for _, r, _ in steps) and rc == 0
+                and log_files(w) == {**rows, "console.side.2": side(2), "console.gen": fx["counter"].replace(b"8", b"3")},
+                text))
     return out
 
 
@@ -1758,6 +1846,204 @@ def write_slot(w: World, file, status, prefix: str = "", **env) -> tuple:
                    w.base / "keys-pub", *(["--prefix", prefix] if prefix else []), **env)
 
 
+def trust_cases(w: World) -> list:
+    """Review 1 T5, on write-slot's host before its good write: the trust
+    files, the export and the tool's own production guards, each fault put
+    back after its refusal."""
+    out = []
+    signers, conf = w.p(H.ALLOWED_SIGNERS), w.p(H.SHIP_CONF)
+    policy = w.tree / "build/policy/target/release/policy"
+    good = slot(5, A_BODY, "cc" * 32)
+
+    def swapped(path: pathlib.Path, make):
+        """`path` set aside and `make(path, aside)` in its place; the undo."""
+        aside = path.with_name(path.name + ".aside")
+        path.rename(aside)
+        make(path, aside)
+
+        def undo():
+            if path.is_dir() and not path.is_symlink():
+                path.rmdir()
+            else:
+                path.unlink()
+            aside.rename(path)
+        return undo
+
+    def mode(path: pathlib.Path, bits: int):
+        path.chmod(bits)
+        return lambda: path.chmod(0o644)
+
+    def rewritten(path: pathlib.Path, data: bytes):
+        old, bits = path.read_bytes(), stat.S_IMODE(path.stat().st_mode)
+        path.write_bytes(data)
+
+        def undo():
+            path.write_bytes(old)
+            path.chmod(bits)
+        return undo
+
+    def exported(**fields):
+        """An export of the real shape with `fields` of the last acceptance
+        or the top level changed, signed by the owner's key."""
+        last = {"id": "x", "boot": "b", "seq": 9, "version": 4, "slot": "A", "release_seq": 3, "receipt": 1,
+                "group": "consistent"}
+        top = {"time": 100, "gateways": {"gw1": {"floor": 3, "last_accepted": last}}, "releases": {}}
+        for k, v in fields.items():
+            target = top if k in top else last
+            if v is None:
+                target.pop(k)
+            else:
+                target[k] = v
+        (w.base / "t5.json").write_text(json.dumps(top))
+        w.signer.sign(w.base / "t5.json")
+        return lambda: None
+
+    def big():
+        (w.base / "t5.json").write_bytes(b" " * (H.STATUS_MAX + 1))
+        (w.base / "t5.json.sig").write_bytes(b"x")
+        return lambda: None
+
+    def not_regular(name: str):
+        GF.export(w.base / "t5.json", w.signer)
+        return swapped(w.base / name, lambda p, aside: p.mkdir())
+
+    current = w.p(f"{H.NODE}/slot-a.bin")
+    for name, fault, status, needle in (
+            ("a group-writable allowed_signers", lambda: mode(signers, 0o664), None,
+             "allowed_signers is not a regular file of root's that only root can write"),
+            ("a world-writable allowed_signers", lambda: mode(signers, 0o646), None,
+             "allowed_signers is not a regular file of root's that only root can write"),
+            ("a symlinked allowed_signers", lambda: swapped(signers, lambda p, aside: p.symlink_to(aside)), None,
+             "allowed_signers: Too many levels of symbolic links"),
+            ("an allowed_signers that is a directory", lambda: swapped(signers, lambda p, aside: p.mkdir()), None,
+             "allowed_signers is not a regular file of root's that only root can write"),
+            ("a group-writable ship.conf", lambda: mode(conf, 0o664), None,
+             "ship.conf is not a regular file of root's that only root can write"),
+            ("a symlinked ship.conf", lambda: swapped(conf, lambda p, aside: p.symlink_to(aside)), None,
+             "ship.conf: Too many levels of symbolic links"),
+            ("a ship.conf naming no gateway", lambda: rewritten(conf, H.render_kv({**SHIP, "gateway": "GW"}).encode()),
+             None, "ship.conf names no gateway"),
+            ("a ship.conf of another shape", lambda: rewritten(conf, b"gateway=gw1\n"), None, "ship.conf: 1 lines"),
+            ("an export that is a directory", lambda: not_regular("t5.json"), "t5.json", "t5.json is not a regular file"),
+            ("an export signature that is a directory", lambda: not_regular("t5.json.sig"), "t5.json",
+             "t5.json.sig is not a regular file"),
+            ("an export past STATUS_MAX", big, "t5.json", f"t5.json is larger than {H.STATUS_MAX} bytes"),
+            ("a signed export whose last acceptance names no slot", lambda: exported(slot=None), "t5.json",
+             "is not a monitor status export: gateway gw1's last acceptance is malformed"),
+            ("a signed export whose version is a string", lambda: exported(version="4"), "t5.json",
+             "is not a monitor status export: gateway gw1's last acceptance is malformed"),
+            ("a signed export whose release_seq is missing", lambda: exported(release_seq=None), "t5.json",
+             "is not a monitor status export: gateway gw1's last acceptance is malformed"),
+            ("a signed export whose time is a string", lambda: exported(time="100"), "t5.json",
+             "is not a monitor status export: no time, releases or gateways"),
+            ("a signed export without releases", lambda: exported(releases=None), "t5.json",
+             "is not a monitor status export: 'releases'"),
+            ("a current slot of another version than the export's",
+             lambda: rewritten(current, slot(3, "11" * 32, A_BODY)), None,
+             "slot-a.bin holds version 3, the monitor's last acceptance is version 4"),
+            ("a current slot the policy tool prints no version for",
+             lambda: rewritten(current, slot(4, "11" * 32, A_BODY).replace(b"version=4", b"version=four")), None,
+             "policy verify printed no single version and digest line"),
+            ("a policy tool that reports SEAMS=1",
+             lambda: rewritten(policy, policy.read_bytes().replace(b"SEAMS=0", b"SEAMS=1")), None,
+             "reports 'SEAMS=1', not SEAMS=0")):
+        undo = fault()
+        before = slot_bytes(w)
+        w.log.unlink(missing_ok=True)
+        try:
+            rc, text = write_slot(w, w.base / "new.bin", w.base / (status or "status.json"))
+            after = slot_bytes(w)
+        finally:
+            undo()
+        out.append((f"write-slot deny T5: {name}: refused, both slots unchanged, nothing restarted",
+                    rc == 1 and needle in text and after == before and good not in after
+                    and not any(c.startswith("systemctl restart") for c in w.calls()), text))
+
+    # Another uid's file: through the reader itself (the CLI's tree check
+    # refuses the whole tree first under a foreign trusted uid, as in T98).
+    for path in (signers, conf):
+        got = {}
+        for who, uid in (("foreign", os.getuid() + 1), ("root", os.getuid())):
+            try:
+                got[who] = H.read_root_only(path, H.Seam(str(w.root), uid), "t")
+            except H.GateError as e:
+                got[who] = str(e)
+        out.append((f"trust file deny T5: {path.name} owned by another uid is refused; root's own is read",
+                    got["foreign"] == f"t: {path} is not a regular file of root's that only root can write"
+                    and got["root"] == path.read_bytes(), repr(got)))
+    try:
+        got = H.read_root_only(signers, H.Seam(str(w.root), os.getuid()), "t", limit=len(signers.read_bytes()) - 1)
+    except H.GateError as e:
+        got = str(e)
+    out.append(("trust file deny T5: one byte past the bound is refused; at the bound it is read",
+                str(got).endswith(f"is larger than {len(signers.read_bytes()) - 1} bytes")
+                and H.read_root_only(signers, H.Seam(str(w.root), os.getuid()), "t", limit=len(signers.read_bytes()))
+                == signers.read_bytes(), repr(got)))
+    return out
+
+
+def case_review1(base) -> list:
+    """Review 1: T11 (the CLIENT_STATE overlap itself), T13 (parse_kv),
+    T5 (release-pub's file set)."""
+    out = []
+    # T11. Every CLIENT_STATE path lies under /etc or /var/lib, so no prefix
+    # reaches the overlap rule before SYSTEM_DIRS refuses it (the T119 case
+    # above): the rule is held with SYSTEM_DIRS out of the way.
+    w = prefix_world(base, "client-state-rule")
+    seam = H.Seam(str(w.root), os.getuid())
+    real = H.SYSTEM_DIRS
+    H.SYSTEM_DIRS = ()
+    try:
+        got = {}
+        for prefix in ("/var/lib/kozane-psk/kozane-rehearsal", "/var/lib/kozane-net/kozane-rehearsal", GF.PREFIX):
+            try:
+                H.prefix_gate(prefix, seam, "t")
+                got[prefix] = "accepted"
+            except (H.GateError, OSError) as e:
+                got[prefix] = str(e)
+    finally:
+        H.SYSTEM_DIRS = real
+    out.append(("gate deny T119: a prefix under client-setup's state is refused by the overlap rule itself, naming "
+                "the path; the rehearsal's own prefix passes",
+                "touches the system path /var/lib/kozane-psk" in got["/var/lib/kozane-psk/kozane-rehearsal"]
+                and "touches the system path /var/lib/kozane-net" in got["/var/lib/kozane-net/kozane-rehearsal"]
+                and got[GF.PREFIX] == "accepted", repr(got)))
+
+    # T13: parse_kv's four refusals, beside the text it takes.
+    keys = ("a", "b")
+    for name, text, needle in (
+            ("no final LF", "a=1\nb=2", "does not end with LF"),
+            ("a line too many", "a=1\nb=2\nc=3\n", "3 lines, expected exactly a, b"),
+            ("a line too few", "a=1\n", "1 lines, expected exactly a, b"),
+            ("keys out of order", "b=2\na=1\n", "line 'b=2', expected key a"),
+            ("a line without =", "a=1\nb\n", "line 'b', expected key b"),
+            ("an empty value", "a=\nb=2\n", "a: value is empty or not printable ASCII"),
+            ("a value with a space", "a=1\nb=2 3\n", "b: value is empty or not printable ASCII"),
+            ("a value with a control character", "a=1\nb=2\x7f\n", "b: value is empty or not printable ASCII")):
+        try:
+            got = repr(H.parse_kv(text, keys))
+        except ValueError as e:
+            got = str(e)
+        out.append((f"parse_kv deny T13: {name}", got == needle, got))
+    out.append(("parse_kv allow T13: exactly the keys, in order, printable values",
+                H.parse_kv("a=1\nb=x=y~!\n", keys) == {"a": "1", "b": "x=y~!"}, ""))
+
+    # T5: the hand-off's release-pub holds exactly the three key files.
+    w = fresh(base, "rel-pub-extra")
+    steps = full(w, release=False)
+    (w.handoff / "release-pub/extra.pub").write_text("SYNTHETIC extra\n")
+    w.log.unlink(missing_ok=True)
+    rc, text = w.install_release()
+    nothing = not any(w.p(f).exists() for f in (H.LAUNCHER, H.PIN, H.RELEASE_KEYS)) and not untrusted_use(w.calls())
+    (w.handoff / "release-pub/extra.pub").unlink()
+    rc2, text2 = w.install_release()
+    out.append(("install-release deny T5: a release-pub holding another file is refused, nothing installed or run; "
+                "without it the install goes through",
+                all(r == 0 for _, r, _ in steps) and rc == 1 and "release-pub holds" in text and nothing
+                and rc2 == 0 and w.p(H.LAUNCHER).exists(), text + text2))
+    return out
+
+
 def case_write_slot(base) -> list:
     """C5: write-slot derives the slot from the signed export, both ways
     (T54), and refuses every mismatch with both slots unchanged (T73)."""
@@ -1795,6 +2081,7 @@ def case_write_slot(base) -> list:
         out.append((f"write-slot deny: {name}: refused, both slots unchanged, nothing restarted",
                     rc == 1 and needle in text and slot_bytes(w) == before
                     and not any(c.startswith("systemctl restart") for c in w.calls()), text))
+    out += trust_cases(w)
     rc, text = write_slot(w, w.base / "new.bin", w.base / "status.json")
     out.append(("write-slot allow: the correct write on the same host (the denies' pair)", rc == 0, text))
     GF.export(w.base / "stale.json", w.signer, time=99, version=5, slot="B")
@@ -1830,10 +2117,12 @@ def case_install_ship(base) -> list:
     island, island_fp = ed25519_pub(1)
     monitor, monitor_fp = ed25519_pub(2)
 
-    def ship(w: World, *, fps=(island_fp, monitor_fp), gateway="gw1", extra=()) -> tuple:
-        (w.base / "island.pub").write_text(island)
-        (w.base / "monitor.pub").write_text(monitor)
-        return w.setup("install-ship", "--gateway", gateway, "--island", "192.0.2.13", "--island-port", "22",
+    def ship(w: World, *, fps=(island_fp, monitor_fp), gateway="gw1", extra=(), address="192.0.2.13",
+             keys=True) -> tuple:
+        if keys:
+            (w.base / "island.pub").write_text(island)
+            (w.base / "monitor.pub").write_text(monitor)
+        return w.setup("install-ship", "--gateway", gateway, "--island", address, "--island-port", "22",
                        "--hop-user", "kozane-hop", "--inbox-user", "kozane-inbox", "--inbox-port", "3843",
                        "--island-host-key", w.base / "island.pub", "--island-fingerprint", fps[0],
                        "--monitor-host-key", w.base / "monitor.pub", "--monitor-fingerprint", fps[1], *extra)
@@ -1920,6 +2209,73 @@ def case_install_ship(base) -> list:
     rc, text = ship(w, gateway="GW/1")
     out.append(("install-ship deny: a gateway name outside [a-z0-9_-], nothing written",
                 rc == 1 and "is not a gateway name" in text and nothing_written(w), text))
+
+    # Review 1 S8: what goes into ssh's ProxyCommand.
+    w = fresh(base, "ship-scoped")
+    rc, text = ship(w, address="fe80::1%eth0")
+    out.append(("install-ship deny S8: a scoped address (`%` is a ProxyCommand token), nothing written",
+                rc == 1 and "--island 'fe80::1%eth0' is not an address or host name" in text and nothing_written(w), text))
+    w = fresh(base, "ship-v6")
+    rc, text = ship(w, address="2001:DB8::13")
+    out.append(("install-ship allow S8: an unscoped address is written in its canonical form",
+                rc == 0 and "island=2001:db8::13\n" in w.p(H.SHIP_CONF).read_text(), text))
+
+    # Review 1 S10: a key file is read through one bounded private copy.
+    def fifo(path: pathlib.Path):
+        os.mkfifo(path)
+
+        def feed():
+            try:
+                with open(path, "w") as f:
+                    f.write(island)
+            except OSError:
+                pass
+        t = threading.Thread(target=feed)
+        t.start()
+        return t
+
+    for name, make, needle in (
+            ("a symlink to the key", lambda p: os.symlink(p.with_name("real.pub"), p), "Too many levels of symbolic links"),
+            ("a FIFO that yields the key", fifo, "is not a regular file or a directory"),
+            ("a key file past 4096 bytes", lambda p: p.write_text(island.strip() + "x" * 4096 + "\n"),
+             "is larger than 4096 bytes")):
+        for flag in ("island", "monitor"):
+            w = fresh(base, f"ship-named-{name.split()[1]}-{flag}")
+            (w.base / "island.pub").write_text(island)
+            (w.base / "monitor.pub").write_text(monitor)
+            (w.base / "real.pub").write_text(island if flag == "island" else monitor)
+            (w.base / f"{flag}.pub").unlink()
+            feeder = make(w.base / f"{flag}.pub")
+            rc, text = ship(w, keys=False)
+            if isinstance(feeder, threading.Thread):
+                # A feeder nobody opened for is let go.
+                os.close(os.open(w.base / f"{flag}.pub", os.O_RDONLY | os.O_NONBLOCK))
+                feeder.join()
+            out.append((f"install-ship deny S10: --{flag}-host-key naming {name}, nothing written",
+                        rc == 1 and f"--{flag}-host-key" in text and needle in text and nothing_written(w), text))
+
+    # Review 1 T5: each name install-ship writes into ssh's argv.
+    for flag, value, needle in (
+            ("--island", "bad_host", "--island 'bad_host' is not an address or host name"),
+            ("--island", "host;id", "--island 'host;id' is not an address or host name"),
+            ("--hop-user", "Root", "--hop-user 'Root' is not a user name"),
+            ("--inbox-user", "9inbox", "--inbox-user '9inbox' is not a user name"),
+            ("--island-port", "0", "--island-port '0' is not a port"),
+            ("--inbox-port", "65536", "--inbox-port '65536' is not a port")):
+        w = fresh(base, f"ship-name-{flag[2:]}-{len(out)}")
+        (w.base / "island.pub").write_text(island)
+        (w.base / "monitor.pub").write_text(monitor)
+        args = {"--gateway": "gw1", "--island": "192.0.2.13", "--island-port": "22", "--hop-user": "kozane-hop",
+                "--inbox-user": "kozane-inbox", "--inbox-port": "3843", "--island-host-key": w.base / "island.pub",
+                "--island-fingerprint": island_fp, "--monitor-host-key": w.base / "monitor.pub",
+                "--monitor-fingerprint": monitor_fp, flag: value}
+        rc, text = w.setup("install-ship", *(x for kv in args.items() for x in kv))
+        out.append((f"install-ship deny T5: {flag} {value}: refused, nothing written",
+                    rc == 1 and needle in text and nothing_written(w), text))
+    w = fresh(base, "ship-name-host")
+    rc, text = ship(w, address="ul9c-island.example")
+    out.append(("install-ship allow T5: a host name is written as given",
+                rc == 0 and "island=ul9c-island.example\n" in w.p(H.SHIP_CONF).read_text(), text))
 
     w = fresh(base, "ship-dry")
     snap = snapshot(w.root)
@@ -2032,6 +2388,7 @@ PrivateTmp=yes
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+MemoryMax=512M
 TimeoutStartSec=1h
 """
 
@@ -2119,19 +2476,25 @@ def case_one_mksecrets(base) -> list:
 def main() -> int:
     # The manifest and tree checks judge modes: the gate's umask, on any host.
     os.umask(0o022)
-    results = []
+    results, broken = [], False
     with tempfile.TemporaryDirectory(prefix="host-setup-") as d:
         base = pathlib.Path(d)
         for case in (case_empty_root, case_dry_run, case_netplan, case_reruns, case_tree_guards, case_teardown,
                      case_teardown_loopback, case_provision, case_delete_keys, case_install_release, case_generations,
                      case_upgrade, case_build_seams, case_gate, case_write_slot, case_install_ship, case_rehearsal_vm,
-                     case_qemu, case_text, case_one_mksecrets):
-            results += case(base)
+                     case_qemu, case_text, case_one_mksecrets, case_review1):
+            try:
+                results += case(base)
+            except Exception as e:  # a fixture that breaks is a failing case, not a crash
+                broken = True
+                results.append((f"{case.__name__}: {type(e).__name__}: {e}", False, traceback.format_exc()))
     bad = 0
     for name, ok, text in results:
         bad += not ok
         print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f"\n  {text.strip()[:3000]}"))
-    print(f"HOST-SETUP-CASES {len(results)}")
+    # No count for a run that lost cases: the manifest then misses its line.
+    if not broken:
+        print(f"HOST-SETUP-CASES {len(results)}")
     return 1 if bad else 0
 
 

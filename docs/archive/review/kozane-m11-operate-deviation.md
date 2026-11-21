@@ -672,3 +672,183 @@ Each is fixed in Phase 2 by the slice named; none is deferred.
 - **Left to C9 and later (slice 9):** C10's OWN fixtures (release 3, the
   floor bundle, the attestations, the published rebuild inputs) and their
   gates.
+- **files.rs untouched (review 1):** the Implementation Checklist lists
+  host/crates/kozane-vm/src/files.rs for slice 1; rotate.rs reuses its
+  `check_meta` and `read_bounded` as they are, so the file is not in the
+  diff (F16, T14).
+- **One command at a time writes the monitor's state (review 1):** every
+  sigsum-monitor command but `init`, `status` and `replay` takes an
+  exclusive, non-blocking lock on DIR/lock before it reads anything, and
+  `run` holds it for its whole duration; a command that finds it held exits
+  2 naming the holder and changes nothing. A tick that meets a custodian's
+  lock reports the cause `busy` (`receive-failed` for an inbox entry) and
+  does the work at the next tick.
+- **`drop-segment` (review 1):** a new custodian command takes one inbox
+  entry that `receive` will never accept out of the inbox: the bytes go to
+  DIR/quarantine (at most 8 entries), the cleared log takes the reason,
+  sha256 and length, then the entry is removed. The tick never deletes an
+  entry by itself and alerts `receive-failed` until then; `conflict-flood`
+  counts an entry once.
+- **`clear` of a conflict's first stream keeps the second readable (review
+  1):** a kept stream that began behind the read position is read from where
+  it began to differ; the next run reports `gap` and `reanchor` recovers it.
+- **Every restart leaves `unverified-tail` (review 1):** decided for D2 as
+  written: a boot that ended without a signed checkpoint over its end is a
+  standing cause keyed `<node>:<boot>:<reset>:<restart>` of the boot that
+  began, also when the old boot's last checkpoint and the new boot arrive in
+  one cut and for the first boot after a rotation or enrolment.
+- **Each gateway's spool is verified in a process of its own (review 1):**
+  the 30 minutes are shared equally, a gateway that passes its share is
+  `spool-timeout` for that gateway alone and a child that dies is that
+  gateway's `other`; the inbox's 32 entries are likewise shared equally
+  between the enrolled gateways, so one gateway cannot leave another
+  unverified.
+- **`run` sweeps what its state does not name (review 1):** unreferenced
+  `.seg`/`.new` spool files are removed under the lock at the end of `run`,
+  and `receive` reaps stale inbox dot-temps under the inbox lock.
+- **enrol-rebuilder refuses a watched key (review 1):** a rebuilder's
+  signing or submitter key that is the release signing key or a fleet's own
+  is refused.
+- **The tick's evidence and `replay` (review 1):** plan C3's Replay is
+  built: the tick keeps /var/lib/kozane-mon/evidence/<tick>/ (state before
+  and after, each `receive`, the run's output and exit, the notification
+  request without URL or token, and `run --record`'s record: the state as
+  loaded, keys, ledger copies, spooled bytes as hard links, each log answer
+  by request, the outcome), bounded to 72 ticks and 2 GiB, a record's log
+  answers to 256 MiB (past it the record is marked incomplete).
+  `sigsum-monitor replay --state NEW RECORD` reruns from the record alone
+  with no network and passes only when exit code, state.json, status.json
+  and the printed findings and causes are the recorded ones.
+- **`ledger` (review 1):** a new custodian command repoints a fleet's ledger
+  copy to another path (the copy must verify under the fleet's keys), for a
+  copy recorded under /home, which the tick cannot read.
+- **A crashed case group is a FAIL line in the monitor suites (review 1):**
+  test_sigsum_monitor, test_monitorhost and test_audit_verify print a FAIL
+  line for a fixture that raises and withhold the count line.
+- **No red-proof for the lock's non-blocking flag (review 1):** a mutant
+  that makes the lock blocking deadlocks the suite's contended case instead
+  of failing it, so only the lock itself is red-proved (`monitor-lock-run`,
+  `monitor-lock-busy-cause`).
+- **The cap follows the refusal (review 1):** F2. A refused rotation fixes
+  the generation's cap at its size then plus half of what the reader's own
+  `fstatvfs` says is free (LOG_MAX still bounds it); the reader asks again
+  at every line, and at every chunk while dropping; a granted rotation lifts
+  the cap and the next generation begins with the dropped-bytes line. Half,
+  not a constant: a restarted reader takes half of what is left, so the
+  filesystem is never filled by the log.
+- **The launcher's answer never waits, and an empty datagram is no exit
+  (review 1):** S4, A1. `send` uses MSG_DONTWAIT and EAGAIN ends the boot as
+  a reader failure; a read of no bytes is the reader's exit only with
+  POLLHUP.
+- **console.log stands for the current generation only; `capture-ship
+  skip-generation` (review 1):** F5. A generation below the highest sidecar
+  with no `console.log.<g>` is refused by name; the owner passes it with
+  `skip-generation G --reason`, recorded in /var/lib/kozane/ship/skipped and
+  the journal, refused while G's bytes exist. A new command, not in the
+  plan.
+- **A closed generation is sent mid-line rather than left unsent (review
+  1):** F12. Where a segment's worth of a closed generation holds no
+  newline, the bytes go in segment-sized pieces; the segment contract ("ends
+  at a newline") now has that exception, stated in capture-ship's docstring
+  and host.md.
+- **The shipper sweeps below its state (review 1):** F13. After the nonce
+  check a run removes generations and sidecars below the state's generation;
+  a renamed generation without a sidecar refuses instead of being passed
+  over.
+- **`reseed-gen --as-generation-0` and generation 0's sidecar (review 1):**
+  F14, S9. A renamed generation 0 without its sidecar gets nonce 0, its
+  bytes unread. On a host no rotating launcher ran on, the owner's
+  `--as-generation-0` takes console.log as it is, even absent, for
+  generation 0; any trace of a rotation refuses. The first-start, `upgrade`
+  and `reseed-gen` refusals name it; a hand-placed `console.log.*` is named
+  as the owner's to remove.
+- **ship.conf is checked by the shipper too (review 1):** S8. hostspec holds
+  the expressions install-ship and capture-ship share; `%` is refused; at
+  most 257 bytes of each ssh stream are held and shown escaped;
+  `/usr/bin/ssh` (under the CLI test seam, the seam root's);
+  `MemoryMax=512M` on the unit.
+- **Operator-named key and digest files go through safecopy (review 1):**
+  S10, and by the sweep `--expect-release-pub-sha256`: one private copy,
+  4096 bytes at most.
+- **The generation formats have one fixture (review 1):** A3, T7(a).
+  tests/fixtures/generation holds the header, sidecar, counter and seed
+  bytes; kozane-vm's unit test holds its writers and parsers to them and the
+  host-setup and capture-ship suites read them. The RT9 note of slice 1 is
+  closed for these two readers; sigsum-monitor's and rehearse-deploy's twins
+  are the other groups'.
+- **A fixture that raises is a FAIL line, and no count is printed (review
+  1):** T1 in test_capture_ship, test_host_setup and test_nodehost: the
+  manifest then misses the suite's line.
+- **The crash-table tests are ignored, not passed, without the seams (review
+  1):** T12. `resolve::seams_test!` keeps the cfg in resolve.rs (P40); the
+  plain run reports nine ignored.
+- **A launcher start makes no generation (review 1):** amends plan C4 and C9
+  step 5, "gen 0 and gen 1 appear". The first start after `upgrade` keeps
+  the seeded counter (`gen=0`, `console_log=present`), writes sidecar 0
+  under the zero nonce and rotates nothing; rotation happens only at
+  ROTATE_AT. Leg 1's `generations` check asserts exactly that. Generation 1
+  (the counter past the seed in its plain form, console.log.0 renamed,
+  sidecar 1 under a nonce of its own, generation 1 beginning with its
+  header) is shown by leg 4's new check `ship-generations`, after the first
+  rotation under KOZANE_TEST_ROTATE_AT. The launcher is unchanged.
+- **Leg 2's reanchor position (review 1):** `reanchor --to` is the current
+  generation's size read while the launcher is stopped, immediately before
+  the N+1 start, plus crates/layout's CUT_MARKER when the generation ends
+  mid-line; not "past the generation's header".
+- **`ship-generations` joins REQUIRED_CHECKS (review 1):** leg 4 has six
+  checks; a rehearsal log written before this change cannot reach
+  REHEARSAL-OK.
+- **Leg 4's rotation threshold is 2048 (review 1):** KOZANE_TEST_ROTATE_AT
+  went from 8192 to 2048, so that one boot (about 5 kB up to its first
+  signed checkpoint) rotates twice, and leg 4 waits for two new sidecars.
+- **The rehearsal's monitor of legs 1–3 runs as the invoking user (review
+  1):** state under PREFIX/monitor (that user's), inputs as root's copies
+  under PREFIX/pub, console segments under PREFIX/feed (root's, 0640 for
+  that user's group). Every phase must be run through sudo from an account
+  that is neither root nor nobody. Leg 6's monitors read no guest byte and
+  stay root's.
+- **Root writes nothing under the rehearsal monitor account's directory
+  (review 1):** the test log's files live in PREFIX/pub/log-api; the state
+  is handed over as root's copy that the account copies itself; state.json,
+  tick.json and the status export are read through one checked descriptor
+  (no link, regular, the account's own, at most 16 MiB; the export at most
+  STATUS_MAX) and a bad file is a refusal naming it.
+- **The notification stub is unprivileged (review 1):** a transient unit
+  under a dynamic user; it holds no token and writes no file; its record is
+  its journal, one marked line per POST of at most PAYLOAD_MAX bytes with
+  the sha256 of the Authorization header.
+- **receive-attestation runs in the dev image (review 1):** leg 3's one step
+  that needs sigsum-go's verifier runs in kozane-dev:latest as the invoking
+  user with no network; no `--sigsum-verify` seam is used.
+- **`rehearse-deploy preflight` (review 1):** a new command that checks
+  every phase's external prerequisites while production still runs and
+  changes nothing; `prepare` repeats the check before it makes anything.
+  deploy.md's rehearsal section starts with it.
+- **A later boot is judged by receipt (review 1):** `ship-reboot-cut`
+  requires another boot ID under a higher receipt; its transcript carries
+  boot_before/receipt_before/boot_after/receipt_after, and the wait uses the
+  same predicate.
+- **Leg 7 clears every standing cause (review 1):** before the heartbeat
+  tick the custodian clears every finding and standing cause by its exact
+  key with a reason, twice with a tick in between, on record in
+  tick-cleared.txt; leg 4 clears the key of the boot it started; no
+  custodian command is issued while the tick's unit runs (300 s bound).
+- **Allow transcripts are the producers' own (review 1):**
+  test_rehearse_deploy pins REAL, the output of sigsum-monitor, host-setup,
+  capture-ship, monitorhost's tick and rebuild_attestation, and reruns the
+  producers on every run; a producer that changes what it prints reddens
+  `the pinned <name> transcript…` until REAL is regenerated
+  (`--regenerate`).
+- **tools/rebuild reads the build's output only as data (review 1):** one
+  reader, no link followed on any component, regular files only, at most 64
+  MiB per artifact and 16 bytes for ct.status; a bad ct.status is named by
+  its length.
+- **A failed signing leaves no attestation (review 1):** `rebuild` removes
+  WORK/attestation and its signature when openssl or `check-rebuild-sig`
+  fails.
+- **A crashed case group is a FAIL line (review 1):** test_rehearse_deploy
+  and test_rebuild print `FAIL <group>: <type>: <text>`, go on with the
+  other groups, withhold the count line and exit 1.
+- **Three selftest needles were second lines (review 1):** rehearse-own-gap,
+  rehearse-host-clean-rc and rehearse-log-mode each mutate a control an
+  earlier case also covers; corrected as recorded with the review.
