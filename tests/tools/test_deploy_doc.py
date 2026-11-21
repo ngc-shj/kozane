@@ -567,7 +567,8 @@ D18_DOCKER = r"""#!/bin/sh
 case "$1 ${2:-}" in
 "volume ls") [ ! -f "$D18_DOCKER_VOLUMES" ] || cat "$D18_DOCKER_VOLUMES" ;;
 "volume create") echo "$3" >> "$D18_DOCKER_VOLUMES"; echo "$3" ;;
-build\ *) prev=
+build\ *) [ -z "${D18_BUILD_FAILS:-}" ] || exit 1
+	prev=
 	for a; do [ "$prev" != --iidfile ] || printf %s "$D18_IMAGE" > "$a"; prev=$a; done ;;
 esac
 """
@@ -594,6 +595,10 @@ class Source:
                            check=True)
         self.signers = base / "allowed_signers"
         self.signers.write_text(f'{PRINCIPAL} namespaces="git,kozane-tags" {(base / "keys/owner.pub").read_text()}')
+        # The same list with a second key under a principal of its own.
+        self.two_signers = base / "allowed_signers.two"
+        self.two_signers.write_text(self.signers.read_text()
+                                    + f'other@example.org namespaces="git" {(base / "keys/other.pub").read_text()}')
         self.git(None, "init", "-q", "-b", "main", str(self.origin))
         for rel, text in ((TAG_LIST, f"{'1' * 40} v0.3.0\n"), (".gitignore", "build/\n"), ("README", "one\n")):
             (self.origin / rel).parent.mkdir(exist_ok=True)
@@ -616,6 +621,14 @@ class Source:
         self.sign_list("git")
         self.other_namespace = self.commit("a list signed for another namespace")
         self.tag("v1.0.5", "owner")
+        # Tag objects signed in git's other two formats, by their armor:
+        # D18 never hands one to a verifier, so no signature need be real.
+        for name, armor in (("v1.0.6", "SIGNED MESSAGE"), ("v1.0.7", "PGP SIGNATURE")):
+            body = (f"object {self.good}\ntype commit\ntag {name}\ntagger t <t@example.org> 0 +0000\n\n{name}\n"
+                    f"-----BEGIN {armor}-----\n\nAAAA\n-----END {armor}-----\n")
+            oid = subprocess.run(["git", "hash-object", "-t", "tag", "-w", "--stdin"], cwd=self.origin, env=self.git_env,
+                                 input=body, check=True, capture_output=True, text=True).stdout.strip()
+            self.git(self.origin, "update-ref", f"refs/tags/{name}", oid)
         self.git(self.origin, "reset", "-q", "--hard", self.good)
         (self.origin / "README").write_text("two\n")
         self.head = self.commit("past the tag")
@@ -656,7 +669,7 @@ class Source:
         return r.returncode, r.stdout + r.stderr, self.calls()
 
     def d18(self, script: str, tag: str, commit: str, *, before_status: str = "", env: dict | None = None,
-            dest: pathlib.Path | None = None, volumes: tuple = ()) -> tuple:
+            dest: pathlib.Path | None = None, volumes: tuple = (), signers: pathlib.Path | None = None) -> tuple:
         """deploy.md's script with its inputs filled in: (exit status,
         output, the clone, the docker calls)."""
         self.n += 1
@@ -667,7 +680,7 @@ class Source:
         status = '[ -z "$(clean git -C "$dest" status '
         if filled != len(inputs) or text.count(SIGNERS) != 1 or text.count(status) != 1:
             raise SystemExit("deploy.md's D18 block is not in the shape this check fills in")
-        text = text.replace(SIGNERS, str(self.signers)).replace(status, before_status + status)
+        text = text.replace(SIGNERS, str(signers or self.signers)).replace(status, before_status + status)
         self.volumes.write_text("".join(f"{v}\n" for v in volumes))
         rc, out, calls = self.stubbed(["sh", "-c", text], self.base / "cwd", env)
         return rc, out, dest, calls
@@ -701,6 +714,8 @@ def d18_cases(s: Source) -> list:
 
     refused = {
         "a tag signed by another key": ("v1.0.1", s.good, "is not signed by the owner's key"),
+        "an X.509-signed tag, whatever gpgsm trusts (S203)": ("v1.0.6", s.good, "carries no SSH signature"),
+        "an OpenPGP-signed tag (S203)": ("v1.0.7", s.good, "carries no SSH signature"),
         "a lightweight tag": ("v1.0.2", s.good, "is not an annotated tag"),
         "a tag object whose header names another tag": ("v1.0.3", s.good, "does not name v1.0.3"),
         "a signed tag on another commit than the reviewed one": ("v1.0.0", s.head, "not the reviewed"),
@@ -712,6 +727,13 @@ def d18_cases(s: Source) -> list:
         # Refused before the checkout: the clone holds no file to run.
         out.append((f"deny: D18 {name}", rc == 1 and needle in text and not calls
                     and [p.name for p in clone.iterdir()] == [".git"], text + repr(calls)))
+    rc, text, clone, calls = s.d18(script, "v1.0.1", s.good, signers=s.two_signers)
+    out.append(("deny: D18 a tag signed by a second listed key under another principal (S203)",
+                rc == 1 and "is not signed by the owner's key" in text and not calls
+                and [p.name for p in clone.iterdir()] == [".git"], text + repr(calls)))
+    rc, text, clone, calls = s.d18(script, "v1.0.0", s.good, signers=s.two_signers)
+    out.append(("allow: D18 on the owner's tag with a second key listed under another principal",
+                rc == 0 and built(calls, oid) and s.head_of(clone) == s.good, text + repr(calls)))
     dirty = {
         "a modified tracked file (T94)": 'echo changed >> "$dest/README"\n',
         "an untracked file (T94)": 'echo new > "$dest/untracked"\n',
@@ -729,6 +751,21 @@ def d18_cases(s: Source) -> list:
     rc, text, clone, calls = s.d18(script, "v1.0.0", s.good, dest=taken)
     out.append(("deny: D18 into a directory that exists", rc == 1 and "gets a new clone" in text and not calls
                 and not any(taken.iterdir()), text))
+    out.append(("deny: D18 into a directory that exists names what a second run needs (F208)",
+                "give dest a new name (A second run, below)" in text and "**A second run.**" in DOC.read_text(), text))
+
+    # F208: what a run leaves in the temporary directory, passed or not.
+    for n, (name, tag, env, ended) in enumerate((
+            ("that passed", "v1.0.0", {}, lambda rc, calls: rc == 0 and built(calls, oid)),
+            ("that was refused", "v1.0.1", {}, lambda rc, calls: rc == 1 and not calls),
+            ("whose image build failed", "v1.0.0", {"D18_BUILD_FAILS": "1"},
+             lambda rc, calls: rc != 0 and len(calls) == 3 and calls[2][:2] == ["build", "--no-cache"]))):
+        scratch = s.base / f"tmp-{n}"
+        scratch.mkdir()
+        rc, text, clone, calls = s.d18(script, tag, s.good, env={"TMPDIR": str(scratch), **env})
+        out.append((f"allow: a D18 run {name} leaves nothing in the temporary directory (F208)",
+                    ended(rc, calls) and not any(scratch.iterdir()),
+                    text + repr(calls) + repr(sorted(p.name for p in scratch.iterdir()))))
 
     # T106: the caller's environment names another repository, a global
     # configuration that rewrites the URL to it, and a hook.
@@ -773,6 +810,10 @@ def d18_docker_cases(s: Source, w: World) -> list:
     rc, text, calls = verified(f"oid={oid}", volumes=(f"kozane-cargo-{oid}",))
     out.append(("deny: make verified with the oid's volume already there (T92)", rc != 0 and "already exists" in text
                 and calls == [["volume", "ls", "-q"]], text + repr(calls)))
+    out.append(("deny: make verified with the oid's volume already there names the lost image ID's command and what "
+                "a second check needs (F208)",
+                f"docker image inspect --format '{{{{.Id}}}}' kozane-dev:{oid} prints its KOZANE_IMAGE" in text
+                and f"docker volume rm kozane-cargo-{oid} first" in text, text))
     for name, args in (("no oid", ()), ("a tag name for the oid", ("oid=v1.0.0",))):
         rc, text, calls = verified(*args)
         out.append((f"deny: make verified with {name}", rc != 0 and "verified needs oid=" in text and not calls,
@@ -813,13 +854,26 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="deploy-doc-") as d:
         world = World(pathlib.Path(d) / "doc")
         source = Source(pathlib.Path(d) / "d18")
-        results = cases(world) + d18_cases(source) + d18_docker_cases(source, world) + operations_cases(world)
-    bad = 0
-    for name, ok, why in results:
-        bad += not ok
-        print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f": {why}"))
-    print(f"DEPLOY-DOC-CASES {len(results)}")
-    return 1 if bad else 0
+        bad, count, broken = 0, 0, False
+        for group, args in ((cases, (world,)), (d18_cases, (source,)), (d18_docker_cases, (source, world)),
+                            (operations_cases, (world,))):
+            # A group that raises, or a helper of it that exits, is its own
+            # FAIL line: the groups before and after it still report, and
+            # the count line is withheld, so the manifest sees the cases
+            # that never ran.
+            try:
+                results = group(*args)
+            except (Exception, SystemExit) as e:  # noqa: BLE001
+                print(f"FAIL {group.__name__}: {type(e).__name__}: {str(e).strip()[:2000]}", flush=True)
+                broken = True
+                continue
+            for name, ok, why in results:
+                bad += not ok
+                print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f": {why}"), flush=True)
+            count += len(results)
+    if not broken:
+        print(f"DEPLOY-DOC-CASES {count}")
+    return 1 if bad or broken else 0
 
 
 if __name__ == "__main__":

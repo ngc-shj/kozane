@@ -19,6 +19,12 @@ one, and skip-generation is that state's recorded exit; a closed
 generation is never removed with bytes unsent; an interrupted run's
 leftovers are removed, never a generation without a sidecar; ship.conf is
 checked again by the shipper; the far end's answer is bounded.
+Review 2: of ssh's stderr the end is kept, so a changed host key's refusal
+shows ssh's verdict and not its banner; skip-generation works before
+anything was acknowledged; restart is the recorded exit of a state that is
+no longer the log directory's, refused for one that is, and passes over
+nothing; a far end that says nothing, or closes its streams and stays,
+is given up at the deadline.
 
 Usage: python3 tests/tools/test_capture_ship.py
 Prints "CAPTURE-SHIP-CASES <n>" and exits non-zero on any mismatch.
@@ -37,6 +43,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import traceback
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -63,7 +70,8 @@ NONCE = "ab" * 16
 
 # The inbox: one segment per call on stdin, kept as <n>.seg; fail-next makes
 # the next call fail after reading (an unacknowledged send), ack-other-next
-# answers with another segment's sha256 and keeps nothing.
+# answers with another segment's sha256 and keeps nothing; stderr-next is
+# what ssh itself says before it gives up (exit 255).
 FAKE_SSH = r'''#!/usr/bin/env python3
 import hashlib, json, os, pathlib, sys
 box = pathlib.Path(os.environ["SHIP_INBOX"])
@@ -80,6 +88,12 @@ if flood.exists():
     sys.stdout.write(f"stored {hashlib.sha256(data).hexdigest()}\n" + "x" * (8 << 20))
     sys.stderr.write("e\x1b[2J" * (1 << 20))
     sys.exit(0)
+said = box.parent / "stderr-next"
+if said.exists():
+    text = said.read_bytes()
+    said.unlink()
+    sys.stderr.buffer.write(text)
+    sys.exit(255)
 other = box.parent / "ack-other-next"
 if other.exists():
     other.unlink()
@@ -89,6 +103,40 @@ n = len(list(box.iterdir()))
 (box / f"{n:04d}.seg").write_bytes(data)
 print(f"stored {hashlib.sha256(data).hexdigest()}")
 '''
+
+
+# What OpenSSH 10 writes to stderr for a changed host key under
+# StrictHostKeyChecking=yes, the hop's ssh first and then the outer one
+# (sshconnect.c; the strings are the dev image's /usr/bin/ssh's, and its
+# log ends each line CR LF). The verdict is the last line but one, some
+# 700 bytes in.
+CHANGED_HOST_KEY = "\r\n".join([
+    "@" * 59, "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @", "@" * 59,
+    "IT IS POSSIBLE THAT SOMEONE IS DOING SOMETHING NASTY!",
+    "Someone could be eavesdropping on you right now (man-in-the-middle attack)!",
+    "It is also possible that a host key has just been changed.",
+    "The fingerprint for the ED25519 key sent by the remote host is\nSHA256:" + "A" * 43 + ".",
+    "Please contact your system administrator.",
+    "Add correct host key in /srv/kozane-rehearsal/etc/kozane/ship/known_hosts to get rid of this message.",
+    "Offending ED25519 key in /srv/kozane-rehearsal/etc/kozane/ship/known_hosts:1",
+    "Host key for ul9c-island has changed and you have requested strict checking.",
+    "Host key verification failed.",
+    "Connection closed by UNKNOWN port 65535", ""]).encode()
+
+
+def refusal_line(base: pathlib.Path, name: str, stderr: bytes) -> tuple:
+    """(exit status, output, the host) of `capture-ship run` when ssh
+    writes `stderr` and exits 255: capture-ship's own refusal line."""
+    h = Host(base, name)
+    rotated(h)
+    (h.base / "stderr-next").write_bytes(stderr)
+    return (*h.ship(), h)
+
+
+def changed_key_refusal(base: pathlib.Path) -> str:
+    """What `capture-ship run` prints when ssh refuses a changed host key
+    (the rehearsal's leg 4 reads this line)."""
+    return refusal_line(base, "changed-host-key", CHANGED_HOST_KEY)[1]
 
 
 class Host:
@@ -473,8 +521,9 @@ def review_cases(base: pathlib.Path) -> list:
     loud = [sys.executable, "-c", "import sys; sys.stdout.write('o' * (4 << 20)); sys.stderr.write('e' * (4 << 20)); "
                                   "sys.exit(len(sys.stdin.buffer.read()))"]
     got = cs.exchange(loud, b"12345")
-    out.append(("ship S8: of megabytes on either stream 257 bytes are held, the segment reaches stdin whole",
-                got == (5, b"o" * 257, b"e" * 257), repr((got[0], len(got[1]), len(got[2])))))
+    out.append(("ship S8: of megabytes on either stream 257 bytes of stdout and 256 of stderr are held, the segment "
+                "reaches stdin whole",
+                got == (5, b"o" * 257, b"e" * 256), repr((got[0], len(got[1]), len(got[2])))))
     argv = cs.ssh_argv(good, cs.H.Seam(str(h.seam_root), os.getuid()))
     out.append(("ship S8: outside the CLI's test seam both hops run /usr/bin/ssh",
                 argv[0] == "/usr/bin/ssh" and any(a.startswith("ProxyCommand=/usr/bin/ssh ") for a in argv), repr(argv)))
@@ -491,6 +540,174 @@ def review_cases(base: pathlib.Path) -> list:
     out.append(("formats: a generation of kozane-vm's own counter, sidecar and header bytes ships under its nonce",
                 rc == 0 and [(f["gen"], f["nonce"]) for f, _ in h.segments()] == [("7", FIXTURE_NONCE)]
                 and h.received(7) == (FIXTURE / "header").read_bytes() + b"line\n", text))
+    return out
+
+
+def review2_cases(base: pathlib.Path) -> list:
+    """Review 2: F203, F205, and F202's words."""
+    out = []
+    skipped, state = "var/lib/kozane/ship/skipped", "var/lib/kozane/ship/state"
+
+    # F203: what is shown of ssh's stderr is its end.
+    text = changed_key_refusal(base)
+    out.append(("ship F203: a changed host key's refusal shows ssh's verdict, not its banner",
+                text.startswith("capture-ship: the inbox did not acknowledge (exit 255): b'")
+                and "Host key verification failed." in text
+                and "Host key for ul9c-island has changed and you have requested strict checking." in text
+                and "WARNING" not in text and len(text) < 512, text))
+    refused = b"ssh: connect to host 192.0.2.13 port 22: Connection refused\r\n"
+    rc, text, h = refusal_line(base, "refused", refused)
+    out.append(("ship F203 pair: a short answer is shown whole, and another failure is not taken for the host key's",
+                rc == 1 and text == f"capture-ship: the inbox did not acknowledge (exit 255): {refused!r}\n"
+                and "Host key verification failed" not in text and h.state() is None, text))
+    rc, text, h = refusal_line(base, "answer-256", b"A" + b"b" * 255)
+    out.append(("ship F203: an answer of 256 bytes is shown whole",
+                rc == 1 and text.endswith(f"(exit 255): {b'A' + b'b' * 255!r}\n"), text))
+    rc, text, h = refusal_line(base, "answer-257", b"A" + b"b" * 256)
+    out.append(("ship F203: of an answer of 257 bytes the last 256 are shown",
+                rc == 1 and text.endswith(f"(exit 255): {b'b' * 256!r}\n"), text))
+
+    # F205 (a): nothing was acknowledged yet, and the lowest generation is gone.
+    h = Host(base, "skip-fresh")
+    row8(h)
+    (h.root / state).unlink()
+    rc, text = h.ship()
+    rc2, text2 = h.ship("skip-generation", "3", "--reason", "console.log of generation 3 was deleted")
+    line = (h.root / skipped).read_text() if (h.root / skipped).exists() else ""
+    out.append(("skip-generation F205: with no state yet the lowest generation, gone, is skipped as `run` names it",
+                rc == 1 and "capture-ship skip-generation 3 --reason" in text and rc2 == 0
+                and h.state() == {"gen": 4, "nonce": N4, "offset": 0}
+                and re.fullmatch(rf"time=[0-9]+ gen=3 nonce={N3} offset=0 next=4 reason=console\.log of generation 3 "
+                                 r"was deleted\n", line), text + text2 + line))
+    out.append(("skip-generation F202: with nothing of the generation acknowledged it names the monitor's hole and "
+                "the custodian's command",
+                "Nothing of generation 3 reached the monitor" in text2 and "shows the gap" not in text + text2
+                and "`sigsum-monitor drop-spool GATEWAY --to 4:0 --from-entry ENTRY --reason TEXT`" in text2, text + text2))
+    h = Host(base, "skip-fresh-other")
+    row8(h)
+    (h.root / state).unlink()
+    before = h.logs()
+    rc, text = h.ship("skip-generation", "4", "--reason", "why")
+    out.append(("skip-generation deny F205: with no state yet a generation other than the lowest is not skipped",
+                rc == 1 and "the shipper is at generation 3, not 4" in text and h.state() is None
+                and h.logs() == before and not (h.root / skipped).exists(), text))
+    h = Host(base, "skip-partly")
+    row8(h)
+    rc, text = h.ship("skip-generation", "3", "--reason", "why")
+    out.append(("skip-generation F202: with some of the generation acknowledged the monitor reads on after it",
+                rc == 0 and "The monitor reads generation 4 after an unfinished 3" in text
+                and "drop-spool" not in text, text))
+
+    # F205 (b), (c): a state that is no longer the log directory's.
+    def left(h):
+        return (h.state(), h.logs(), (h.root / skipped).read_text() if (h.root / skipped).exists() else None,
+                len(h.segments()))
+
+    def restarted(h, found: str, was: str, first: int) -> tuple:
+        """Whether `run` refused naming restart with nothing changed, and
+        restart then recorded `was` and `found` and moved to `first` with
+        no file touched."""
+        before = left(h)
+        rc, text = h.ship()
+        named = rc == 1 and "`capture-ship restart --reason ...` records it" in text and left(h) == before
+        rc, said = h.ship("restart", "--reason", "decided: the log directory was restored")
+        line = (h.root / skipped).read_text() if (h.root / skipped).exists() else ""
+        ok = (named and rc == 0 and h.logs() == before[1] and h.state()["gen"] == first and h.state()["offset"] == 0
+              and re.fullmatch(rf"time=[0-9]+ {was} found={found} restart={first} "
+                               r"reason=decided: the log directory was restored\n", line) is not None
+              and "shipping restarted by the owner (decided: the log directory was restored)" in said
+              and "`sigsum-monitor drop-spool GATEWAY --to GEN:OFFSET --from-entry ENTRY --reason TEXT`" in said
+              and stat.S_IMODE((h.root / skipped).stat().st_mode) == 0o600)
+        return ok, text + said + line
+
+    h = Host(base, "restart-nonce")
+    rotated(h)
+    h.set_state(1, "9" * 32, 5)
+    ok, text = restarted(h, f"nonce-{NONCE}", f"gen=1 nonce={'9' * 32} offset=5", 0)
+    rc, said = h.ship()
+    out.append(("restart F205: a generation made again under another nonce: recorded, then every generation there is "
+                "is sent from its first byte, none removed unsent",
+                ok and rc == 0 and h.received(0) == b"release 2 one\nrelease 2 two\n"
+                and h.received(1) == header_bytes(1, NONCE) + b"line a\n", text + said))
+    h = Host(base, "restart-reset")
+    h.log("console.gen", b"gen=0\n")
+    h.side(0, "0" * 32)
+    h.log("console.log", b"line\n")
+    h.set_state(5, NONCE, 700)
+    ok, text = restarted(h, "no-sidecar", f"gen=5 nonce={NONCE} offset=700", 0)
+    rc, said = h.ship()
+    out.append(("restart F205: a state past every sidecar (the log directory reset): recorded, then shipping begins "
+                "at the lowest generation", ok and rc == 0 and h.received(0) == b"line\n", text + said))
+    h = Host(base, "restart-shrunk")
+    rotated(h)
+    h.ship()
+    h.log("console.log", b"short\n")
+    ok, text = restarted(h, "size-6", f"gen=1 nonce={NONCE} offset=74", 1)
+    rc, said = h.ship()
+    out.append(("restart F205: shipped bytes replaced: recorded, then the generation is sent again from offset 0",
+                ok and rc == 0 and [(f["gen"], f["offset"], body) for f, body in h.segments()][-1] == ("1", "0", b"short\n"),
+                text + said))
+    h = Host(base, "restart-unreadable")
+    rotated(h)
+    h.put(state, b"5")
+    ok, text = restarted(h, "unreadable-state", r"gen=\? nonce=\? offset=\?", 0)
+    out.append(("restart F205: a state file that is no shipper state: recorded, then a state `run` reads",
+                ok and h.ship()[0] == 0, text))
+
+    def shipped(name: str) -> Host:
+        h = Host(base, name)
+        rotated(h)
+        h.ship()
+        return h
+
+    for name, h, args, needle in (
+            ("a state that fits the log directory", shipped("restart-fits"), ("--reason", "why"),
+             "the state fits the log directory (generation 1, its nonce, 81 bytes at or past the acknowledged offset 74)"),
+            ("no state yet", Host(base, "restart-fresh"), ("--reason", "why"), "the shipper has no state yet"),
+            ("a generation that is gone, which skip-generation passes", Host(base, "restart-gone"), ("--reason", "why"),
+             "generation 3 is gone"),
+            ("no reason", shipped("restart-no-reason"), (), "restart takes --reason"),
+            ("a generation", shipped("restart-generation"), ("1", "--reason", "why"), "restart takes --reason"),
+            ("a reason of two lines", shipped("restart-two-lines"), ("--reason", "one\ntwo"),
+             "--reason is 1 to 200 printable ASCII")):
+        if "fresh" in h.base.name:
+            rotated(h)
+        elif "gone" in h.base.name:
+            row8(h)
+        before = left(h)
+        rc, text = h.ship("restart", *args)
+        out.append((f"restart deny F205: {name}: refused, state, files and record untouched, nothing sent",
+                    rc == 1 and needle in text and left(h) == before and before[2] is None, text))
+
+    # A state is what the shipper wrote: every refusal and record prints it.
+    for name, value in (("a nonce that is none", {"gen": 1, "nonce": "9" * 31 + "\n", "offset": 0}),
+                        ("a generation that is no number", {"gen": "1", "nonce": NONCE, "offset": 0})):
+        h = shipped(f"state-{len(out)}")
+        h.put(state, json.dumps(value).encode())
+        before = left(h)
+        rc, text = h.ship()
+        out.append((f"ship deny F205: a state file with {name} is no shipper state, and restart is named",
+                    rc == 1 and "state: not a shipper state; `capture-ship restart --reason ...`" in text
+                    and left(h) == before, text))
+
+    # T202: the exchange's deadline, beside the answered one above (S8).
+    cs = load_tool()
+    cs.SSH_TIMEOUT = 1
+    for name, tail in (("says nothing", ""), ("closes its streams and stays", " > /dev/null 2>&1")):
+        pid = base / f"silent-{len(out)}.pid"
+        began = time.monotonic()
+        try:
+            got = repr(cs.exchange(["/bin/sh", "-c", f"echo $$ > {pid}; exec sleep 20{tail}"], b""))
+        except subprocess.TimeoutExpired:
+            got = "given up"
+        took = time.monotonic() - began
+        try:
+            os.kill(int(pid.read_text()), 0)
+            left_behind = True
+        except ProcessLookupError:
+            left_behind = False
+        out.append((f"ship deny T202: a far end that {name} is given up at the deadline, and no child is left",
+                    got == "given up" and took < 10 and not left_behind, f"{got} after {took:.1f}s, child left: {left_behind}"))
     return out
 
 
@@ -703,21 +920,24 @@ def prefix_cases(base: pathlib.Path) -> list:
 
 def main() -> int:
     os.umask(0o022)
+    bad, count, broken = 0, 0, False
     with tempfile.TemporaryDirectory(prefix="capture-ship-") as d:
-        results, broken = [], False
-        for case in (cases, prefix_cases, review_cases, refusal_cases):
+        for case in (cases, prefix_cases, review_cases, refusal_cases, review2_cases):
+            # A group that raises, or a fixture of it that exits, is a
+            # failing case and not a crash: the groups before and after it
+            # still report, each as it ends.
             try:
-                results += case(pathlib.Path(d))
-            except Exception as e:  # a fixture that breaks is a failing case, not a crash
+                results = case(pathlib.Path(d))
+            except (Exception, SystemExit) as e:  # noqa: BLE001
                 broken = True
-                results.append((f"{case.__name__}: {type(e).__name__}: {e}", False, traceback.format_exc()))
-    bad = 0
-    for name, ok, text in results:
-        bad += not ok
-        print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f"\n  {text.strip()[:3000]}"))
+                results = [(f"{case.__name__}: {type(e).__name__}: {e}", False, traceback.format_exc())]
+            for name, ok, text in results:
+                bad += not ok
+                print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f"\n  {text.strip()[:3000]}"), flush=True)
+            count += len(results)
     # No count for a run that lost cases: the manifest then misses its line.
     if not broken:
-        print(f"CAPTURE-SHIP-CASES {len(results)}")
+        print(f"CAPTURE-SHIP-CASES {count}")
     return 1 if bad else 0
 
 

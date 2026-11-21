@@ -41,8 +41,8 @@ pub const REQUEST: u8 = b'r';
 pub const GRANTED: u8 = b'y';
 pub const REFUSED: u8 = b'n';
 /// Below this much free space in the log directory the launcher stops
-/// rotating, and the reader caps the generation where it is refused
-/// (serial.rs): a gap the monitor sees, never a full disk.
+/// rotating, and the reader caps the generation where it finds it or is
+/// refused (serial.rs): a gap the monitor sees, never a full disk.
 pub const FREE_FLOOR: u64 = 2 * CAPTURE_MAX;
 const SMALL_MAX: u64 = 256;
 const HEADER: &str = "kozane-vm: generation ";

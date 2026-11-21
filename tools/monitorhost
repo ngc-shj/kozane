@@ -23,7 +23,8 @@ key's fingerprint compared with the one the owner was given out of band
 from files and written readable by kozane-notify alone (R1); the units,
 refused unless ACCOUNT_DEADLINE + SPOOL_DEADLINE + NOTIFY_TIMEOUT <
 TimeoutStartSec < the timer's period (D5, both deadlines read from
-sigsum-monitor's source). First, the WSL check (S41): interop's binfmt
+sigsum-monitor's source) and INBOX_ENTRIES is at least twice the timer's
+period over the shipper's (its timer read from tools/host-setup's source). First, the WSL check (S41): interop's binfmt
 entry absent, /mnt/c with no group or other access (drvfs umask=077) and a
 uid and gid of no kozane-* account, /mnt/wsl writable by none of them.
 Everything is decided before anything is written; pins (the keys, the URL,
@@ -32,10 +33,11 @@ the token) are never rewritten: remove one first to change it.
 receive GATEWAY: one segment on stdin (tools/capture-ship's), at most
 CAPTURE_MAX bytes, its header naming GATEWAY (the key line fixes it, F35).
 SSH_ORIGINAL_COMMAND is never read. Under the inbox's lock: temp files a
-killed receive left are removed; at most this gateway's share of INBOX_MAX
-entries (INBOX_MAX divided by the gateways the AuthorizedKeysFile names, so
-one gateway's entries never take another's place); the next number of a
-monotonic counter, a temp file written and fsynced, linked to
+killed receive left are removed; of this gateway the inbox holds at most
+INBOX_ENTRIES entries (twice what its shipper sends between two ticks) and
+its share of INBOX_BYTES (divided by the gateways the AuthorizedKeysFile
+names), so one gateway's entries never take another's place; the next
+number of a monotonic counter, a temp file written and fsynced, linked to
 `<counter>.<gateway>.seg`, the directory fsynced; then `stored <sha256>`
 and exit 0. Anything else writes no segment, counts a refusal (the next
 tick's `inbox-refused` cause) and exits 1.
@@ -146,7 +148,6 @@ INBOX_SEGMENTS = f"{INBOX}/segments"
 INBOX_STATE = f"{INBOX}/state"
 INBOX_IMAGE = "/var/lib/kozane-inbox.img"
 INBOX_MOUNT_UNIT = "var-spool-kozane-inbox.mount"
-INBOX_MAX = 32
 INBOX_KEYS = "/etc/kozane/inbox/authorized_keys"
 KEY_FILE_MAX = 4096
 SSHD_DROPIN = "/etc/ssh/sshd_config.d/60-kozane-inbox.conf"
@@ -200,6 +201,27 @@ ADAPTER_TIMEOUT = 90
 TIMEOUT_START = 3540
 CALENDAR_PERIODS = {"hourly": 3600}
 TIMER_CALENDAR = "hourly"
+
+# What the inbox holds of one gateway at most (M11 plan C2; review 1 S5,
+# review 2 F201), each bound per gateway, so that no gateway's entries take
+# another's place.
+# Entries: twice what the shipper sends between two ticks, a segment each
+# time its timer runs it (hostspec's SHIP_PERIOD_S, which tools/host-setup's
+# SHIP_TIMER_UNIT renders);
+# install checks both rendered timers against the cap (`inbox_problem`).
+# Bytes: an equal share of INBOX_BYTES, each entry counted in whole
+# INBOX_BLOCKs; at most INBOX_GATEWAYS gateways, so every share holds a
+# segment of CAPTURE_MAX.
+HOST_SETUP = ROOT / "tools/host-setup"
+SPAN_UNITS = {"": 1, "s": 1, "sec": 1, "min": 60, "h": 3600}
+INBOX_ENTRIES = 2 * CALENDAR_PERIODS[TIMER_CALENDAR] // H.SHIP_PERIOD_S
+INBOX_BYTES = 32 * CAPTURE_MAX
+INBOX_BLOCK = 4096
+INBOX_GATEWAYS = INBOX_BYTES // CAPTURE_MAX
+# The inbox's filesystem: the entries, the segment being written, and what
+# ext4 keeps of an image for itself and for root (its journal, its inode
+# tables, 5 % reserved: under a tenth; an eighth is allowed).
+INBOX_FS = (INBOX_BYTES + CAPTURE_MAX) * 8 // 7
 
 # The tick's own cause codes, beside sigsum-monitor's CAUSES.
 TICK_CAUSES = ("receive-failed", "inbox-refused", "tick-failed")
@@ -650,6 +672,53 @@ def budget_problem(service: str, timer: str, account: float, spool: float, notif
     return None
 
 
+def shared(node: ast.AST) -> str | None:
+    """A piece of a rendered unit: a literal, or a field of hostspec (`H.NAME`)
+    that both tools read; None for anything else."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.FormattedValue) and node.conversion == -1 and node.format_spec is None:
+        v = node.value
+        if isinstance(v, ast.Attribute) and isinstance(v.value, ast.Name) and v.value.id == "H" \
+                and isinstance(getattr(H, v.attr, None), (int, str)):
+            return str(getattr(H, v.attr))
+    return None
+
+
+def ship_timer() -> str:
+    """The shipper's timer as tools/host-setup renders it
+    (SHIP_TIMER_UNIT), read from that tool's source by `ast`, never a
+    copy: nothing of it runs here."""
+    try:
+        body = ast.parse(HOST_SETUP.read_text()).body
+    except (OSError, SyntaxError) as e:
+        raise Refused(f"monitorhost: {HOST_SETUP}: {e}")
+    for node in body:
+        if isinstance(node, ast.Assign) and [getattr(t, "id", None) for t in node.targets] == ["SHIP_TIMER_UNIT"]:
+            parts = node.value.values if isinstance(node.value, ast.JoinedStr) else [node.value]
+            text = [shared(p) for p in parts]
+            if None not in text:
+                return "".join(text)
+    raise Refused(f"monitorhost: {HOST_SETUP} does not define SHIP_TIMER_UNIT as this tool reads it")
+
+
+def inbox_problem(ship: str, timer: str, entries: int) -> str | None:
+    """F201 on the rendered timers: the inbox takes of one gateway at
+    least twice the segments its shipper sends between two ticks, or
+    every tick finds a refusal and no tick is a heartbeat."""
+    s = re.findall(r"^OnUnitActiveSec=([0-9]+)([a-z]*)$", ship, re.M)
+    c = re.findall(r"^OnCalendar=(\S+)$", timer, re.M)
+    every = int(s[0][0]) * SPAN_UNITS.get(s[0][1], 0) if len(s) == 1 else 0
+    period = CALENDAR_PERIODS.get(c[0], 0) if len(c) == 1 else 0
+    if not every or not period:
+        return (f"the shipper's timer needs one OnUnitActiveSec= in {', '.join(u for u in SPAN_UNITS if u)} and the "
+                f"tick's one OnCalendar= of {', '.join(CALENDAR_PERIODS)}")
+    if entries * every < 2 * period:
+        return (f"the inbox takes {entries} entries of a gateway; its shipper sends one every {every} s and the ticks "
+                f"are {period} s apart: not twice the segments between two ticks")
+    return None
+
+
 SSHD_TEXT = f"""# Kozane (tools/monitorhost install): the inbox account (M11 plan D1).
 Match User {INBOX_USER}
     AuthorizedKeysFile {INBOX_KEYS}
@@ -724,9 +793,9 @@ def ship_keys(a, receive: str) -> tuple:
             raise Refused(f"monitorhost: --ship-key {gateway}: a gateway or a key is named twice")
         blobs[gateway] = blob
         lines.append(line)
-    if len(blobs) > INBOX_MAX:
-        raise Refused(f"monitorhost: {len(blobs)} gateways; the inbox's {INBOX_MAX} entries give each a share of at least "
-                      "one")
+    if len(blobs) > INBOX_GATEWAYS:
+        raise Refused(f"monitorhost: {len(blobs)} gateways; the inbox's {INBOX_BYTES} bytes give each of at most "
+                      f"{INBOX_GATEWAYS} a share that holds one segment")
     return "".join(sorted(lines)).encode(), blobs
 
 
@@ -758,6 +827,9 @@ def cmd_install(host: Host, a):
                          consts["SPOOL_DEADLINE"], NOTIFY_TIMEOUT)
     if why:
         raise Refused(f"monitorhost: the tick's budget (D5): {why}")
+    why = inbox_problem(ship_timer(), units["kozane-monitor.timer"], INBOX_ENTRIES)
+    if why:
+        raise Refused(f"monitorhost: the inbox's entries: {why}")
     pinned(host, INBOX_KEYS, keys)
     pinned(host, NOTIFY_CONF, conf)
     pinned(host, NOTIFY_TOKEN, f"{token}\n".encode())
@@ -793,12 +865,12 @@ def cmd_install(host: Host, a):
 
 
 def install_inbox_fs(host: Host) -> bool:
-    """The inbox's own filesystem: a loop image of INBOX_MAX + 2 segments,
-    mounted at INBOX before anything is made inside it."""
+    """The inbox's own filesystem: a loop image of INBOX_FS bytes, mounted
+    at INBOX before anything is made inside it."""
     if host.rc(["findmnt", "-n", "--mountpoint", host.p(INBOX)]) == 0:
         return False
     if not os.path.lexists(host.p(INBOX_IMAGE)):
-        host.change(["fallocate", "-l", f"{(INBOX_MAX + 2) * CAPTURE_MAX >> 20}M", host.p(INBOX_IMAGE)])
+        host.change(["fallocate", "-l", f"{INBOX_FS >> 20}M", host.p(INBOX_IMAGE)])
         host.change(["chmod", "0600", host.p(INBOX_IMAGE)])
         host.change(["mkfs.ext4", "-q", "-F", host.p(INBOX_IMAGE)])
     host.write(f"{H.UNIT_DIR}/{INBOX_MOUNT_UNIT}", unit_files()[INBOX_MOUNT_UNIT].encode(), 0o644)
@@ -881,6 +953,9 @@ def install_loopback(host: Host, a):
                          consts["SPOOL_DEADLINE"], NOTIFY_TIMEOUT)
     if why:
         raise Refused(f"monitorhost: the tick's budget (D5): {why}")
+    why = inbox_problem(ship_timer(), unit_files()["kozane-monitor.timer"], INBOX_ENTRIES)
+    if why:
+        raise Refused(f"monitorhost: the inbox's entries: {why}")
     # What `--root <prefix>` resolves: the production names, with the
     # rehearsal accounts' ids and homes.
     ids = {MON_USER: plan["users"][REHEARSAL_MON], NOTIFY_USER: plan["users"][REHEARSAL_NOTIFY],
@@ -984,12 +1059,17 @@ def check_segment(data: bytes, gateway: str) -> str | None:
     return None
 
 
+def blocks(size: int) -> int:
+    """What an entry of `size` bytes takes of the inbox's filesystem."""
+    return -(-size // INBOX_BLOCK) * INBOX_BLOCK
+
+
 KEY_LINE = re.compile(rf'restrict,command="[^"\n]* ({GW})" ssh-ed25519 [A-Za-z0-9+/=]+ kozane-ship@({GW})')
 
 
 def inbox_share(seam: H.Seam, gateway: str) -> int:
-    """The entries the inbox holds of one gateway at most: an equal share
-    of INBOX_MAX for each gateway the root-owned AuthorizedKeysFile names,
+    """The bytes the inbox holds of one gateway at most: an equal share of
+    INBOX_BYTES for each gateway the root-owned AuthorizedKeysFile names,
     so that no gateway's entries take another's place (review 1 S5).
     Raises Refused with why there is none."""
     try:
@@ -1000,10 +1080,10 @@ def inbox_share(seam: H.Seam, gateway: str) -> int:
         text = f.read(1 << 20).decode(errors="replace") if stat.S_ISREG(os.fstat(f.fileno()).st_mode) else ""
     lines = [KEY_LINE.fullmatch(line) for line in text.splitlines()]
     gateways = {m[1] for m in lines if m and m[1] == m[2]}
-    if not lines or len(gateways) != len(lines) or gateway not in gateways or len(gateways) > INBOX_MAX:
-        raise Refused(f"{INBOX_KEYS} is not install's key lines, one for each of at most {INBOX_MAX} gateways, this one "
-                      "among them")
-    return INBOX_MAX // len(gateways)
+    if not lines or len(gateways) != len(lines) or gateway not in gateways or len(gateways) > INBOX_GATEWAYS:
+        raise Refused(f"{INBOX_KEYS} is not install's key lines, one for each of at most {INBOX_GATEWAYS} gateways, "
+                      "this one among them")
+    return INBOX_BYTES // len(gateways)
 
 
 def cmd_receive(seam: H.Seam, gateway: str) -> int:
@@ -1024,14 +1104,19 @@ def cmd_receive(seam: H.Seam, gateway: str) -> int:
             for name in names:
                 if ENTRY_TEMP.fullmatch(name):
                     os.unlink(name, dir_fd=segs)
-            held = sum(1 for m in map(ENTRY.fullmatch, names) if m and m[2] == gateway)
+            mine = tuple(name for name, m in zip(names, map(ENTRY.fullmatch, names)) if m and m[2] == gateway)
+            held = sum(blocks(os.stat(name, dir_fd=segs, follow_symlinks=False).st_size) for name in mine)
             try:
                 share = inbox_share(seam, gateway)
             except Refused as e:
                 why, share = why or str(e), 0
-            if why is None and held >= share:
-                why = (f"the inbox holds {held} entries of this gateway, the most it takes of one ({share} of "
-                       f"{INBOX_MAX}); the tick has not taken them")
+            if why is None and len(mine) >= INBOX_ENTRIES:
+                why = (f"the inbox holds {len(mine)} entries of this gateway, the most it takes of one "
+                       f"({INBOX_ENTRIES}); the tick has not taken them")
+            if why is None and held + blocks(len(data)) > share:
+                why = (f"the inbox holds {held} bytes of this gateway and this segment needs {blocks(len(data))}: "
+                       f"past the gateway's share of the inbox ({share} of {INBOX_BYTES} bytes); the tick has not "
+                       "taken them")
             if why:
                 write_count(state, "refused", read_count(state, "refused") + 1)
                 raise Refused(f"monitorhost: receive: gateway {gateway}: refused: {why}")

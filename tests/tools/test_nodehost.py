@@ -758,23 +758,25 @@ def retire_cases(w: World) -> list:
 
 
 def main() -> int:
-    results = []
+    bad, count, broken = 0, 0, False
     with tempfile.TemporaryDirectory(prefix="nodehost-") as d:
         w = World(pathlib.Path(d))
-        broken = False
         for cases in (template_cases, config_cases, package_cases, client_conf_cases, docker_cases, retire_cases):
+            # A group that raises, or a fixture of it that exits, is a
+            # failing case and not a crash: the groups before and after it
+            # still report, each as it ends.
             try:
-                results += cases(w)
-            except Exception as e:  # a fixture that breaks is a failing case, not a crash
+                results = cases(w)
+            except (Exception, SystemExit) as e:  # noqa: BLE001
                 broken = True
-                results.append((f"{cases.__name__}: {type(e).__name__}: {e}", False, traceback.format_exc()))
-    bad = 0
-    for name, ok, text in results:
-        bad += not ok
-        print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f"\n  {text.strip()}"))
+                results = [(f"{cases.__name__}: {type(e).__name__}: {e}", False, traceback.format_exc())]
+            for name, ok, text in results:
+                bad += not ok
+                print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f"\n  {text.strip()}"), flush=True)
+            count += len(results)
     # No count for a run that lost cases: the manifest then misses its line.
     if not broken:
-        print(f"NODEHOST-CASES {len(results)}")
+        print(f"NODEHOST-CASES {count}")
     return 1 if bad else 0
 
 

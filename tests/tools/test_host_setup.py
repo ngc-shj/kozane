@@ -1500,6 +1500,16 @@ def case_generations(base) -> list:
     reseed("deny: --as-generation-0 is refused while kozane-vm runs", {"console.log": headed}, None,
            "stop it before reseed-gen", "--as-generation-0")
 
+    # T202: a console.log that is no regular file is not read as one.
+    w = fresh(base, "gen-fifo")
+    steps = full(w, release=False)
+    w.p(H.LOG_DIR).mkdir(parents=True, exist_ok=True)
+    os.mkfifo(w.p(H.LOG_DIR) / "console.log", 0o600)
+    rc, text = w.setup("reseed-gen", "--as-generation-0")
+    out.append(("reseed-gen deny T202: a console.log that is a FIFO is refused by name, no sidecar or counter written",
+                all(r == 0 for _, r, _ in steps) and rc == 1 and "host-setup: console.log is not a regular file" in text
+                and sorted(os.listdir(w.p(H.LOG_DIR))) == ["console.log"], text))
+
     # S9 end to end: the refused install names the command, the command
     # repairs, and the install then keeps what it wrote.
     w = fresh(base, "gen-s9")
@@ -2151,6 +2161,12 @@ def case_install_ship(base) -> list:
                 and re.search(r"shipping key for monitorhost: ssh-ed25519 \S+ \(SHA256:[A-Za-z0-9+/]{43}\)", text)
                 and "systemctl enable --now kozane-capture-ship.timer" in w.calls()
                 and stat.S_IMODE(w.p("/etc/kozane/ship").stat().st_mode) == 0o700, text + "\n".join(w.calls())))
+    timer = w.p("/etc/systemd/system/kozane-capture-ship.timer")
+    timer = timer.read_text() if timer.exists() else ""
+    out.append(("install-ship: the timer's period is hostspec's SHIP_PERIOD_S, the one number the monitor host sizes "
+                "its inbox by, and no more than D4's minute",
+                re.findall(r"(?m)^OnUnitActiveSec=(.*)$", timer) == [f"{H.SHIP_PERIOD_S}s"] and 0 < H.SHIP_PERIOD_S <= 60,
+                timer))
     lib = w.p("/usr/local/lib/kozane/ship")
     r = subprocess.run([sys.executable, "-I", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import hostspec; "
                         "print(hostspec.capture_const('CAPTURE_MAX'))", str(lib / "tools")],
@@ -2476,25 +2492,29 @@ def case_one_mksecrets(base) -> list:
 def main() -> int:
     # The manifest and tree checks judge modes: the gate's umask, on any host.
     os.umask(0o022)
-    results, broken = [], False
+    bad, count, broken = 0, 0, False
     with tempfile.TemporaryDirectory(prefix="host-setup-") as d:
         base = pathlib.Path(d)
         for case in (case_empty_root, case_dry_run, case_netplan, case_reruns, case_tree_guards, case_teardown,
                      case_teardown_loopback, case_provision, case_delete_keys, case_install_release, case_generations,
                      case_upgrade, case_build_seams, case_gate, case_write_slot, case_install_ship, case_rehearsal_vm,
                      case_qemu, case_text, case_one_mksecrets, case_review1):
+            # A group that raises, or a fixture of it that exits (the gate
+            # fixture without its launcher), is a failing case and not a
+            # crash: the groups before and after it still report, each as
+            # it ends.
             try:
-                results += case(base)
-            except Exception as e:  # a fixture that breaks is a failing case, not a crash
+                results = case(base)
+            except (Exception, SystemExit) as e:  # noqa: BLE001
                 broken = True
-                results.append((f"{case.__name__}: {type(e).__name__}: {e}", False, traceback.format_exc()))
-    bad = 0
-    for name, ok, text in results:
-        bad += not ok
-        print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f"\n  {text.strip()[:3000]}"))
+                results = [(f"{case.__name__}: {type(e).__name__}: {e}", False, traceback.format_exc())]
+            for name, ok, text in results:
+                bad += not ok
+                print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f"\n  {text.strip()[:3000]}"), flush=True)
+            count += len(results)
     # No count for a run that lost cases: the manifest then misses its line.
     if not broken:
-        print(f"HOST-SETUP-CASES {len(results)}")
+        print(f"HOST-SETUP-CASES {count}")
     return 1 if bad else 0
 
 

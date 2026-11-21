@@ -73,8 +73,9 @@ dest=<a directory that does not exist yet>
 signers=/etc/kozane/allowed_signers
 list=docs/kozane-release-tags-pre-m11.txt
 die() { echo "D18: $*" >&2; exit 1; }
-[ ! -e "$dest" ] || die "$dest exists; each verified tag gets a new clone"
+[ ! -e "$dest" ] || die "$dest exists; each verified tag gets a new clone: give dest a new name (A second run, below)"
 tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/home"
 clean() {
 	env -i PATH=/usr/bin:/bin HOME="$tmp/home" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1 "$@"
@@ -82,9 +83,14 @@ clean() {
 clean git clone --quiet --no-checkout -- "$url" "$dest"
 oid=$(clean git -C "$dest" rev-parse --verify "refs/tags/$tag") || die "the clone has no tag $tag"
 [ "$(clean git -C "$dest" cat-file -t "$oid")" = tag ] || die "$tag is not an annotated tag"
-clean git -C "$dest" -c core.hooksPath=/dev/null -c gpg.ssh.allowedSignersFile="$signers" verify-tag "$oid" \
+clean git -C "$dest" cat-file tag "$oid" > "$tmp/tag"
+at=$(grep -n -x -e '-----BEGIN SSH SIGNATURE-----' "$tmp/tag" | tail -n 1 | cut -d : -f 1)
+[ -n "$at" ] || die "tag object $oid carries no SSH signature"
+head -n "$((at - 1))" "$tmp/tag" > "$tmp/tag.signed"
+tail -n "+$at" "$tmp/tag" > "$tmp/tag.sig"
+clean ssh-keygen -Y verify -f "$signers" -I github.com@jpng.jp -n git -s "$tmp/tag.sig" < "$tmp/tag.signed" \
 	|| die "tag object $oid is not signed by the owner's key"
-[ "$(clean git -C "$dest" cat-file tag "$oid" | sed -n -e '/^$/q' -e 's/^tag //p')" = "$tag" ] \
+[ "$(sed -n -e '/^$/q' -e 's/^tag //p' "$tmp/tag.signed")" = "$tag" ] \
 	|| die "tag object $oid does not name $tag"
 tagged=$(clean git -C "$dest" rev-parse --verify "$oid^{commit}")
 [ "$tagged" = "$commit" ] || die "$tag is commit $tagged, not the reviewed $commit"
@@ -104,8 +110,15 @@ What it holds to:
 
 - **One object.** The tag is resolved once, to `oid`. That object is an
   annotated tag, carries the owner's signature, names `tag` in its own
-  header, and points at the reviewed commit. The checkout is of that
-  commit, detached, whatever the clone's default branch is.
+  signed header, and points at the reviewed commit. The checkout is of
+  that commit, detached, whatever the clone's default branch is.
+- **One signature format, one principal.** The tag's signature is checked
+  as the list's is: by `ssh-keygen` against `allowed_signers`, for the
+  principal `github.com@jpng.jp`, in git's namespace, over the bytes
+  before the object's last SSH signature. A tag signed any other way
+  (OpenPGP, X.509) is refused unread, `D18: tag object <oid> carries no
+  SSH signature`: no gpg or gpgsm, and no trust store of theirs, has a
+  say. A key listed under another principal signs nothing here.
 - **The pre-M11 list** (`v0.1.0` to `v0.3.0`, which the hardware key never
   signed as tags) is read from the verified commit into a directory
   outside the clone, and verifies under the same key in its own namespace.
@@ -116,12 +129,28 @@ What it holds to:
 - **Nothing reused.** The clone is new. `make verified` removes the
   `kozane-dev` container, builds the dev image with `--no-cache`, and
   makes the cargo registry volume `kozane-cargo-<oid>`; it refuses when
-  that volume exists.
+  that volume exists. The script's own temporary directory is removed
+  when it ends, passed or refused.
 
 Its last line prints `KOZANE_IMAGE=sha256:... KOZANE_TAG_OID=...`. Export
 both: `tools/keyhost-docker` runs that image by its ID, with that volume,
 and refuses without them or with a tag such as `:latest`. `dest` is the
 checkout every later step on this host uses. Keep the transcript.
+
+**A second run.** Nothing an earlier run made is taken up again, so a
+second run for the same tag meets two refusals:
+
+- `D18: <dest> exists; each verified tag gets a new clone: …`. A run that
+  was refused left its clone behind, unverified: remove it, or give
+  `dest` a new name.
+- `docker: the volume kozane-cargo-<oid> already exists; D18 reuses none
+  (S65). …`. That volume is made last, so an earlier run for this tag
+  passed on this host. If only its last line was lost, nothing needs to
+  run again: `KOZANE_TAG_OID` is the `<oid>` in the volume's name, and
+  `docker image inspect --format '{{.Id}}' kozane-dev:<oid>` prints
+  `KOZANE_IMAGE`. To check the tag again all the same, remove the volume
+  first, `docker volume rm kozane-cargo-<oid>` (removing it reuses
+  nothing; the image is built again), and give `dest` a new name.
 
 ## What is yours to do by hand
 
@@ -213,10 +242,11 @@ rehearse-deploy preflight
   later phase needs is missing: a command; `/run/sshd`; docker or the dev
   image (`kozane-dev:latest`, with sigsum-go's `sigsum-verify`) for your
   account; `python3-cryptography`; 127.0.0.1 ports 51822 and 51823; the
-  account ids 59980 to 59984; a unit an earlier rehearsal left; the
-  network the rebuild fetches over (crates.io, github.com); a checkout
-  under `/home`, `/root` or `/run/user`, or one other accounts cannot
-  read.
+  account ids 59980 to 59985; a `setpriv` that can run an account with no
+  group but its own, no new privileges and no terminal; an account or a
+  unit an earlier rehearsal left; the network the rebuild fetches over
+  (crates.io, github.com); a checkout under `/home`, `/root` or
+  `/run/user`, or one other accounts cannot read.
 - When it passes, stop production (`systemctl stop kozane-vm`). It stays
   stopped until `teardown` has passed.
 
@@ -230,11 +260,16 @@ rehearse-deploy prepare --log <rehearsal log> --expect-commit X --template <NODE
 - Give `--log` a path that does not exist, under parents only root can
   write (for example `/root/<name>`).
 - Run every phase through `sudo` from that account, never from a root
-  shell: the rehearsal's monitor (legs 1 to 3) and `tools/rebuild` run as
-  that account, and a phase refuses when there is none.
-- The `loopback` phase adds `kozane-rehearsal-*` accounts, an sshd on
-  127.0.0.1 port 51822 and a stub of the alert service on port 51823,
-  which `teardown` removes.
+  shell: `tools/rebuild` runs as that account, and a phase refuses when
+  there is none.
+- `prepare` adds the account `kozane-rehearsal-legs-mon` (id 59985). The
+  rehearsal's monitor of legs 1 to 3 reads the gateway's console: it runs
+  as that account, never as root or as you, with no other group, no new
+  privileges and no terminal. A monitor that would run with more is
+  refused, naming what it holds.
+- The `loopback` phase adds the other `kozane-rehearsal-*` accounts, an
+  sshd on 127.0.0.1 port 51822 and a stub of the alert service on port
+  51823. `teardown` removes all of them.
 - Follow what each phase prints. It ends with `finish`, which prints
   `REHEARSAL-OK <commit>`; that commit must be X. Keep the log.
 - A phase that fails names its check and stops. Run `teardown` with the
@@ -477,14 +512,17 @@ monitorhost install --uid-base <n> --notify-url https://<alert service>/<path> -
   no account of the host has held, a removed one included.
 - `--ship-key` takes the gateway's name, its key file and the
   fingerprint read across; another fingerprint is refused. Repeat it for
-  each gateway. The inbox holds 32 entries, shared equally between the
-  gateways named here, so one gateway's backlog never takes another's
-  place.
+  each gateway, at most 32. Of one gateway the inbox holds at most 120
+  entries (twice what its shipper sends between two hourly ticks) and
+  an equal share of its 2 GiB, so one gateway's backlog never takes
+  another's place.
 - `--notify-token` names a file holding the token on one line. The token
   is copied to `/etc/kozane/notify/token`, readable by `kozane-notify`
   alone; it is never on a command line.
 - It makes the inbox a filesystem of its own, mounted at
-  `/var/spool/kozane/inbox`. It writes
+  `/var/spool/kozane/inbox`: a loop image of 2413 MiB at
+  `/var/lib/kozane-inbox.img`, which holds every gateway's share, one
+  segment being written, and ext4's own part. It writes
   `/etc/kozane/inbox/authorized_keys`, one line per gateway
   (`restrict,command="… monitorhost receive <gateway>"`), and the sshd
   drop-in `/etc/ssh/sshd_config.d/60-kozane-inbox.conf`, which gives

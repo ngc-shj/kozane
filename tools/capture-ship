@@ -6,6 +6,7 @@ root on the gateway host, run by kozane-capture-ship.timer, which
 Usage: capture-ship run [--prefix P]
        capture-ship status [--prefix P]
        capture-ship skip-generation G --reason TEXT [--prefix P]
+       capture-ship restart --reason TEXT [--prefix P]
 
 Byte-level: root never parses guest output. It reads the generations'
 sidecars (never a header), the files' sizes and their bytes. A segment is
@@ -36,8 +37,22 @@ skip-generation is the owner's, by hand: the shipper is at generation G,
 whose file is gone (`host-setup reseed-gen` after a deleted console.log),
 so `run` refuses. It moves the shipper to the next generation, appends
 the generation, its nonce, the offset reached and the reason to
-/var/lib/kozane/ship/skipped, and says so in the journal; the monitor
-shows the gap. It refuses while G's bytes exist.
+/var/lib/kozane/ship/skipped, and says so in the journal. It refuses
+while G's bytes exist. The monitor reads the next generation after an
+unfinished G; when nothing of G had reached it and it holds an earlier
+generation, it refuses the next one as a hole until its custodian gives
+up the missing bytes there (`sigsum-monitor drop-spool --to --from-entry`).
+
+restart is the owner's too, for a state that is no longer this log
+directory's: its generation has no sidecar, has another nonce, or is
+shorter than the acknowledged offset (shipped bytes were replaced), or
+the state file cannot be read. `run` refuses each until the owner has
+decided what happened; restart then records what the state held, what
+was found and the reason in the same file and the journal, and sets the
+shipper to the lowest generation there is, offset 0. Nothing is removed
+and nothing unsent is passed over: every byte in the directory is sent
+again, and the monitor judges it against what it holds. It refuses a
+state that fits the directory.
 
 Files it reads are root's, regular, mode 0600, opened without following a
 link. Its state (/var/lib/kozane/ship/state) is root's.
@@ -73,6 +88,7 @@ KEY, KNOWN_HOSTS, STATE, SKIPPED = H.SHIP_KEY, H.SHIP_KNOWN_HOSTS, H.SHIP_STATE,
 SIDE = re.compile(r"console\.side\.(0|[1-9][0-9]{0,19})")
 RENAMED = re.compile(r"console\.log\.(0|[1-9][0-9]{0,19})")
 SIDE_TEXT = re.compile(rb"gen=(0|[1-9][0-9]{0,19})\nnonce=([0-9a-f]{32})\n")
+NONCE = re.compile(r"[0-9a-f]{32}")
 STORED = re.compile(r"stored ([0-9a-f]{64})\n")
 # What is kept of ssh's output: the one answer is 72 bytes.
 ANSWER_MAX = 256
@@ -185,9 +201,10 @@ def load_state(seam: H.Seam) -> dict:
         s = json.loads(read_checked(p, seam, 4096))
     except (ValueError, UnicodeDecodeError) as e:
         raise Refused(f"capture-ship: {STATE}: {e}")
-    if not isinstance(s, dict) or set(s) != {"gen", "nonce", "offset"} or not isinstance(s["offset"], int) \
-            or s["offset"] < 0:
-        raise Refused(f"capture-ship: {STATE}: not a shipper state")
+    if not isinstance(s, dict) or set(s) != {"gen", "nonce", "offset"} \
+            or any(type(s[k]) is not int or s[k] < 0 for k in ("gen", "offset")) \
+            or not isinstance(s["nonce"], str) or not NONCE.fullmatch(s["nonce"]):
+        raise Refused(f"capture-ship: {STATE}: not a shipper state; {RESTART}")
     return s
 
 
@@ -221,8 +238,9 @@ def ssh_argv(conf: dict, seam: H.Seam) -> list:
 
 
 def exchange(argv: list, data: bytes) -> tuple:
-    """(exit status, stdout, stderr) of `argv` fed `data`. Of each stream
-    at most ANSWER_MAX + 1 bytes are kept, and the rest is read and
+    """(exit status, stdout, stderr) of `argv` fed `data`. Of stdout the
+    first ANSWER_MAX + 1 bytes are kept (the acknowledgement, and whether
+    it goes on), of stderr the last ANSWER_MAX, and the rest is read and
     dropped: the far end decides how much it says, never how much of it
     is held."""
     with os.fdopen(os.memfd_create("kozane-segment"), "wb+") as feed:
@@ -242,10 +260,14 @@ def exchange(argv: list, data: bytes) -> tuple:
                     raise subprocess.TimeoutExpired(argv, SSH_TIMEOUT)
                 for key, _ in events:
                     b = os.read(key.fd, 65536)
-                    if b:
-                        kept[key.fileobj] = (kept[key.fileobj] + b)[:ANSWER_MAX + 1]
-                    else:
+                    if not b:
                         sel.unregister(key.fileobj)
+                    elif key.fileobj is p.stdout:
+                        kept[p.stdout] = (kept[p.stdout] + b)[:ANSWER_MAX + 1]
+                    else:
+                        # ssh's verdict is its last line, after a banner
+                        # of its own: the end of stderr, not its head.
+                        kept[p.stderr] = (kept[p.stderr] + b)[-ANSWER_MAX:]
         rc = p.wait(max(deadline - time.monotonic(), 1))
     finally:
         p.kill()
@@ -266,7 +288,8 @@ def send(conf: dict, seam: H.Seam, segment: bytes) -> bool:
     # is no acknowledgement, whatever it begins with.
     m = STORED.fullmatch(out.decode(errors="replace"))
     if rc != 0 or not m or m[1] != hashlib.sha256(segment).hexdigest():
-        # The far end's words are shown as data: escaped, and bounded.
+        # The far end's words are shown as data: escaped, and bounded
+        # (the end of stderr, else the head of stdout).
         print(f"capture-ship: the inbox did not acknowledge (exit {rc}): {(err or out)[:ANSWER_MAX]!r}",
               file=sys.stderr)
         return False
@@ -299,8 +322,7 @@ def open_generation(logs: pathlib.Path, gen: int, seam: H.Seam, current: bool):
     got = open_checked(renamed, seam)
     if not got and not current:
         raise Refused(f"capture-ship: generation {gen} is gone: neither {renamed} nor the current generation; "
-                      f"`capture-ship skip-generation {gen} --reason ...` moves past it, and the monitor shows "
-                      "the gap")
+                      f"`capture-ship skip-generation {gen} --reason ...` moves past it, with a record")
     if not got:
         test_hook(seam, logs, gen)
         got = open_checked(logs / "console.log", seam)
@@ -382,10 +404,34 @@ def sweep(logs: pathlib.Path, gen: int):
             print(f"capture-ship: {name} removed: generation {m[1]} was acknowledged to its end by an earlier run")
 
 
+def first_state(sides: dict) -> dict:
+    """Where a shipper that has acknowledged nothing is: the lowest
+    generation there is, at its first byte."""
+    return {"gen": min(sides), "nonce": sides[min(sides)], "offset": 0}
+
+
+def note(seam: H.Seam, record: str, said: str):
+    """`record`, one line, appended to `skipped`, durable, and `said` in
+    the journal: the owner's skip-generation or restart, before the state
+    moves."""
+    fd = os.open(seam.p(SKIPPED), os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as f:
+        check_fd(f.fileno(), seam.p(SKIPPED), seam)
+        f.write(record)
+        f.flush()
+        os.fsync(f.fileno())
+    if not TEST_SEAM:
+        syslog.openlog("capture-ship")
+        syslog.syslog(syslog.LOG_WARNING, said)
+
+
 def skip(seam: H.Seam, gen: int, reason: str) -> int:
     logs = seam.p(H.LOG_DIR)
     state = load_state(seam)
     sides = listed(logs, seam)
+    if state["gen"] is None:
+        # Nothing was acknowledged yet: where `run` would begin.
+        state = first_state(sides)
     if state["gen"] != gen:
         raise Refused(f"capture-ship: the shipper is at generation {state['gen']}, not {gen}; nothing was changed")
     later = sorted(g for g in sides if g > gen)
@@ -397,22 +443,65 @@ def skip(seam: H.Seam, gen: int, reason: str) -> int:
         os.close(got[0])
         raise Refused(f"capture-ship: generation {gen}'s bytes are there (console.log.{gen}): `run` ships them, "
                       "and unsent bytes are never skipped; nothing was changed")
-    record = (f"time={int(time.time())} gen={gen} nonce={state['nonce']} offset={state['offset']} next={later[0]} "
-              f"reason={reason}\n")
+    # With some of `gen` acknowledged the monitor holds it and takes the
+    # next generation after it; with none, the next one continues nothing
+    # it holds.
+    follows = (f"The monitor reads generation {later[0]} after an unfinished {gen}, and its run reports what is missing"
+               if state["offset"] else
+               f"Nothing of generation {gen} reached the monitor: past an earlier generation it refuses generation "
+               f"{later[0]} as a hole (`receive-failed`) until its custodian runs `sigsum-monitor drop-spool GATEWAY "
+               f"--to {later[0]}:0 --from-entry ENTRY --reason TEXT`; its run then reports `gap`")
+    said = (f"capture-ship: generation {gen} skipped at offset {state['offset']} by the owner ({reason}); at "
+            f"generation {later[0]} offset 0. {follows}")
     # The record before the move: a skip is never without one.
-    fd = os.open(seam.p(SKIPPED), os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "w") as f:
-        check_fd(f.fileno(), seam.p(SKIPPED), seam)
-        f.write(record)
-        f.flush()
-        os.fsync(f.fileno())
+    note(seam, f"time={int(time.time())} gen={gen} nonce={state['nonce']} offset={state['offset']} "
+               f"next={later[0]} reason={reason}\n", said)
     save_state(seam, {"gen": later[0], "nonce": sides[later[0]], "offset": 0})
     (logs / f"console.side.{gen}").unlink(missing_ok=True)
-    said = (f"capture-ship: generation {gen} skipped at offset {state['offset']} by the owner ({reason}); at "
-            f"generation {later[0]} offset 0. The monitor shows the gap")
-    if not TEST_SEAM:
-        syslog.openlog("capture-ship")
-        syslog.syslog(syslog.LOG_WARNING, said)
+    print(said)
+    return 0
+
+
+RESTART = "`capture-ship restart --reason ...` records it and sends again from the lowest generation there is"
+
+
+def restart(seam: H.Seam, reason: str) -> int:
+    logs = seam.p(H.LOG_DIR)
+    sides = listed(logs, seam)
+    try:
+        state = load_state(seam)
+    except Refused:
+        state = None
+    if state is None:
+        was, found, words = "gen=? nonce=? offset=?", "unreadable-state", "the state file could not be read"
+    elif state["gen"] is None:
+        raise Refused("capture-ship: the shipper has no state yet: `run` begins at the lowest generation there is; "
+                      "nothing was changed")
+    else:
+        gen = state["gen"]
+        was = f"gen={gen} nonce={state['nonce']} offset={state['offset']}"
+        words = f"the state was at generation {gen} offset {state['offset']}, "
+        if sides.get(gen) is None:
+            found, words = "no-sidecar", words + "which has no sidecar any more"
+        elif sides[gen] != state["nonce"]:
+            found, words = f"nonce-{sides[gen]}", words + f"whose nonce is now {sides[gen]}"
+        else:
+            # A generation that is gone refuses here, by its own exit.
+            fd, size, _ = open_generation(logs, gen, seam, gen == max(sides))
+            os.close(fd)
+            if size >= state["offset"]:
+                raise Refused(f"capture-ship: the state fits the log directory (generation {gen}, its nonce, {size} "
+                              f"bytes at or past the acknowledged offset {state['offset']}): `run` ships from it, "
+                              "and restart never stands in for it; nothing was changed")
+            found, words = f"size-{size}", words + f"which is {size} bytes now"
+    new = first_state(sides)
+    said = (f"capture-ship: shipping restarted by the owner ({reason}): {words}; at generation {new['gen']} offset 0. "
+            "The monitor judges what is sent again against what it holds: a `conflict`, or a hole it refuses "
+            "(`receive-failed`) until its custodian runs `sigsum-monitor drop-spool GATEWAY --to GEN:OFFSET --from-entry "
+            "ENTRY --reason TEXT`")
+    # The record before the move, as for a skip.
+    note(seam, f"time={int(time.time())} {was} found={found} restart={new['gen']} reason={reason}\n", said)
+    save_state(seam, new)
     print(said)
     return 0
 
@@ -425,13 +514,14 @@ def run(seam: H.Seam) -> int:
     while sent < RUN_SEGMENTS:
         sides = listed(logs, seam)
         if state["gen"] is None:
-            state = {"gen": min(sides), "nonce": sides[min(sides)], "offset": 0}
+            state = first_state(sides)
         gen = state["gen"]
         if gen not in sides:
-            raise Refused(f"capture-ship: generation {gen} (offset {state['offset']}) has no sidecar any more")
+            raise Refused(f"capture-ship: generation {gen} (offset {state['offset']}) has no sidecar any more; once "
+                          f"you have decided what happened, {RESTART}")
         if sides[gen] != state["nonce"]:
             raise Refused(f"capture-ship: generation {gen}'s nonce is now {sides[gen]}, the shipped bytes were "
-                          f"under {state['nonce']}")
+                          f"under {state['nonce']}; once you have decided what happened, {RESTART}")
         if not swept:
             # Past the nonce check: the state is this directory's.
             sweep(logs, gen)
@@ -440,7 +530,8 @@ def run(seam: H.Seam) -> int:
         try:
             if size < state["offset"]:
                 raise Refused(f"capture-ship: generation {gen} is {size} bytes, below the acknowledged offset "
-                              f"{state['offset']}: shipped bytes were replaced")
+                              f"{state['offset']}: shipped bytes were replaced; once you have decided what "
+                              f"happened, {RESTART}")
             seg = segment_for(conf, gen, state["nonce"], state["offset"], fd, size, closed)
         finally:
             os.close(fd)
@@ -470,7 +561,7 @@ def run(seam: H.Seam) -> int:
 def main(argv=None) -> int:
     global TEST_SEAM, SSH
     ap = argparse.ArgumentParser(prog="capture-ship", description=__doc__.split("\n\n")[0])
-    ap.add_argument("command", choices=["run", "status", "skip-generation"])
+    ap.add_argument("command", choices=["run", "status", "skip-generation", "restart"])
     ap.add_argument("generation", nargs="?")
     ap.add_argument("--reason")
     ap.add_argument("--prefix", default="")
@@ -486,12 +577,13 @@ def main(argv=None) -> int:
         TEST_SEAM = seam.seamed
         if seam.seamed:
             SSH = str(seam.p(H.SSH))
-        skipping = a.command == "skip-generation"
-        if skipping != (a.generation is not None) or skipping != (a.reason is not None):
-            raise Refused("capture-ship: skip-generation takes a generation and --reason; run and status take neither")
+        skipping, reasoned = a.command == "skip-generation", a.command in ("skip-generation", "restart")
+        if skipping != (a.generation is not None) or reasoned != (a.reason is not None):
+            raise Refused("capture-ship: skip-generation takes a generation and --reason, restart takes --reason; "
+                          "run and status take neither")
         if skipping and not SIDE.fullmatch(f"console.side.{a.generation}"):
             raise Refused(f"capture-ship: {a.generation!r} is not a generation number")
-        if skipping and not REASON.fullmatch(a.reason):
+        if reasoned and not REASON.fullmatch(a.reason):
             raise Refused("capture-ship: --reason is 1 to 200 printable ASCII characters, said once on one line")
         if a.prefix:
             # The gate before anything under the prefix is read; then the
@@ -506,6 +598,8 @@ def main(argv=None) -> int:
             return 0
         if skipping:
             return skip(seam, int(a.generation), a.reason)
+        if a.command == "restart":
+            return restart(seam, a.reason)
         return run(seam)
     except Refused as e:
         print(e, file=sys.stderr)

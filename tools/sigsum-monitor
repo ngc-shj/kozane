@@ -21,7 +21,8 @@ Usage:
   sigsum-monitor status --state DIR GATEWAY
   sigsum-monitor ack --state DIR RELEASE_DIR ACK_SIG
   sigsum-monitor clear --state DIR KEY --reason TEXT
-  sigsum-monitor drop-spool --state DIR GATEWAY --to GEN:OFFSET --reason TEXT
+  sigsum-monitor drop-spool --state DIR GATEWAY --to GEN:OFFSET
+                            [--from-entry INBOX_ENTRY_FILE] --reason TEXT
   sigsum-monitor reanchor --state DIR GATEWAY --to GEN:OFFSET --reason TEXT
   sigsum-monitor drop-segment --state DIR INBOX_ENTRY_FILE --reason TEXT
   sigsum-monitor ledger --state DIR FLEET LEDGER --reason TEXT
@@ -129,7 +130,13 @@ anchor, the spool discarded, with a discontinuity finding (and a
 failed-spool one when the last run's cut FAILED).
 
 `drop-spool GATEWAY --to GEN:OFFSET` moves the gateway's read position
-forward to a line start it holds. `reanchor GATEWAY --to GEN:OFFSET`
+forward to a line start it holds. With `--from-entry INBOX_ENTRY_FILE` it
+is the way past bytes that never reached the spool: for an inbox entry of
+the gateway's at GEN:OFFSET that `receive` refuses as a hole against its
+one stream, and for no other, the stream begins again at the entry under
+the same chain anchor, the cleared log takes what is given up (the read
+position, the end of what was held, the entry's position and digest) and
+the entry leaves the inbox; the next run says `gap`. `reanchor GATEWAY --to GEN:OFFSET`
 recovers a gap at a boot that starts there: `audit-verify --fresh-boot`
 the stored anchor verifies it from seq 0 to its last signed checkpoint
 (the anchor's srk, a reset above it); its lines feed the floor and status,
@@ -152,7 +159,10 @@ and exit. `replay --state NEW_DIR RECORD` runs it again from RECORD alone,
 in NEW_DIR, the answers read back as files, and passes only when the exit
 code, state.json and status.json are the recorded bytes and the findings
 and causes printed are the same; it uses no network, takes no seam, and
-touches no monitor state.
+touches no monitor state: RECORD is first copied whole into a private
+directory beside NEW_DIR (no link followed, no file past CAPTURE_MAX) and
+only that copy is read, its state is refused unless its names are a
+state's (below), and NEW_DIR inside a monitor's state is refused.
 
 `migrate` turns an M10 state into this one (D9): new members enter only
 there, each gateway seeded with floor 2, an empty spool aligned to its
@@ -202,7 +212,10 @@ findings, cleared log), replaced by rename; spooled bytes are written once
 under DIR/spool/GATEWAY/, named by digest, before state.json names them,
 and removed once it no longer does: each run ends by removing the spool
 files of the gateways it examined that the state does not name. DIR/lock
-is the commands' lock, DIR/quarantine what `drop-segment` took.
+is the commands' lock, DIR/quarantine what `drop-segment` took. A fleet's
+name, a gateway's and a spool file's are paths under DIR: a state in which
+one is not what `init`, `enrol` and the spool write is refused by every
+command, with nothing read or removed under it.
 
 `run` prints `cleared ...` lines, `FINDING <id> <kind>: <detail>` lines,
 then one line per cause:
@@ -308,8 +321,10 @@ QUARANTINE_MAX = 8
 RECORD_MAX = 256 << 20
 RECORD_VERSION = 1
 RECORD_BOUND = "its log responses pass"
-# Test hooks of the spool child, between its work and its result.
-HOOKS = ("hang", "crash", "empty", "truncated", "partial")
+# Test hooks: of the spool child, between its work and its result; and of
+# `drop-segment` (`replace`), another file under the entry's name between
+# its read and its removal.
+HOOKS = ("hang", "crash", "empty", "truncated", "partial", "replace")
 # What `release verify` reads of a release directory; `ack` copies these.
 RELEASE_FILES = ("manifest", "manifest.sig", "manifest.sigsum-proof", "published.img", "boot.desc")
 # D16's rebuild message domain, and D17's grace for an acked release's
@@ -321,6 +336,8 @@ PROOF_MAX = 64 << 10
 # gateway's floor starts there (M11 plan D9).
 M10_RELEASE_SEQ = 2
 GATEWAY = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")
+# What `store` names a spool file.
+PIECE_FILE = re.compile(r"[0-9a-f]{64}\.seg")
 STATE_KEYS_M10 = {"logs", "fleets", "gateways", "acks", "findings", "cleared", "genesis_pin"}
 STATE_KEYS = STATE_KEYS_M10 | {"version", "releases", "rebuilders", "attestations"}
 STATE_VERSION = 2
@@ -491,6 +508,25 @@ def record_response(base: str, path: str, body: bytes):
         record_problem(rec, f"{target}: {e.strerror}")
 
 
+def record_recount():
+    """After a spool child: what the record holds of the logs' answers is
+    counted where it lies, so RECORD_MAX bounds the record whichever
+    process wrote an answer and however that process ended, and a child
+    that marked the record ends the recording here too (review 2 F207)."""
+    rec = RECORDING
+    if rec is None or rec["problem"]:
+        return
+    top = pathlib.Path(rec["dir"])
+    try:
+        rec["held"] = sum(os.lstat(os.path.join(at, name)).st_size for at, _, names in os.walk(top / "log")
+                          for name in names)
+        said = (top / "incomplete").read_text().splitlines() if os.path.lexists(top / "incomplete") else []
+    except OSError as e:
+        return record_problem(rec, f"{top}: {e.strerror}")
+    if said:
+        rec["problem"] = said[0]
+
+
 def record_problem(rec: dict, why: str):
     """The record is not whole: said in its `incomplete` file, which
     `replay` refuses, and at the run's end."""
@@ -606,9 +642,42 @@ def load_state(d: pathlib.Path) -> dict:
     state = read_state(d)
     if set(state) == STATE_KEYS_M10:
         raise Unexaminable(f"the monitor state {d}/state.json is M10-shaped; run `sigsum-monitor migrate` first")
+    if not isinstance(state["gateways"], dict) or not all(isinstance(g, dict) for g in state["gateways"].values()):
+        raise Unexaminable(f"the monitor state {d}/state.json: its gateways are not a table of entries")
     if state["version"] != STATE_VERSION or not all(set(g) == GATEWAY_KEYS for g in state["gateways"].values()):
         raise Unexaminable(f"the monitor state {d}/state.json: not the monitor's shape (version {STATE_VERSION})")
+    why = name_problem(state)
+    if why:
+        raise Unexaminable(f"the monitor state {d}/state.json: {why}; nothing was read or changed under that name")
     return state
+
+
+def name_problem(state: dict) -> str | None:
+    """Why a name of the state is not one the command that wrote it there
+    accepts, or None. A fleet's name, a gateway's and a spool piece's file
+    become paths under DIR, and a piece says where its bytes lie in that
+    file: `init`, `enrol` and `store` check them where they enter, and
+    this checks them wherever a state is read, a record's (`replay`) and
+    one edited by hand included (review 2 S201)."""
+    if not isinstance(state["fleets"], dict):
+        return "its fleets are not a table"
+    for name in state["fleets"]:
+        if not name.isidentifier():
+            return f"{name!r} is not a fleet's name"
+    for gw, g in state["gateways"].items():
+        if not GATEWAY.fullmatch(gw):
+            return f"{gw!r} is not a gateway's name"
+        try:
+            pieces = [p for s in g["spool"]["streams"] for e in s["gens"] for p in e["pieces"]]
+            for p in pieces:
+                if not isinstance(p["file"], str) or not PIECE_FILE.fullmatch(p["file"]):
+                    return f"gateway {gw}: {p['file']!r} is not a spool file's name"
+                for k in ("at", "offset", "length"):
+                    if type(p[k]) is not int or p[k] < 0:
+                        return f"gateway {gw}: piece {p['file']}: {k}={p[k]!r} is not a count of bytes"
+        except (TypeError, KeyError, AttributeError):
+            return f"gateway {gw}: its spool is not streams of generations of pieces"
+    return None
 
 
 class Busy(Unexaminable):
@@ -911,6 +980,7 @@ def cmd_run(a, d: pathlib.Path) -> int:
     todo, end, examined = sorted(state["gateways"]), time.monotonic() + a.spool_deadline, []
     for i, gw in enumerate(todo):
         r, failed = spool_child(a, d, state, urls, views, now, gw, max(0.0, end - time.monotonic()) / (len(todo) - i))
+        record_recount()
         if failed:
             causes.append(failed)
             continue
@@ -1037,26 +1107,53 @@ def cmd_replay(a, d: pathlib.Path) -> int:
     rec = pathlib.Path(a.args[0])
     if os.path.lexists(d):
         raise Unexaminable(f"replay: {d} exists; a record is replayed in a new directory")
+    # No lock is taken, so nothing here may be a monitor's state: the new
+    # directory is not made inside one (review 1 S12).
+    inside = next((p for p in d.resolve().parents if os.path.lexists(p / "state.json")), None)
+    if inside:
+        raise Unexaminable(f"replay: {d} is inside the monitor state {inside}; a record is replayed outside any state")
+    try:
+        private = tempfile.TemporaryDirectory(prefix=f"{d.name}.record-", dir=d.parent)
+    except OSError as e:
+        raise Unexaminable(f"replay: {d.parent}: {e.strerror}")
+    with private as s:
+        return replay_copy(a, d, rec, pathlib.Path(s) / "record")
+
+
+def replay_copy(a, d: pathlib.Path, given: pathlib.Path, rec: pathlib.Path) -> int:
+    """The replay of the record `given` in `d`, read from `rec` alone: the
+    record copied whole into a private directory, no link followed and no
+    file past CAPTURE_MAX. A record comes from another host, and nothing
+    of it is read by a path that can still change (review 2 S201)."""
+    try:
+        safecopy.copy_in(given, rec, CAPTURE_MAX)
+    except safecopy.CopyError as e:
+        raise Unexaminable(f"replay: {given} is not a whole record of a run ({e})")
     try:
         meta = json.loads((rec / "meta.json").read_text())
         policy, want_out = (rec / "trust.policy").read_text(), (rec / "stdout").read_text()
         want_rc = (rec / "exit").read_text()
         want = {name: (rec / "after" / name).read_bytes() for name in ("state.json", "status.json")}
     except (OSError, ValueError) as e:
-        raise Unexaminable(f"replay: {rec} is not a whole record of a run ({e})")
+        raise Unexaminable(f"replay: {given} is not a whole record of a run ({e})")
     if (rec / "incomplete").exists():
-        raise Unexaminable(f"replay: {rec} is marked incomplete: {(rec / 'incomplete').read_text().strip()}")
+        raise Unexaminable(f"replay: {given} is marked incomplete: {(rec / 'incomplete').read_text().strip()}")
     if not isinstance(meta, dict) or set(meta) != {"version", "now", "urls"} or meta["version"] != RECORD_VERSION \
             or not isinstance(meta["now"], int) or not isinstance(meta["urls"], dict) \
             or not all(re.fullmatch(r"[0-9a-f]{64}", k) for k in meta["urls"]):
-        raise Unexaminable(f"replay: {rec}/meta.json is not a record's (version {RECORD_VERSION})")
+        raise Unexaminable(f"replay: {given}/meta.json is not a record's (version {RECORD_VERSION})")
     if policy != a.policy_text:
-        raise Unexaminable(f"replay: {rec} was recorded under another trust policy than this build's")
+        raise Unexaminable(f"replay: {given} was recorded under another trust policy than this build's")
+    # The state's names are checked before the new directory exists: one
+    # that leaves it is refused with nothing made and nothing run.
+    try:
+        state = load_state(rec / "before")
+    except Unexaminable as e:
+        raise Unexaminable(f"replay: {given} is not a whole record of a run ({e})")
     try:
         safecopy.copy_in(rec / "before", d, CAPTURE_MAX)
     except safecopy.CopyError as e:
         raise Unexaminable(f"replay: {e}")
-    state = load_state(d)
     a.now, a.record = meta["now"], None
     a.log_url = [f"{k}=file://{(rec / 'log' / k).resolve()}" for k in sorted(meta["urls"])]
     a.ledgers = {name: str(d / "ledgers" / name) for name in state["fleets"]}
@@ -1069,9 +1166,9 @@ def cmd_replay(a, d: pathlib.Path) -> int:
         ("status.json", (d / "status.json").read_bytes() == want["status.json"]),
         ("the findings and causes printed", outline(out.getvalue()) == outline(want_out))) if not same]
     if differs:
-        raise Unexaminable(f"replay: {rec} does not reproduce: {', '.join(differs)} differ from the record; what the "
+        raise Unexaminable(f"replay: {given} does not reproduce: {', '.join(differs)} differ from the record; what the "
                            f"replay printed and wrote is in {d}")
-    print(f"sigsum-monitor: replayed {rec}: exit {rc}, state.json and status.json (sha256 "
+    print(f"sigsum-monitor: replayed {given}: exit {rc}, state.json and status.json (sha256 "
           f"{sha256(want['status.json']).hex()}) are the recorded ones")
     return 0
 
@@ -1892,12 +1989,9 @@ def inbox_uid() -> int:
         raise Unexaminable(f"receive: there is no {INBOX_USER} account")
 
 
-def cmd_receive(a, d: pathlib.Path) -> int:
-    state = load_state(d)
-    gw, path = a.args
-    g = state["gateways"].get(gw)
-    if g is None:
-        raise Unexaminable(f"receive: gateway {gw} is not enrolled")
+def read_segment(a, gw: str, path: str) -> tuple:
+    """Gateway `gw`'s inbox entry at `path` as `receive` takes it: (its
+    bytes, gen, nonce, offset, the bytes after its header line)."""
     data = read_inbox(path, inbox_uid() if a.inbox_uid is None else a.inbox_uid)
     nl = data.find(b"\n", 0, SEGMENT_HEADER_MAX)
     m = SEGMENT.fullmatch(data[:nl + 1]) if nl >= 0 else None
@@ -1915,6 +2009,28 @@ def cmd_receive(a, d: pathlib.Path) -> int:
         raise Unexaminable(f"receive: offset {offset} is inside generation {gen}'s header line")
     if offset == 0 and header_len(gen, nonce) and not body.startswith(gen_header(gen, nonce)):
         raise Unexaminable(f"receive: generation {gen} does not begin with its header line (nonce {nonce})")
+    return data, gen, nonce, offset, body
+
+
+def stream_id(gw: str, gen: int, nonce: str, offset: int, body: bytes) -> str:
+    return sha256(json.dumps(["stream", gw, gen, nonce, offset, sha256(body).hex()]).encode()).hex()[:16]
+
+
+def first_stream(ident: str, gen: int, nonce: str, offset: int, piece: dict) -> dict:
+    """A stream that begins at a segment's piece, read from its first
+    byte."""
+    return {"id": ident, "gens": [{"gen": gen, "nonce": nonce, "start": offset, "pieces": [piece]}],
+            "read": [gen, offset], "fork": None, "behind": False, "verified": False}
+
+
+def cmd_receive(a, d: pathlib.Path) -> int:
+    state = load_state(d)
+    gw, path = a.args
+    g = state["gateways"].get(gw)
+    if g is None:
+        raise Unexaminable(f"receive: gateway {gw} is not enrolled")
+    data, gen, nonce, offset, body = read_segment(a, gw, path)
+    length = len(body)
     now = int(time.time()) if a.now is None else a.now
     sp = g["spool"]
     streams = sp["streams"]
@@ -1952,11 +2068,9 @@ def cmd_receive(a, d: pathlib.Path) -> int:
         return {"file": store(d, gw, b), "at": 0, "offset": off, "length": len(b), "receipt": g["receipts"],
                 "received": now}
 
-    ident = sha256(json.dumps(["stream", gw, gen, nonce, offset, sha256(body).hex()]).encode()).hex()[:16]
+    ident = stream_id(gw, gen, nonce, offset, body)
     if not streams:
-        streams.append({"id": ident, "gens": [{"gen": gen, "nonce": nonce, "start": offset,
-                                               "pieces": [piece(offset, body)]}],
-                        "read": [gen, offset], "fork": None, "behind": False, "verified": False})
+        streams.append(first_stream(ident, gen, nonce, offset, piece(offset, body)))
         what = f"stream {ident} begins"
     elif "append" in kinds:
         for s, f in zip(streams, fits):
@@ -2489,6 +2603,85 @@ def spool_position(d: pathlib.Path, gw: str, g: dict, text: str, what: str) -> t
     return s, to
 
 
+def remove_entry(path: pathlib.Path, data: bytes) -> bool:
+    """Unlinks the inbox entry at `path` while it is still the regular
+    file that holds `data`; anything else there stays, and is the tick's."""
+    try:
+        parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        return False
+    try:
+        with os.fdopen(os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent), "rb") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode) or f.read(CAPTURE_MAX + 1) != data:
+                return False
+        there = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+        if (there.st_dev, there.st_ino) != (st.st_dev, st.st_ino):
+            return False
+        os.unlink(path.name, dir_fd=parent)
+        os.fsync(parent)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(parent)
+
+
+def drop_spool_from_entry(a, d: pathlib.Path, state: dict, gw: str, g: dict) -> int:
+    """`drop-spool GATEWAY --from-entry ENTRY_FILE`: the custodian gives up
+    the bytes between the spool and an inbox entry that `receive` refuses
+    as a hole (bytes lost on the gateway host or in the inbox, review 2
+    F202). `receive` goes on refusing a hole, which is what makes the loss
+    seen; this alone lets the gateway's stream go on past one. The stream
+    begins again at the entry, as it does at a gateway's first segment,
+    under the same chain anchor: the next run says `gap`, and `reanchor`
+    at a boot the new stream holds recovers. What is given up is in the
+    cleared log before the entry leaves the inbox."""
+    path = pathlib.Path(a.from_entry)
+    m = re.fullmatch(r"(0|[1-9][0-9]{0,17}):(0|[1-9][0-9]{0,17})", a.to or "")
+    if not m:
+        raise Unexaminable("drop-spool needs --to GEN:OFFSET, the entry's own position, with --from-entry")
+    try:
+        data, gen, nonce, offset, body = read_segment(a, gw, str(path))
+    except Unexaminable as e:
+        raise Unexaminable(f"drop-spool: --from-entry {path} is no inbox entry of gateway {gw}'s ({e}); nothing "
+                           "changed")
+    # The custodian names the position given up to; the entry's header
+    # must say the same, so a wrong file is not the one taken.
+    if [int(m[1]), int(m[2])] != [gen, offset]:
+        raise Unexaminable(f"drop-spool: --to {a.to} is not the position of --from-entry {path}, which is "
+                           f"{gen}:{offset}; nothing changed")
+    streams = g["spool"]["streams"]
+    if len(streams) > 1:
+        raise Unexaminable(f"drop-spool: gateway {gw} has {len(streams)} spool streams, not one (clear a conflict "
+                           "first); nothing changed")
+    kind = fit(d, gw, streams[0], gen, nonce, offset, body)[0] if streams else "first"
+    if kind != "hole":
+        is_a = {"first": "begins the gateway's spool", "append": "continues the spool",
+                "dup": "is a copy of bytes the spool holds",
+                "conflict": "disagrees with bytes the spool holds, which `receive` keeps as a second stream"}[kind]
+        raise Unexaminable(f"drop-spool: --from-entry {path} {is_a}: it is no hole, and the tick takes it; nothing "
+                           "changed")
+    was, last = streams[0], streams[0]["gens"][-1]
+    before, now = referenced(g), int(time.time()) if a.now is None else a.now
+    g["receipts"] += 1
+    piece = {"file": store(d, gw, body), "at": 0, "offset": offset, "length": len(body), "receipt": g["receipts"],
+             "received": now}
+    g["spool"]["streams"] = [first_stream(stream_id(gw, gen, nonce, offset, body), gen, nonce, offset, piece)]
+    g["spool"]["failed"] = False
+    lost = {"gateway": gw, "from": was["read"], "held": [last["gen"], gen_end(last)], "to": [gen, offset],
+            "entry": path.name, "sha256": sha256(data).hex()}
+    state["cleared"] += [{"id": f"{gw}@{gen}:{offset}", "time": now, "reason": a.reason.strip(), "drop-spool": lost}]
+    save_state(d, state)
+    for name in before - referenced(g):
+        (spool_dir(d, gw) / name).unlink(missing_ok=True)
+    left = "" if remove_entry(path, data) else f"; {path} was not removed (the tick counts it as a copy)"
+    print(f"sigsum-monitor: gateway {gw}'s spool begins again at {gen}:{offset}, the inbox entry {path.name}; it was "
+          f"read from {was['read'][0]}:{was['read'][1]} and held up to {last['gen']}:{gen_end(last)}: what it held "
+          f"unread, and what lay between, is given up{left}")
+    return 0
+
+
 def cmd_drop_spool(a, d: pathlib.Path) -> int:
     state = load_state(d)
     if not (a.reason or "").strip():
@@ -2497,6 +2690,8 @@ def cmd_drop_spool(a, d: pathlib.Path) -> int:
     g = state["gateways"].get(gw)
     if g is None:
         raise Unexaminable(f"drop-spool: gateway {gw} is not enrolled")
+    if a.from_entry is not None:
+        return drop_spool_from_entry(a, d, state, gw, g)
     s, to = spool_position(d, gw, g, a.to, "drop-spool")
     before, was = referenced(g), s["read"]
     s["read"] = to
@@ -2568,11 +2763,13 @@ def cmd_drop_segment(a, d: pathlib.Path) -> int:
             fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
         except OSError as e:
             raise Unexaminable(f"drop-segment: {path}: {e.strerror}; nothing moved")
+        # Before a file object is made of it: Python makes none of a directory.
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            raise Unexaminable(f"drop-segment: {path} is not a regular file, so the inbox did not store it; nothing "
+                               "moved")
         with os.fdopen(fd, "rb") as f:
-            st = os.fstat(f.fileno())
-            if not stat.S_ISREG(st.st_mode):
-                raise Unexaminable(f"drop-segment: {path} is not a regular file, so the inbox did not store it; nothing "
-                                   "moved")
             data = f.read(CAPTURE_MAX + 1)
         if len(data) > CAPTURE_MAX:
             raise Unexaminable(f"drop-segment: {path} is more than CAPTURE_MAX ({CAPTURE_MAX}) bytes, so the inbox did "
@@ -2597,6 +2794,9 @@ def cmd_drop_segment(a, d: pathlib.Path) -> int:
                  "segment": {"sha256": digest, "length": len(data), "kept": f"quarantine/{name}"}}
         state["cleared"] += [entry]
         save_state(d, state)
+        if a.test_hook == "replace":
+            os.close(os.open(f".{name}.hook", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640, dir_fd=parent))
+            os.rename(f".{name}.hook", name, src_dir_fd=parent, dst_dir_fd=parent)
         now_there = os.stat(name, dir_fd=parent, follow_symlinks=False)
         if (now_there.st_dev, now_there.st_ino) != (st.st_dev, st.st_ino):
             raise Unexaminable(f"drop-segment: {path} was replaced while it was read; the copy and the cleared log "
@@ -2739,6 +2939,7 @@ def main(argv=None) -> int:
     ap.add_argument("--record-sigs", nargs="+")
     ap.add_argument("--reason")
     ap.add_argument("--to")
+    ap.add_argument("--from-entry")
     ap.add_argument("--record")
     ap.add_argument("--release", nargs="+")
     ap.add_argument("--release-bin")

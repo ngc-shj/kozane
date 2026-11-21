@@ -54,14 +54,16 @@ verified:
 		|| { echo "docker: verified needs oid=<the verified tag object's id>" >&2; exit 2; }
 	@volumes=$$(docker volume ls -q) || exit 1; \
 	if printf '%s\n' "$$volumes" | grep -Fqx 'kozane-cargo-$(oid)'; then \
-		echo "docker: the volume kozane-cargo-$(oid) already exists; D18 reuses none (S65)" >&2; exit 1; fi
+		echo "docker: the volume kozane-cargo-$(oid) already exists; D18 reuses none (S65). An earlier check of" \
+			"this tag ended here: docker image inspect --format '{{.Id}}' $(image):$(oid) prints its" \
+			"KOZANE_IMAGE. To check it again, docker volume rm kozane-cargo-$(oid) first" >&2; exit 1; fi
 	docker rm -f $(container)
-	@iid=$$(mktemp) && docker build --no-cache --iidfile "$$iid" \
+	@iid=$$(mktemp) && trap 'rm -f "$$iid"' EXIT && docker build --no-cache --iidfile "$$iid" \
 		--build-arg UID=$(shell id -u) \
 		--build-arg GID=$(shell id -g) \
 		-t $(image):$(oid) . \
 	&& docker volume create kozane-cargo-$(oid) > /dev/null \
-	&& echo "KOZANE_IMAGE=$$(cat "$$iid") KOZANE_TAG_OID=$(oid)" && rm -f "$$iid"
+	&& echo "KOZANE_IMAGE=$$(cat "$$iid") KOZANE_TAG_OID=$(oid)"
 
 .PHONY: exec
 exec:

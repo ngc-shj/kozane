@@ -43,8 +43,9 @@ The taps are fixed names: every phase refuses while kozane-vm.service or
 host-setup's provisioning swtpm is active, and production stays stopped
 throughout. What a later phase needs and this tree does not hold (the
 commands, docker and the dev image for the invoking user, sigsum-go's
-verifier in that image, the loopback's ports and account ids, sshd's
-directory, the network the rebuild fetches over) is checked by `preflight`
+verifier in that image, the loopback's ports, the accounts' ids, an
+unprivileged account confined as the monitors run, sshd's directory, the
+network the rebuild fetches over) is checked by `preflight`
 and again by `prepare`, before anything is made (F7). In place of refusing when production paths exist, `prepare`
 records an inventory (sha256, mode, owner, mtime) of every production
 path and `teardown` requires it unchanged (N3).
@@ -66,10 +67,15 @@ The test log: the stand-in for sigsum-submit appends each message to
 work/testlog/entries.json and proves it in the tree of every message so
 far, so the proofs and the log the monitor reads (written by the dev image
 as files under a file:// URL before each monitor run) are one log. The
-monitor (tools/sigsum-monitor with its test seams) runs as the user who
-invoked sudo, never as root (S2): its state is that user's, under the
-prefix's monitor/, and what it reads of the work directory, which stays
-root's alone, are root's copies under the prefix's pub/. It is fed the
+monitor (tools/sigsum-monitor with its test seams) reads the guest's
+console, so it never runs as root (S2) nor as the user who invoked sudo,
+whose docker group is root (S202): `prepare` makes it an account of its
+own (kozane-rehearsal-legs-mon, a manifest item), and each run is that
+account with no supplementary group, no new privileges, no terminal and
+an environment of its own, which the process checks itself before it
+becomes the monitor. Its state is that account's, under the prefix's
+monitor/, and what it reads of the work directory, which stays root's
+alone, are root's copies under the prefix's pub/. It is fed the
 prefix's console by tools/capture-ship's own code, its ssh send replaced
 by a local `sigsum-monitor receive`; root reads its status export back as
 data. Its status
@@ -86,7 +92,8 @@ monitor never sees, whose gap `reanchor` recovers. `rebuild` runs
 tools/rebuild as the invoking user (its containers write as the dev
 image's user) over a clone of this tree under the prefix, logs the
 attestation on the test log and has the monitor receive it in the dev
-image, where sigsum-go's verifier is, after which retire-package removes
+image, where sigsum-go's verifier is, as the monitor's account, after
+which retire-package removes
 N's package. `loopback` installs tools/monitorhost
 under the prefix (`install --prefix`: rehearsal accounts, an sshd of its
 own on the loopback, units in /run/systemd/system) and host-setup
@@ -209,17 +216,22 @@ STUB_UNIT = "kozane-rehearsal-notify-stub.service"
 # Leg 4's KOZANE_TEST_ROTATE_AT. A boot prints about 5 kB up to its first
 # signed checkpoint (the firmware's lines are most of it) and then a line a
 # minute: half of that makes a boot rotate twice, and stays far from the
-# inbox's 32 entries.
+# inbox's 120 entries a gateway.
 ROTATE_AT = 2048
 LOOP_WAIT_S = 1800
 # Under the prefix. What the unprivileged monitors read, as root's copies
 # that nobody else can write: the test log's files, the ledger, each
 # custodian step's inputs. The work directory stays root's alone.
 PUB = "/pub"
-# The monitor of legs 1-3: its state, the invoking user's (S2).
+# The monitor of legs 1-3 reads the guest's console. It runs as an account
+# of its own, which `prepare` makes and teardown removes: no group but its
+# own, no shell, the id after the loopback's (S202). Its state is that
+# account's, under MONITOR_DIR.
+LEGS_MON, LEGS_MON_ID = "kozane-rehearsal-legs-mon", LOOP_UID_BASE + 5
+assert H.REHEARSAL_ACCOUNT.fullmatch(LEGS_MON) and LEGS_MON not in MH.REHEARSAL_GROUPS
 MONITOR_DIR = "/monitor"
-# The segment handed to that monitor's `receive`: root's, the invoking
-# user's group may read it (the console is not for other accounts, E-14).
+# The segment handed to that monitor's `receive`: root's, that account's
+# group may read it (the console is not for other accounts, E-14).
 FEED_DIR = "/feed"
 # The notification stub's switch (root's): it answers 503 while fail exists.
 STUB_DIR = "/stub"
@@ -694,6 +706,17 @@ def assert_drop_spool(text: str, gateway: str):
         raise Failed(f"the run after drop-spool raised {bad[0]}")
 
 
+SHIP_UNACKNOWLEDGED = "capture-ship: the inbox did not acknowledge"
+
+
+def ship_refusal(said: str) -> str:
+    """The shipper's own line, in its unit's journal, for a send the inbox
+    did not acknowledge: whole, since capture-ship bounds and escapes the
+    far end's words in it (their end, where ssh says why). The journal's
+    head when it printed no such line."""
+    return first_line(said, SHIP_UNACKNOWLEDGED) or " ".join(said.split())[:600]
+
+
 def assert_known_hosts(text: str):
     """D4's pins: with another host key pinned the shipper sends nothing and
     keeps its offset; with the pin back it ships again."""
@@ -736,12 +759,21 @@ def assert_tick(text: str, kind: str):
 
 def assert_notifier(text: str):
     """T50 on the loopback: when the service answers 5xx the tick fails its
-    unit and keeps its state, though the request arrived; the next tick
-    delivers."""
+    unit and keeps its state, though the request arrived, and that failure
+    starts the OnFailure= unit, whose tick-failed alert is the second and
+    last request of this tick (F204); the next tick delivers one."""
     f = kv_lines(text)
-    if f.get("stub_status") != "503" or f.get("deliveries") != "1" or f.get("token") != "yes":
-        raise Failed(f"the stub answered {f.get('stub_status')!r} to {f.get('deliveries')!r} requests "
-                     f"(token {f.get('token')!r}), not 503 to one with the token")
+    head, item = TICKS["onfailure"]
+    if f.get("deliveries") != "2":
+        raise Failed(f"the service got {f.get('deliveries')!r} requests from the refused tick (OnFailure= unit "
+                     f"{f.get('alert_unit')!r}), not two: the tick's own and its OnFailure= unit's alert")
+    if f.get("stub_status") != "503" or f.get("token") != "yes":
+        raise Failed(f"the stub answered {f.get('stub_status')!r} to the tick's own request (token "
+                     f"{f.get('token')!r}), not 503 to one with the token")
+    own, alert = f.get("payload", "").split(" | "), f.get("alert_payload", "").split(" | ")
+    if own[0].startswith(head) or not alert[0].startswith(head) or not any(re.fullmatch(item, x) for x in alert[1:]):
+        raise Failed(f"the two requests are {own[0][:120]!r} and {alert[:3]}, not the tick's own and then `{head}` "
+                     f"with `{item}`")
     if f.get("result") in (None, "success"):
         raise Failed(f"the tick's unit ended {f.get('result')!r} though the service refused the notification")
     if f.get("state_kept") != "yes":
@@ -1115,13 +1147,14 @@ class Run:
         return invoking_user(self.seam)
 
     def user(self) -> tuple:
-        """Who invoked sudo, when that is an account of its own: the
-        monitor of legs 1-3 and tools/rebuild run as them, never as root
-        and never as nobody, whose files any nobody process could write."""
+        """Who invoked sudo, when that is an account of its own:
+        tools/rebuild runs as them (it needs docker and reads no guest
+        byte), never as root and never as nobody, whose files any nobody
+        process could write."""
         ids = self.owner()
         if ids[0] in (0, 65534) and not self.seam.seamed:
-            raise Refused("rehearse-deploy: run it through sudo from your own account: the monitor of legs 1-3 and "
-                          "tools/rebuild run as that account")
+            raise Refused("rehearse-deploy: run it through sudo from your own account: tools/rebuild runs as that "
+                          "account")
         return ids
 
     def judge(self, name: str, fn, *args):
@@ -1290,10 +1323,14 @@ def refuse_production_active(run: Run):
 # ---------------------------------------------------------------- helpers
 
 
-def sh(cmd: list, *, env=None, capture=False, check=True, cwd=None) -> subprocess.CompletedProcess:
+def sh(cmd: list, *, env=None, capture=False, check=True, cwd=None, detached=False) -> subprocess.CompletedProcess:
+    """`detached`: away from this process's terminal, in a session of its
+    own with /dev/null as its standard input."""
     cmd = [str(c) for c in cmd]
-    print(f"+ {' '.join(cmd)}", flush=True)
-    r = subprocess.run(cmd, env=env, capture_output=capture, text=True, cwd=cwd)
+    # A script handed over as an argument is shown by its first line.
+    print("+ " + " ".join(c if "\n" not in c else c.split("\n", 1)[0] + " ..." for c in cmd), flush=True)
+    r = subprocess.run(cmd, env=env, capture_output=capture, text=True, cwd=cwd,
+                       stdin=subprocess.DEVNULL if detached else None, start_new_session=detached)
     if capture:
         sys.stdout.write(r.stdout)
         sys.stderr.write(r.stderr)
@@ -1332,6 +1369,61 @@ def copy_in(src: pathlib.Path, dst: pathlib.Path):
 
 def as_user(ids: tuple, cmd: list, **kw) -> subprocess.CompletedProcess:
     return sh(["setpriv", f"--reuid={ids[0]}", f"--regid={ids[1]}", "--init-groups", "--", *cmd], **kw)
+
+
+# What a process that parses the guest's console must not hold (S202): a
+# uid or gid other than its account's, a supplementary group (the docker
+# group is root), a way to gain a privilege, a terminal of root's. The
+# process asks all of it of itself and only then becomes the command, so a
+# wrapper that grants less than this is a refusal, never a monitor run.
+CONFINE_EXIT = 125
+CONFINED = """import os, stat, sys
+uid, gid, cmd = int(sys.argv[1]), int(sys.argv[2]), sys.argv[4:]
+why = []
+if uid == 0 or os.getresuid() != (uid,) * 3 or os.getresgid() != (gid,) * 3:
+    why.append(f"runs as uid {os.getresuid()} and gid {os.getresgid()}, not as {uid}:{gid} alone")
+if set(os.getgroups()) - {gid}:
+    why.append(f"holds the supplementary groups {sorted(set(os.getgroups()) - {gid})}")
+with open("/proc/self/status") as f:
+    if "NoNewPrivs:\\t1\\n" not in f.read():
+        why.append("may gain privileges (NoNewPrivs is not 1)")
+try:
+    os.close(os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY))
+    why.append("has a controlling terminal")
+except OSError:
+    pass
+if not stat.S_ISCHR(os.fstat(0).st_mode) or os.fstat(0).st_rdev != os.stat("/dev/null").st_rdev:
+    why.append("reads a standard input other than /dev/null")
+if why:
+    print("rehearse-deploy: the process that reads the guest's console " + "; ".join(why) + ": not run",
+          file=sys.stderr)
+    sys.exit(%d)
+os.execvp(cmd[0], cmd)
+""" % CONFINE_EXIT
+CONFINED_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+def confine_argv(ids: tuple) -> list:
+    return ["setpriv", f"--reuid={ids[0]}", f"--regid={ids[1]}", "--clear-groups", "--no-new-privs", "--"]
+
+
+def guarded(ids: tuple, cmd: list, python: str = sys.executable) -> list:
+    """`cmd` behind CONFINED's questions, for the account `ids`."""
+    return [python, "-I", "-c", CONFINED, ids[0], ids[1], "--", *cmd]
+
+
+def stayed_confined(r: subprocess.CompletedProcess) -> subprocess.CompletedProcess:
+    if r.returncode == CONFINE_EXIT:
+        raise Refused(r.stderr.strip() or "rehearse-deploy: the process that reads the guest's console was not "
+                                          "confined: not run")
+    return r
+
+
+def confined(ids: tuple, home, cmd: list) -> subprocess.CompletedProcess:
+    """`cmd` as the account `ids` and as nothing more (S202): no group but
+    its own, no new privileges, an environment of its own, no terminal."""
+    return stayed_confined(sh([*confine_argv(ids), *guarded(ids, cmd)], env={"PATH": CONFINED_PATH, "HOME": str(home)},
+                              capture=True, check=False, detached=True))
 
 
 def under(run: Run, fixed: str) -> pathlib.Path:
@@ -1601,7 +1693,7 @@ def export(run: Run, name: str) -> pathlib.Path:
     work = pathlib.Path(run.state["work"])
     (work / "exports").mkdir(mode=0o700, exist_ok=True)
     dst = work / "exports" / f"{name}.json"
-    dst.write_bytes(read_owned(run, f"{MONITOR_DIR}/state/status.json", run.user()[0], H.STATUS_MAX))
+    dst.write_bytes(read_owned(run, f"{MONITOR_DIR}/state/status.json", loop_ids(LEGS_MON)[0], H.STATUS_MAX))
     run.host.change(["ssh-keygen", "-Y", "sign", "-f", work / "signer/id", "-n", H.EVIDENCE_NAMESPACE, dst])
     run.transcript(f"status-{name}.json", dst.read_text())
     return dst
@@ -1643,19 +1735,22 @@ def published(run: Run, arg):
 
 def in_image(run: Run, ids: tuple, cmd: list) -> list:
     """`cmd` in the dev image, where sigsum-go's verifier is (F7): as the
-    invoking user, without a network, this tree and PUB read-only and the
-    monitor's directory at their own paths, so `cmd` is the host's."""
+    account `ids` with no group, capability or new privilege (S202),
+    without a network, this tree and PUB read-only and the monitor's
+    directory at their own paths, so `cmd` is the host's."""
     mounts = [x for path, ro in ((ROOT, ",readonly"), (under(run, PUB), ",readonly"), (under(run, MONITOR_DIR), ""))
               for x in ("--mount", f"type=bind,src={path},dst={path}{ro}")]
-    return ["docker", "run", "--rm", "--network", "none", "--user", f"{ids[0]}:{ids[1]}", *mounts, IMAGE, *cmd]
+    return ["docker", "run", "--rm", "--network", "none", "--user", f"{ids[0]}:{ids[1]}", "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges", *mounts, IMAGE, *guarded(ids, cmd, "python3")]
 
 
 def monitor(run: Run, *args, m10: bool = False, state: pathlib.Path = None,
             image: bool = False) -> subprocess.CompletedProcess:
     """tools/sigsum-monitor over the rehearsal's test log with its test
-    seams. X's, with the rehearsal's own state, runs as the invoking user
-    (S2: it reads the guest's console), its inputs from PUB; `image`, in
-    the dev image. Leg 6's monitors see no guest byte and stay root's:
+    seams. X's, with the rehearsal's own state, reads the guest's console:
+    it runs confined as the account `prepare` made for it (S2, S202), its
+    inputs from PUB; `image`, in the dev image, as that account too. Leg
+    6's monitors see no guest byte and stay root's:
     (`m10`) v0.3.0's from N's tree, M10's monitor, with its own state, and
     X's on `state`, a copy of that."""
     work = pathlib.Path(run.state["work"])
@@ -1666,14 +1761,14 @@ def monitor(run: Run, *args, m10: bool = False, state: pathlib.Path = None,
                     "--policy-bin", tree / POLICY_SEAMS_REL, "--policy", tree / TEST_POLICY_REL,
                     "--log-url", f"{log_key()}=file://{work}/testlog/api",
                     *([] if m10 else ["--inbox-uid", run.seam.trusted_uid]), capture=True, check=False)
-    ids, home = run.user(), under(run, MONITOR_DIR)
+    ids, home = loop_ids(LEGS_MON), under(run, MONITOR_DIR)
     cmd = [sys.executable if not image else "python3", "-I", "-B", MONITOR, *(published(run, a) for a in args),
            "--state", home / "state", "--release-bin", HS.SEAMS_RELEASE_BIN, "--policy-bin", POLICY_SEAMS,
            "--policy", TEST_POLICY, "--log-url", f"{log_key()}=file://{under(run, PUB)}/log-api",
            "--inbox-uid", run.seam.trusted_uid]
     if image:
-        return sh(in_image(run, ids, cmd), capture=True, check=False)
-    return as_user(ids, cmd, env=dict(os.environ, HOME=str(home)), capture=True, check=False)
+        return stayed_confined(sh(in_image(run, ids, cmd), capture=True, check=False))
+    return confined(ids, home, cmd)
 
 
 def monitor_step(run: Run, *args, **kw):
@@ -1690,7 +1785,7 @@ def monitor_init(run: Run, m10: bool = False):
     work = pathlib.Path(run.state["work"])
     h = work / "h"
     if not m10:
-        ids = run.user()
+        ids = loop_ids(LEGS_MON)
         home = under(run, MONITOR_DIR)
         home.mkdir(mode=0o700)
         os.chown(home, *ids)
@@ -1719,7 +1814,7 @@ def feed(run: Run) -> str:
     def send(conf, seam, segment) -> bool:
         fd = os.open(seg, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640)
         with os.fdopen(fd, "wb") as f:
-            os.fchown(f.fileno(), -1, run.user()[1])
+            os.fchown(f.fileno(), -1, loop_ids(LEGS_MON)[1])
             os.fchmod(f.fileno(), 0o640)
             f.write(segment)
         try:
@@ -1808,13 +1903,19 @@ class Probe:
         path = self.seam.p(fixed)
         return path.is_dir() if directory else path.is_file()
 
-    def run(self, cmd: list, ids: tuple = None) -> tuple:
-        """(exit, stdout) of `cmd`, as `ids` when given; -1 when it cannot
-        be run or does not end."""
-        if ids:
+    def run(self, cmd: list, ids: tuple = None, confine: bool = False) -> tuple:
+        """(exit, stdout) of `cmd`, as `ids` when given, with `confine` as
+        confined() runs a monitor; -1 when it cannot be run or does not
+        end."""
+        kw = {}
+        if confine:
+            cmd = [*confine_argv(ids), *guarded(ids, cmd)]
+            kw = {"env": {"PATH": CONFINED_PATH, "HOME": "/nonexistent"}, "stdin": subprocess.DEVNULL,
+                  "start_new_session": True}
+        elif ids:
             cmd = ["setpriv", f"--reuid={ids[0]}", f"--regid={ids[1]}", "--init-groups", "--", *cmd]
         try:
-            r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True, timeout=300)
+            r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True, timeout=300, **kw)
         except (OSError, subprocess.TimeoutExpired) as e:
             return -1, str(e)
         return r.returncode, r.stdout
@@ -1830,14 +1931,20 @@ class Probe:
         return True
 
     def accounts(self, prefix: str) -> str:
-        """Why monitorhost could not make the loopback's accounts."""
+        """Why `prepare` could not make the account of the monitor of legs
+        1-3, or monitorhost the loopback's."""
         mh = MH.Host(argparse.Namespace(root=str(self.seam.root), trusted_uid=self.seam.trusted_uid))
         plan = MH.accounts(LOOP_UID_BASE, prefix)
         ids = {u[0] for u in plan["users"].values()} | {plan["clients"]}
+        if LEGS_MON_ID in ids:
+            return f"monitorhost's accounts take the id {LEGS_MON_ID}, which is {LEGS_MON}'s"
+        ids.add(LEGS_MON_ID)
         for table in ("/etc/passwd", "/etc/group"):
             for name, f in mh.table(table).items():
+                if name == LEGS_MON:
+                    return f"{table} holds {LEGS_MON}, left by an earlier rehearsal; tear that down first"
                 if int(f[2]) in ids and name not in MH.REHEARSAL_GROUPS:
-                    return f"{table} gives id {f[2]} to {name}; the loopback's accounts take {min(ids)}-{max(ids)}"
+                    return f"{table} gives id {f[2]} to {name}; the rehearsal's accounts take {min(ids)}-{max(ids)}"
         try:
             MH.check_accounts(mh, plan)
         except MH.Refused as e:
@@ -1857,18 +1964,24 @@ def prerequisite_problems(p: Probe, prefix: str) -> list:
     out += [f"{d} is missing (sshd's privilege separation directory; start ssh.service once)"
             for d in PREREQ_DIRS if not p.exists(d, directory=True)]
     if p.user[0] in (0, 65534):
-        return out + ["not run through sudo from an account of its own: the monitor of legs 1-3 and tools/rebuild "
-                      "run as the invoking user"]
+        return out + ["not run through sudo from an account of its own: tools/rebuild runs as the invoking user"]
     home = next((h for h in PROTECTED_HOMES if ROOT == pathlib.Path(h) or pathlib.Path(h) in ROOT.parents), None)
     if home:
         out.append(f"this tree lies under {home}, which the tick's unit (ProtectHome=yes) cannot see")
-    rc, text = p.run([sys.executable, "-I", "-c", CAN_READ, *(ROOT / rel for rel in PREREQ_READ)], (65534, 65534))
+    # Asked as nobody, confined as the monitors' own accounts will be: those
+    # are made later, and what nobody may not do, they may not either.
+    rc, text = p.run([sys.executable, "-I", "-c", CAN_READ, *(ROOT / rel for rel in PREREQ_READ)], (65534, 65534),
+                     confine=True)
     if rc != 0 or text:
-        out.append("an unprivileged account cannot read " + (", ".join(text.split()) or "this tree")
+        out.append("setpriv cannot confine an unprivileged account (--clear-groups --no-new-privs, no terminal); the "
+                   "monitors that read the guest's console run so" if rc == CONFINE_EXIT else
+                   "an unprivileged account cannot read " + (", ".join(text.split()) or "this tree")
                    + "; the monitors run from this tree as other accounts")
-    rc, _ = p.run([sys.executable, "-I", "-c", "import cryptography.hazmat.primitives.asymmetric.ed25519"], p.user)
+    rc, _ = p.run([sys.executable, "-I", "-c", "import cryptography.hazmat.primitives.asymmetric.ed25519"],
+                  (65534, 65534), confine=True)
     if rc != 0:
-        out.append("python3 -I cannot import cryptography as the invoking user (python3-cryptography, system-wide)")
+        out.append("python3 -I cannot import cryptography as an unprivileged account (python3-cryptography, "
+                   "system-wide)")
     rc, _ = p.run(["docker", "image", "inspect", "--format", "{{.Id}}", IMAGE], p.user)
     if rc != 0:
         out.append(f"the invoking user cannot ask docker for {IMAGE} (the docker group, or `make -C docker build`); "
@@ -1916,6 +2029,16 @@ def cmd_preflight(a):
           "sudo tools/rehearse-deploy prepare")
 
 
+def make_legs_account(run: Run, manifest: Manifest):
+    """The account the monitor of legs 1-3 runs as (S202): in the manifest
+    before it is made, in no group but its own, without a shell."""
+    for kind in ("user", "group"):
+        manifest.add(kind, LEGS_MON)
+    run.host.change(["groupadd", "--system", "--gid", LEGS_MON_ID, LEGS_MON])
+    run.host.change(["useradd", "--system", "--uid", LEGS_MON_ID, "--gid", LEGS_MON_ID, "--no-create-home", "--home-dir",
+                     run.state["prefix"] + MONITOR_DIR, "--shell", "/usr/sbin/nologin", LEGS_MON])
+
+
 def cmd_prepare(a):
     run = Run(a, a.cmd)
     check_prefix(a.prefix)
@@ -1942,6 +2065,7 @@ def cmd_prepare(a):
     run.host.mkdir(a.prefix, 0o755)
     run.host.mkdir(f"{a.prefix}/work", 0o700)
     run.host.mkdir(a.prefix + PUB, 0o755)
+    make_legs_account(run, manifest)
     (work / "node").mkdir(mode=0o700)
     copy_in(pathlib.Path(a.template), work / "node" / "gateway-template.toml")
     manifest.add("path", str(REHEARSAL_BUILD))
@@ -2193,6 +2317,12 @@ def generations(run: Run) -> str:
             f"header1={'yes' if nonces[1] and head == header else 'no'}\n")
 
 
+# nodehost retire-package's two reasons to keep N's package, as leg 1 must
+# meet them.
+RETIRE_AT_N = f"last accepted under release_seq {N_SEQ}, not this tree's {X_SEQ}"
+RETIRE_UNMATCHED = "with a counted rebuild match; the package set aside is kept"
+
+
 def retire(run: Run, check: str, export_name: str, needle: str):
     """nodehost retire-package under the prefix with a signed export, which
     must refuse and keep N's package set aside, byte for byte."""
@@ -2228,8 +2358,8 @@ def cmd_upgrade(a):
     monitor_step(run, "ack", h / "release/release", h / "release/ack.sig")
     text = stop_on_failure(run, monitor_status, run, "n1")
     run.judge("status-n1", assert_status, text, NODE, int(X_SEQ), 0, "A")
-    retire(run, "retire-at-2", "n", f"last accepted under release_seq {N_SEQ}, not this tree's {X_SEQ}")
-    retire(run, "retire-unmatched", "n1", "with a counted rebuild match; the package set aside is kept")
+    retire(run, "retire-at-2", "n", RETIRE_AT_N)
+    retire(run, "retire-unmatched", "n1", RETIRE_UNMATCHED)
     run.judge("pin-refuses-n", assert_pin_refuses, run.transcript("pin-refuses-n.txt", pin_refusal(run)))
     print(f"rehearse-deploy: N+1 runs. Next: sudo tools/rehearse-deploy fence --log {run.log}")
 
@@ -2556,7 +2686,8 @@ def loop_ids(name: str) -> tuple:
     try:
         pw = pwd.getpwnam(name)
     except KeyError:
-        raise Refused(f"rehearse-deploy: no account {name}; run the loopback phase first")
+        raise Refused(f"rehearse-deploy: no account {name}; "
+                      f"{'`prepare` makes it' if name == LEGS_MON else 'run the loopback phase first'}")
     return pw.pw_uid, pw.pw_gid
 
 
@@ -2572,13 +2703,13 @@ def write_tick_args(run: Run, *extra):
 
 
 def mon_monitor(run: Run, *args) -> subprocess.CompletedProcess:
-    """A custodian step on the moved state, as the rehearsal's kozane-mon;
-    never beside a tick, whose `run` holds the state."""
+    """A custodian step on the moved state, confined as the rehearsal's
+    kozane-mon (that state came from the guest's console, S202); never
+    beside a tick, whose `run` holds the state."""
     wait_for("the tick's unit is still running",
              lambda: run.host.unit_value(MH.REHEARSAL_TICK_UNIT, "ActiveState") not in ACTIVE, 300)
-    return as_user(loop_ids(MH.REHEARSAL_MON), [sys.executable, "-I", MONITOR, *args, "--state",
-                                                run.host.p(pp(run, MH.MON_STATE)), *mon_args(run)],
-                   capture=True, check=False)
+    return confined(loop_ids(MH.REHEARSAL_MON), run.host.p(pp(run, MH.MON_DIR)),
+                    [sys.executable, "-I", MONITOR, *args, "--state", run.host.p(pp(run, MH.MON_STATE)), *mon_args(run)])
 
 
 def start_unit(run: Run, unit: str) -> str:
@@ -2618,18 +2749,51 @@ def deliveries(run: Run) -> list:
     return stub_records(journal(run, STUB_UNIT, run.state["stub_since"]), token)
 
 
+def tick_failed_alert(record: dict) -> bool:
+    """Whether a delivery is the OnFailure= unit's one alert."""
+    head, item = TICKS["onfailure"]
+    lines = record["payload"].strip().split("\n")
+    return lines[0].startswith(head) and any(re.fullmatch(item, line) for line in lines[1:])
+
+
 def tick(run: Run) -> dict:
     """One run of the tick's unit: its Result, its output and what the stub
-    got meanwhile."""
+    got from it. A tick that fails its unit starts the OnFailure= unit,
+    whose alert reaches the stub some time after `systemctl start` has
+    returned (F204): it is waited for, until the stub holds it and that
+    unit has ended, so the alert is this tick's and in no later tick's
+    count. `alert_unit` is then that unit's Result, or says that 300 s
+    brought no alert."""
+    host, failed = run.host, MH.REHEARSAL_FAILED_UNIT
     since, n = int(time.time()), len(deliveries(run))
     result = start_unit(run, MH.REHEARSAL_TICK_UNIT)
-    return {"result": result, "journal": journal(run, MH.REHEARSAL_TICK_UNIT, since), "new": deliveries(run)[n:]}
+    alert = ""
+    if result != "success":
+        sent = waited(lambda: any(tick_failed_alert(d) for d in deliveries(run)[n:])
+                      and host.unit_value(failed, "ActiveState") not in ACTIVE, 300)
+        alert = host.unit_value(failed, "Result") if sent else "no alert within 300 s"
+    return {"result": result, "journal": journal(run, MH.REHEARSAL_TICK_UNIT, since), "new": deliveries(run)[n:],
+            "alert_unit": alert}
 
 
 def tick_text(new: list, **fields) -> str:
     last = new[-1]["payload"].strip().replace("\n", " | ") if new else ""
     fields |= {"deliveries": len(new), "token": "yes" if new and all(d["token"] for d in new) else "no",
                "stub_status": new[-1]["status"] if new else "", "payload": last}
+    return "".join(f"{k}={v}\n" for k, v in fields.items())
+
+
+def refused_tick_text(t: dict, **fields) -> str:
+    """tick-notifier's transcript: the refused tick's own request (the
+    first the stub got from it), every request counted, and the last of
+    those that followed it: the OnFailure= unit's alert."""
+    new = t["new"]
+    flat = [d["payload"].strip().replace("\n", " | ") for d in new]
+    fields = {"result": t["result"], **fields, "deliveries": len(new),
+              "token": "yes" if new and all(d["token"] for d in new) else "no",
+              "stub_status": new[0]["status"] if new else "", "payload": flat[0] if new else "",
+              "alert_unit": t["alert_unit"], "alert_status": new[-1]["status"] if new[1:] else "",
+              "alert_payload": flat[-1] if new[1:] else ""}
     return "".join(f"{k}={v}\n" for k, v in fields.items())
 
 
@@ -2649,8 +2813,8 @@ def mon_gateway(run: Run) -> dict:
     try:
         g = state["gateways"][NODE]
         if not (isinstance(g["causes"], list) and isinstance(g["spool"]["streams"], list)
-                and isinstance(state["findings"], list)):
-            raise TypeError("causes, streams or findings is no list")
+                and isinstance(g["pending"], list) and isinstance(state["findings"], list)):
+            raise TypeError("causes, streams, pending or findings is no list")
     except (KeyError, TypeError) as e:
         raise Refused(f"rehearse-deploy: {run.state['prefix']}{fixed} is not the monitor's state: {e!r}")
     return {**g, "findings": state["findings"]}
@@ -2682,14 +2846,23 @@ def boot_seen(run: Run) -> tuple:
     return boot, receipt
 
 
-def standing_keys(run: Run) -> list:
-    """What the custodian's `clear` takes: every finding's id and every
-    standing cause's exact key."""
+PENDING_CAUSE = re.compile(r"^CAUSE pending ([0-9a-f]{16}) ", re.M)
+
+
+def standing_keys(run: Run, said: str = "") -> list:
+    """What the custodian's `clear` takes: every finding's id, every
+    standing cause's exact key, and the id of each acceptance the state
+    holds pending that the run printing `said` reported as a cause (F206:
+    pending for good; one still waiting for its boot's next signed
+    checkpoint is reported as none and is left to the monitor)."""
     g = mon_gateway(run)
+    reported = set(PENDING_CAUSE.findall(said))
     try:
         keys = [f["id"] for f in g["findings"]] + [c["key"] for c in g["causes"]]
+        keys += [p["id"] for p in g["pending"] if p["id"] in reported]
     except (KeyError, TypeError) as e:
-        raise Refused(f"rehearse-deploy: the monitor's findings and causes are not of their shape: {e!r}")
+        raise Refused(f"rehearse-deploy: the monitor's findings, causes and pending acceptances are not of their "
+                      f"shape: {e!r}")
     bad = [k for k in keys if not isinstance(k, str) or not CLEAR_KEY.fullmatch(k) or k.startswith("-")]
     if bad:
         raise Refused(f"rehearse-deploy: the monitor's state names {bad[0]!r}, which is no finding id or cause key")
@@ -2755,12 +2928,19 @@ def probe_loopback(run: Run) -> str:
     return "\n".join(out) + "\n"
 
 
-def wait_for(what: str, ready, seconds: int = 60):
+def waited(ready, seconds: int) -> bool:
+    """Whether `ready` came true within `seconds`, asked once a second."""
     deadline = time.monotonic() + seconds
     while not ready():
         if time.monotonic() > deadline:
-            raise Refused(f"rehearse-deploy: {what} after {seconds} s")
+            return False
         time.sleep(1)
+    return True
+
+
+def wait_for(what: str, ready, seconds: int = 60):
+    if not waited(ready, seconds):
+        raise Refused(f"rehearse-deploy: {what} after {seconds} s")
 
 
 def cmd_loopback(a):
@@ -2800,8 +2980,8 @@ def cmd_loopback(a):
     # The monitor's state goes to the rehearsal's kozane-mon: from here on
     # only the tick and that account run the monitor. Root writes nothing
     # under that account's directory (S1): it takes its own copy of the
-    # invoking user's state, never through a link, and the account copies
-    # that.
+    # state of the monitor of legs 1-3, never through a link, and the
+    # account copies that.
     mon = loop_ids(MH.REHEARSAL_MON)
     handed = under(run, "/handover") / "state"
     root_copy(under(run, MONITOR_DIR) / "state", handed, mon[1])
@@ -2831,11 +3011,12 @@ def restart_rotating(run: Run):
     HS.start_rehearsal_vm(run.host, run.state["prefix"], rotate_at=ROTATE_AT)
 
 
-def clear_standing(run: Run, reason: str) -> str:
+def clear_standing(run: Run, reason: str, said: str = "") -> str:
     """The custodian's `clear` of every finding and standing cause the
-    monitor holds, each by its exact key with `reason`; the transcript."""
+    monitor holds, and of each acceptance the run printing `said` reported
+    pending for good, each by its exact key with `reason`; the transcript."""
     out = []
-    for key in standing_keys(run):
+    for key in standing_keys(run, said):
         r = mon_monitor(run, "clear", key, "--reason", reason)
         out.append(f"clear {key}: exit {r.returncode}: {flat(r)}")
         if r.returncode != 0:
@@ -2929,7 +3110,7 @@ def cmd_ship(a):
         new = inbox_count(run) - held
     finally:
         host.write(known, good, 0o600)
-    text = (f"ship_result={result}\nship={' '.join(said.split())[:600]}\nstate_kept={'yes' if kept else 'no'}\n"
+    text = (f"ship_result={result}\nship={ship_refusal(said)}\nstate_kept={'yes' if kept else 'no'}\n"
             f"inbox_new={new}\nrestored_result={start_unit(run, ship)}\n")
     run.judge("ship-known-hosts", assert_known_hosts, run.transcript("ship-known-hosts.txt", text))
     print(f"rehearse-deploy: shipped over the loopback. Next: sudo tools/rehearse-deploy ticks --log {run.log}")
@@ -2942,16 +3123,33 @@ def tick_state(run: Run) -> bytes:
 
 def settled_tick(run: Run) -> dict:
     """The tick of a clean run. Every restart of the earlier legs left a
-    standing unverified-tail cause, and the legs their findings: the
-    custodian clears each by its key with a reason, twice, a tick taking
-    what the shipped console still holds in between. Nothing is cleared
-    after that: what the returned tick finds, it reports."""
+    standing unverified-tail cause, and the legs their findings, and a boot
+    that ended before its next signed checkpoint an acceptance pending for
+    good: the custodian clears each by its key with a reason, twice, a
+    tick taking what the shipped console still holds in between. Nothing
+    is cleared after that: what the returned tick finds, it reports."""
     cleared = ""
     for _ in range(2):
-        ship_round(run)
-        cleared += clear_standing(run, "rehearsal: the legs' findings and restarts, read before the ticks")
+        said = ship_round(run)[1]["journal"]
+        cleared += clear_standing(run, "rehearsal: the legs' findings and restarts, read before the ticks", said)
     run.transcript("tick-cleared.txt", cleared)
     return ship_round(run)[1]
+
+
+def refused_tick(run: Run, fail: pathlib.Path) -> str:
+    """The service refusing (`fail` there): the tick fails and keeps its
+    state, and its OnFailure= unit's alert, refused as well, is waited for
+    while the service still refuses; then the next tick. The transcript."""
+    state = tick_state(run)
+    fail.touch()
+    try:
+        t = tick(run)
+    finally:
+        fail.unlink()
+    kept = tick_state(run) == state
+    after = tick(run)
+    return refused_tick_text(t, state_kept="yes" if kept else "no", after_result=after["result"],
+                             after_deliveries=len(after["new"]))
 
 
 def cmd_ticks(a):
@@ -2974,18 +3172,7 @@ def cmd_ticks(a):
     clear_standing(run, "rehearsal: the unaccounted leaf logged for the tick")
     tick(run)
 
-    # The service refusing: the tick fails and keeps its state.
-    state = tick_state(run)
-    fail.touch()
-    try:
-        t = tick(run)
-    finally:
-        fail.unlink()
-    kept = tick_state(run) == state
-    after = tick(run)
-    text = tick_text(t["new"], result=t["result"], state_kept="yes" if kept else "no", after_result=after["result"],
-                     after_deliveries=len(after["new"]))
-    run.judge("tick-notifier", assert_notifier, run.transcript("tick-notifier.txt", text))
+    run.judge("tick-notifier", assert_notifier, run.transcript("tick-notifier.txt", refused_tick(run, fail)))
 
     # The monitor's clock past WAIT (its --now seam), the test log's
     # cosignatures timed there too.

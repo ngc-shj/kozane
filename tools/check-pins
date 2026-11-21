@@ -315,7 +315,9 @@ the only guard for pqkey-core's wrappers. L8's adjudicating control is
      6d2deba HEAD` over the same files, without needing the repository
      (the fixtures and the self-test run on copies that have none)
   P48 M11's forbidden patterns (M11 plan, Forbidden patterns; T49):
-     `StrictHostKeyChecking=no`, `UserKnownHostsFile=/dev/null` in tools/;
+     `StrictHostKeyChecking` with any value but `yes` and
+     `UserKnownHostsFile` as /dev/null in tools/, in each spelling ssh
+     reads (any case, `=` or a space);
      `copytruncate` and `id_ed25519\b` in tools/ and docs/operations;
      `M10_RELEASE_SEQ` in tools/ anywhere but its definition and the two
      floor seeds in tools/sigsum-monitor (`cmd_migrate`, and
@@ -2186,7 +2188,11 @@ def check_frozen(root: pathlib.Path, out: list):
 # whole, but for this file and the self-test's catalogue of mutants.
 M11_SELF = {"tools/check-pins", "tools/check-selftest"}
 M11_PATTERNS = (
-    (("tools",), r"StrictHostKeyChecking=no|UserKnownHostsFile=/dev/null", "both hops pin their host keys"),
+    # ssh reads an option's name in any case and takes `Name value` for
+    # `Name=value`: every value of the first but `yes` (no, off,
+    # accept-new, ask) is one that takes a key it was not given.
+    (("tools",), r"(?i)StrictHostKeyChecking[\s=\"']+(?!yes\b)[\w$-]+|UserKnownHostsFile[\s=\"']+/dev/null",
+     "both hops pin their host keys"),
     (("tools", "docs/operations"), r"copytruncate", "the launcher rotates its own log (D3)"),
     (("tools", "docs/operations"), r"id_ed25519\b", "the session has its confined key only (O2)"),
     (("tools/host-setup",), r"--(?:force|allow-downgrade|skip-pin|slot)(?![\w-])",

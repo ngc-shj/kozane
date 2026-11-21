@@ -119,8 +119,13 @@ SHIP_CONF_KEYS = ("gateway", "island", "island_port", "hop_user", "inbox_user", 
 SHIP_KEY = f"{ETC}/ship/id"
 SHIP_KNOWN_HOSTS = f"{ETC}/ship/known_hosts"
 SHIP_STATE = f"{VAR}/ship/state"
-# The owner's `capture-ship skip-generation` commands, one line each.
+# The owner's `capture-ship skip-generation` and `restart` commands, one
+# line each.
 SHIP_SKIPPED = f"{VAR}/ship/skipped"
+# Seconds between two runs of the shipper (D4: off the host within a
+# minute): host-setup renders the timer from it, and the monitor host
+# sizes its inbox by it.
+SHIP_PERIOD_S = 60
 # ship.conf's values go into ssh's argv and its ProxyCommand, which a shell
 # reads: install-ship checks them when it writes the file and the shipper
 # again each time it reads it, by the same expressions.

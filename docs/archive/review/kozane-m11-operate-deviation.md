@@ -852,3 +852,93 @@ Each is fixed in Phase 2 by the slice named; none is deferred.
 - **Three selftest needles were second lines (review 1):** rehearse-own-gap,
   rehearse-host-clean-rc and rehearse-log-mode each mutate a control an
   earlier case also covers; corrected as recorded with the review.
+- **A state's names are checked where it is read (review 2):** `load_state`
+  refuses gateway, fleet and spool-file names that `enrol`/`init`/`store`
+  would not write, and negative piece counts. Replay copies the whole record
+  (no link, CAPTURE_MAX per file) into a private directory, reads only that
+  copy, and refuses a NEW_DIR inside a monitor state.
+- **The inbox is bounded per gateway by entries and bytes (review 2):** 120
+  entries (twice an hour of a one-minute shipper) and an equal share of 32 ×
+  CAPTURE_MAX. `install` derives the relation from both rendered timers,
+  reading host-setup's by `ast`. The image is 2413 MiB.
+- **`drop-spool --from-entry` is the custodian's way past lost bytes (review
+  2):** `receive` still refuses every hole. The new form takes only an entry
+  that is a hole against the one stream, restarts the stream there under the
+  same anchor, and records what was given up. The next run reports `gap` and
+  `reanchor` recovers.
+- **RECORD_MAX bounds the whole record (review 2):** the parent re-counts
+  the bytes under `log/` after each spool child.
+- **drop-segment gained a `replace` test hook (review 2):** and refuses a
+  directory cleanly: the regular-file check runs on the descriptor before a
+  file object is made.
+- **ssh's verdict, not its banner (review 2):** capture-ship keeps the last
+  256 bytes of ssh's stderr (the head of stdout as before), so a changed
+  host key's refusal shows `Host key verification failed.`; the rehearsal's
+  KNOWN_OK is taken from capture-ship's own output over a stub of OpenSSH
+  10's text.
+- **capture-ship restart (review 2):** a state that is no longer the log
+  directory's (no sidecar, another nonce, replaced bytes, unreadable) has
+  one recorded owner exit; it records in `skipped` and the journal before
+  moving, resends from the lowest generation, removes nothing, and refuses a
+  state that fits.
+- **Holes after a skip (review 2):** skip-generation at offset 0 tells the
+  owner the monitor refuses the next generation as a hole until
+  `sigsum-monitor drop-spool --from-entry`; "the monitor shows the gap" is
+  gone.
+- **SHIP_PERIOD_S (review 2):** the shipper's period is hostspec's
+  SHIP_PERIOD_S = 60; host-setup renders `OnUnitActiveSec=60s` from it.
+- **D18 verifies the tag like the list (review 2):** `ssh-keygen -Y verify
+  -I github.com@jpng.jp -n git` over the tag object split at its SSH
+  signature; any other armor is refused unread, and git verify-tag
+  (gpg/gpgsm) is no longer used.
+- **P48 spellings (review 2):** the host-key tripwire matches either option
+  name in any case, with `=` or a space, and any StrictHostKeyChecking value
+  but `yes`.
+- **D18 second run (review 2):** deploy.md says what a rerun needs and how
+  to recover the lost image ID; the script and `make verified` remove their
+  temporary files.
+- **Crashed groups (review 2):** test_deploy_doc, test_host_setup,
+  test_capture_ship and test_nodehost report a group that raises or exits as
+  its own FAIL line, print as they go, and withhold the count.
+- **Small-filesystem test (review 2):** the launcher test removes stale shm
+  directories and fails instead of skipping unless KOZANE_TEST_NO_SMALL_FS
+  is set; below ROTATE_AT free the launcher fills the filesystem (open).
+- **The legs 1–3 monitor has an account of its own (review 2):** `prepare`
+  makes `kozane-rehearsal-legs-mon` (id 59985, a manifest item); that
+  monitor and the loopback's custodian commands run with no supplementary
+  group, no new privileges, no terminal and PATH/HOME only, and the process
+  refuses to become the monitor unless it finds itself so; in the dev image
+  it runs as that account with `--cap-drop ALL --security-opt
+  no-new-privileges`. tools/rebuild stays the invoking user's.
+- **Preflight asks as the monitors will run (review 2):** the tree and
+  python3-cryptography are probed as nobody through the same confinement; a
+  setpriv that cannot confine, ids 59980–59985 and a leftover account are
+  named.
+- **The refused tick's OnFailure alert is that tick's (review 2):** a tick
+  whose unit failed is not left until the stub holds its tick-failed alert
+  and the OnFailure unit has ended (300 s bound); `tick-notifier` requires
+  exactly two requests and one for the next tick. The alert is recognised by
+  its content, because a finished unit's systemd properties may be reset.
+- **Pending-for-good acceptances are cleared before the heartbeat (review
+  2):** only those the round's tick reported as `CAUSE pending`; an
+  acceptance still waiting for its boot's next signed checkpoint is left to
+  the monitor.
+- **Leg 4's changed-host-key transcript is the shipper's own (review 2):**
+  the transcript holds capture-ship's refusal line whole; the suite produces
+  it from capture-ship over a stand-in ssh that says OpenSSH's words, each
+  held to the image's ssh binary.
+- **Three more producers are pinned (review 2):** nodehost retire-package,
+  release.py verify's release_seq refusal and sigsum-submit run in
+  `regenerate()`; two hand-written lines had already drifted from what the
+  tools print.
+- **The floor holds from the first byte (review 2):** F2's cap was fixed
+  only at a refused rotation, so a log filesystem with less free space than
+  the rotation threshold filled before any request and the reader stopped
+  the VM on ENOSPC. The reader now measures free space before every write
+  while no cap is set and, below FREE_FLOOR, fixes the cap at once by the
+  same rule (size then plus half of what is free, never past LOG_MAX),
+  dropping with the M10 marker and counting heartbeats as after a refusal.
+  Below the threshold no rotation can lift such a cap, so a cap the reader
+  fixed itself lifts in place, with the dropped-bytes line after the marker
+  in the same generation, once the floor is free again; a cap a refusal
+  fixed still waits for a granted rotation.

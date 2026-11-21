@@ -473,23 +473,27 @@ the generation.** The guest decides how much it prints, and free space
 comes back only when the monitor host acknowledges what was shipped.
 - The launcher refuses the reader's request while `/var/log/kozane` has
   less than 128 MiB free; with exactly 128 MiB it still rotates.
-- At the first refusal the reader fixes the generation's cap: its size
+- The reader fixes the generation's cap at the first refusal, or
+  earlier, at the first write that finds less than 128 MiB free (a
+  filesystem that fills before the generation reaches 48 MiB): its size
   then, plus half of what is free. A generation never passes 1 GiB in
-  any case. The reader asks again at every line, and a granted rotation
-  lifts the cap.
+  any case. After a refusal the reader asks again at every line, and a
+  granted rotation lifts the cap. A cap fixed below 48 MiB, where the
+  launcher never rotates, lifts in place once 128 MiB is free again.
 - At the cap, the reader writes `kozane-vm: console log full; dropping
   console output until it is rotated` and drops console bytes; the
   generation takes nothing more. It keeps counting heartbeats, so the VM
   keeps running.
 - Once the launcher rotates again, the next generation begins, after its
   header line, with `kozane-vm: <n> console bytes dropped while the log
-  was full`.
+  was full` (a cap lifted in place writes the same line after the
+  marker).
 - `audit`'s seq and chain numbers in the log show which records the gap
   took. `tools/audit-verify` reports the gap; it does not pass over it.
 - `/var/log/kozane` is a filesystem of its own (HC-log-quota), so a full
   log cannot exhaust the rest of the host, and the cap keeps that
-  filesystem from filling: half of what was free at the refusal stays
-  free, and a reader started again takes half of what is left, never the
+  filesystem from filling: half of what was free when the cap was fixed
+  stays free, and a reader started again takes half of what is left, never the
   rest. Free space comes back when the shipper's segments are
   acknowledged: look there first.
 - A write that fails all the same (something other than the console log
@@ -616,9 +620,9 @@ What a run does:
 - `console.log` is sent only as the current generation, the one with the
   highest sidecar, never in place of a closed one that is missing.
 - The shipper checks `ship.conf` again at every run, by the rules
-  `install-ship` wrote it under, runs `/usr/bin/ssh`, and keeps at most
-  256 bytes of what the far end answers; the unit runs under
-  `MemoryMax=512M`.
+  `install-ship` wrote it under, runs `/usr/bin/ssh`, and keeps 256
+  bytes of what the far end answers and of what ssh itself says; the
+  unit runs under `MemoryMax=512M`.
 - Each run ends with `capture-ship: <n> segment(s) sent; at generation
   <g> offset <o>` in the journal (`journalctl -u
   kozane-capture-ship.service`). The position alone, as root:
@@ -629,12 +633,14 @@ tools/capture-ship status
 
 | A run prints | Meaning |
 |---|---|
-| `capture-ship: the inbox did not acknowledge (exit <n>): b'…'` | the hop, the monitor host or its inbox refused or was unreachable; the offset stays. The monitor raises `waiting` when this lasts. What the far end said is shown escaped, its first 256 bytes |
+| `capture-ship: the inbox did not acknowledge (exit <n>): b'…'` | the hop, the monitor host or its inbox refused or was unreachable; the offset stays. The monitor raises `waiting` when this lasts. What ssh said is shown escaped, its last 256 bytes: its verdict is the last line or the one before, and for a changed host key that is `Host key for <alias> has changed and you have requested strict checking.` and `Host key verification failed.` (the pin is not changed to make it pass: compare the key again, deploy.md). When ssh said nothing, the first 256 bytes of the far end's answer |
 | `capture-ship: generation <g> is gone: neither /var/log/kozane/console.log.<g> nor the current generation; …` | generation `g` was never closed and a later one is current: its `console.log` was deleted and `reseed-gen` moved the counter on (the row `console.log: missing` above). Nothing is sent under `g`'s name. Skip it, below |
 | `capture-ship: /var/log/kozane/console.log.<g> has no sidecar; …` | a closed generation the shipper cannot name. Nothing is sent or removed until `host-setup reseed-gen` (with `kozane-vm` stopped) has rebuilt the sidecar |
 | `capture-ship: /etc/kozane/ship.conf: <key> '<value>' is not …` | `ship.conf` was changed after `install-ship` wrote it; ssh is not run |
-| `capture-ship: generation <g> is <n> bytes, below the acknowledged offset <o>: shipped bytes were replaced` | the log was truncated or replaced after it was shipped. An incident: nothing more is sent until the owner has decided what happened |
-| `capture-ship: generation <g>'s nonce is now …, the shipped bytes were under …` | the generation was made again under the same number; as above |
+| `capture-ship: generation <g> is <n> bytes, below the acknowledged offset <o>: shipped bytes were replaced; …` | the log was truncated or replaced after it was shipped. An incident: nothing more is sent until the owner has decided what happened and restarted the shipper, below |
+| `capture-ship: generation <g>'s nonce is now …, the shipped bytes were under …; …` | the generation was made again under the same number; as above |
+| `capture-ship: generation <g> (offset <o>) has no sidecar any more; …` | the generation the shipper was in is not in the log directory: the directory was emptied or put back from elsewhere; as above |
+| `capture-ship: /var/lib/kozane/ship/state: not a shipper state; …` | the shipper's own state file is not what it wrote; as above |
 | `capture-ship: <file> is owned by uid <n>, not root's`, `… has mode <m>, not 0600`, `… is not a regular file` | a file in the log directory is not the launcher's; nothing of it is read |
 | `capture-ship: /var/log/kozane has a counter but no sidecar; kozane-vm has not started yet` | after `upgrade` seeded the counter and before the first start |
 
@@ -651,13 +657,55 @@ tools/capture-ship skip-generation <g> --reason <what happened>
   offset=<o> next=<g+1> reason=…`, where `offset` is how far generation
   `g` had been acknowledged. It prints, and writes to the journal,
   `capture-ship: generation <g> skipped at offset <o> by the owner
-  (<reason>); at generation <g+1> offset 0. The monitor shows the gap`.
-- The monitor then reads generation `g+1` after an unfinished `g`, and
-  `tools/audit-verify` reports what is missing between them.
+  (<reason>); at generation <g+1> offset 0. …`, and then what the monitor
+  will do:
+  - `offset` above 0: the monitor holds the start of `g`. It reads
+    generation `g+1` after an unfinished `g`, and its run reports what is
+    missing between them.
+  - `offset` 0: nothing of `g` reached the monitor, so `g+1` continues
+    nothing it holds. It refuses the segment as a hole, and every tick
+    alerts `receive-failed`, until the custodian gives up the missing
+    bytes on the monitor host with `drop-spool <node> --to <g+1>:0
+    --from-entry <entry> --reason "<text>"`
+    ([peer-policy-runbook.md](peer-policy-runbook.md), `drop-spool`).
+    The monitor's run then reports `gap`, and `reanchor` recovers. The
+    same holds for a second generation skipped in a row.
 - It refuses, changing nothing, while generation `g`'s bytes exist
   (`generation <g>'s bytes are there (console.log.<g>): …`), when `g` is
-  the current generation, and when the shipper is at another one. The
-  reason is one line of 1 to 200 printable ASCII characters.
+  the current generation, and when the shipper is at another one. Before
+  anything was acknowledged the shipper is at the lowest generation there
+  is. The reason is one line of 1 to 200 printable ASCII characters.
+
+**A state that is no longer the log directory's is restarted by you, with
+a reason.** The four rows above that end "as above" (replaced bytes,
+another nonce, no sidecar, no shipper state) stop the shipper until you
+have decided what happened to the log. Then:
+
+```
+tools/capture-ship restart --reason <what happened>
+```
+
+- It appends one line to `/var/lib/kozane/ship/skipped`: `time=… gen=<g>
+  nonce=… offset=<o> found=<what> restart=<lowest> reason=…`: where the
+  shipper was, what it found there (`size-<n>`, `nonce-<its nonce now>`,
+  `no-sidecar` or `unreadable-state`) and the generation it begins again
+  at. It prints, and writes to the journal, `capture-ship: shipping
+  restarted by the owner (<reason>): …; at generation <lowest> offset 0.
+  …`.
+- It sets the shipper to the lowest generation in the log directory,
+  offset 0. It removes nothing and passes over nothing: every byte there
+  is sent again.
+- The monitor judges what arrives against what it holds. Bytes it has
+  are counted as a copy. Other bytes where it holds some, or an earlier
+  generation, are its `conflict` cause, which its run decides or the
+  custodian clears. Bytes past what it holds are a hole: `receive-failed`
+  until the custodian's `drop-spool <node> --to <gen>:<offset> --from-entry
+  <entry> --reason "<text>"`, as above. What the replaced log held and the monitor never
+  got stays missing, and its run says so.
+- It refuses, changing nothing, a state that fits the directory
+  (`capture-ship: the state fits the log directory (…): …`), a shipper
+  with no state yet, and a generation that is gone (that one is
+  `skip-generation`'s). It never stands in for `run`.
 
 The shipper holds the one key that reaches the monitor host from here,
 and that key can only store segments for this gateway. What root on this

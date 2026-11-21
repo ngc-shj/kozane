@@ -20,13 +20,22 @@ stops production; what runs here is everything that judges it:
 - review 1's guards: an unprivileged account's files read as one checked
   descriptor's bytes, root's copies under the prefix's pub/ and nothing
   written under the monitor account's directory (S1); the monitor of legs
-  1-3 as the invoking user, in the dev image for the attestation (S2, F7);
+  1-3 as an account of its own, in the dev image for the attestation (S2,
+  F7), confined as review 2's S202 asks: the wrapper's flags, and the
+  questions the process asks of itself run for real (no new privileges, no
+  group, no terminal, /dev/null), each refusal by name;
   the launcher's directory as generations() and next_boot_start read it,
   and the console waits on a clock of the suite's (F6); every phase's
   prerequisites on a host that answers for the suite, in `prepare` and
   `preflight` (F7); leg 4's wait by the monitor's own order (F8); the
   custodian's clears before the heartbeat tick, never beside a running
   tick, on a model of the monitor (F9);
+- review 2's: leg 4's changed-host-key transcript from capture-ship's own
+  run over a stand-in ssh that says OpenSSH's words (F203); the refused
+  tick and its OnFailure= alert on a model of the loopback's units, the
+  alert arriving at any time after `systemctl start` returned (F204); an
+  acceptance pending for good among what the custodian clears, the monitor
+  itself printing the cause and taking the id (F206);
 - N's pins (T122): an artifact with one byte changed, or missing, refused;
 - the test log: the stand-in's proofs and the files the monitor reads are
   one log (each proof's root is that log's at its size);
@@ -73,6 +82,7 @@ import io
 import json
 import os
 import pathlib
+import pty
 import re
 import select
 import shutil
@@ -134,6 +144,11 @@ REAL = {'attestation': 'kozane-rebuild-v1\n'
                      'sigsum-monitor: enrolled rebuilder rehearsal: signing key '
                      'SHA256:uhtWqhwzNEk32fVApfdKwz8PoZCIofh2e4DAxMPxPpc, submitter key '
                      'SHA256:kBPgITUyMqCnd6shTC6PnXkWMQaDKiR9VBgZ2Dumgdg\n'],
+ 'known': 'exit 1\n'
+          "capture-ship: the inbox did not acknowledge (exit 255): b'o get rid of this message.\\r\\nOffending "
+          'ED25519 key in /opt/kozane-rehearsal/etc/kozane/ship/known_hosts:1\\r\\nHost key for ul9c-island has '
+          'changed and you have requested strict checking.\\r\\nHost key verification failed.\\r\\nConnection closed '
+          "by UNKNOWN port 65535\\r\\n'\n",
  'migrate': [2,
              'sigsum-monitor: the monitor state BASE/monitor/m10/state/state.json is M10-shaped; run `sigsum-monitor '
              'migrate` first\n',
@@ -146,14 +161,20 @@ REAL = {'attestation': 'kozane-rebuild-v1\n'
              0,
              'gateway gw1: floor=2\n'
              'last_accepted: none\n'
-             'release cf3a4f2bd121f012bc1a2f5d2919d760150d9cd12e368de46c98ff424c52146f: '
-             'manifest_sha256=8034e0c4236f1f128e3f7262f75a91733e19120ceaacbcb74d1192755ca42bfb match=no\n'],
+             'release 440d4ceee69092edbd1725bfe08be5bc0dd7b0923f2fcdc7f4800d8e49b1b28d: '
+             'manifest_sha256=de6b20f9f234fb659dfacfece6579efba8e8893ee7ae26d53f79afb0897c2a87 match=no\n'],
  'payloads': {'finding': 'kozane-monitor v1 kind=alert exit=1 items=1 dropped=0\nfinding 60ec72c5cc4dde7c new -\n',
               'heartbeat': 'kozane-monitor v1 kind=heartbeat exit=0 items=0 dropped=0\n',
               'onfailure': 'kozane-monitor v1 kind=alert exit=other items=1 dropped=0\ncause tick-failed new -\n',
               'waiting': 'kozane-monitor v1 kind=alert exit=2 items=2 dropped=0\n'
                          'cause waiting new gw1\n'
                          'cause lagging new gw1\n'},
+ 'pending': {'after': [0, 'cleared abababababababab at 1700003600: rehearsal: pending for good\n'],
+             'clear': [[0, 'sigsum-monitor: cleared abababababababab\n']],
+             'keys': ['abababababababab'],
+             'run': [2,
+                     'CAUSE pending abababababababab gateway gw1: boot boot=... seq=40: an acceptance after its '
+                     "boot's last signed checkpoint, and that boot ended unsigned\n"]},
  'reanchor': ['0:1009',
               2,
               'CAUSE gap - gateway gw1: the spool from 0:1009 does not resume at the chain anchor (gap after the '
@@ -166,7 +187,7 @@ REAL = {'attestation': 'kozane-rebuild-v1\n'
               '(boot=5a3dfdbc725d2432d745ca8000aab797 reset=7 restart=0): rehearsal: N booted outside the capture\n'],
  'rebuild': [0,
              'sigsum-monitor: attestation 0d24ef16bb40750040cdf5db563c298c208b927d7907b37382dd242dc3e04e2d from '
-             'rebuilder a for release 2d584242880b1809aafc67a642823d0f1a430a18d3a303d2234dc5dab875b1aa: counted\n',
+             'rebuilder a for release 62fb94f8c8b56efa3de849148706e99a707c24ded8083e6724bc993e9e0b4e28: counted\n',
              '{\n'
              ' "gateways": {\n'
              '  "gw1": {\n'
@@ -175,7 +196,7 @@ REAL = {'attestation': 'kozane-rebuild-v1\n'
              '  }\n'
              ' },\n'
              ' "releases": {\n'
-             '  "2d584242880b1809aafc67a642823d0f1a430a18d3a303d2234dc5dab875b1aa": {\n'
+             '  "62fb94f8c8b56efa3de849148706e99a707c24ded8083e6724bc993e9e0b4e28": {\n'
              '   "commit": "0123456789012345678901234567890123456789",\n'
              '   "manifest_sha256": "d546e1cf6beb8603aff757a48cea78113d816bd96f9a5a5296f2fdb123a8b034",\n'
              '   "match": "yes",\n'
@@ -184,6 +205,17 @@ REAL = {'attestation': 'kozane-rebuild-v1\n'
              ' },\n'
              ' "time": 1700003600\n'
              '}\n'],
+ 'retire': {'at_n': [1,
+                     'nodehost: the status export shows gateway gw1 last accepted under release_seq 2, not this '
+                     "tree's 3; the package set aside is kept\n"],
+            'retired': [0,
+                        'nodehost: retired pkg.old, pkg-public.old: gateway gw1 accepted release_seq 3, release '
+                        'cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd of '
+                        '2222222222222222222222222222222222222222 rebuilt with a match\n'],
+            'unmatched': [1,
+                          'nodehost: the status export holds no release of commit '
+                          '2222222222222222222222222222222222222222 with a counted rebuild match; the package set '
+                          'aside is kept\n']},
  'seed': 'gen=0\nconsole_log=present\n',
  'ship': 'exit 0\n'
          'capture-ship: generation 0 acknowledged to its end; removed\n'
@@ -208,8 +240,11 @@ REAL = {'attestation': 'kozane-rebuild-v1\n'
            ' "releases": {},\n'
            ' "time": 1700003600\n'
            '}\n',
+ 'submit': [0,
+            'sigsum-submit: proof for message 22eed5a2b83853dc38f44282de718bc891e2c3d93b8ed03a41cd1fdba8126d87 in '
+            'BASE/submit/1.proof\n'],
  'upgrade': [0,
-             'host-setup: commit 8ed68bb822abcbb594b4898f1c7cedb062cfb018\n'
+             'host-setup: commit 1431cc20a7b1f3c661542b0c84721d215457b1ef\n'
              'host-setup: --prefix /srv/kozane-rehearsal: the gate passed (the seams launcher already at the '
              'prefix)\n'
              'host-setup: release-pub ed25519.pub sha256 '
@@ -227,7 +262,7 @@ REAL = {'attestation': 'kozane-rebuild-v1\n'
              'CAUSE lagging - gateway gw1: 0 lines verified in the last 18960 s, below half the heartbeat rate '
              '(158)\n'],
  'write_slot': [0,
-                'host-setup: commit e149391c9cec7a6510446b18cda8e52c0cc813a4\n'
+                'host-setup: commit ee3b699952ac17148bd92b5b50949e8261a8891c\n'
                 'host-setup: --prefix /srv/kozane-rehearsal: the gate passed (the seams launcher already at the '
                 'prefix)\n'
                 'host-setup: gateway gw1 last accepted version 4 in slot A (body '
@@ -235,7 +270,8 @@ REAL = {'attestation': 'kozane-rebuild-v1\n'
                 'BASE/host-setup/write-slot/new.bin is version 5, prev '
                 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n'
                 'host-setup: wrote version 5 into /srv/kozane-rehearsal/var/lib/kozane/node/slot-b.bin\n'
-                "host-setup: started kozane-rehearsal-vm.service on the prefix's launcher\n"]}
+                "host-setup: started kozane-rehearsal-vm.service on the prefix's launcher\n"],
+ 'x_verify': [1, 'release: refused: release_seq: crates/release-seq says 3, the signed manifest says 2\n']}
 FIRMWARE = "c" * 64
 NAME = "000b" + "ab" * 32
 
@@ -273,6 +309,14 @@ PIN_OK = f"kozane-vm: pinned firmware {FIRMWARE} from release_seq 2\n"
 CLEAN_OK = "root=/\nok CL-paths\nok CL-prefix\nok CL-units\nok CL-processes\nchecks=4\n"
 
 
+def found(pattern: str, text: str) -> str:
+    """The pattern's group in a pinned transcript; "" once its producer
+    words the line otherwise, so that the cases built on it fail by name
+    and this module still loads (--regenerate needs it to)."""
+    m = re.search(pattern, text)
+    return m[1] if m else ""
+
+
 def said(text: str):
     """A producer's output as the CompletedProcess the phases hand to flat()."""
     return subprocess.CompletedProcess([], 0, text, "")
@@ -281,8 +325,9 @@ def said(text: str):
 # The legs' transcripts, in the forms the phases write them: the producers'
 # lines from REAL where one ran, its format string where none could (the
 # list is with `regenerate`).
+# X's refusal is tools/release.py's own (REAL); v0.3.0's line is N's tree's.
 N_VERIFY_OK = ("n_verify_exit=0\nn_verify=release.py: verified release_seq=2\nn_envelopes_exit=0\nn_envelopes=\n"
-               "x_verify_exit=1\nx_verify=release.py: release_seq: crates/release-seq says 3, the signed manifest says 2\n")
+               f"x_verify_exit={REAL['x_verify'][0]}\nx_verify={RD.flat(said(REAL['x_verify'][1]))}\n")
 PREFIX_ = "/opt/kozane-rehearsal"
 # host-setup's own lines, under the host-setup suite's prefix.
 PREFIX_HS = THS.GF.PREFIX
@@ -292,10 +337,8 @@ UPGRADE_OK, WRITE_SLOT_OK = REAL["upgrade"][1], REAL["write_slot"][1]
 GEN_FIRST = f"counter=0\nseeded=present\nsidecars=0\nrenamed=\nside0_nonce={'0' * 32}\nside1_nonce=\nheader1=no\n"
 GEN_ROTATED = (f"counter=1\nseeded=\nsidecars=0,1\nrenamed=0\nside0_nonce={'0' * 32}\n"
                "side1_nonce=77ea3f90400744586084d46ba44bdfb8\nheader1=yes\n")
-RETIRE_AT_2 = ("nodehost: the status export shows gateway gw1 last accepted under release_seq 2, not this tree's 3; "
-               "the package set aside is kept\n")
-RETIRE_UNMATCHED = (f"nodehost: the status export holds no release of commit {COMMIT} with a counted rebuild match; "
-                    "the package set aside is kept\n")
+# tools/nodehost retire-package's own refusals and retirement (REAL).
+RETIRE_AT_2, RETIRE_UNMATCHED, RETIRED_OK = (REAL["retire"][name][1] for name in ("at_n", "unmatched", "retired"))
 PIN_REFUSAL_OK = ("pin_exit=1\npin_text=kozane-vm: pin-firmware: refused: release_seq 2 is below the pinned 3\n"
                   f"pin_sha256_before={'e' * 64}\npin_sha256_after={'e' * 64}\n")
 
@@ -348,7 +391,11 @@ def refusal(fn, *args, refused=None) -> str:
 # real keys, a real test log, signed console captures), tools/host-setup
 # upgrade and write-slot under a prefix (test_host_setup's world),
 # tools/capture-ship's run, tools/monitorhost's tick and kozane-notify's
-# payload rule, tools/rebuild_attestation's render. Every allow transcript
+# payload rule, tools/rebuild_attestation's render, tools/nodehost
+# retire-package (test_nodehost's world), tools/release.py verify refusing
+# a release of the release_seq before this tree's (test_release's
+# fixture), tools/sigsum-submit over a rebuild (test_sigsum_submit's
+# world). Every allow transcript
 # of a later leg is put together from those lines by the helpers the phases
 # use (first_line, flat, causes, tick_text), and `real_cases` runs the
 # producers again on every run and compares shapes, so a producer that
@@ -368,16 +415,14 @@ def refusal(fn, *args, refused=None) -> str:
 #   KOZANE_TEST_ROTATE_AT=2048; the launcher needs a user namespace and the
 #   seams build, which the pins layer does not have, so launcher_dir()
 #   rebuilds the directory from the launcher's shapes (launcher_shape);
-# - release.py verify's refusal: tools/release.py, `release_seq:
-#   crates/release-seq says {seq}, the signed manifest says ..`;
-# - nodehost retire-package: tools/nodehost's two refusals and `nodehost:
-#   retired {..}: gateway {gateway} accepted release_seq {seq}, release ..`;
+# - v0.3.0's release.py verify over N (N's tree): its `verified` line is
+#   not judged, only its exit;
 # - provision nv: tools/provision, `provision: {path} already exists`;
 # - monitorhost install --prefix: MH.WSL_NOT_RUN and install_loopback's two
 #   prints (root, useradd and systemd);
-# - sigsum-submit: `sigsum-submit: proof for message {message} in {a.out}`;
-# - ssh's `Host key verification failed.` inside capture-ship's `the inbox
-#   did not acknowledge (exit {rc}): ..` (an sshd);
+# - ssh itself (an sshd): capture-ship's refusal for a changed host key is
+#   its own run and send over a stand-in for /usr/bin/ssh that says
+#   CHANGED_KEY, OpenSSH's words, each held to the image's ssh binary;
 # - the S1 probe, the loopback probes and seams0's fields are
 #   rehearse-deploy's own lines.
 
@@ -431,6 +476,18 @@ def real_monitor(base: pathlib.Path) -> dict:
     out["migrate"] = [x for step in steps for x in step]
     out["enrol_rebuilder"] = list(M.enrol_rebuilder(M.Case(d("rebuilder"), M.bundles()), "rehearsal", M.RB_A,
                                                     M.RB_A_SUB))
+    # An acceptance pending for good (its boot ended unsigned, F206): the
+    # cause each run prints, and the monitor's own clear of every key
+    # standing_keys takes from that run.
+    acc = {"id": "ab" * 8, "boot": M.AV.boot_id(9).hex(), "seq": 40, "where": "boot boot=... seq=40", "release_seq": 2,
+           "group": None, "verified": False, "receipt": M.NOW - 100}
+    c, g, dev, line = M.m10_case(d("pending"), pending=[acc])
+    c.monitor("migrate", "--release", M.W.releases["rel"])
+    run1 = c.run()
+    keys = RD.standing_keys(state_run(c, base), run1[1])
+    out["pending"] = {"run": list(run1), "keys": keys,
+                      "clear": [list(c.monitor("clear", key, "--reason", "rehearsal: pending for good")) for key in keys],
+                      "after": list(c.run())}
     c = M.rebuild_case(d("rebuild"))
     received = c.monitor("receive-attestation", *M.rebuild_files(c, M.attestation()))
     M.Gw(c).enrol_new()
@@ -439,14 +496,20 @@ def real_monitor(base: pathlib.Path) -> dict:
     return out
 
 
-def RD_state(c, base: pathlib.Path) -> dict:
-    """rehearse-deploy's own readers over a monitor state the monitor wrote:
-    its last acceptance, its spool stream, what `clear` takes."""
+def state_run(c, base: pathlib.Path):
+    """A Run whose rehearsal monitor state is a copy of the state the
+    monitor wrote for the case `c`."""
     top = base / f"reader-{len(list(base.glob('reader-*')))}"
     dst = top / (PREFIX_ + RD.MON_STATE_FILE).lstrip("/")
     dst.parent.mkdir(parents=True)
     shutil.copyfile(c.state / "state.json", dst)
-    run = reader_run(top)
+    return reader_run(top)
+
+
+def RD_state(c, base: pathlib.Path) -> dict:
+    """rehearse-deploy's own readers over a monitor state the monitor wrote:
+    its last acceptance, its spool stream, what `clear` takes."""
+    run = state_run(c, base)
     return {"boot": RD.boot_seen(run), "stream": RD.stream(run), "keys": RD.standing_keys(run)}
 
 
@@ -457,6 +520,15 @@ def reader_run(root: pathlib.Path):
     host = type("Host", (), {"p": staticmethod(seam.p)})()
     return type("Run", (), {"state": {"prefix": PREFIX_, "work": str(seam.p(PREFIX_ + "/work"))}, "host": host,
                             "seam": seam, "user": staticmethod(lambda: (os.getuid(), os.getgid()))})()
+
+
+def reader_with(root: pathlib.Path, state_text: str):
+    """reader_run(root) over a monitor state of this text."""
+    run = reader_run(root)
+    path = run.host.p(PREFIX_ + RD.MON_STATE_FILE)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(state_text)
+    return run
 
 
 def real_host_setup(base: pathlib.Path) -> dict:
@@ -549,10 +621,9 @@ def logs_run(root: pathlib.Path):
     return run, run.host.p(PREFIX_ + H.LOG_DIR)
 
 
-def real_ship(base: pathlib.Path) -> str:
-    """tools/capture-ship's own run over a rotated log directory, its send
-    stood in for: what its unit prints to the journal."""
-    cs = RD.load("capture-ship")
+def ship_world(base: pathlib.Path) -> H.Seam:
+    """A gateway host for capture-ship: a rotated log directory, three
+    generations, and ship.conf with the loopback's values."""
     seam = H.Seam(str(base), os.getuid())
     for fixed in (H.ETC, str(pathlib.PurePosixPath(H.SHIP_STATE).parent)):
         seam.p(fixed).mkdir(parents=True)
@@ -566,11 +637,114 @@ def real_ship(base: pathlib.Path) -> str:
     conf = seam.p(H.SHIP_CONF)
     conf.write_text("".join(f"{k}={RD.SHIP_CONF[k]}\n" for k in H.SHIP_CONF_KEYS))
     conf.chmod(0o600)
+    return seam
+
+
+def real_ship(base: pathlib.Path) -> str:
+    """tools/capture-ship's own run over a rotated log directory, its send
+    stood in for: what its unit prints to the journal."""
+    cs = RD.load("capture-ship")
+    seam = ship_world(base)
     cs.send = lambda conf, seam, segment: True
     text = io.StringIO()
     with contextlib.redirect_stdout(text):
         rc = cs.run(seam)
     return f"exit {rc}\n{text.getvalue()}"
+
+
+# What OpenSSH's stderr holds when the pinned host key is not the one the
+# far end shows, under StrictHostKeyChecking=yes (sshconnect.c: its
+# changed-key warning, then check_host_key's verdict), each line ended CR LF
+# as its log.c ends them: the hop's ssh (the ProxyCommand, whose stderr is
+# the shipper's ssh's) says it for its alias, then the shipper's own ssh
+# loses its proxy. `ssh_words` holds every line to the image's ssh binary;
+# the paths are the rehearsal's.
+KNOWN_HOSTS_FILE = "/opt/kozane-rehearsal" + H.SHIP_KNOWN_HOSTS
+CHANGED_KEY = ("@" * 59, "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @", "@" * 59,
+               "IT IS POSSIBLE THAT SOMEONE IS DOING SOMETHING NASTY!",
+               "Someone could be eavesdropping on you right now (man-in-the-middle attack)!",
+               "It is also possible that a host key has just been changed.",
+               "The fingerprint for the ED25519 key sent by the remote host is", "SHA256:" + "A" * 43 + ".",
+               "Please contact your system administrator.",
+               f"Add correct host key in {KNOWN_HOSTS_FILE} to get rid of this message.",
+               f"Offending ED25519 key in {KNOWN_HOSTS_FILE}:1",
+               "Host key for ul9c-island has changed and you have requested strict checking.",
+               "Host key verification failed.", "Connection closed by UNKNOWN port 65535")
+# Its formats for the lines above that name a key type, a file, an alias or
+# a peer.
+SSH_FORMATS = ("The fingerprint for the %s key sent by the remote host is",
+               "Add correct host key in %.100s to get rid of this message.", "Offending %s key in %s:%lu",
+               "Host key for %.200s has changed and you have requested strict checking.", "Connection closed by %s")
+CHANGED_KEY_TEXT = "\r\n".join(CHANGED_KEY[:6]) + "\r\n" + "\n".join(CHANGED_KEY[6:8]) + "\r\n" \
+    + "".join(line + "\r\n" for line in CHANGED_KEY[8:])
+SSH_REFUSED_TEXT = "ssh: connect to host 127.0.0.1 port 51822: Connection refused\r\n"
+
+
+def ssh_words(lines, binary: bytes) -> list:
+    """Those of `lines` that are no string of the ssh `binary`, whole (from
+    a NUL or a line's start to its end) or by one of SSH_FORMATS it holds;
+    the fingerprint itself is the key's."""
+    def whole(text: str) -> bool:
+        return re.search(rb"(?<=[\0\n])" + re.escape(text.encode()) + rb"(?=[\0\r\n])", binary) is not None
+    held = [re.sub(r"%(\\\.\d+)?l?[su]", ".+", re.escape(f)) for f in SSH_FORMATS if whole(f)]
+    return [line for line in lines if not line.startswith("SHA256:") and not whole(line)
+            and not any(re.fullmatch(pattern, line) for pattern in held)]
+
+
+def real_refusal(base: pathlib.Path, said: str) -> str:
+    """tools/capture-ship's own run, send and exchange with a stand-in for
+    /usr/bin/ssh that writes `said` to its stderr and exits 255, as ssh
+    does when it reaches no inbox: what the shipper's unit prints."""
+    cs = RD.load("capture-ship")
+    seam = ship_world(base)
+    ssh = base / "ssh"
+    ssh.write_text(f"#!/usr/bin/env python3\nimport sys\nsys.stderr.write({said!r})\nsys.exit(255)\n")
+    ssh.chmod(0o755)
+    cs.SSH = str(ssh)
+    text = io.StringIO()
+    with contextlib.redirect_stdout(text), contextlib.redirect_stderr(text):
+        rc = cs.run(seam)
+    return f"exit {rc}\n{text.getvalue()}"
+
+
+def real_retire(base: pathlib.Path) -> dict:
+    """tools/nodehost retire-package in the nodehost suite's world: its
+    refusal on an export of the release_seq before this tree's, its refusal
+    without a counted rebuild match, and its retirement."""
+    import test_nodehost as TN
+    base.mkdir()
+    w = TN.World(base)
+    nd, root = TN.retire_world(w, "retire")
+    status, out = base / "status.json", {}
+    for name, seq, releases in (("at_n", TN.TREE_SEQ - 1, TN.matched()), ("unmatched", TN.TREE_SEQ, TN.matched(match="no")),
+                                ("retired", TN.TREE_SEQ, TN.matched())):
+        TN.GF.export(status, w.owner, release_seq=seq, releases=releases)
+        out[name] = list(TN.retire(w, nd, root, status))
+    return out
+
+
+def real_x_verify(base: pathlib.Path) -> list:
+    """tools/release.py verify over a release signed with the release_seq
+    before this tree's, every other field and both signatures holding
+    (test_release's fixture): X's refusal of N."""
+    import test_release as TR
+    base.mkdir()
+    TR.setup(base)
+    if not TR.signed_release(base, "0" * 40, seq=str(int(TR.SEQ) - 1)):
+        raise RuntimeError("test_release's fixture signed no release")
+    return list(TR.verify_default(base))
+
+
+def real_submit(base: pathlib.Path) -> list:
+    """tools/sigsum-submit over a rebuild's attestation in its suite's
+    world: the real test-seams verifier, sigsum-go's submitter stood in
+    for, as there."""
+    import test_sigsum_submit as TS
+    base.mkdir()
+    run = TS.Run(base)
+    seams = str(TS.RELEASE_SEAMS)
+    run.stub_release(f"import os\nos.execv({seams!r}, [{seams!r}] + sys.argv[1:])\n")
+    return list(run.submit("--rebuild", run.rebuild, "--keys-pub", run.rebuilder_pub)[:2])
 
 
 def regenerate(base: pathlib.Path) -> dict:
@@ -579,6 +753,10 @@ def regenerate(base: pathlib.Path) -> dict:
     out = real_monitor(base / "monitor")
     out |= real_host_setup(base / "host-setup")
     out["ship"] = real_ship(base / "ship")
+    out["known"] = real_refusal(base / "known", CHANGED_KEY_TEXT)
+    out["retire"] = real_retire(base / "retire")
+    out["x_verify"] = real_x_verify(base / "x-verify")
+    out["submit"] = real_submit(base / "submit")
     out["payloads"] = {"heartbeat": real_payload(base / "tick-0", "", 0),
                        "finding": real_payload(base / "tick-1", out["below"][1], out["below"][0]),
                        "waiting": real_payload(base / "tick-2", out["waiting"][1], out["waiting"][0]),
@@ -752,9 +930,13 @@ def leg_cases() -> list:
              "not release 2's zero nonce")):
         deny(f"generations, rotated: {name}", needle, RD.assert_generations, GEN_ROTATED.replace(old, new), True)
 
-    needle = "last accepted under release_seq 2, not this tree's 3"
-    allow("retire-package: refused at release_seq 2, the package kept", RD.assert_refused, RETIRE_AT_2, 1, needle,
-          True)
+    needle = RD.RETIRE_AT_N
+    allow("retire-package: refused at release_seq 2, the package kept", RD.assert_refused, RETIRE_AT_2,
+          REAL["retire"]["at_n"][0], needle, True)
+    allow("retire-package: refused without a counted rebuild match, the package kept", RD.assert_refused,
+          RETIRE_UNMATCHED, REAL["retire"]["unmatched"][0], RD.RETIRE_UNMATCHED, True)
+    deny("retire-package: refused at release_seq 2 where no counted match was the reason to meet", "another reason",
+         RD.assert_refused, RETIRE_AT_2, 1, RD.RETIRE_UNMATCHED, True)
     deny("retire-package: exit 0", "exited 0", RD.assert_refused, "nodehost: retired pkg.old\n", 0, needle, True)
     deny("retire-package: refused for another reason", "another reason", RD.assert_refused, RETIRE_UNMATCHED, 1,
          needle, True)
@@ -821,18 +1003,17 @@ TO = REAL["reanchor"][0]
 REBUILD_OK = ("rebuild_exit=0\nrebuild=kozane-rebuild-v1 ...\n"
               + "".join(line + "\n" for line in REAL["attestation"].splitlines()
                         if re.fullmatch(r"(result|ct|commit)=\S+", line))
-              + "submit_exit=0\nsubmit=sigsum-submit: proof for message ab in /w/rebuild/proof\n"
+              + f"submit_exit={REAL['submit'][0]}\nsubmit={RD.flat(said(REAL['submit'][1]))}\n"
               f"enrol_exit={REAL['enrol_rebuilder'][0]}\nenrol={RD.flat(said(REAL['enrol_rebuilder'][1]))}\n"
               f"receive_exit={REAL['rebuild'][0]}\nreceive={RD.flat(said(REAL['rebuild'][1]))}\n"
               "status_match=" + next(iter(json.loads(REAL["rebuild"][2])["releases"].values()))["match"] + "\n")
-RETIRED_OK = "nodehost: retired pkg.old, pkg-public.old: gateway gw1 accepted release_seq 3, release cd matched\n"
 PROBES_OK = "".join(f"probe {name} result={want}\n" for name, want in RD.LOOPBACK_PROBES.items())
 INSTALL_OK = (f"monitorhost: the WSL check (S41) is not run under a prefix: {PREFIX_}\n"
               f"monitorhost: the inbox under {PREFIX_} has no filesystem of its own: no quota under a prefix\n"
               f"monitorhost: install done under {PREFIX_}\n")
 # capture-ship's own journal lines; the shipper's and the monitor's generation as cmd_ship reads them.
 SHIPPED = re.findall(r"generation (\d+) acknowledged to its end; removed", REAL["ship"])
-AT_GEN = re.search(r"at generation (\d+) offset", REAL["ship"])[1]
+AT_GEN = found(r"at generation (\d+) offset", REAL["ship"])
 ROTATIONS_OK = (f"removed={','.join(SHIPPED)}\nship_result=success\ntick_result=success\ninbox_left=0\n"
                 f"shipper_gen={AT_GEN}\nmonitor_gen={AT_GEN}\n")
 CUT = REAL["cut"]
@@ -843,9 +1024,10 @@ CUT_OK = (f"boot_before={CUT['before'][0]}\nreceipt_before={CUT['before'][1]}\nb
 CLEARED_OK = (f"boot={CUT['after'][0]}\nkey={KEY}\nbefore={TAIL}\nclear_exit={CUT['clear'][0]}\n"
               f"clear={RD.flat(said(CUT['clear'][1]))}\nafter={RD.causes(CUT['run2'][1])}\n")
 DROP_OK = f"drop_exit={CUT['drop'][0]}\ndrop={RD.flat(said(CUT['drop'][1]))}\nafter={RD.causes(CUT['run3'][1])}\n"
-READ = re.search(r"read from (\d+:\d+) \(was", CUT["drop"][1])[1]
-KNOWN_OK = ("ship_result=exit-code\nship=capture-ship: the inbox did not acknowledge (exit 255): Host key verification "
-            "failed.\nstate_kept=yes\ninbox_new=0\nrestored_result=success\n")
+READ = found(r"read from (\d+:\d+) \(was", CUT["drop"][1])
+# capture-ship's own line for ssh's changed-host-key words, as cmd_ship takes it from the shipper's journal (F203).
+KNOWN_OK = (f"ship_result=exit-code\nship={RD.ship_refusal(REAL['known'])}\nstate_kept=yes\ninbox_new=0\n"
+            "restored_result=success\n")
 
 
 def delivered(payload: str, status: int = 204, **fields) -> str:
@@ -855,9 +1037,19 @@ def delivered(payload: str, status: int = 204, **fields) -> str:
 
 PAYLOADS = REAL["payloads"]
 TICK_OK = {kind: delivered(PAYLOADS[kind], result="success") for kind in ("heartbeat", "finding", "waiting")}
-FINDING_ID = re.search(r"finding ([0-9a-f]{16}) new", PAYLOADS["finding"])[1]
-NOTIFIER_OK = delivered(PAYLOADS["heartbeat"], 503, result="exit-code", state_kept="yes", after_result="success",
-                        after_deliveries=1)
+FINDING_ID = found(r"finding ([0-9a-f]{16}) new", PAYLOADS["finding"])
+
+
+
+def refused_tick(*payloads, alert_unit="exit-code", first=503) -> str:
+    """tick-notifier's transcript, as refused_tick_text writes it, for a
+    refused tick from which the stub got `payloads` in this order."""
+    new = [{"token": True, "status": first if i == 0 else 503, "payload": p} for i, p in enumerate(payloads)]
+    return RD.refused_tick_text({"result": "exit-code", "alert_unit": alert_unit, "new": new}, state_kept="yes",
+                                after_result="success", after_deliveries=1)
+
+
+NOTIFIER_OK = refused_tick(PAYLOADS["heartbeat"], PAYLOADS["onfailure"])
 ONFAILURE_OK = delivered(PAYLOADS["onfailure"], result="success", tick_result="signal")
 
 
@@ -911,7 +1103,7 @@ def later_leg_cases() -> list:
         ("the export without the match", "status_match=yes", "status_match=no", "match='no'")), COMMIT)
 
     allow("retire-at-3: N's package removed once N+1 is accepted and rebuilt (D11, T51)", RD.assert_retired,
-          RETIRED_OK, 0, True)
+          RETIRED_OK, REAL["retire"]["retired"][0], True)
     for name, text, rc, gone, needle in (
             ("refused", RETIRE_UNMATCHED, 1, False, "retire-package exited 1"),
             ("exit 0 without the retirement line", "nodehost: nothing to retire\n", 0, True, "printed no retirement"),
@@ -1014,6 +1206,26 @@ def later_leg_cases() -> list:
         ("a segment reached the inbox", "inbox_new=0", "inbox_new=1", "reached the inbox"),
         ("not shipping with the pin restored", "restored_result=success", "restored_result=exit-code",
          "with the pin restored")))
+    line = RD.ship_refusal(REAL["known"])
+    out.append(("allow: ship-known-hosts: the transcript holds capture-ship's own line for the changed key, whole: "
+                "ssh's verdict is in what the shipper kept of it (F203)",
+                line.startswith(f"{RD.SHIP_UNACKNOWLEDGED} (exit 255): ") and "Host key verification failed." in line
+                and line in REAL["known"].splitlines(), line))
+    journal = "Starting the shipper...\n" + "x" * 700 + f"\n{line}\nMain process exited, code=exited, status=1/FAILURE\n"
+    out.append(("allow: ship-known-hosts: of the shipper's journal the transcript takes its refusal line, wherever "
+                "that stands", RD.ship_refusal(journal) == line, RD.ship_refusal(journal)[:300]))
+    got = RD.ship_refusal("Starting the shipper...\n" + "x " * 700)
+    out.append(("allow: ship-known-hosts: a journal without that line is shown by its head, at most 600 characters",
+                got.startswith("Starting the shipper... x x") and len(got) == 600, got[:80]))
+
+    # F206: REAL's pending acceptance, the monitor's own cause line and clear.
+    pending = REAL["pending"]
+    named = RD.PENDING_CAUSE.findall(pending["run"][1])
+    out.append(("allow: an acceptance pending for good is among what the custodian clears, by the id the run's own "
+                "cause line names, and the monitor clears it by that id (F206)",
+                len(named) == 1 and named[0] in pending["keys"] and pending["run"][0] == 2
+                and all(rc == 0 and f"cleared {key}" in text for key, (rc, text) in zip(pending["keys"], pending["clear"]))
+                and not RD.PENDING_CAUSE.findall(pending["after"][1]) and pending["after"][0] == 0, repr(pending)))
 
     for kind, name in (("heartbeat", "a clean run is one heartbeat"), ("finding", "a new finding is one alert marked new"),
                        ("waiting", "the clock past WAIT is an exit-2 alert naming waiting")):
@@ -1037,11 +1249,28 @@ def later_leg_cases() -> list:
           RD.assert_notifier, NOTIFIER_OK)
     denies("tick-notifier", RD.assert_notifier, NOTIFIER_OK, (
         ("the stub answered 2xx", "stub_status=503", "stub_status=204", "not 503 to one with the token"),
-        ("the request never arrived", "deliveries=1", "deliveries=0", "not 503 to one with the token"),
+        ("the request never arrived", "deliveries=2", "deliveries=0", "got '0' requests from the refused tick"),
+        ("one delivery: the OnFailure= unit sent nothing (F204)", "deliveries=2", "deliveries=1",
+         "got '1' requests from the refused tick"),
+        ("three deliveries (F204)", "deliveries=2", "deliveries=3", "got '3' requests from the refused tick"),
+        ("the tick's own request without the token", "token=yes", "token=no", "not 503 to one with the token"),
+        ("the second request is no tick-failed alert (F204)", "cause tick-failed new -", "cause other new -",
+         "not the tick's own and then"),
         ("the tick exited 0 on a refused notification", "result=exit-code", "result=success",
          "though the service refused"),
         ("the tick recorded the refused notification", "state_kept=yes", "state_kept=no", "recorded a notification"),
         ("the next tick failed too", "after_result=success", "after_result=exit-code", "the next tick ended")))
+
+    for name, text in (
+            ("the alert came first (F204)", refused_tick(PAYLOADS["onfailure"], PAYLOADS["heartbeat"])),
+            ("two alerts and no request of the tick's own (F204)",
+             refused_tick(PAYLOADS["onfailure"], PAYLOADS["onfailure"]))):
+        why = fails(RD.assert_notifier, text)
+        out.append((f"deny: tick-notifier: {name}", why is not None and "not the tick's own and then" in why,
+                    why or "passed"))
+    text = refused_tick(PAYLOADS["finding"], PAYLOADS["onfailure"], alert_unit="success")
+    allow("tick-notifier: the refused tick's own request may be an alert; the OnFailure= unit's is the last (F204)",
+          RD.assert_notifier, text)
 
     allow("tick-onfailure: the killed tick's unit fails and OnFailure= sends tick-failed (T59)", RD.assert_onfailure,
           ONFAILURE_OK)
@@ -1276,6 +1505,23 @@ def later_piece_cases(base: pathlib.Path) -> list:
     r2 = subprocess.run([sys.executable, "-I", "-c", RD.WRITE_PROBE, str(d / "absent")], capture_output=True, text=True)
     out.append(("allow: the write probe says ok where it may write and the errno where not, leaving nothing",
                 (r.stdout, r2.stdout) == ("ok\n", "ENOENT\n") and not (d / ".kozane-probe").exists(), r.stdout + r2.stdout))
+
+    # Leg 4's pinned host key (F203): what the stand-in ssh says is ssh's.
+    try:
+        strange = ssh_words(CHANGED_KEY, pathlib.Path(H.SSH).read_bytes())
+    except OSError as e:
+        strange = [str(e)]
+    out.append(("allow: ship-known-hosts: the changed-host-key words REAL's shipper met are OpenSSH's own, each a "
+                f"string of {H.SSH} here (F203)", strange == [], repr(strange)))
+    strange = ssh_words(("Host key verification failed", "Host key for ul9c has changed."),
+                        pathlib.Path(H.SSH).read_bytes())
+    out.append(("deny: ship-known-hosts: a line ssh would not say is found out", len(strange) == 2, repr(strange)))
+    said_ = real_refusal(base / "ship-refused", SSH_REFUSED_TEXT)
+    text = KNOWN_OK.replace(RD.ship_refusal(REAL["known"]), RD.ship_refusal(said_))
+    why = fails(RD.assert_known_hosts, text)
+    out.append(("deny: ship-known-hosts: the shipper's own line for an ssh that reached no sshd at all is another "
+                "reason than the host key (F203)", why is not None and "another reason than the host key" in why
+                and "Connection refused" in text, f"{why}\n{text}"))
     return out
 
 
@@ -1985,7 +2231,7 @@ def feed_cases(base: pathlib.Path) -> list:
              got == "" and streams == want and not (logs / "console.log.0").exists(), f"{got} {streams!r}"),
             ("deny: feed stops when the monitor stores no segment", "the monitor stored no segment" in refused, refused),
             ("deny: a segment of the console is never for other accounts: under the prefix's feed/, 0640 for the "
-             "invoking user's group, gone once received (S2)", modes == {(str(handed), "0o640", os.getgid())}
+             "group of the monitor's account, gone once received (S2)", modes == {(str(handed), "0o640", os.getgid())}
              and os.listdir(handed) == [], repr(modes))]
 
 
@@ -2035,7 +2281,7 @@ def trust_cases(base: pathlib.Path) -> list:
     why = refusal(RD.export, run, "linked")
     status.unlink()
     real.rename(status)
-    out.append(("deny: the monitor's status export, the invoking user's file, is never read through a link: nothing "
+    out.append(("deny: the monitor's status export, its account's file, is never read through a link: nothing "
                 "is signed (S1)", "status.json" in why and "never through a link" in why
                 and not (work / "exports/linked.json").exists(), why))
     other = base / "trust-other"
@@ -2440,13 +2686,14 @@ def generation_cases(base: pathlib.Path) -> list:
 # ---------------------------------------------------------------- an account's files, read as data (S1)
 
 
-def mon_state_text(causes=(), findings=(), last=("a1" * 16, 6), streams=1) -> str:
+def mon_state_text(causes=(), findings=(), last=("a1" * 16, 6), streams=1, pending=()) -> str:
     """HAND-WRITTEN: the fields of sigsum-monitor's state.json that
     rehearse-deploy reads (the monitor's own state goes through the same
     readers in real_monitor: RD_state)."""
     stream = {"gens": [{"gen": 2}, {"gen": 3}], "read": [3, 120]}
     return json.dumps({"findings": [{"id": i} for i in findings], "gateways": {RD.NODE: {
-        "causes": [{"key": k} for k in causes], "spool": {"streams": [stream] * streams},
+        "causes": [{"key": k} for k in causes], "pending": [{"id": i} for i in pending],
+        "spool": {"streams": [stream] * streams},
         "last_accepted": None if last is None else {"boot": last[0], "receipt": last[1]}}}})
 
 
@@ -2536,6 +2783,13 @@ def account_file_cases(base: pathlib.Path) -> list:
             ("whose receipt is no count", mon_state_text(last=(boot, "6")), RD.boot_seen,
              "last acceptance for gw1 is not of its shape"),
             ("with two spool streams", mon_state_text(streams=2), RD.stream, "holds 2 spool streams for gw1, not one"),
+            ("whose causes are no list", mon_state_text().replace('"causes": []', '"causes": {"key": "x"}'),
+             RD.mon_gateway, "is not the monitor's state: TypeError"),
+            ("whose spool streams are no list", mon_state_text().replace('"streams": [', '"streams": {"0": ')
+             .replace('"read": [3, 120]}]', '"read": [3, 120]}}'), RD.mon_gateway,
+             "is not the monitor's state: TypeError"),
+            ("whose findings are no list", mon_state_text().replace('"findings": []', '"findings": "ab"'),
+             RD.mon_gateway, "is not the monitor's state: TypeError"),
             ("whose cause key would be an option of `clear`", mon_state_text(["--state=/x"]), RD.standing_keys,
              "which is no finding id or cause key"),
             ("whose cause key holds a space", mon_state_text(["gw1 x"]), RD.standing_keys,
@@ -2604,6 +2858,153 @@ def account_file_cases(base: pathlib.Path) -> list:
 # ---------------------------------------------------------------- the monitor of legs 1-3, never root (S2)
 
 
+def on_terminal(fn) -> str:
+    """What `fn` returns in a process whose controlling terminal is a pty
+    of its own (its standard streams too), as a command run from root's
+    terminal has one; whatever it printed there comes first."""
+    sys.stdout.flush()
+    pid, fd = pty.fork()
+    if pid == 0:
+        try:
+            os.write(1, f"RETURNED {fn()}\n".encode())
+        finally:
+            os._exit(0)
+    data = b""
+    try:
+        while select.select([fd], [], [], 120)[0]:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            data += chunk
+        else:
+            os.kill(pid, 9)
+            data += b"RETURNED nothing within 120 s\n"
+    except OSError:
+        pass
+    os.waitpid(pid, 0)
+    os.close(fd)
+    return data.decode(errors="replace").replace("\r", "").rpartition("RETURNED ")[2].strip()
+
+
+def confined_cases(base: pathlib.Path) -> list:
+    """S202: what a process that reads the guest's console must not hold,
+    asked by RD.CONFINED of the process itself. setpriv cannot change ids
+    or groups here (no root), so the wrapper's own flags are judged as an
+    argv (monitor_user_cases, above) and the questions run for real: this
+    user's ids as the account's, setpriv's --no-new-privs, which needs no
+    privilege, a pty for the terminal, and the process's supplementary
+    groups answered in the kernel's place."""
+    out = []
+    uid, gid = os.getuid(), os.getgid()
+    nnp = ["setpriv", "--no-new-privs", "--"]
+    # In the image a mark of root's environment, which no confined process may see.
+    probe = [sys.executable, "-I", "-c", "import os\nprint('probe ran, sees', sorted(os.environ), 'leader', "
+             "os.getsid(0) == os.getpid())"]
+
+    def groups(*held) -> str:
+        return f"import os\nos.getgroups = lambda: {list(held)!r}\n" + RD.CONFINED
+
+    def asked(ids=(uid, gid), wrapper=nnp, held=(), stdin=subprocess.DEVNULL, session=True) -> str:
+        """The guard itself, as confined() would start it but for `wrapper`."""
+        with patched(RD, CONFINED=groups(*held)):
+            r = subprocess.run([*wrapper, *map(str, RD.guarded(ids, probe))], capture_output=True, text=True,
+                               stdin=stdin, start_new_session=session, timeout=120)
+        return f"exit {r.returncode}: {(r.stdout + r.stderr).strip()}"
+
+    got = asked()
+    out.append(("allow: a process that is its account alone, with no new privileges, no terminal and /dev/null to read, "
+                "becomes the command (S202)", got.startswith("exit 0: probe ran, sees"), got))
+    for name, kw, needle in (
+            ("that may gain privileges (no --no-new-privs)", {"wrapper": []}, "may gain privileges (NoNewPrivs is not 1)"),
+            ("that holds a supplementary group, as the invoking user holds docker's", {"held": (gid, 4998)},
+             "holds the supplementary groups [4998]"),
+            ("that is another uid than its account's", {"ids": (uid + 1, gid)}, f"not as {uid + 1}:{gid} alone"),
+            ("that is another gid than its account's", {"ids": (uid, gid + 1)}, f"not as {uid}:{gid + 1} alone"),
+            ("that reads a pipe, not /dev/null", {"stdin": subprocess.PIPE}, "reads a standard input other than /dev/null")):
+        got = asked(**kw)
+        out.append((f"deny: a process {name} is not run: exit {RD.CONFINE_EXIT}, naming it (S202)",
+                    got.startswith(f"exit {RD.CONFINE_EXIT}: rehearse-deploy: the process that reads the guest's console ")
+                    and needle in got and got.endswith(": not run") and "probe ran" not in got, got))
+    got = on_terminal(lambda: asked(session=False))
+    out.append((f"deny: a process with a controlling terminal is not run: exit {RD.CONFINE_EXIT}, naming it (S202)",
+                got.startswith(f"exit {RD.CONFINE_EXIT}: ") and "has a controlling terminal: not run" in got
+                and "standard input" not in got and "probe ran" not in got, got))
+
+    # confined() itself, from a terminal and with root's environment: the
+    # wrapper's two flags that need root left out, everything else its own.
+    def run_confined(argv=nnp, ids=(uid, gid)) -> str:
+        os.environ["KOZANE_TEST_ROOT_ENV"] = "1"
+        try:
+            with patched(RD, CONFINED=groups(), confine_argv=lambda ids: argv), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                r = RD.confined(ids, base / "confined-home", probe)
+            return f"exit {r.returncode}: {(r.stdout + r.stderr).strip()}"
+        except RD.Refused as e:
+            return f"refused: {e}"
+        finally:
+            del os.environ["KOZANE_TEST_ROOT_ENV"]
+    got = on_terminal(run_confined)
+    out.append(("deny: started from a terminal, a confined process has none: a session of its own (S202)",
+                "has a controlling terminal" not in got and "leader False" not in got, got))
+    out.append(("deny: started from a terminal, a confined process reads /dev/null, never the terminal (S202)",
+                "standard input" not in got, got))
+    out.append(("deny: a confined process sees PATH and HOME, nothing of root's environment (S202)",
+                "KOZANE_TEST_ROOT_ENV" not in got and "'HOME'" in got and "'PATH'" in got and "'SUDO_" not in got, got))
+    out.append(("allow: confined() runs the command so and hands back its exit and output",
+                got.startswith("exit 0: probe ran, sees") and got.endswith("leader True"), got))
+    got = run_confined(argv=[])
+    out.append(("deny: a wrapper that does not confine is a refusal by name, never a monitor's exit (S202)",
+                got == "refused: rehearse-deploy: the process that reads the guest's console may gain privileges "
+                "(NoNewPrivs is not 1): not run", got))
+    want = ["setpriv", "--reuid=59985", "--regid=59985", "--clear-groups", "--no-new-privs", "--"]
+    out.append(("allow: the wrapper is setpriv to the account's ids", RD.confine_argv((59985, 59985)) == want,
+                repr(RD.confine_argv((59985, 59985)))))
+    seen = []
+
+    def recorded(cmd, **kw):
+        seen.append((cmd, kw))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+    with patched(RD.subprocess, run=recorded):
+        RD.Probe(None, None, (uid, gid)).run(["true"], (65534, 65534), confine=True)
+        RD.Probe(None, None, (uid, gid)).run(["true"], (1000, 1000))
+    (cmd, kw), (plain, plain_kw) = seen
+    out.append(("deny: preflight asks what the monitors need of the host as they will run: nobody, confined, detached, "
+                "PATH and HOME alone (S202)",
+                cmd[:6] == [a.replace("59985", "65534") for a in want]
+                and cmd[6:10] == [sys.executable, "-I", "-c", RD.CONFINED] and cmd[10:] == ["65534", "65534", "--", "true"] and kw.get("stdin") == subprocess.DEVNULL
+                and kw.get("start_new_session") is True and set(kw.get("env", {})) == {"PATH", "HOME"},
+                f"{[c for c in cmd if c != RD.CONFINED]} {kw}"))
+    out.append(("allow: preflight asks docker of the invoking user with that user's groups",
+                plain == ["setpriv", "--reuid=1000", "--regid=1000", "--init-groups", "--", "true"]
+                and "env" not in plain_kw, repr(plain)))
+
+    # The account itself: `prepare`'s, a manifest item before it exists.
+    log = base / "legs-account"
+    log.mkdir()
+    manifest = RD.Manifest.create(log / "manifest", PREFIX_)
+    made = []
+
+    class Host:
+        def change(self, argv, **kw):
+            made.append((" ".join(map(str, argv)), manifest.parsed()))
+    RD.make_legs_account(type("Run", (), {"host": Host(), "state": {"prefix": PREFIX_}})(), manifest)
+    name, n = RD.LEGS_MON, RD.LEGS_MON_ID
+    out.append(("allow: prepare makes the monitor's account: a system user and group of its own id, no shell, its home "
+                "the prefix's monitor/, in no other group (S202)",
+                [c for c, _ in made] == [f"groupadd --system --gid {n} {name}",
+                                         f"useradd --system --uid {n} --gid {n} --no-create-home --home-dir "
+                                         f"{PREFIX_}/monitor --shell /usr/sbin/nologin {name}"], repr(made)))
+    out.append(("deny: the monitor's account is never made before the manifest names it: teardown removes what the "
+                "manifest holds (S202)", bool(made) and all(name in m["users"] and name in m["groups"] for _, m in made),
+                repr(made)))
+    plan = RD.MH.accounts(RD.LOOP_UID_BASE, PREFIX_)
+    taken = {u[0] for u in plan["users"].values()} | {plan["clients"]}
+    out.append(("deny: the monitor's account is none of the loopback's, by name or id, and a rehearsal account by its "
+                "name (S202)", n not in taken and name not in RD.MH.REHEARSAL_GROUPS
+                and bool(H.REHEARSAL_ACCOUNT.fullmatch(name)), f"{name} {n} {sorted(taken)}"))
+    return out
+
+
 def monitor_user_cases(base: pathlib.Path) -> list:
     out = []
     root = base / "mon-user"
@@ -2614,31 +3015,66 @@ def monitor_user_cases(base: pathlib.Path) -> list:
     (work / "h/ack.sig").write_text("SYNTHETIC signature\n")
     (work / "h/ack.sig").chmod(0o600)
     uid, gid = os.getuid(), os.getgid()
-    seen = []
+    seen, kws = [], []
 
     def sh(cmd, **kw):
         seen.append([str(c) for c in cmd])
+        kws.append(kw)
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
-    with patched(RD, sh=sh):
+    # The account of the monitor of legs 1-3 is another than the invoking
+    # user: here, ids of its own.
+    mon = (uid + 4242, gid + 4242)
+    with patched(RD, sh=sh, loop_ids=lambda name: mon if name == RD.LEGS_MON else (uid, gid)):
         RD.monitor(run, "ack", work / "h/ack.sig")
         RD.monitor(run, "receive-attestation", work / "h/ack.sig", image=True)
-    host, image = (" ".join(argv) for argv in seen)
+    host, image = (" ".join(a for a in argv if a != RD.CONFINED) for argv in seen)
     pub = top / "pub/h/ack.sig"
-    out.append(("deny: the monitor of legs 1-3 never runs as root: setpriv to the invoking user, python3 -I, its state "
-                "under the prefix's monitor/ (S2)",
-                seen[0][:5] == ["setpriv", f"--reuid={uid}", f"--regid={gid}", "--init-groups", "--"]
-                and seen[0][6:8] == ["-I", "-B"] and f" --state {top}/monitor/state " in host, host))
+    guard = [sys.executable, "-I", "-c", RD.CONFINED, str(mon[0]), str(mon[1]), "--"]
+    sep = seen[0].index("--") if "--" in seen[0] else 0
+    out.append(("deny: the monitor of legs 1-3 never runs as root nor as the invoking user: setpriv to the account "
+                "`prepare` made for it (S2, S202)", seen[0][:3] == ["setpriv", f"--reuid={mon[0]}", f"--regid={mon[1]}"],
+                host))
+    out.append(("deny: the monitor of legs 1-3 asks of itself that it is confined before it runs: python3 -I, its "
+                "state under the prefix's monitor/ (S202)", seen[0][sep + 1:sep + 8] == guard
+                and seen[0][sep + 8:sep + 12] == [sys.executable, "-I", "-B", str(RD.MONITOR)]
+                and f" --state {top}/monitor/state " in host, host))
+    out.append(("deny: that monitor holds no group but its account's: --clear-groups, the invoking user's docker group "
+                "never initialised (S202)", "--clear-groups" in seen[0][:sep] and "--init-groups" not in seen[0]
+                and "--keep-groups" not in seen[0], host))
+    out.append(("deny: that monitor can gain no privilege: --no-new-privs (S202)", "--no-new-privs" in seen[0][:sep],
+                host))
+    out.append(("deny: that monitor is started away from root's terminal: detached (S202)",
+                kws[0].get("detached") is True, repr(kws[0])))
+    out.append(("deny: that monitor is handed PATH and HOME, nothing of root's environment (S202)",
+                kws[0].get("env") == {"PATH": RD.CONFINED_PATH, "HOME": f"{top}/monitor"}, repr(kws[0])))
     out.append(("deny: the monitor is handed root's public copy, never a path of the work directory (S2)",
                 f" ack {pub} " in host and str(work) not in host and str(work) not in image
                 and pub.read_text() == "SYNTHETIC signature\n" and stat.S_IMODE(pub.stat().st_mode) == 0o644, host))
-    out.append(("allow: receive-attestation runs in the dev image, where sigsum-go's verifier is: the invoking user, "
-                "no network, the tree and pub/ read-only, monitor/ alone writable (F7)",
-                seen[1][:7] == ["docker", "run", "--rm", "--network", "none", "--user", f"{uid}:{gid}"]
+    at = seen[1].index(RD.IMAGE) + 1 if RD.IMAGE in seen[1] else 0
+    m = seen[1].index(str(RD.MONITOR)) if str(RD.MONITOR) in seen[1] else 3
+    out.append(("allow: receive-attestation runs in the dev image, where sigsum-go's verifier is: the monitor's "
+                "account, no network, the tree and pub/ read-only, monitor/ alone writable (F7)",
+                seen[1][:7] == ["docker", "run", "--rm", "--network", "none", "--user", f"{mon[0]}:{mon[1]}"]
                 and f"--mount type=bind,src={RD.ROOT},dst={RD.ROOT},readonly " in image
                 and f"--mount type=bind,src={top}/pub,dst={top}/pub,readonly " in image
-                and f"--mount type=bind,src={top}/monitor,dst={top}/monitor {RD.IMAGE} python3 -I -B {RD.MONITOR} "
-                    f"receive-attestation {pub} " in image and "--sigsum-verify" not in image, image))
+                and f"--mount type=bind,src={top}/monitor,dst={top}/monitor {RD.IMAGE} " in image
+                and seen[1][m - 3:m] == ["python3", "-I", "-B"]
+                and seen[1][m + 1:m + 3] == ["receive-attestation", str(pub)] and "--sigsum-verify" not in image, image))
+    out.append(("deny: in the dev image that monitor holds no capability: --cap-drop ALL (S202)",
+                " --cap-drop ALL " in image[:image.find(RD.IMAGE)], image))
+    out.append(("deny: in the dev image that monitor can gain no privilege: --security-opt no-new-privileges (S202)",
+                " --security-opt no-new-privileges " in image[:image.find(RD.IMAGE)], image))
+    out.append(("deny: in the dev image that monitor asks of itself that it is confined before it runs (S202)",
+                seen[1][at:at + 7] == ["python3", *guard[1:]], image))
+    said_ = "rehearse-deploy: the process that reads the guest's console may gain privileges (NoNewPrivs is not 1): not run"
+    for name, kw in (("on the host", {}), ("in the dev image", {"image": True})):
+        with patched(RD, sh=lambda cmd, **kw: subprocess.CompletedProcess(cmd, RD.CONFINE_EXIT, "", said_ + "\n"),
+                     loop_ids=lambda name: mon):
+            why = refusal(lambda: RD.monitor(run, "run", **kw))
+        out.append((f"deny: a monitor that was not confined {name} is a refusal by name, never its exit (S202)",
+                    why == said_, why))
+    out += confined_cases(base)
 
     src = (ROOT / "tools/rehearse-deploy").read_text()
     call = src[src.index('got = monitor(run, "receive-attestation"'):]
@@ -2691,12 +3127,14 @@ class FakeProbe:
     def exists(self, fixed, directory=False):
         return fixed != self.bad.get("exists")
 
-    def run(self, cmd, ids=None):
+    def run(self, cmd, ids=None, confine=False):
         cmd = [str(c) for c in cmd]
         key = ("read" if RD.CAN_READ in cmd else "crypto" if any("import cryptography" in c for c in cmd)
                else "image" if cmd[:3] == ["docker", "image", "inspect"] else "verify" if cmd[:2] == ["docker", "run"]
                else "other")
-        self.ran.append((key, ids))
+        self.ran.append((key, ids, "confined") if confine else (key, ids))
+        if key == self.bad.get("unconfined"):
+            return RD.CONFINE_EXIT, ""
         if key == self.bad.get("run"):
             return 1, "/srv/kozane/tools/rebuild\n" if key == "read" else ""
         return 0, self.bad.get("source", "v1.0.0\n") if key == "verify" else ""
@@ -2727,10 +3165,10 @@ def prerequisite_cases(base: pathlib.Path) -> list:
     probe = FakeProbe()
     with patched(RD, ROOT=tree):
         got = RD.prerequisite_problems(probe, PREFIX_)
-    out.append(("allow: a host with every prerequisite: nothing to say, the tree read as nobody, python and docker "
-                "asked as the invoking user", got == [] and probe.ran == [
-                    ("read", (65534, 65534)), ("crypto", (1000, 1000)), ("image", (1000, 1000)), ("verify", None)],
-                f"{got} {probe.ran}"))
+    out.append(("allow: a host with every prerequisite: nothing to say, the tree and python asked as nobody, confined "
+                "as the monitors run, docker as the invoking user", got == [] and probe.ran == [
+                    ("read", (65534, 65534), "confined"), ("crypto", (65534, 65534), "confined"),
+                    ("image", (1000, 1000)), ("verify", None)], f"{got} {probe.ran}"))
     for name, bad, needle in (
             ("docker not on PATH", {"which": "docker"}, "docker is not on PATH"),
             ("setpriv not on PATH", {"which": "setpriv"}, "setpriv is not on PATH"),
@@ -2744,6 +3182,8 @@ def prerequisite_cases(base: pathlib.Path) -> list:
             ("a tree other accounts cannot read", {"run": "read"},
              "an unprivileged account cannot read /srv/kozane/tools/rebuild"),
             ("no cryptography for python3 -I", {"run": "crypto"}, "python3 -I cannot import cryptography"),
+            ("a host whose setpriv cannot confine an account (S202)", {"unconfined": "read"},
+             "setpriv cannot confine an unprivileged account (--clear-groups --no-new-privs, no terminal)"),
             ("docker closed to the invoking user, or no dev image", {"run": "image"},
              f"the invoking user cannot ask docker for {RD.IMAGE}"),
             ("a dev image without sigsum-verify", {"run": "verify"},
@@ -2772,8 +3212,7 @@ def prerequisite_cases(base: pathlib.Path) -> list:
     out.append(("allow: the loopback's account ids are free", real.accounts(PREFIX_) == "", real.accounts(PREFIX_)))
     for table, line, needle in (
             ("passwd", f"games:x:{RD.LOOP_UID_BASE + 2}:60::/:/bin/sh\n", f"/etc/passwd gives id "
-             f"{RD.LOOP_UID_BASE + 2} to games; the loopback's accounts take {RD.LOOP_UID_BASE}-"
-             f"{RD.LOOP_UID_BASE + 4}"),
+             f"{RD.LOOP_UID_BASE + 2} to games; the rehearsal's accounts take {RD.LOOP_UID_BASE}-"),
             ("group", f"video:x:{RD.LOOP_UID_BASE + 3}:\n", f"/etc/group gives id {RD.LOOP_UID_BASE + 3} to video"),
             ("group", f"{RD.MH.REHEARSAL_MON}:x:1234:\n", f"group {RD.MH.REHEARSAL_MON} exists with gid 1234")):
         kept = (root / "etc" / table).read_text()
@@ -2782,6 +3221,19 @@ def prerequisite_cases(base: pathlib.Path) -> list:
         (root / "etc" / table).write_text(kept)
         out.append((f"deny: prerequisites: /etc/{table} holds {line.split(':')[0]} at one of the loopback's ids",
                     needle in got, got))
+    for table, line, needle in (
+            ("passwd", f"games:x:{RD.LEGS_MON_ID}:60::/:/bin/sh\n", f"/etc/passwd gives id {RD.LEGS_MON_ID} to games; "
+             f"the rehearsal's accounts take {RD.LOOP_UID_BASE}-{RD.LEGS_MON_ID}"),
+            ("group", f"video:x:{RD.LEGS_MON_ID}:\n", f"/etc/group gives id {RD.LEGS_MON_ID} to video"),
+            ("passwd", f"{RD.LEGS_MON}:x:{RD.LEGS_MON_ID}:{RD.LEGS_MON_ID}::/:/usr/sbin/nologin\n",
+             f"/etc/passwd holds {RD.LEGS_MON}, left by an earlier rehearsal"),
+            ("group", f"{RD.LEGS_MON}:x:1234:\n", f"/etc/group holds {RD.LEGS_MON}, left by an earlier rehearsal")):
+        kept = (root / "etc" / table).read_text()
+        (root / "etc" / table).write_text(kept + line)
+        got = real.accounts(PREFIX_)
+        (root / "etc" / table).write_text(kept)
+        out.append((f"deny: prerequisites: /etc/{table} holds {line.split(':')[0]}, the id or the name of the account "
+                    "of the monitor of legs 1-3 (S202)", needle in got, got))
     with socket.socket() as s:
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         s.bind(("127.0.0.1", 0))
@@ -2793,6 +3245,14 @@ def prerequisite_cases(base: pathlib.Path) -> list:
                 f"{free} {taken}"))
     out.append(("allow: the cut marker is crates/layout's", RD.cut_marker() == LAUNCHER_CUT[-len(RD.cut_marker()):]
                 and LAUNCHER_CUT.endswith(b"partial" + RD.cut_marker()), repr(RD.cut_marker())))
+    line = '    pub const CUT_MARKER: &[u8] = b" kozane-vm: cut\\n";\n'
+    for name, text in (("none", "pub mod console {\n}\n"), ("two", f"pub mod console {{\n{line}{line}}}\n")):
+        (base / f"layout-{name}.rs").write_text(text)
+        with patched(RD.H, LAYOUT_SRC=base / f"layout-{name}.rs"):
+            got = refusal(RD.cut_marker, refused=(RD.Refused, IndexError)) or repr(RD.cut_marker())
+        out.append((f"deny: prerequisites: a crates/layout source that holds {name} CUT_MARKER line is refused, no "
+                    "marker guessed", got == f"rehearse-deploy: {base}/layout-{name}.rs holds no single CUT_MARKER line",
+                    got))
 
     # `prepare` asks before it makes anything; `preflight` asks and makes nothing.
     class Reached(Exception):
@@ -2834,6 +3294,17 @@ def prerequisite_cases(base: pathlib.Path) -> list:
                 contextlib.redirect_stdout(text), contextlib.redirect_stderr(text):
             rc = RD.main(["preflight", "--root", str(root), "--trusted-uid", str(os.getuid())])
         return rc, text.getvalue()
+    asked = []
+
+    def probed(seam, host, user):
+        asked.append(user)
+        return FakeProbe()
+    text = io.StringIO()
+    with patched(RD, Probe=probed, ROOT=tree), contextlib.redirect_stdout(text), contextlib.redirect_stderr(text):
+        rc = RD.main(["preflight"])
+    out.append(("deny: preflight without root and without the seam asks the host nothing: run it as root",
+                rc == 1 and text.getvalue() == "rehearse-deploy: run it as root (sudo)\n" and asked == []
+                and os.geteuid() != 0, f"{rc} {text.getvalue()} {asked}"))
     rc, text = preflight()
     out.append(("allow: preflight passes on a host with every prerequisite and names the next step",
                 rc == 0 and "every prerequisite of every phase is there. Stop production, then:" in text
@@ -2860,6 +3331,12 @@ def custodian_cases(base: pathlib.Path) -> list:
     keys = ["ab" * 8, f"gw1:{earlier}:5:0", f"gw1:policy-unavailable:{earlier}:13", f"gw1:{boot}:5:1"]
     state.write_text(mon_state_text(keys[1:], keys[:1]))
     answers = ["active", "activating", "inactive"]
+    # F206: the monitor's own cause line for an acceptance pending for good
+    # (REAL's), for another id; a second acceptance still waits for its
+    # boot's next signed checkpoint and is reported as nothing.
+    held, waiting, gone = "c1" * 8, "d2" * 8, "e3" * 8
+    line = next(x for x in REAL["pending"]["run"][1].splitlines() if RD.PENDING_CAUSE.match(x))
+    said = "".join(line.replace(RD.PENDING_CAUSE.match(line)[1], ident) + "\n" for ident in (held, gone))
 
     class Host:
         p = staticmethod(seam.p)
@@ -2888,20 +3365,45 @@ def custodian_cases(base: pathlib.Path) -> list:
                 f"{cleared} {text}"))
     out.append(("deny: a clear the monitor refuses stops the phase, naming the key",
                 f"sigsum-monitor clear {keys[1]} exited 2" in why and len(calls) == 2, f"{why} {calls}"))
+    state.write_text(mon_state_text(keys[1:], keys[:1], pending=(waiting, held)))
+    reader = reader_run(root)
+    got = RD.standing_keys(reader, said)
+    out.append(("deny: an acceptance that still waits for its boot's next signed checkpoint is never cleared, nor an "
+                "id only the journal names (F206)", waiting not in got and gone not in got
+                and RD.standing_keys(reader) == keys, repr(got)))
+    out.append(("allow: an acceptance the tick's run reported pending for good is cleared by its id, with the findings "
+                "and the standing causes (F206)", got == [*keys, held], repr(got)))
+    codes.clear()
+    calls.clear()
+    with patched(RD, mon_monitor=mon_monitor):
+        text = RD.clear_standing(run, "rehearsal: read before the ticks", said)
+    out.append(("allow: the custodian's clear of a pending acceptance is on record like the rest (F206)",
+                calls[-1:] == [("clear", held, "--reason", "rehearsal: read before the ticks")]
+                and text.splitlines()[-1:] == [f"clear {held}: exit 0: sigsum-monitor: cleared {held}"], text))
+    got = refusal(RD.mon_gateway, reader_with(root, mon_state_text().replace('"pending": []', '"pending": 5')))
+    out.append(("deny: a state.json whose pending acceptances are no list", "is not the monitor's state" in got, got))
+    state.write_text(mon_state_text(keys[1:], keys[:1]))
 
     ran = []
     clock = Clock()
 
-    def as_user(ids, cmd, **kw):
-        ran.append((clock.now, " ".join(map(str, cmd))))
+    def confined(ids, home, cmd):
+        ran.append((clock.now, " ".join(map(str, cmd)), ids, str(home)))
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
-    with patched(RD, time=clock, as_user=as_user):
+    def unconfined(ids, cmd, **kw):
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    with patched(RD, time=clock, confined=confined, as_user=unconfined):
         RD.mon_monitor(run, "clear", keys[3], "--reason", "r")
         answers[:] = ["active"]
         why = refusal(RD.mon_monitor, run, "clear", keys[3], "--reason", "r", refused=(RD.Refused, Endless))
+    out.append(("deny: a custodian command on the state the tick wrote from the guest's console runs confined as the "
+                "rehearsal's kozane-mon, its home that account's directory (S202)",
+                [r[2:] for r in ran[:1]] == [((os.getuid(), os.getgid()), str(seam.p(PREFIX_ + RD.MH.MON_DIR)))],
+                repr(ran)))
     out.append(("deny: a custodian command is never issued while the tick's unit runs (its `run` holds the state)",
-                "the tick's unit is still running after 300 s" in why and [at for at, _ in ran] == [2], f"{why} {ran}"))
+                "the tick's unit is still running after 300 s" in why and [r[0] for r in ran] == [2], f"{why} {ran}"))
     out.append(("allow: once the tick's unit has ended the custodian command runs on the account's state",
                 len(ran) == 1 and f" -I {RD.MONITOR} clear {keys[3]} --reason r --state "
                 f"{seam.p(PREFIX_ + RD.MH.MON_STATE)} " in ran[0][1], repr(ran)))
@@ -2933,17 +3435,21 @@ def custodian_cases(base: pathlib.Path) -> list:
 
     # Leg 7's clean run on a model of the monitor: a tick alerts while
     # anything stands, and round n's tick raises raised[n].
+    told = []
+
     def settled(raised: dict) -> tuple:
         standing, cleared, rounds, notes = ["f" * 16, f"gw1:{earlier}:5:0"], [], [], {}
+        told.clear()
 
         def ship_round(run_):
             rounds.append(None)
             standing.extend(raised.get(len(rounds), ()))
             payload = PAYLOADS["waiting" if standing else "heartbeat"]
-            return "success", {"result": "success", "journal": "",
+            return "success", {"result": "success", "journal": f"the tick of round {len(rounds)}",
                                "new": [{"token": True, "status": 204, "payload": payload}]}
 
-        def clear_standing(run_, reason):
+        def clear_standing(run_, reason, said=""):
+            told.append(said)
             text = "".join(f"clear {key}: exit 0: sigsum-monitor: cleared {key}\n" for key in standing)
             cleared.extend(standing)
             standing.clear()
@@ -2961,6 +3467,135 @@ def custodian_cases(base: pathlib.Path) -> list:
     why, cleared, text = settled({3: [f"gw1:{boot}:5:2"]})
     out.append(("deny: a cause raised after the custodian's clears still turns leg 7's heartbeat into an alert",
                 why is not None and "not one `kozane-monitor v1 kind=heartbeat" in why, str(why)))
+    out.append(("deny: each of the custodian's clears before the heartbeat is told what the tick of its round printed: "
+                "the acceptances it reported pending for good (F206)",
+                told == ["the tick of round 1", "the tick of round 2"], repr(told)))
+    return out
+
+
+class Loopback:
+    """HAND-WRITTEN model of what leg 7's refused tick meets (F204; the
+    real ones need systemd): the tick's unit, the stub and the OnFailure=
+    unit. The stub answers 503 while `fail` exists. A tick that is refused
+    fails its unit, and systemd starts the OnFailure= unit only `delay`
+    questions later (any `systemctl` or journal read this harness makes,
+    or a second it sleeps): until then that unit is inactive, a job
+    waiting. It then posts `alerts` tick-failed alerts and is still
+    active for two questions more, its Result the last run's until it
+    ends."""
+
+    def __init__(self, fail: pathlib.Path, delay: int, alerts: int = 1, first: int = None):
+        self.fail, self.delay, self.alerts, self.first = fail, delay, alerts, first
+        self.records, self.state, self.due, self.asked, self.busy, self.ending = [], b"{}", None, 0, 0, ""
+        self.result = {RD.MH.REHEARSAL_TICK_UNIT: "success", RD.MH.REHEARSAL_FAILED_UNIT: "success"}
+
+    def post(self, payload: str, status: int = None) -> int:
+        status = status or (503 if self.fail.exists() else 204)
+        self.records.append({"token": True, "status": status, "payload": payload})
+        return status
+
+    def step(self, now=None):
+        self.asked += 1
+        if self.busy:
+            self.busy -= 1
+            if not self.busy:
+                self.result[RD.MH.REHEARSAL_FAILED_UNIT] = self.ending
+        if self.due is not None and self.asked >= self.due:
+            self.due, self.busy = None, 2
+            codes = [self.post(PAYLOADS["onfailure"]) for _ in range(self.alerts)]
+            self.ending = "success" if codes[-1:] == [204] else "exit-code"
+
+    def p(self, fixed):
+        return pathlib.Path(fixed)
+
+    def change(self, argv, **kw):
+        assert list(argv) == ["systemctl", "start", RD.MH.REHEARSAL_TICK_UNIT], argv
+        status = self.post(PAYLOADS["heartbeat"], self.first if self.first and not self.records else None)
+        self.first = None
+        self.result[argv[2]] = "success" if status == 204 else "exit-code"
+        if status == 204:
+            self.state += b"."
+        else:
+            self.due = self.asked + self.delay
+        self.step()
+
+    def unit_value(self, unit, prop):
+        self.step()
+        active = unit == RD.MH.REHEARSAL_FAILED_UNIT and self.busy
+        return {"Result": self.result[unit], "ActiveState": "activating" if active else "inactive"}[prop]
+
+    def deliveries(self, run):
+        self.step()
+        return list(self.records)
+
+
+def notifier_cases(base: pathlib.Path) -> list:
+    """F204: the OnFailure= alert of the refused tick is that tick's,
+    whenever it arrives after `systemctl start` returned; the wait for it
+    ends on the stub holding that alert and the unit having ended, or at
+    300 s."""
+    out = []
+    fail = base / "notifier-fail"
+
+    def refused(delay: int, **kw) -> tuple:
+        model, clock = Loopback(fail, delay, **kw), Clock()
+        clock.tick = model.step
+        run = type("Run", (), {"host": model, "state": {"prefix": PREFIX_}})()
+        with patched(RD, time=clock, deliveries=model.deliveries, journal=lambda run, unit, since: "",
+                     tick_state=lambda run: model.state):
+            try:
+                text = RD.refused_tick(run, fail)
+            except Endless as e:
+                return str(e), "", clock.now
+        return fails(RD.assert_notifier, text), text, clock.now
+
+    # Where review 2 found the alert landing: before the tick's records are
+    # read, between that and the next tick's count, after it; and far later.
+    for delay in (0, 1, 2, 3, 5, 8, 40, 200):
+        why, text, took = refused(delay)
+        out.append((f"allow: tick-notifier: the OnFailure= unit starting {delay} questions after the refused tick "
+                    "ended: its alert is that tick's second request, the next tick has one (F204)",
+                    why is None and "deliveries=2\n" in text and "after_deliveries=1\n" in text and took <= 300,
+                    f"{why} after {took} s\n{text}"))
+    why, text, took = refused(3)
+    out.append(("allow: tick-notifier: the wait ends as soon as the OnFailure= unit has run and the stub holds both "
+                "records, on no fixed sleep (F204)", why is None and took <= 3, f"{why} after {took} s"))
+    out.append(("allow: tick-notifier: the service still refuses while the alert is waited for; the transcript says "
+                "what the OnFailure= unit ended with", "alert_unit=exit-code\n" in text
+                and "alert_status=503\n" in text and not fail.exists(), text))
+    why, text, took = refused(3, alerts=0)
+    out.append(("deny: tick-notifier: an OnFailure= unit that ran and sent nothing: one request, a FAIL after the 300 s "
+                "bound, never an endless wait (F204)", why is not None and "got '1' requests from the refused tick "
+                "(OnFailure= unit 'no alert within 300 s')" in why and 300 <= took <= 302, f"{why} after {took} s\n{text}"))
+    why, text, took = refused(3, alerts=2)
+    out.append(("deny: tick-notifier: an OnFailure= unit that sent two alerts: three requests (F204)",
+                why is not None and "got '3' requests from the refused tick" in why, f"{why}\n{text}"))
+    why, text, took = refused(10 ** 9)
+    out.append(("deny: tick-notifier: an OnFailure= unit that never starts: the same FAIL after the 300 s bound (F204)",
+                why is not None and "got '1' requests from the refused tick (OnFailure= unit 'no alert within 300 s')"
+                in why and 300 <= took <= 302, f"{why} after {took} s\n{text}"))
+    why, text, took = refused(3, first=204)
+    out.append(("deny: tick-notifier: a tick whose own request the stub answered 204 (F204)",
+                why is not None and "got '1' requests from the refused tick" in why and "stub_status=204\n" in text,
+                f"{why}\n{text}"))
+
+    # Any tick that fails its unit takes its OnFailure= alert with it: the
+    # next tick's count starts after it.
+    model, clock = Loopback(fail, 6), Clock()
+    clock.tick = model.step
+    run = type("Run", (), {"host": model, "state": {"prefix": PREFIX_}})()
+    fail.touch()
+    try:
+        with patched(RD, time=clock, deliveries=model.deliveries, journal=lambda run, unit, since: ""):
+            first = RD.tick(run)
+            fail.unlink()
+            second = RD.tick(run)
+    finally:
+        fail.unlink(missing_ok=True)
+    out.append(("deny: no tick's count holds an earlier tick's OnFailure= alert: a tick that failed its unit is not "
+                "left before that unit has run (F204)", [len(first["new"]), first["alert_unit"]] == [2, "exit-code"]
+                and [len(second["new"]), second["alert_unit"], second["result"]] == [1, "", "success"],
+                f"{first} {second}"))
     return out
 
 
@@ -2975,7 +3610,7 @@ def main() -> int:
               dev_step_cases, console_verdict_cases, inventory_cases, manifest_cases, log_cases, testlog_cases,
               feed_cases, trust_cases, verdict_cases, evidence_cases, own_cases, guard_cases, swtpm_cases,
               seam_root_cases, teardown_cases, generation_cases, account_file_cases, monitor_user_cases,
-              prerequisite_cases, custodian_cases, real_cases]
+              prerequisite_cases, custodian_cases, notifier_cases, real_cases]
     bad, count, broken = 0, 0, False
     with tempfile.TemporaryDirectory(prefix="rehearse-") as d:
         base = pathlib.Path(d)

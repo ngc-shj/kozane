@@ -2534,7 +2534,7 @@ def during_a_run(d) -> tuple:
     ident = c.run()[1].split("FINDING ", 1)[1].split()[0]
     flags = ["--release-bin", test_release.SEAMS_BIN, "--policy-bin", W.policy_bin, "--now", NOW, "--inbox-uid",
              os.getuid(), "--log-url", f"{TL.LOG.pub.hex()}=file://{c.log_dir}", "--test-hook", "hang",
-             "--spool-deadline", "8"]
+             "--spool-deadline", "30"]
     ino = (c.state / "state.json").stat().st_ino
     p = subprocess.Popen([str(x) for x in (*MONITOR, "run", "--state", c.state, *flags)], cwd=ROOT,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -2543,6 +2543,7 @@ def during_a_run(d) -> tuple:
         t = time.monotonic()
         while (c.state / "state.json").stat().st_ino == ino and time.monotonic() - t < 30:
             time.sleep(0.05)
+        assert (c.state / "state.json").stat().st_ino != ino, "the run wrote no state within 30 s"
         before = c.snapshot()
         during = c.monitor("clear", ident, "--reason", "reviewed while the tick ran")
         after = c.snapshot()
@@ -2802,11 +2803,11 @@ def two_gateways(d) -> tuple:
 
 
 def case_one_gateways_broken_spool_entry_leaves_the_other_verified(d):
-    """gw1's stream names a piece without its file: its child dies, which
-    is gw1's `other`; gw2 is verified."""
+    """gw1's stream holds a piece without its receipt: its child dies,
+    which is gw1's `other`; gw2 is verified."""
     c, g1, g2 = two_gateways(d)
     state = json.loads(c.snapshot())
-    del state["gateways"]["gw1"]["spool"]["streams"][0]["gens"][0]["pieces"][0]["file"]
+    del state["gateways"]["gw1"]["spool"]["streams"][0]["gens"][0]["pieces"][0]["receipt"]
     (c.state / "state.json").write_text(json.dumps(state, indent=1, sort_keys=True) + "\n")
     rc, out = c.run()
     return (rc == 2 and "CAUSE other - gateway gw1: spool verification: the child exited 2" in out
@@ -3092,6 +3093,19 @@ def case_ledger_that_does_not_verify(d):
     return ledger_refused(d, "policy verify", empty)
 
 
+def case_ledger_whose_verify_says_nothing(d):
+    """A `policy verify` that exits 0 without its `policy: ledger verifies`
+    line: its exit status alone repoints nothing."""
+    stub, real = d / "policy-stub", W.policy_bin
+    stub.write_text(f'#!/bin/sh\n[ "$1" = verify ] && {{ echo "policy: nothing to say"; exit 0; }}\nexec {real} "$@"\n')
+    stub.chmod(0o755)
+    W.policy_bin = stub
+    try:
+        return ledger_refused(d, "ledger: policy verify --ledger", d / "anywhere")
+    finally:
+        W.policy_bin = real
+
+
 def case_ledger_without_a_reason(d):
     return ledger_refused(d, "ledger needs a non-empty --reason", reason=())
 
@@ -3312,7 +3326,502 @@ def case_unrebuilt_raised_at_exactly_the_grace(d):
     return rc == 1 and f"unrebuilt: release {checksum(W.release_msgs['rb'])}" in out, out
 
 
+# --- review 2: the way past bytes that never reached the spool (F202) ----------
+
+
+def lost_generation(d) -> tuple:
+    """Generation 0 spooled and verified; generation 1 lost whole on the
+    gateway host (skipped there); generation 2 begins with a new boot:
+    (case, gateway, the inbox entry of its first segment, the boot, the
+    lengths of the generation's header line and of that segment)."""
+    c, g = enrolled(d)
+    g.send(AV.capture(first_boot(g, tail=2)))
+    rc, out = c.run()
+    assert rc == 0, out
+    g.rotate(NONCE1)
+    head = g.rotate(NONCE2)
+    dev = boot(g.key, 2, AV.RESET_AT_PROVISION + 2, group(bundles()), tail=0)
+    first = head + AV.capture(dev)
+    (d / "inbox").mkdir()
+    entry = d / "inbox" / "00000000000000000007.gw1.seg"
+    entry.write_bytes(g.segment(first, gen=2, nonce=NONCE2, offset=0))
+    return c, g, entry, dev, len(head), len(first)
+
+
+def case_drop_spool_from_entry_after_a_lost_generation(d):
+    """The reviewer's case A. `receive` refuses the hole and `drop-segment`
+    would leave the next segment a hole too; `drop-spool --from-entry`
+    restarts the stream at the entry, the next genuine segment is stored,
+    and the boot verifies from the anchor (the boot after the anchor's,
+    whose end nothing signed: `unverified-tail`, cleared)."""
+    c, g, entry, dev, head, first = lost_generation(d)
+    anchor = c.gateway("gw1")["anchor"]
+    rc1, out1 = c.monitor("receive", "gw1", entry)
+    rc2, out2 = c.monitor("drop-spool", "gw1", "--to", "2:0", "--from-entry", entry, "--reason",
+                          "generation 1 was lost on the gateway host")
+    kept = c.gateway("gw1")
+    rc3, out3 = g.send(more(dev), gen=2, nonce=NONCE2, offset=first)
+    rc4, out4 = c.run()
+    rc5, out5 = restart_cleared(c, 2, AV.RESET_AT_PROVISION + 2)
+    return (rc1 == 2 and "generation 2 follows generation 0; the segment does not continue the spool" in out1
+            and rc2 == 0 and "gateway gw1's spool begins again at 2:0" in out2 and not entry.exists()
+            and kept["anchor"] == anchor and [s["read"] for s in kept["spool"]["streams"]] == [[2, 0]]
+            and rc3 == 0 and "stored" in out3 and rc4 == 2 and "CAUSE unverified-tail" in out4
+            and "CAUSE gap" not in out4
+            and rc5 == 0 and c.gateway("gw1")["anchor"] == dev.lines[-1].decode(), out1 + out2 + out3 + out4 + out5)
+
+
+def case_drop_spool_from_entry_after_a_lost_entry(d):
+    """The reviewer's case B: one segment of the running boot never
+    reached the spool. The stream restarts at the next one; the run says
+    `gap` (the boot does not resume at the anchor), and `reanchor` at the
+    next boot the stream holds recovers, with its discontinuity finding."""
+    c, g, first = anchored(d)
+    lost = more(first)
+    at = g.offset + len(lost)
+    nxt = more(first)
+    (d / "inbox").mkdir()
+    entry = d / "inbox" / "00000000000000000007.gw1.seg"
+    entry.write_bytes(g.segment(nxt, offset=at))
+    rc1, out1 = c.monitor("receive", "gw1", entry)
+    rc2, out2 = c.monitor("drop-spool", "gw1", "--to", f"0:{at}", "--from-entry", entry, "--reason", "an entry lost")
+    rc3, out3 = c.run()
+    dev = boot(g.key, 2, AV.RESET_AT_PROVISION + 2, group(bundles()), tail=0)
+    rc4, out4 = g.send(AV.capture(dev), offset=at + len(nxt))
+    rc5, out5 = c.monitor("reanchor", "gw1", "--to", f"0:{at + len(nxt)}", "--reason", "an entry lost")
+    rc6, out6 = c.run()
+    return (rc1 == 2 and f"offset {at} of generation 0 is past the {at - len(lost)} bytes held" in out1
+            and rc2 == 0 and not entry.exists() and rc3 == 2 and "CAUSE gap - gateway gw1: the spool from "
+            f"0:{at} does not resume at the chain anchor" in out3 and rc4 == 0 and "stored" in out4 and rc5 == 0
+            and rc6 == 1 and "discontinuity: gateway gw1 re-anchored at" in out6 and "CAUSE" not in out6
+            and c.gateway("gw1")["anchor"] == dev.lines[-1].decode(), out1 + out2 + out3 + out4 + out5 + out6)
+
+
+def case_drop_spool_from_entry_records_what_is_given_up(d):
+    c, g, entry, dev, head, first = lost_generation(d)
+    was = streams(c)[0]
+    data = entry.read_bytes()
+    rc, out = c.monitor("drop-spool", "gw1", "--to", "2:0", "--from-entry", entry, "--reason", " generation 1 lost ")
+    rc2, out2 = c.run()
+    return (rc == 0 and json.loads(c.snapshot())["cleared"][-1] == {
+        "id": "gw1@2:0", "time": NOW, "reason": "generation 1 lost", "drop-spool": {
+            "gateway": "gw1", "from": was["read"], "held": [0, g_end(was)], "to": [2, 0], "entry": entry.name,
+            "sha256": checksum(data)}} and f"cleared gw1@2:0 at {NOW}: generation 1 lost" in out2
+            and f"it was read from {was['read'][0]}:{was['read'][1]} and held up to 0:{g_end(was)}" in out, out + out2)
+
+
+def g_end(stream: dict) -> int:
+    last = stream["gens"][-1]["pieces"][-1]
+    return last["offset"] + last["length"]
+
+
+def from_entry(d, make, to: str = None, setup=lambda c, g, data: None, flags=("--reason", "r")) -> tuple:
+    """A gateway whose spool holds generation 0 unread, the inbox entry
+    `make` gives with its position, and `drop-spool --from-entry` on it:
+    (case, exit, output, whether state, spool and entry are as they were)."""
+    c, g = enrolled(d)
+    data = AV.capture(first_boot(g, tail=2))
+    g.send(data)
+    setup(c, g, data)
+    (d / "inbox").mkdir()
+    entry = d / "inbox" / "00000000000000000007.gw1.seg"
+    seg, at = make(g, data)
+    entry.write_bytes(seg)
+    before = (c.snapshot(), c.spool(), seg)
+    rc, out = c.monitor("drop-spool", "gw1", *(("--to", to or at) if to != "" else ()), "--from-entry", entry, *flags)
+    return c, rc, out, entry.exists() and (c.snapshot(), c.spool(), entry.read_bytes()) == before
+
+
+def from_entry_refused(d, needle: str, make, **kw) -> tuple:
+    c, rc, out, same = from_entry(d, make, **kw)
+    return rc == 2 and needle in out and same, out + ("" if same else "\nsomething changed")
+
+
+def hole(g, data) -> tuple:
+    return g.segment(gen_line(2, NONCE2), gen=2, nonce=NONCE2, offset=0), "2:0"
+
+
+def gen_line(gen: int, nonce: str) -> bytes:
+    return f"kozane-vm: generation gen={gen} nonce={nonce}\n".encode()
+
+
+def case_from_entry_at_the_held_end(d):
+    return from_entry_refused(d, "continues the spool: it is no hole, and the tick takes it",
+                              lambda g, data: (g.segment(b"audit: x seq=9\n"), f"0:{g.offset}"))
+
+
+def case_from_entry_a_byte_past_the_held_end(d):
+    at = []
+    c, rc, out, same = from_entry(d, lambda g, data: (g.segment(b"audit: x seq=9\n", offset=g.offset + 1),
+                                                    at.append(g.offset + 1) or f"0:{at[0]}"))
+    return rc == 0 and not same and [s["read"] for s in streams(c)] == [[0, at[0]]], out
+
+
+def case_from_entry_the_next_generations_first_byte(d):
+    return from_entry_refused(d, "continues the spool: it is no hole, and the tick takes it",
+                              lambda g, data: (g.segment(gen_line(1, NONCE1), gen=1, nonce=NONCE1, offset=0), "1:0"))
+
+
+def case_from_entry_the_next_generation_past_its_first_byte(d):
+    c, rc, out, same = from_entry(d, lambda g, data: (g.segment(b"audit: x seq=9\n", gen=1, nonce=NONCE1, offset=80),
+                                                    "1:80"))
+    return rc == 0 and not same and [s["read"] for s in streams(c)] == [[1, 80]], out
+
+
+def case_from_entry_a_copy(d):
+    return from_entry_refused(d, "is a copy of bytes the spool holds: it is no hole",
+                              lambda g, data: (g.segment(data[:40], offset=0), "0:0"))
+
+
+def case_from_entry_a_conflicting_copy(d):
+    return from_entry_refused(d, "disagrees with bytes the spool holds",
+                              lambda g, data: (g.segment(forged(data), offset=0), "0:0"))
+
+
+def case_from_entry_into_an_empty_spool(d):
+    c, g = enrolled(d)
+    (d / "inbox").mkdir()
+    entry = d / "inbox" / "00000000000000000007.gw1.seg"
+    entry.write_bytes(hole(g, b"")[0])
+    before = c.snapshot()
+    ok, out = unchanged(c, before, *c.monitor("drop-spool", "gw1", "--to", "2:0", "--from-entry", entry, "--reason",
+                                              "r"), "begins the gateway's spool: it is no hole")
+    return ok and entry.exists(), out
+
+
+def case_from_entry_with_two_streams(d):
+    return from_entry_refused(d, "gateway gw1 has 2 spool streams, not one (clear a conflict first)", hole,
+                              setup=lambda c, g, data: g.send(forged(data), offset=0))
+
+
+def case_from_entry_without_a_header(d):
+    return from_entry_refused(d, "is no inbox entry of gateway gw1's (receive: ", lambda g, data: (
+        b"audit: x seq=9\n", "2:0"))
+
+
+def case_from_entry_of_another_gateway(d):
+    return from_entry_refused(d, "is no inbox entry of gateway gw1's (receive: the segment is gateway gw2's",
+                              lambda g, data: (g.segment(gen_line(2, NONCE2), gen=2, nonce=NONCE2, offset=0,
+                                                         name="gw2"), "2:0"))
+
+
+def case_from_entry_at_another_position(d):
+    return from_entry_refused(d, "--to 2:1 is not the position of --from-entry", hole, to="2:1")
+
+
+def case_from_entry_without_its_position(d):
+    return from_entry_refused(d, "drop-spool needs --to GEN:OFFSET, the entry's own position", hole, to="")
+
+
+def case_from_entry_without_a_reason(d):
+    return from_entry_refused(d, "drop-spool needs a non-empty --reason", hole, flags=("--reason", " "))
+
+
+def case_from_entry_removes_only_the_entry_it_read(d):
+    """The entry leaves the inbox only while it is the file that was read:
+    other bytes under its name, or a link there, stay for the tick."""
+    m = monitor_module()
+    entry, other = d / "00000000000000000007.gw1.seg", d / "other"
+    entry.write_bytes(b"one")
+    other.write_bytes(b"one")
+    out = [m.remove_entry(entry, b"two"), entry.exists()]
+    entry.unlink()
+    entry.symlink_to(other)
+    out += [m.remove_entry(entry, b"one"), entry.is_symlink() and other.exists()]
+    entry.unlink()
+    entry.write_bytes(b"one")
+    out += [m.remove_entry(entry, b"one"), entry.exists()]
+    return out == [False, True, False, True, True, False], repr(out)
+
+
+# --- review 2: the names of a state are paths (S201), replay outside a state (S12) ---
+
+
+def edited_record(d, change) -> tuple:
+    """A whole record whose state `change` has edited, and its replay:
+    (case, the replay's exit, its output, whether nothing was made)."""
+    c, rec, rc, out, url = recorded(d)
+    assert rc == 0, out
+    path = rec / "before/state.json"
+    state = json.loads(path.read_text())
+    edited = change(state)
+    path.write_text(edited if isinstance(edited, str) else json.dumps(state, indent=1, sort_keys=True) + "\n")
+    rc2, out2 = replay(c, rec, d / "replayed")
+    return c, rc2, out2, not (d / "replayed").exists() and not list(d.glob("replayed.record-*"))
+
+
+def replay_refuses_a_name(d, change, name: str) -> tuple:
+    """The record is refused whole, naming `name`; nothing is made, and a
+    spool file planted where the name points is still there."""
+    victim = d / "victim"
+    victim.mkdir()
+    planted = victim / ("ab" * 32 + ".seg")
+    planted.write_bytes(b"unverified console bytes\n")
+    c, rc, out, clean = edited_record(d, change)
+    return (rc == 2 and "is not a whole record of a run" in out and name in out and planted.exists() and clean,
+            out + ("" if planted.exists() else "\nthe planted spool file is gone"))
+
+
+def renamed(table: str, old: str, new: str):
+    def change(state: dict):
+        state[table][new] = state[table].pop(old)
+
+    return change
+
+
+def first_piece(**members):
+    def change(state: dict):
+        state["gateways"]["gw1"]["spool"]["streams"][0]["gens"][0]["pieces"][0].update(members)
+
+    return change
+
+
+def case_replay_a_gateway_named_by_an_absolute_path(d):
+    return replay_refuses_a_name(d, renamed("gateways", "gw1", str(d / "victim")),
+                                 f"'{d / 'victim'}' is not a gateway's name")
+
+
+def case_replay_a_gateway_named_upwards(d):
+    return replay_refuses_a_name(d, renamed("gateways", "gw1", "../../victim"),
+                                 "'../../victim' is not a gateway's name")
+
+
+def case_replay_a_gateway_named_with_a_slash(d):
+    return replay_refuses_a_name(d, renamed("gateways", "gw1", "a/b"), "'a/b' is not a gateway's name")
+
+
+def case_replay_a_piece_file_named_upwards(d):
+    return replay_refuses_a_name(d, first_piece(file="../x.seg"), "'../x.seg' is not a spool file's name")
+
+
+def case_replay_a_fleet_named_upwards(d):
+    return replay_refuses_a_name(d, renamed("fleets", "f1", "../x"), "'../x' is not a fleet's name")
+
+
+def case_replay_a_piece_at_a_negative_offset(d):
+    return replay_refuses_a_name(d, first_piece(at=-1), "at=-1 is not a count of bytes")
+
+
+def case_replay_a_state_of_other_types(d):
+    return replay_refuses_a_name(d, lambda state: state.update(gateways=["gw1"]), "its gateways are not a table")
+
+
+def case_replay_a_state_that_is_not_json(d):
+    return replay_refuses_a_name(d, lambda state: "{", "state.json")
+
+
+def case_replay_a_linked_file_of_the_record(d):
+    """The record's stdout is a link to the same bytes elsewhere: the
+    record is read through a copy that follows no link, and refused."""
+    c, rec, rc, out, url = recorded(d)
+    (d / "elsewhere").write_bytes((rec / "stdout").read_bytes())
+    (rec / "stdout").unlink()
+    (rec / "stdout").symlink_to(d / "elsewhere")
+    rc2, out2 = replay(c, rec, d / "replayed")
+    return (rc == 0 and rc2 == 2 and "is not a whole record of a run" in out2 and "/stdout: " in out2
+            and not (d / "replayed").exists() and not list(d.glob("replayed.record-*")), out + out2)
+
+
+def case_replay_inside_a_monitor_state(d):
+    c, rec, rc, out, url = recorded(d)
+    before, listing = c.snapshot(), sorted(os.listdir(c.state))
+    rc2, out2 = replay(c, rec, c.state / "spool" / "replayed")
+    return (rc2 == 2 and f"is inside the monitor state {c.state}" in out2 and c.snapshot() == before
+            and sorted(os.listdir(c.state)) == listing and sorted(os.listdir(c.state / "spool")) == ["gw1"], out2)
+
+
+def case_state_gateway_named_by_a_path(d):
+    """A live state edited by hand: every command refuses it, and the
+    directory its gateway's name points at is not swept."""
+    victim = d / "victim"
+    victim.mkdir()
+    planted = victim / ("ab" * 32 + ".seg")
+    planted.write_bytes(b"unverified console bytes\n")
+    ok, out = state_refused(d, renamed("gateways", "gw1", str(victim)), "is not a gateway's name")
+    return ok and planted.exists(), out
+
+
+def gateway_named(d, name: str) -> tuple:
+    c, g = enrolled(d)
+    state = json.loads(c.snapshot())
+    renamed("gateways", "gw1", name)(state)
+    (c.state / "state.json").write_text(json.dumps(state, indent=1, sort_keys=True) + "\n")
+    return c.run()
+
+
+def case_state_gateway_name_of_63_characters(d):
+    rc, out = gateway_named(d, "g" * 63)
+    return rc == 0, out
+
+
+def case_state_gateway_name_of_64_characters(d):
+    rc, out = gateway_named(d, "g" * 64)
+    return rc == 2 and f"'{'g' * 64}' is not a gateway's name" in out, out
+
+
+# --- review 2: RECORD_MAX is the record's, not each process's (F207) ------------
+
+
+def changed_monitor(d, old: str, new: str) -> list:
+    """The monitor's command with `old` of its source changed to `new`: a
+    tree of links to this one around the changed copy, which finds its
+    tools, and starts its spool children, as the tool itself does."""
+    tree = d / "tree"
+    (tree / "tools").mkdir(parents=True)
+    for top, into in ((ROOT, tree), (ROOT / "tools", tree / "tools")):
+        for p in top.iterdir():
+            if p.name not in ("tools", "sigsum-monitor"):
+                (into / p.name).symlink_to(p)
+    text = (ROOT / "tools/sigsum-monitor").read_text()
+    assert text.count(old) == 1, old
+    (tree / "tools/sigsum-monitor").write_text(text.replace(old, new))
+    return [sys.executable, "-B", str(tree / "tools/sigsum-monitor")]
+
+
+def case_record_bound_is_the_whole_records(d):
+    """Two gateways whose acceptances name two older tree sizes: each
+    spool child asks the log for a consistency proof of its own. With
+    RECORD_MAX at exactly what the run and both children are answered, the
+    record is whole; one byte under, the second child's answer is not kept
+    and the record is marked."""
+    global MONITOR
+    entries = bundles() + [(hashlib.sha256(b"a third leaf").digest(), OTHER)]
+    c = Case(d, entries)
+    for name, size in (("gw1", 1), ("gw2", 2)):
+        g = Gw(c, name)
+        rc, out = g.enrol_new()
+        assert rc == 0, out
+        g.receive(boot(g.key, 1, AV.RESET_AT_PROVISION + 1, group(entries, size=size), tail=0))
+    shutil.copytree(c.state, d / "state-before")
+
+    def held(rec: pathlib.Path) -> dict:
+        log = rec / "log" / TL.LOG.pub.hex()
+        return {str(p.relative_to(log)): p.stat().st_size for p in sorted(log.rglob("*")) if p.is_file()}
+
+    rc, out = c.monitor("run", "--record", d / "rec")
+    whole = held(d / "rec")
+    total, real, got = sum(whole.values()), MONITOR, []
+    try:
+        for bound in (total, total - 1):
+            shutil.rmtree(c.state)
+            shutil.copytree(d / "state-before", c.state)
+            shutil.rmtree(d / "tree", ignore_errors=True)
+            MONITOR = changed_monitor(d, "\nRECORD_MAX = 256 << 20\n", f"\nRECORD_MAX = {bound}\n")
+            rc2, out2 = c.monitor("run", "--record", d / f"rec-{bound}")
+            got.append((rc2, held(d / f"rec-{bound}"), (d / f"rec-{bound}" / "incomplete").exists()))
+            out += out2
+    finally:
+        MONITOR = real
+    less = {k: v for k, v in whole.items() if k != "get-consistency-proof/2/3"}
+    return (rc == 0 and sorted(whole) == ["get-consistency-proof/1/3", "get-consistency-proof/2/3", "get-leaves/0/3",
+                                          "get-tree-head"]
+            and got == [(0, whole, False), (0, less, True)], out + repr(whole) + repr(got))
+
+
+# --- review 2 (testing): drop-segment's refusals, replay's meta.json (T201) ----
+
+
+def case_drop_segment_a_spool_piece(d):
+    """A path under DIR is no inbox entry: the spool's own file stays."""
+    return drop_refused(d, "is not an inbox entry's path",
+                        lambda entry: (next((entry.parent.parent / "state/spool/gw1").iterdir()), "--reason", "r"))
+
+
+def case_drop_segment_a_dot_name(d):
+    def hide(c, inbox, entry):
+        (inbox / ".00000000000000000008.tmp").write_bytes(entry.read_bytes())
+
+    return drop_refused(d, "is not an inbox entry's path",
+                        lambda entry: (entry.with_name(".00000000000000000008.tmp"), "--reason", "r"), hide)
+
+
+def case_drop_segment_a_directory(d):
+    def swap(c, inbox, entry):
+        entry.unlink()
+        entry.mkdir()
+
+    return drop_refused(d, "is not a regular file, so the inbox did not store it; nothing moved", setup=swap)
+
+
+def case_drop_segment_a_fifo(d):
+    def swap(c, inbox, entry):
+        entry.unlink()
+        os.mkfifo(entry)
+
+    return drop_refused(d, "is not a regular file, so the inbox did not store it; nothing moved", setup=swap)
+
+
+def case_drop_segment_over_capture_max(d):
+    return drop_refused(d, "is more than CAPTURE_MAX", setup=lambda c, inbox, entry: entry.write_bytes(
+        b"x" * (hostspec.capture_const("CAPTURE_MAX") + 1)))
+
+
+def case_drop_segment_at_capture_max(d):
+    c, g, inbox, entry, nxt = stuck_entry(d)
+    data = b"x" * hostspec.capture_const("CAPTURE_MAX")
+    entry.write_bytes(data)
+    rc, out = c.monitor("drop-segment", entry, "--reason", "r")
+    return (rc == 0 and not entry.exists()
+            and (c.state / "quarantine" / entry.name).stat().st_size == len(data), out)
+
+
+def case_drop_segment_quarantine_holds_other_bytes(d):
+    c, g, inbox, entry, nxt = stuck_entry(d)
+    (c.state / "quarantine").mkdir()
+    (c.state / "quarantine" / entry.name).write_bytes(b"another entry's bytes")
+    before, data = c.snapshot(), entry.read_bytes()
+    ok, out = unchanged(c, before, *c.monitor("drop-segment", entry, "--reason", "r"), "exists with other bytes; "
+                        "nothing moved")
+    return (ok and entry.read_bytes() == data
+            and (c.state / "quarantine" / entry.name).read_bytes() == b"another entry's bytes", out)
+
+
+def case_drop_segment_completes_an_interrupted_drop(d):
+    """The copy is there already, with the entry's bytes: the drop goes on."""
+    c, g, inbox, entry, nxt = stuck_entry(d)
+    (c.state / "quarantine").mkdir()
+    (c.state / "quarantine" / entry.name).write_bytes(entry.read_bytes())
+    rc, out = c.monitor("drop-segment", entry, "--reason", "r")
+    return rc == 0 and not entry.exists() and os.listdir(c.state / "quarantine") == [entry.name], out
+
+
+def case_drop_segment_entry_replaced_while_read(d):
+    """Another file takes the entry's name after the read (the seam): it
+    stays; the copy and the cleared log have the bytes that were read."""
+    c, g, inbox, entry, nxt = stuck_entry(d)
+    data = entry.read_bytes()
+    rc, out = c.monitor("drop-segment", entry, "--reason", "r", "--test-hook", "replace")
+    cleared = json.loads(c.snapshot())["cleared"]
+    return (rc == 2 and "was replaced while it was read" in out and entry.exists() and entry.read_bytes() == b""
+            and (c.state / "quarantine" / entry.name).read_bytes() == data
+            and [x["segment"]["sha256"] for x in cleared] == [checksum(data)], out)
+
+
+def meta_refused(d, change) -> tuple:
+    c, rec, rc, out, url = recorded(d)
+    meta = json.loads((rec / "meta.json").read_text())
+    change(meta)
+    (rec / "meta.json").write_text(json.dumps(meta, indent=1, sort_keys=True) + "\n")
+    rc2, out2 = replay(c, rec, d / "replayed")
+    return (rc == 0 and rc2 == 2 and "meta.json is not a record's (version 1)" in out2
+            and not (d / "replayed").exists(), out2)
+
+
+def case_replay_a_record_of_another_version(d):
+    return meta_refused(d, lambda meta: meta.update(version=2))
+
+
+def case_replay_a_record_with_another_member(d):
+    return meta_refused(d, lambda meta: meta.update(audit_verify="/bin/true"))
+
+
+def case_replay_a_record_whose_url_is_of_no_log(d):
+    return meta_refused(d, lambda meta: meta.update(urls={"../../x": "http://log.example"}))
+
+
 CASES = [
+    # First: a cause added to a run with no gateway fails every such case, this one by name (T207).
+    ("a whole zero-item result: no cause (T121)", case_spool_child_zero_items),
     ("bundles accounted, the checkpoint advanced", case_bundles_accounted),
     ("a head equal to the checkpoint leaves it unchanged", case_head_unchanged),
     ("a grown log is consistent with the checkpoint", case_growth_consistent),
@@ -3451,7 +3960,6 @@ CASES = [
     ("a crashed spool child: other", case_spool_child_crashes),
     ("an empty spool result: other (T109)", case_spool_child_empty_result),
     ("a truncated spool result: other", case_spool_child_truncated_result),
-    ("a whole zero-item result: no cause (T121)", case_spool_child_zero_items),
     ("the spool child's process group is killed whole (T107)", case_spool_child_group_killed),
     ("a segment exactly at the spool quota is accepted", case_spool_quota_exactly),
     ("a segment one byte over the spool quota: spool-quota", case_spool_quota_one_byte_over),
@@ -3526,6 +4034,7 @@ CASES = [
     ("a lock that cannot be opened is a refusal", case_lock_that_cannot_be_opened),
     ("a conflict-flood segment offered again is counted once", case_conflict_flood_counts_a_segment_once),
     ("a segment refused at the quota, offered again, is counted once", case_spool_quota_counts_a_segment_once),
+    ("receive refuses an offset past the bytes held", case_receive_a_hole_in_the_generation),
     ("drop-segment quarantines the named inbox entry, records it, and the next segment flows", case_drop_segment),
     ("drop-segment refuses without a reason", case_drop_segment_without_a_reason),
     ("drop-segment of another name moves nothing", case_drop_segment_another_name),
@@ -3569,7 +4078,6 @@ CASES = [
     ("receive refuses a file without a segment header", case_receive_without_a_header),
     ("receive refuses a header whose length is not the bytes held", case_receive_length_mismatch),
     ("receive refuses nonce 0 past generation 0", case_receive_nonce_zero_past_generation_zero),
-    ("receive refuses an offset past the bytes held", case_receive_a_hole_in_the_generation),
     ("receive refuses a skipped generation", case_receive_a_skipped_generation),
     ("receive refuses an offset one byte inside the generation's header line", case_receive_an_offset_inside_the_header),
     ("receive takes an offset just past the header line", case_receive_an_offset_just_past_the_header),
@@ -3589,6 +4097,64 @@ CASES = [
     ("unaccounted, unrebuilt and mismatch are reported while the spool child crashes (T68)",
      case_log_side_findings_while_the_spool_child_crashes),
     ("unrebuilt is raised at exactly REBUILD_GRACE", case_unrebuilt_raised_at_exactly_the_grace),
+    ("drop-spool --from-entry: a lost generation: the stream begins again at the entry and the boot verifies (F202 A)",
+     case_drop_spool_from_entry_after_a_lost_generation),
+    ("drop-spool --from-entry: a lost entry: the run says gap, and reanchor at the next boot recovers (F202 B)",
+     case_drop_spool_from_entry_after_a_lost_entry),
+    ("drop-spool --from-entry records the read position, the held end, the entry's position and digest",
+     case_drop_spool_from_entry_records_what_is_given_up),
+    ("drop-spool --from-entry refuses an entry at exactly the held end: it continues the spool",
+     case_from_entry_at_the_held_end),
+    ("drop-spool --from-entry takes an entry one byte past the held end", case_from_entry_a_byte_past_the_held_end),
+    ("drop-spool --from-entry refuses offset 0 of the next generation: it continues the spool",
+     case_from_entry_the_next_generations_first_byte),
+    ("drop-spool --from-entry takes the next generation past its first byte",
+     case_from_entry_the_next_generation_past_its_first_byte),
+    ("drop-spool --from-entry refuses a copy of bytes held", case_from_entry_a_copy),
+    ("drop-spool --from-entry refuses a conflicting copy", case_from_entry_a_conflicting_copy),
+    ("drop-spool --from-entry refuses an entry that begins an empty spool", case_from_entry_into_an_empty_spool),
+    ("drop-spool --from-entry refuses while two streams are held", case_from_entry_with_two_streams),
+    ("drop-spool --from-entry refuses a file without a segment header", case_from_entry_without_a_header),
+    ("drop-spool --from-entry refuses another gateway's entry", case_from_entry_of_another_gateway),
+    ("drop-spool --from-entry refuses a --to that is not the entry's position", case_from_entry_at_another_position),
+    ("drop-spool --from-entry refuses without --to", case_from_entry_without_its_position),
+    ("drop-spool --from-entry refuses without a reason", case_from_entry_without_a_reason),
+    ("drop-spool --from-entry removes only the entry it read", case_from_entry_removes_only_the_entry_it_read),
+    ("replay refuses a record whose gateway is named by an absolute path, the directory unswept (S201)",
+     case_replay_a_gateway_named_by_an_absolute_path),
+    ("replay refuses a record whose gateway is named ../../victim, the directory unswept",
+     case_replay_a_gateway_named_upwards),
+    ("replay refuses a record whose gateway is named a/b", case_replay_a_gateway_named_with_a_slash),
+    ("replay refuses a record whose spool piece's file is ../x.seg", case_replay_a_piece_file_named_upwards),
+    ("replay refuses a record whose fleet is named ../x", case_replay_a_fleet_named_upwards),
+    ("replay refuses a record whose spool piece lies at a negative offset", case_replay_a_piece_at_a_negative_offset),
+    ("replay refuses a record whose state has other types: not a whole record, never a run",
+     case_replay_a_state_of_other_types),
+    ("replay refuses a record whose state is not JSON, nothing made", case_replay_a_state_that_is_not_json),
+    ("replay refuses a record one of whose files is a link", case_replay_a_linked_file_of_the_record),
+    ("replay refuses a new directory inside a monitor's state (S12)", case_replay_inside_a_monitor_state),
+    ("a live state whose gateway is named by a path is refused, the directory unswept",
+     case_state_gateway_named_by_a_path),
+    ("a state's gateway name of 63 characters is read", case_state_gateway_name_of_63_characters),
+    ("a state's gateway name of 64 characters is refused", case_state_gateway_name_of_64_characters),
+    ("RECORD_MAX bounds the run's and its spool children's answers together, to the byte (F207)",
+     case_record_bound_is_the_whole_records),
+    ("drop-segment refuses a spool file under the state directory", case_drop_segment_a_spool_piece),
+    ("drop-segment refuses a dot name", case_drop_segment_a_dot_name),
+    ("drop-segment refuses a directory", case_drop_segment_a_directory),
+    ("drop-segment refuses a FIFO", case_drop_segment_a_fifo),
+    ("drop-segment refuses a file one byte over CAPTURE_MAX", case_drop_segment_over_capture_max),
+    ("drop-segment takes a file of exactly CAPTURE_MAX", case_drop_segment_at_capture_max),
+    ("drop-segment refuses when the quarantine holds other bytes under the entry's name",
+     case_drop_segment_quarantine_holds_other_bytes),
+    ("drop-segment completes an interrupted drop whose copy has the entry's bytes",
+     case_drop_segment_completes_an_interrupted_drop),
+    ("drop-segment leaves an entry replaced while it was read, the copy and the cleared log kept",
+     case_drop_segment_entry_replaced_while_read),
+    ("replay refuses a record whose meta.json is of another version", case_replay_a_record_of_another_version),
+    ("replay refuses a record whose meta.json has another member", case_replay_a_record_with_another_member),
+    ("replay refuses a record whose meta.json names a log by no key hash", case_replay_a_record_whose_url_is_of_no_log),
+    ("ledger refuses when policy verify exits 0 without its verifies line", case_ledger_whose_verify_says_nothing),
 ]
 
 

@@ -631,7 +631,8 @@ fn a_line_with_no_newline_is_cut_and_rotated_at_max_line() {
 // ---------------------------------------------------------------- below the floor (F22, review 1 F2)
 
 /// A filesystem of `capacity` bytes that holds the current generation and
-/// nothing else.
+/// nothing else. The cases of a refusal give the reader a floor of 0, so
+/// only the refusal caps.
 fn free_in(capacity: u64) -> Free {
     Box::new(move |f| Ok(capacity.saturating_sub(f.metadata().map_err(|e| e.to_string())?.len())))
 }
@@ -652,7 +653,7 @@ fn a_refused_rotation_caps_the_generation_short_of_the_free_space_and_marks_the_
     let (input, heartbeats) = console(2000);
     assert!(input.len() as u64 > 2 * CAPACITY);
     let mut beats = Vec::new();
-    let mut w = Writer::with_free(cur.file.try_clone().unwrap(), 300, free_in(CAPACITY));
+    let mut w = Writer::with_free(cur.file.try_clone().unwrap(), 300, 0, free_in(CAPACITY));
     pump(&mut &input[..], &mut w, &mut beats, &mut || rotate(&d, &mut cur, 300, 1)).unwrap();
     let log = l.get(LOG).unwrap();
     // Half of what was free at the refusal stays free.
@@ -665,7 +666,7 @@ fn a_refused_rotation_caps_the_generation_short_of_the_free_space_and_marks_the_
 
     // A restarted reader knows nothing of the cap: it takes half of what
     // is left, never the rest.
-    let mut w = Writer::with_free(cur.file.try_clone().unwrap(), 300, free_in(CAPACITY));
+    let mut w = Writer::with_free(cur.file.try_clone().unwrap(), 300, 0, free_in(CAPACITY));
     pump(&mut &input[..], &mut w, &mut beats, &mut || rotate(&d, &mut cur, 300, 1)).unwrap();
     let again = l.get(LOG).unwrap();
     assert!(again.len() > log.len() && (again.len() as u64) < CAPACITY, "{} then {}", log.len(), again.len());
@@ -684,7 +685,7 @@ fn a_granted_rotation_lifts_the_cap_and_the_next_generation_counts_the_dropped_b
     let (low, back) = input.split_at(input.len() / 2);
     let free = std::rc::Rc::new(std::cell::Cell::new(4000));
     let reader_free = free.clone();
-    let mut w = Writer::with_free(cur.file.try_clone().unwrap(), 300, Box::new(move |_| Ok(reader_free.get())));
+    let mut w = Writer::with_free(cur.file.try_clone().unwrap(), 300, 0, Box::new(move |_| Ok(reader_free.get())));
     for chunk in low.chunks(37) {
         w.feed(chunk, &mut || rotate(&d, &mut cur, 300, 100)).unwrap();
     }
@@ -718,6 +719,66 @@ fn a_granted_rotation_lifts_the_cap_and_the_next_generation_counts_the_dropped_b
     }
     let last = l.get(LOG).unwrap();
     assert!(cur.generation == g && last.ends_with(FULL_MARK) && last.len() < 1000, "{} bytes", last.len());
+}
+
+#[test]
+fn below_the_floor_the_cap_holds_from_the_first_byte_without_a_refusal() {
+    // Review 2: a filesystem smaller than the threshold, which no request
+    // ever reaches.
+    const CAPACITY: u64 = 20_000;
+    let l = Logs::seeded("early", Some(b""));
+    let cur = start(&l.dir()).unwrap();
+    let (input, heartbeats) = console(2000);
+    assert!(input.len() as u64 > 2 * CAPACITY);
+    let mut beats = Vec::new();
+    let mut w = Writer::with_free(cur.file.try_clone().unwrap(), u64::MAX, CAPACITY + 1, free_in(CAPACITY));
+    pump(&mut &input[..], &mut w, &mut beats, &mut || Ok(None)).unwrap();
+    let log = l.get(LOG).unwrap();
+    assert!(log.len() as u64 <= CAPACITY / 2, "the generation took {} of {CAPACITY} bytes", log.len());
+    assert!(log.ends_with(FULL_MARK), "no marker where the drop began");
+    assert!(input.starts_with(&log[..log.len() - FULL_MARK.len()]));
+    assert_eq!(beats.len(), heartbeats);
+}
+
+#[test]
+fn exactly_the_floor_free_caps_nothing_and_one_byte_less_caps() {
+    let (input, _) = console(200);
+    for (name, free, whole) in [("flooreq-w", 1000, true), ("floorlt-w", 999, false)] {
+        let l = Logs::seeded(name, Some(b""));
+        let cur = start(&l.dir()).unwrap();
+        let mut w = Writer::with_free(cur.file.try_clone().unwrap(), u64::MAX, 1000, Box::new(move |_| Ok(free)));
+        pump(&mut &input[..], &mut w, &mut Vec::new(), &mut || Ok(None)).unwrap();
+        let log = l.get(LOG).unwrap();
+        assert_eq!(log == input, whole, "{free} free: {} of {} bytes", log.len(), input.len());
+        assert!(whole || log.ends_with(FULL_MARK));
+    }
+}
+
+#[test]
+fn below_the_threshold_the_cap_lifts_in_place_once_the_floor_is_free() {
+    let l = Logs::seeded("early-lift", Some(b""));
+    let cur = start(&l.dir()).unwrap();
+    let (input, _) = console(600);
+    let (low, back) = input.split_at(input.len() / 2);
+    let free = std::rc::Rc::new(std::cell::Cell::new(999));
+    let reader_free = free.clone();
+    let mut w = Writer::with_free(cur.file.try_clone().unwrap(), u64::MAX, 1000, Box::new(move |_| Ok(reader_free.get())));
+    for chunk in low.chunks(37) {
+        w.feed(chunk, &mut || Ok(None)).unwrap();
+    }
+    assert!(l.get(LOG).unwrap().ends_with(FULL_MARK));
+    free.set(1000);
+    for chunk in back.chunks(37) {
+        w.feed(chunk, &mut || Ok(None)).unwrap();
+    }
+    // The gap is counted in the same generation, and then nothing is lost.
+    let got = l.get(LOG).unwrap();
+    let at = got.windows(FULL_MARK.len()).position(|x| x == FULL_MARK).unwrap();
+    let rest = got[at + FULL_MARK.len()..].strip_prefix(b"\nkozane-vm: ").unwrap();
+    let digits = rest.iter().position(|b| !b.is_ascii_digit()).unwrap();
+    let dropped: usize = std::str::from_utf8(&rest[..digits]).unwrap().parse().unwrap();
+    let rest = rest[digits..].strip_prefix(b" console bytes dropped while the log was full\n").unwrap();
+    assert_eq!((&got[..at], rest), (&input[..at], &input[at + dropped..]));
 }
 
 // ---------------------------------------------------------------- the threshold (T117)

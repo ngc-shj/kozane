@@ -325,15 +325,26 @@ fn free_bytes(dir: &Path) -> u64 {
 #[test]
 fn below_the_free_space_floor_the_log_stops_before_its_filesystem_is_full() {
     // Review 1 F2, on a filesystem smaller than the launcher's floor: the
-    // dev container's /dev/shm (64 MiB). Every rotation is refused there,
-    // and the console is more than the filesystem holds. Elsewhere the
+    // dev container's /dev/shm (64 MiB; from 8 MiB, below the rotation
+    // threshold, review 2). Every rotation is refused there, or none is
+    // asked for, and the console is more than the filesystem holds. Elsewhere the
     // case has no such filesystem and proves nothing (rotate/tests.rs
     // holds the same case over a counted one).
     let shm = Shm(PathBuf::from(format!("/dev/shm/kozane-vm-it-{}-floor", std::process::id())));
-    let _ = std::fs::remove_dir_all(&shm.0);
+    // A killed run's directory (its Drop never ran) holds the space this
+    // case measures: every one goes, whatever its pid.
+    for stale in std::fs::read_dir("/dev/shm").into_iter().flatten().flatten() {
+        let name = stale.file_name().to_string_lossy().into_owned();
+        if name.starts_with("kozane-vm-it-") && name.ends_with("-floor") {
+            let _ = std::fs::remove_dir_all(stale.path());
+        }
+    }
     let free = free_bytes(Path::new("/dev/shm"));
     if std::fs::create_dir_all(shm.0.join("kozane")).is_err() || !(8 << 20..layout::capture::CAPTURE_MAX * 2).contains(&free) {
-        eprintln!("skipped: /dev/shm is no filesystem below the free-space floor ({free} bytes free)");
+        // A skip is asked for, never silent: the run would count as passed.
+        let skipped = format!("skipped: /dev/shm is no filesystem below the free-space floor ({free} bytes free)");
+        assert!(std::env::var_os("KOZANE_TEST_NO_SMALL_FS").is_some(), "{skipped}; set KOZANE_TEST_NO_SMALL_FS to skip it");
+        eprintln!("{skipped}");
         return;
     }
     set_tree_modes(&shm.0);
@@ -350,7 +361,8 @@ fn below_the_free_space_floor_the_log_stops_before_its_filesystem_is_full() {
     let log = text(&out);
     assert!(out.status.success(), "the boot failed on a full log:\n{log}");
     let console = std::fs::read(logs.join("console.log")).unwrap();
-    assert!((console.len() as u64) < free, "the log took all {free} bytes: {}", console.len());
+    // Half of what was free stays free.
+    assert!(console.len() as u64 <= free / 2, "the log took {} of {free} bytes", console.len());
     assert!(console.len() as u64 > free / 4, "{} bytes of {free}", console.len());
     assert!(console.ends_with(b"\nkozane-vm: console log full; dropping console output until it is rotated\n"));
     assert!(!logs.join("console.log.0").exists());

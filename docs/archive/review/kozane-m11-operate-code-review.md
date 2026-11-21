@@ -849,3 +849,53 @@ deviation log under "(review 1)".
 ### Not red-proved
 - The lock's non-blocking flag: a blocking lock deadlocks the contended case rather than failing it.
 - What only the real rehearsal shows is listed in the groups' reports: leg 4's rotation count under KVM, leg 3 in the image, the stub unit under real systemd, `MemoryMax=512M` against a 64 MiB segment, the half-of-free cap on the real log filesystem.
+
+# Round 2
+
+Base: main...e9d7b78, three experts, on review(1)'s fixes and slice 9
+(86d3b76). Round 1 is resolved except F3 (continuing as F202), A2 / T7
+(F203, T205), S2 in part (S202) and T2's residue (T202); every other
+round-1 finding was confirmed fixed by the reviewer of its perspective.
+
+| ID | Sev | Finding | Disposition |
+|---|---|---|---|
+| S201 | Major | `sigsum-monitor replay` trusts the names in a record's state: a crafted record deletes and reads files outside the new directory | `load_state` checks every name (`name_problem`) for every command; replay copies the record through safecopy into a private directory and reads only the copy; a NEW_DIR inside monitor state is refused |
+| F201 | Major | At the shipper's one-minute cadence the inbox's count cap is reached every hour: no tick is a heartbeat, the shipper's unit fails 28 times an hour | `INBOX_ENTRIES` (120) per gateway derived from host-setup's ship timer and the tick calendar; a per-gateway byte share of `32 * CAPTURE_MAX`; at most 32 gateways; `INBOX_FS` 2413 MiB; `install` refuses when the relation fails; the period is hostspec's `SHIP_PERIOD_S` |
+| F202 | Major | A hole after skip-generation is refused forever; the runbook's recovery did not exist | `sigsum-monitor drop-spool GATEWAY --to GEN:OFFSET --from-entry ENTRY --reason`: takes only that gateway's refused hole entry, restarts the stream there, records it in the cleared log; capture-ship, host.md and the runbook point at it |
+| F203 | Major | Leg 4's known-hosts check looks for ssh's refusal in the first 256 bytes of stderr, which hold OpenSSH's warning banner | capture-ship keeps the last 256 bytes of ssh's stderr in its refusal; the harness matches capture-ship's own `KNOWN_OK`; transcripts re-pinned from the producer |
+| F204 | Major | Leg 7 counts the stub's deliveries without the OnFailure alert its own failed tick triggers | `tick()` waits (bounded, no sleep) for the alert in the stub's records and the OnFailure unit inactive; `assert_notifier` requires the two requests in order |
+| S202 | Minor | Legs 1–3's monitor runs with the invoking user's groups and privileges | dedicated account `kozane-rehearsal-legs-mon` (59985); `setpriv --clear-groups --no-new-privs`, a self-check (`CONFINED`) before the monitor runs; leg 3's docker step `--cap-drop ALL`, no-new-privileges |
+| S203 | Minor | D18's tag check is weaker than the tag list's | `ssh-keygen -Y verify -I … -n git` over the split tag object, like the list |
+| S204 | Minor | P48 matches only `StrictHostKeyChecking=no` and `UserKnownHostsFile=/dev/null`, case-sensitively | case-insensitive, any separator, any value but `yes`; fixtures |
+| F205 | Minor | Shipper states with no exit (no state yet, a generation's file gone) | `restart --reason`; `skip-generation` without state |
+| F206 | Minor | Leg 7 leaves pending acceptances the tick reports as causes | `standing_keys` clears pending ids the tick reported; one still awaiting its checkpoint is kept |
+| F207 | Minor | RECORD_MAX does not bound a record with several spool children | the record is re-counted after each child; a child's `incomplete` mark is adopted |
+| F208 | Minor | D18's re-run after a success dies on its own leftovers with no next step | docker/Makefile removes its temporaries; deploy.md names the next step |
+| T201 | Major | Five drop-segment refusals and replay's meta.json check survive their removal | deny and allow cases and mutants for each |
+| T202 | Minor | review(1) refusals no case fails for; T2's residue | cases and mutants (monitorhost, ledger, rehearse-deploy, capture-ship, host-setup) |
+| T203 | Minor | Two needles are a generic crash line (`TimeoutExpired`) | named needles; the cases evaluated |
+| T204 | Minor | The launcher's small-filesystem test skips silently | a skip fails unless `KOZANE_TEST_NO_SMALL_FS`; stale floors removed. It exposed a launcher defect (below): fixed |
+| T205 | Minor | Three hand-derived transcripts drift | built from their producers (nodehost retire-package, release.py, sigsum-submit) on every regenerate |
+| T206 | Minor | The crashed-group rule missing in slice 9's suite and four others | applied |
+| T207 | Minor | Needles that are not the first failing line | repointed |
+| T208 | Minor | An 8 s wall-clock window | removed |
+| R2-L | Major | (from T204) On a log filesystem with less free space than the floor, the launcher writes past it until the next rotation is refused | serial.rs measures free space before every write while uncapped and caps at size + free/2 below the floor; a granted rotation lifts the cap; three unit tests |
+
+Gates at the fix: `make host transparency lint unit pins` green,
+`check-selftest --dry` 1370 of 1370; check-selftest gains the round's
+mutants (1343 entries). The fixes' deviations are in the deviation log
+under "(review 2)".
+
+Not red-proved, owed to the real rehearsal (C8) or production (C9):
+- the 2413 MiB inbox image's ext4 overhead on the monitor host;
+- `skip-generation` → `drop-spool --from-entry` on a real gateway;
+- the dedicated rehearsal account on the real host (ids above SYS_UID_MAX,
+  reading the root-owned tree), and `/dev/tty`/stdin under the real `sudo`;
+- the tick's OnFailure chain under real systemd;
+- capture-ship's line against a real sshd's changed-key refusal;
+- D18's split verification against a tag signed by the owner's hardware key;
+- the launcher's below-floor cap on the real log filesystem;
+- the transcripts still hand-derived: the QEMU console, kozane-vm's
+  pin-firmware lines, `provision nv`, v0.3.0's `release.py: verified`,
+  `monitorhost install --prefix`;
+- round 1's list above, unchanged.

@@ -47,6 +47,7 @@ import re
 import secrets
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -58,10 +59,16 @@ sys.path.insert(0, str(ROOT / "tests/tools"))
 import gate_fixture as GF  # noqa: E402
 
 TREE_FILES = ("tools/monitorhost", "tools/hostspec.py", "tools/safecopy.py", "tools/sigsum-monitor",
-              "tools/capture-ship", "crates/layout/src/lib.rs")
+              "tools/capture-ship", "tools/host-setup", "crates/layout/src/lib.rs")
 UID, GID = os.getuid(), os.getgid()
 CAPTURE_MAX = 64 << 20
-INBOX_MAX = 32
+# The inbox's bounds per gateway, written here: 120 entries (twice the 60
+# segments a one-minute shipper sends between two hourly ticks) and a share
+# of 32 segments' bytes; an entry is counted in 4096-byte blocks.
+INBOX_ENTRIES = 120
+INBOX_BYTES = 32 * CAPTURE_MAX
+INBOX_GATEWAYS = 32
+BLOCK = 4096
 TOKEN = "SYNTHETIC-token-" + secrets.token_hex(16)
 FID = "0123456789abcdef"
 
@@ -109,7 +116,7 @@ elif name == "useradd":
 elif name == "findmnt":
     sys.exit(0 if s.get("mounted") else 1)
 elif name == "systemctl" and argv[:2] == ["enable", "--now"] and argv[2].endswith(".mount"):
-    s["mounted"] = True
+    s["mounted"] = not conf.get("mount_fails")
 elif name == "fallocate":
     pathlib.Path(argv[-1]).write_bytes(b"")
 elif name == "sshd":
@@ -228,11 +235,19 @@ class World:
     def entries(self) -> list:
         return sorted(os.listdir(self.p("/var/spool/kozane/inbox/segments")))
 
-    def put_entry(self, name: str, data: bytes = None) -> pathlib.Path:
+    def put_entry(self, name: str, data: bytes = None, size: int = None) -> pathlib.Path:
         p = self.p("/var/spool/kozane/inbox/segments") / name
         p.write_bytes(segment() if data is None else data)
+        if size is not None:
+            os.truncate(p, size)
         p.chmod(0o640)
         return p
+
+    def fill(self, n: int, gateway: str = "gw1", size: int = None):
+        """`n` entries of `gateway` as earlier receives left them, numbered
+        past any the counter gives; `size`: each a sparse file that long."""
+        for i in range(n):
+            self.put_entry(f"{5000 + len(self.entries()):020d}.{gateway}.seg", segment(gateway), size)
 
     def mon_calls(self) -> list:
         return [json.loads(x) for x in self.mon_log.read_text().splitlines()] if self.mon_log.exists() else []
@@ -380,8 +395,19 @@ def case_matrix(base) -> list:
                     rc == 0 and w.entries() == [] and len(d) == 1 and "kind=heartbeat" in d[0]
                     and w.mon_calls()[-2][:2] == ["receive", "gw1"], text + repr(d)))
 
-        for i in range(INBOX_MAX):
-            w.receive(segment())
+        # Review 2 F201: an hour of production. The shipper's timer runs
+        # it every minute and an idle gateway prints a line a minute.
+        results = [w.receive(segment(body=b"audit: Heartbeat ticks=%d seq=%d\n" % (i, i), offset=40 * i))[0]
+                   for i in range(60)]
+        held = len(w.entries())
+        n = len(w.deliveries())
+        rc, text = w.tick()
+        d = w.deliveries()[n:]
+        out.append(("matrix: the 60 segments a one-minute shipper sends between two ticks are stored, and the tick "
+                    "is a heartbeat", results == [0] * 60 and held == 60 and rc == 0 and len(d) == 1
+                    and "kind=heartbeat" in d[0] and w.entries() == [], repr(results) + text + repr(d)))
+
+        w.fill(INBOX_ENTRIES)
         rc_over, _, err_over = w.receive(segment())
         n = len(w.deliveries())
         rc, text = w.tick()
@@ -622,6 +648,27 @@ def case_units(base) -> list:
     why = mh.budget_problem(with_start(3600), timer, account, spool, mh.NOTIFY_TIMEOUT)
     out.append(("T101 deny: TimeoutStartSec equal to the period is refused",
                 why is not None and "is not below the timer's period" in why, str(why)))
+
+    # Review 2 F201: the inbox's entries against both rendered timers.
+    ship = mh.ship_timer()
+    out.append(("F201: the rendered timers (the shipper's every minute, the tick's hourly) hold the inbox's entries",
+                "\nOnUnitActiveSec=60s\n" in ship and mh.INBOX_ENTRIES == INBOX_ENTRIES
+                and mh.inbox_problem(ship, timer, mh.INBOX_ENTRIES) is None, ship))
+    why = mh.inbox_problem(ship, timer, 32)
+    out.append(("F201 deny: a one-minute shipper against 32 entries is refused",
+                why is not None and "the inbox takes 32 entries of a gateway" in why, str(why)))
+    why = mh.inbox_problem(ship, timer, INBOX_ENTRIES - 1)
+    out.append(("F201 deny: one entry under twice the shipper's runs between two ticks is refused",
+                why is not None and "sends one every 60 s and the ticks are 3600 s apart: not twice the segments" in why,
+                str(why)))
+    out.append(("F201: a shipper every 30 s needs 240 entries, and has them",
+                mh.inbox_problem(ship.replace("=60s\n", "=30s\n"), timer, 240) is None
+                and mh.inbox_problem(ship.replace("=60s\n", "=30s\n"), timer, 239) is not None, ""))
+    why = [mh.inbox_problem(text, timer, INBOX_ENTRIES) for text in (
+        ship.replace("OnUnitActiveSec=60s\n", ""), ship.replace("=60s\n", "=1fortnight\n"),
+        ship.replace("=60s\n", "=0\n"))]
+    out.append(("F201 deny: a shipper's timer without one period this tool reads is refused",
+                all(w is not None and "needs one OnUnitActiveSec=" in w for w in why), repr(why)))
     return out
 
 
@@ -650,29 +697,43 @@ def case_receive(base) -> list:
                 names == [(0, True)] * 5 and w.entries() == [f"{n:020d}.gw1.seg" for n in range(1, 7)]
                 and not pwned.exists() and not (w.base / "x").exists(), repr(names) + repr(w.entries())))
 
+    # Review 2 F201: the count cap is each gateway's own, whatever the
+    # number of gateways (two here).
     w = World(base, "receive-cap")
-    results = [w.receive(segment())[0] for _ in range(INBOX_MAX)]
+    w.keys("gw1", "gw2")
+    w.fill(INBOX_ENTRIES - 1)
+    rc1, so1, se1 = w.receive(segment())
+    taken = len(w.entries())
     rc, so, se = w.receive(segment())
-    out.append(("receive: the count cap: INBOX_MAX entries are taken", results == [0] * INBOX_MAX
-                and len(w.entries()) == INBOX_MAX, repr(results)))
+    out.append(("receive: the count cap: a gateway's INBOX_ENTRIES-th entry is taken, among two gateways",
+                rc1 == 0 and taken == INBOX_ENTRIES, so1 + se1))
     out.append(("receive deny: one over the count cap is refused and counted",
-                rc == 1 and "the most it takes" in se and len(w.entries()) == INBOX_MAX
+                rc == 1 and f"the most it takes of one ({INBOX_ENTRIES})" in se and len(w.entries()) == INBOX_ENTRIES
                 and w.p("/var/spool/kozane/inbox/state/refused").read_text() == "1\n", se))
+    rc, so, se = w.receive(segment("gw2"), "gw2")
+    out.append(("receive: the other gateway's segment is stored while the first one's count is full",
+                rc == 0 and sum(n.endswith(".gw2.seg") for n in w.entries()) == 1, so + se))
 
-    # Review 1 S5: with two gateways each has half the inbox, and a full
-    # half leaves the other gateway's alone.
+    # Review 1 S5, review 2 F201: with two gateways each has half the
+    # inbox's bytes, and a full half leaves the other gateway's alone.
     w = World(base, "receive-share")
     w.keys("gw1", "gw2")
-    results = [w.receive(segment())[0] for _ in range(INBOX_MAX // 2)]
+    share = INBOX_BYTES // 2
+    w.fill(share // CAPTURE_MAX - 1, size=CAPTURE_MAX)
+    w.fill(1, size=CAPTURE_MAX - BLOCK)
+    rc1, so1, se1 = w.receive(segment())
+    taken = len(w.entries())
     rc, so, se = w.receive(segment())
-    out.append(("receive: a gateway's share of the cap (half of it between two gateways) is taken",
-                results == [0] * (INBOX_MAX // 2) and len(w.entries()) == INBOX_MAX // 2, repr(results)))
-    out.append(("receive deny: one over a gateway's share is refused and counted",
-                rc == 1 and f"the most it takes of one ({INBOX_MAX // 2} of {INBOX_MAX})" in se
-                and len(w.entries()) == INBOX_MAX // 2, se))
+    out.append(("receive: a gateway's byte share (half the inbox between two gateways) is taken to its last block",
+                rc1 == 0 and taken == share // CAPTURE_MAX + 1, so1 + se1))
+    out.append(("receive deny: one block over a gateway's byte share is refused and counted",
+                rc == 1 and f"past the gateway's share of the inbox ({share} of {INBOX_BYTES} bytes)" in se
+                and len(w.entries()) == share // CAPTURE_MAX + 1
+                and w.p("/var/spool/kozane/inbox/state/refused").read_text() == "1\n", se))
     rc, so, se = w.receive(segment("gw2"), "gw2")
     out.append(("receive: the other gateway's segment is stored while the first one's share is full",
-                rc == 0 and w.entries()[-1].endswith(".gw2.seg") and len(w.entries()) == INBOX_MAX // 2 + 1, so + se))
+                rc == 0 and sum(n.endswith(".gw2.seg") for n in w.entries()) == 1
+                and len(w.entries()) == share // CAPTURE_MAX + 2, so + se))
     w = World(base, "receive-keys")
     w.keys("gw2")
     rc, so, se = w.receive(segment())
@@ -685,12 +746,11 @@ def case_receive(base) -> list:
     # Review 1 F13: a temp file a killed receive left.
     w = World(base, "receive-temp")
     segs = w.p("/var/spool/kozane/inbox/segments")
-    for n in range(INBOX_MAX - 1):
-        w.receive(segment())
+    w.fill(INBOX_ENTRIES - 1)
     (segs / f".{99:020d}.tmp").write_bytes(b"half a segment")
     rc, so, se = w.receive(segment())
     out.append(("receive: a dead receive's temp file is removed and takes no place in the inbox",
-                rc == 0 and len(w.entries()) == INBOX_MAX and not any(n.startswith(".") for n in os.listdir(segs)),
+                rc == 0 and len(w.entries()) == INBOX_ENTRIES and not any(n.startswith(".") for n in os.listdir(segs)),
                 se + repr(os.listdir(segs))))
 
     w = World(base, "receive-size")
@@ -854,6 +914,11 @@ def case_install(base) -> list:
                 and i.p("/etc/kozane/notify/notify.conf").stat().st_mode & 0o777 == 0o400
                 and i.p("/etc/kozane/notify").stat().st_mode & 0o777 == 0o700
                 and not any(TOKEN in c for c in calls), "\n".join(calls)))
+    # Under a tenth of an ext4 image is the filesystem's own and root's:
+    # 2413 MiB made leaves kozane-inbox more than these 2112.
+    out.append(("install: the inbox's image holds every gateway's share, a segment being written and ext4's own part",
+                f"fallocate -l {(INBOX_BYTES + CAPTURE_MAX) * 8 // 7 >> 20}M $ROOT/var/lib/kozane-inbox.img" in calls
+                and "fallocate -l 2413M " in "\n".join(calls), "\n".join(calls)))
     out.append(("install: the inbox on its own filesystem, its segments setgid, the units enabled",
                 "systemctl enable --now var-spool-kozane-inbox.mount" in calls
                 and any(c.startswith("mkfs.ext4") for c in calls)
@@ -1440,15 +1505,15 @@ def case_ship_key_file(base) -> list:
                 (i.w.base / "gw1.pub").stat().st_size == 4096 and rc == 0, text))
     i = Install(base, "ship-key-many")
     extra = []
-    for n in range(INBOX_MAX):
+    for n in range(INBOX_GATEWAYS):
         key, fp = ed25519_pub(100 + n)
         (i.w.base / f"more{n}.pub").write_text(key)
         extra += ["--ship-key", f"more{n}", str(i.w.base / f"more{n}.pub"), fp]
     rc, text = i.run(*extra)
-    out.append(("install deny: more gateways than the inbox has entries, nothing written",
-                rc == 1 and f"{INBOX_MAX + 1} gateways" in text and changing(i.calls()) == [], text))
+    out.append(("install deny: more gateways than the inbox's bytes give a whole segment each, nothing written",
+                rc == 1 and f"{INBOX_GATEWAYS + 1} gateways" in text and changing(i.calls()) == [], text))
     rc, text = i.run(*extra[:-4], "--dry-run")
-    out.append(("install: as many gateways as the inbox has entries (paired)", rc == 0, text))
+    out.append(("install: as many gateways as the inbox's bytes give a whole segment each (paired)", rc == 0, text))
     return out
 
 
@@ -1586,8 +1651,12 @@ def case_guards(base) -> list:
     def notify_refused(name: str, prepare) -> tuple:
         w = World(base, name)
         prepare(w)
-        r = subprocess.run([sys.executable, "-B", str(w.tree / "tools/monitorhost"), "notify", "--deliver-file",
-                            str(w.notified), *w.seam()], capture_output=True, text=True, timeout=60)
+        try:
+            r = subprocess.run([sys.executable, "-B", str(w.tree / "tools/monitorhost"), "notify", "--deliver-file",
+                                str(w.notified), *w.seam()], capture_output=True, text=True, timeout=10)
+        except subprocess.TimeoutExpired:
+            # A notifier that was not refused listens for ever; the run has killed it.
+            return w, None, "still listening after 10 s"
         return w, r.returncode, r.stdout + r.stderr
 
     w, rc, text = notify_refused("guard-sockdir", lambda w: w.p("/run/kozane-notify").chmod(0o755))
@@ -1675,6 +1744,88 @@ def case_install_guards(base) -> list:
     out.append(("install deny (T86): deadlines that sum to TimeoutStartSec refuse the install",
                 *refused("guard-budget", "the tick's budget (D5): ACCOUNT_DEADLINE 900 + SPOOL_DEADLINE 2520 + "
                          "NOTIFY_TIMEOUT 120 = 3540 s is not below TimeoutStartSec=3540", slow_spool)))
+    def fast_ship(i):
+        # The shipper's timer, as install reads it from the tree it runs.
+        p = i.w.tree / "tools/host-setup"
+        text = p.read_text()
+        assert text.count("\nOnUnitActiveSec={H.SHIP_PERIOD_S}s\n") == 1
+        p.write_text(text.replace("\nOnUnitActiveSec={H.SHIP_PERIOD_S}s\n", "\nOnUnitActiveSec=20s\n"))
+
+    out.append(("install deny (F201): a shipper that outruns the inbox's entries refuses the install",
+                *refused("guard-inbox", "the inbox's entries: the inbox takes 120 entries of a gateway; its shipper "
+                         "sends one every 20 s and the ticks are 3600 s apart", fast_ship)))
+    i = Loopback(base, "guard-inbox-loop")
+    fast_ship(i)
+    before = GF.snapshot(i.root)
+    rc, text = i.install()
+    out.append(("install --prefix deny (F201): the same shipper refuses the loopback's install, nothing written",
+                rc == 1 and "the inbox's entries:" in text and i.calls() == []
+                and {k: v for k, v in GF.snapshot(i.root).items() if "launcher-ran" not in k}
+                == {k: v for k, v in before.items() if "launcher-ran" not in k}, text))
+    # Review 2 T202: the refusals no case failed for.
+    def no_deadline(i):
+        p = i.w.tree / "tools/sigsum-monitor"
+        text = p.read_text()
+        assert text.count("\nSPOOL_DEADLINE = 1800\n") == 1
+        p.write_text(text.replace("\nSPOOL_DEADLINE = 1800\n", "\nSPOOL_DEADLINE_S = 1800\n"))
+
+    out.append(("install deny: a sigsum-monitor whose constants this tool cannot read",
+                *refused("guard-consts", "does not define SPOOL_DEADLINE as this tool reads it", no_deadline)))
+    out.append(("install deny: a group that exists with another gid",
+                *refused("guard-gid", "group kozane-mon exists with gid 4242, not 50000",
+                         group_line("kozane-mon:x:4242:\n"))))
+    out.append(("install deny: a --ship-key gateway that is no gateway name",
+                *refused("guard-ship-name", "--ship-key 'Gw2' is not a gateway name",
+                         lambda i: ("--ship-key", "Gw2", str(i.w.base / "gw1.pub"), i.fp))))
+    out.append(("install deny: a checkout whose path a forced command would need quoted",
+                *refused("guard tree", "has a character a forced command or ExecStart= would need quoted")))
+    i = Install(base, "guard-mkdir-link")
+    elsewhere = i.w.base / "elsewhere"
+    elsewhere.mkdir(mode=0o755)
+    i.p("/var/lib/kozane-mon").symlink_to(elsewhere)
+    rc, text = i.run()
+    out.append(("install deny: a directory to make that is a link is refused, its target left alone",
+                rc == 1 and "/var/lib/kozane-mon is not a directory" in text and os.listdir(elsewhere) == []
+                and stat.S_IMODE(elsewhere.stat().st_mode) == 0o755 and not i.p("/etc/kozane/notify").exists(), text))
+    i = Install(base, "guard-mkdir-file")
+    i.p("/var/lib/kozane-inbox").write_text("a file\n")
+    rc, text = i.run()
+    out.append(("install deny: a directory to make that is a file is refused, the file left alone",
+                rc == 1 and "/var/lib/kozane-inbox is not a directory" in text
+                and i.p("/var/lib/kozane-inbox").read_text() == "a file\n", text))
+    i = Install(base, "guard-mount")
+    i.conf.write_text(json.dumps({**json.loads(i.conf.read_text()), "mount_fails": True}))
+    rc, text = i.run()
+    out.append(("install deny: the inbox not mounted after its unit started: nothing is made inside it",
+                rc == 1 and "/var/spool/kozane/inbox is not mounted after var-spool-kozane-inbox.mount started" in text
+                and not i.p("/var/spool/kozane/inbox/segments").exists() and not i.p("/etc/kozane").exists(), text))
+    i = Loopback(base, "guard-uid-loop")
+    rc, text = i.install(uid_base=999)
+    out.append(("install --prefix deny: --uid-base 999",
+                rc == 1 and "--uid-base 999 is outside 1000-60000" in text and i.calls() == [], text))
+    i = Loopback(base, "guard-hostkey-loop")
+    for name, data in (("ssh_host_ed25519_key", "not a key\n"), ("ssh_host_ed25519_key.pub", "ssh-rsa AAAA x\n")):
+        GF.put(i.root, f"{i.prefix}/etc/ssh/{name}", data.encode(), 0o600)
+    rc, text = i.install()
+    out.append(("install --prefix deny: a host key that is not one ssh-ed25519 key is refused and left as it is",
+                rc == 1 and "are not one ssh-ed25519 host key; remove both to make a new one" in text
+                and i.text("/etc/ssh/ssh_host_ed25519_key.pub") == "ssh-rsa AAAA x\n"
+                and not any(c.startswith("ssh-keygen") for c in i.calls()), text))
+    i = Loopback(base, "guard-prefix-quote", prefix=PREFIX + ",x")
+    rc, text = i.install()
+    out.append(("install --prefix deny: a prefix a forced command would need quoted",
+                rc == 1 and "has a character a forced command or ExecStart= would need quoted" in text
+                and i.calls() == [], text))
+    w = World(base, "guard-count")
+    w.p("/var/spool/kozane/inbox/state/refused").write_text("many\n")
+    rc, so, se = w.receive(segment("gw2"))
+    w.p("/var/spool/kozane/inbox/state/counter").write_text("-1\n")
+    rc2, so2, se2 = w.receive(segment())
+    out.append(("receive deny: a refusal count, and a counter, that is no count: refused, nothing stored or rewritten",
+                rc == 1 and "the inbox's refused is not a count" in se and rc2 == 1
+                and "the inbox's counter is not a count" in se2 and w.entries() == []
+                and w.p("/var/spool/kozane/inbox/state/refused").read_text() == "many\n", se + se2))
+
     i = Loopback(base, "guard-budget-loop")
     slow_spool(i)
     before = GF.snapshot(i.root)
@@ -1695,14 +1846,16 @@ def main() -> int:
                      case_wsl, case_loopback, case_loopback_gate, case_loopback_flags, case_tick_state_durable,
                      case_tick_custodian, case_evidence, case_ship_key_file, case_guards, case_install_guards):
             try:
-                results += case(base)
-            except Exception as e:  # a fixture that breaks is that function's failing line, not a lost suite
-                results.append((f"{case.__name__}: {type(e).__name__}: {e}", False, ""))
+                got = case(base)
+            except (Exception, SystemExit) as e:  # a fixture that breaks, or exits, is that function's failing line
+                got = [(f"{case.__name__}: {type(e).__name__}: {e}", False, "")]
                 broken = True
-    bad = 0
-    for name, ok, text in results:
-        bad += not ok
-        print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f"\n  {str(text).strip()[:3000]}"))
+            # Printed as they come: a later function that takes the process down loses no earlier line.
+            for name, ok, text in got:
+                print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f"\n  {str(text).strip()[:3000]}"),
+                      flush=True)
+            results += got
+    bad = sum(not ok for _, ok, _ in results)
     # A function that broke gave none of its cases: no count line, so the
     # manifest's count cannot be met by the cases that did run.
     if not broken:

@@ -10,12 +10,15 @@
 //! the rest into the new generation. With no newline it waits up to
 //! `capture::MAX_LINE` past the threshold, then cuts the line with `CUT_MARKER`.
 //!
-//! The guest chooses how much it prints, so a generation is capped. A
-//! refused rotation (the launcher's free-space floor) sets the cap: the
-//! generation's size then, plus half of what the reader's own `fstatvfs`
-//! says is free, so the cap is reached before the filesystem is full
+//! The guest chooses how much it prints, so a generation is capped. Free
+//! space below the launcher's floor (`rotate::FREE_FLOOR`), whether the
+//! reader's own `fstatvfs` sees it before a write or the launcher refuses a
+//! rotation for it, sets the cap: the generation's size then, plus half of
+//! what is free, so the cap is reached before the filesystem is full
 //! (`LOG_MAX` bounds it in any case). The reader asks again at every line
-//! after a refusal, and a granted rotation lifts the cap. Past the cap the
+//! after a refusal, and a granted rotation lifts the cap; below the
+//! threshold, where the launcher never rotates, the cap lifts in place once
+//! the floor is free again. Past the cap the
 //! reader drops console bytes, never heartbeats, and says so in the log:
 //! one line when it starts dropping, and one with the count at the head of
 //! the next generation. `audit`'s own seq and chain numbers show which
@@ -154,11 +157,16 @@ pub struct Writer {
     /// generation, the size it has after a refusal (every later line asks
     /// again).
     at: u64,
-    /// The size this generation stops at, from its first refused rotation
-    /// until a granted one.
+    /// The size this generation stops at, from the first write that finds
+    /// less than `floor` free or its first refused rotation, until a granted
+    /// one.
     limit: Option<u64>,
+    /// The limit is the reader's own, from a write: below the threshold no
+    /// rotation lifts it, so free space back at the floor does.
+    own: bool,
     /// The bytes free where the log is.
     free: Free,
+    floor: u64,
     cap: Cap,
 }
 
@@ -166,11 +174,11 @@ pub(crate) type Free = Box<dyn Fn(&File) -> Result<u64, String>>;
 
 impl Writer {
     pub fn new(log: File, base: u64) -> Self {
-        Self::with_free(log, base, Box::new(|f| rotate::free_space(f.as_raw_fd(), "console log")))
+        Self::with_free(log, base, rotate::FREE_FLOOR, Box::new(|f| rotate::free_space(f.as_raw_fd(), "console log")))
     }
 
-    pub(crate) fn with_free(log: File, base: u64, free: Free) -> Self {
-        Self { log, base, at: base, limit: None, free, cap: Cap::default() }
+    pub(crate) fn with_free(log: File, base: u64, floor: u64, free: Free) -> Self {
+        Self { log, base, at: base, limit: None, own: false, free, floor, cap: Cap::default() }
     }
 
     fn len(&self) -> Result<u64, String> {
@@ -184,6 +192,15 @@ impl Writer {
             return Ok(());
         }
         let len = self.len()?;
+        // A filesystem smaller than the threshold is full before any
+        // refusal: the floor holds from the generation's first byte.
+        if self.limit.is_none() {
+            let free = (self.free)(&self.log)?;
+            if free < self.floor {
+                self.limit = Some(len.saturating_add(free / 2));
+                self.own = true;
+            }
+        }
         let max = self.limit.map_or(LOG_MAX, |l| l.min(LOG_MAX));
         self.log.write_all(&self.cap.admit(len, max, bytes)).map_err(|e| format!("console log: {e}"))
     }
@@ -191,6 +208,7 @@ impl Writer {
     fn granted(&mut self, next: File) {
         self.log = next;
         self.at = self.base;
+        self.own = false;
         self.limit = None;
         self.cap.rotated();
     }
@@ -215,6 +233,10 @@ impl Writer {
             // grows no more: each chunk asks, and nothing is split or cut.
             if let Some(next) = ask()? {
                 self.granted(next);
+            } else if self.own && (self.free)(&self.log)? >= self.floor {
+                self.own = false;
+                self.limit = None;
+                self.cap.rotated();
             }
             return self.append(chunk);
         }

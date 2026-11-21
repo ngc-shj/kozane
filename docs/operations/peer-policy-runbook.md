@@ -469,7 +469,9 @@ meets a custodian's command still running reports the cause `busy` (or
     the spool's quota (256 MiB per gateway) are refused. A refused entry
     stays in the inbox, the node's later entries wait behind it, and
     every tick alerts `receive-failed` until the cause is gone or the
-    custodian drops the entry (`drop-segment`, below).
+    custodian decides: `drop-segment` for an entry that is not the
+    console's, `drop-spool --from-entry` when the bytes before it are
+    lost (both below).
 - **Each run** (the tick's `tools/sigsum-monitor run --state <dir>`):
   - **The logs first**, within 15 minutes, written before any spool
     work. For every log it requires a tree head cosigned by a quorum
@@ -548,7 +550,7 @@ Exit codes and what to do:
   | `waiting` | no signed checkpoint verified for more than four checkpoint intervals (4 × 64 minutes) | the gateway is down, or shipping stopped: the gateway host's `capture-ship` journal |
   | `lagging` | fewer lines verified in the last 24 h than half the heartbeat rate | as `waiting`; bytes arrive but too few verify |
   | `unaligned` | a migrated gateway's anchor line is not in its spool yet | it waits for the line; if the line was never shipped, `reanchor` |
-  | `gap` | the spool does not resume at the chain anchor: a boot outside the capture, lost generations | `drop-spool` or `reanchor` (below) |
+  | `gap` | the spool does not resume at the chain anchor: a boot outside the capture, or a stream that began again past lost bytes (`drop-spool --from-entry`) | `drop-spool` or `reanchor` (below) |
   | `failed` | `audit-verify` FAILED the stretch: an edited, deleted or forged line, or a line cut at a rotation | an incident unless the cut is explained; it stays, and everything after it waits. `drop-spool` past it, `reanchor`, or re-provision |
   | `unverified-tail` | standing, key `<node>:<boot>:<reset>:<restart>` of the boot that began: the boot before it ended, and no signed checkpoint covers its end (its last lines, or lines that never arrived) | every restart leaves one, once the new boot's first signed checkpoint is verified. Check that the restart was yours, then `clear` its key. Unexplained, it is RM11-1's shape |
   | `conflict` | two streams differ and neither alone verifies yet; the key is the second stream's id | the run decides it when one verifies; `clear` removes an unverified stream |
@@ -558,8 +560,8 @@ Exit codes and what to do:
   | `busy` | a custodian's command held `<dir>/lock` when the tick's run began; the run did nothing | the next tick runs. If it stays, a command is hung: the journal names its pid |
   | `anchor` | the stored anchor does not verify under the node's `audit.pub` | the audit key changed: enrol it (below) |
   | `policy-unavailable` | standing, key `<node>:policy-unavailable:<boot>:<seq>`: a verified `policy: unavailable` with another reason than BelowFloor | "Recovery", then `clear` the key |
-  | `receive-failed` | the tick's own: an inbox entry the monitor refused. It stays, and the gateway's later ones wait behind it | the tick's journal names the entry and the reason. `spool-quota`, a state not migrated, a node not enrolled and a held lock pass once their cause is gone. A hole (`does not continue the spool`), a rejected header and `conflict-flood` never pass: `drop-segment` (below) |
-  | `inbox-refused`, `tick-failed` | the tick's own: a segment the inbox refused (not a segment, another gateway's, or past the gateway's share of the inbox's 32 entries); a tick that ended without its notification | the tick's journal names the reason |
+  | `receive-failed` | the tick's own: an inbox entry the monitor refused. It stays, and the gateway's later ones wait behind it | the tick's journal names the entry and the reason. `spool-quota`, a state not migrated, a node not enrolled and a held lock pass once their cause is gone. A rejected header and `conflict-flood` never pass: `drop-segment` (below). A hole (`does not continue the spool`) never passes either: bytes between the spool and the entry never arrived. If the entry is not the console's, `drop-segment`; if the bytes are lost (a generation skipped on the gateway host, an entry dropped), `drop-spool --from-entry` (below) |
+  | `inbox-refused`, `tick-failed` | the tick's own: a segment the inbox refused (not a segment, another gateway's, or past what the inbox holds of one gateway: 120 entries, twice what its shipper sends in an hour, and its share of the inbox's 2 GiB); a tick that ended without its notification | the tick's journal names the reason |
   | `other` | anything else: a crash, a signal, an unexpected exit, one node's verification that died (`gateway <node>: spool verification: …`), a tick's evidence that could not be written | the tick's journal |
 
 #### `clear`, `drop-spool`, `reanchor`, `drop-segment` and `ledger`
@@ -571,6 +573,7 @@ the cleared log that every run prints; without one each refuses
 ```
 tools/sigsum-monitor clear --state <dir> <key> --reason "<text>"
 tools/sigsum-monitor drop-spool --state <dir> <node> --to <gen>:<offset> --reason "<text>"
+tools/sigsum-monitor drop-spool --state <dir> <node> --to <gen>:<offset> --from-entry /var/spool/kozane/inbox/segments/<entry> --reason "<text>"
 tools/sigsum-monitor reanchor --state <dir> <node> --to <gen>:<offset> --reason "<text>"
 tools/sigsum-monitor drop-segment --state <dir> /var/spool/kozane/inbox/segments/<entry> --reason "<text>"
 tools/sigsum-monitor ledger --state <dir> <fleet> <ledger copy> --reason "<text>"
@@ -605,6 +608,44 @@ tools/sigsum-monitor ledger --state <dir> <fleet> <ledger copy> --reason "<text>
     the position is wrong; nothing moved.
   - `drop-spool: gateway <node> has 2 spool streams, not one (clear a
     conflict first)`.
+- **`drop-spool <node> --to <gen>:<offset> --from-entry <entry file>`**
+  is the way past bytes that never reached the spool: a generation
+  skipped on the gateway host ([host.md](host.md), `skip-generation`), or
+  an inbox entry that was dropped. Every later entry of the node is then
+  a hole (`receive: gateway <node>: … the segment does not continue the
+  spool`), and stays one until this.
+  - `<entry file>` is the node's first refused entry, the one the tick's
+    journal names; `<gen>:<offset>` is the position in its first line
+    (`kozane-segment v1 gateway=<node> gen=<gen> … offset=<offset> …`).
+  - The node's stream begins again at the entry. The chain anchor stays.
+    What the spool held unread and what lay between it and the entry are
+    given up: the cleared log takes the reason, the old read position,
+    the end of what was held, the entry's position and its sha256. The
+    entry then leaves the inbox, and the next tick receives the later
+    ones.
+  - It prints `sigsum-monitor: gateway <node>'s spool begins again at
+    <gen>:<offset>, the inbox entry <entry>; it was read from
+    <gen>:<offset> and held up to <gen>:<offset>: what it held unread,
+    and what lay between, is given up`.
+  - The next run reads the new stream from the chain anchor. When it
+    begins with the boot after the anchor's, it verifies, and leaves that
+    boot's `unverified-tail`. Otherwise the run reports `gap`: `reanchor`
+    at the first boot the new stream holds (its `seq=0` line), once that
+    boot's first checkpoint has shipped.
+  - `drop-spool: --from-entry <path> continues the spool: it is no hole,
+    and the tick takes it; nothing changed` (or `is a copy of bytes the
+    spool holds`, `disagrees with bytes the spool holds`, `begins the
+    gateway's spool`): only a hole is taken. An entry at exactly the end
+    of what the spool holds, or at offset 0 of the next generation, is no
+    hole.
+  - `drop-spool: --from-entry <path> is no inbox entry of gateway
+    <node>'s (receive: …); nothing changed`: the file is not a segment
+    `receive` reads, or it is another node's.
+  - `drop-spool: --to <gen>:<offset> is not the position of --from-entry
+    <path>, which is <gen>:<offset>; nothing changed`: the line names the
+    entry's own position.
+  - `drop-spool: gateway <node> has 2 spool streams, not one (clear a
+    conflict first); nothing changed`.
 - **`reanchor <node> --to <gen>:<offset>`** recovers a gap: it starts
   the chain again at a boot that begins at that position.
   - The boot is verified from its seq 0 to its last signed checkpoint
@@ -630,13 +671,16 @@ tools/sigsum-monitor ledger --state <dir> <fleet> <ledger copy> --reason "<text>
   an entry: the tick keeps it, and alerts `receive-failed`, until this.
   - The entry's bytes are copied to `<dir>/quarantine/<entry>`, the
     cleared log takes the reason, the entry's sha256 and its length, and
-    only then is the entry removed. The node's later entries are received
-    by the next tick.
+    only then is the entry removed. The next tick hands the node's later
+    entries to `receive`.
   - It prints `sigsum-monitor: dropped inbox entry <entry> (sha256 <…>,
     <n> bytes), kept as <dir>/quarantine/<entry>`.
-  - What the entry held is lost to the chain: the next run reports `gap`
-    where the bytes are missing, and `reanchor` or `drop-spool` recovers
-    it.
+  - Use it for an entry that is not the node's console: a rejected
+    header, a conflict past the two streams, a hole no later entry
+    follows. The later entries are then received as before.
+  - If the entry held console bytes, they are lost to the chain, and the
+    node's next entry is refused as a hole: `drop-spool --from-entry`
+    (above) on that entry.
   - `drop-segment: <path>: No such file or directory; nothing moved`: the
     name is wrong, or a tick has taken the entry since.
   - `… is not a regular file, so the inbox did not store it`: `receive`
@@ -695,9 +739,18 @@ has to be checked on another host.
   tools/sigsum-monitor replay --state <new directory> <tick>/run
   ```
 
-  - It copies the record's `before/` to the new directory and runs
-    there, with the recorded time and the logs' recorded answers. It
-    uses no network and never touches a monitor's own state.
+  - It copies the record into a private directory beside the new one,
+    following no link, and reads only that copy. The copy's `before/`
+    becomes the new directory, and the run happens there, with the
+    recorded time and the logs' recorded answers. The private copy is
+    removed at the end.
+  - It uses no network and never touches a monitor's own state. A record
+    is refused before anything is made or run when a file of it is a
+    link, or its state names a gateway, a fleet or a spool file by
+    anything but a plain name: `replay: <record> is not a whole record
+    of a run (…)`, naming the file or the name.
+  - `replay: <new directory> is inside the monitor state <dir>; a record
+    is replayed outside any state`: choose a directory elsewhere.
   - It prints `sigsum-monitor: replayed <record>: exit <n>, state.json
     and status.json (sha256 <…>) are the recorded ones` when the exit
     code, `state.json` and `status.json` come out byte for byte as
