@@ -83,7 +83,11 @@ run writes all state, atomically. Each child has an equal share of what
 is left of SPOOL_DEADLINE; at its end the whole group is killed and that
 gateway's spool and state stay as they were (`spool-timeout`); any other
 end of a child than a whole result is that gateway's `other` (S68, S75).
-The other gateways are verified all the same. Per gateway, the
+The other gateways are verified all the same. The run then merges what
+a gateway's one stream holds below its read position into files of
+COMPACT_CHUNK bytes, the bytes kept for comparing a copy sent again; a
+merge that cannot be written leaves the pieces and is that gateway's
+`other`. Per gateway, the
 stream is read from where the last run left it: a migrated gateway's (or
 one enrolled `--from-anchor`) first skips up to and including its exact
 anchor line (`unaligned` while that line is absent). The cut (D5): it
@@ -160,7 +164,8 @@ in NEW_DIR, the answers read back as files, and passes only when the exit
 code, state.json and status.json are the recorded bytes and the findings
 and causes printed are the same; it uses no network, takes no seam, and
 touches no monitor state: RECORD is first copied whole into a private
-directory beside NEW_DIR (no link followed, no file past CAPTURE_MAX) and
+directory beside NEW_DIR (no name at its top level but a record's, no
+link followed, no file past CAPTURE_MAX) and
 only that copy is read, its state is refused unless its names are a
 state's (below), and NEW_DIR inside a monitor's state is refused.
 
@@ -300,8 +305,15 @@ LAG_WINDOW = 24 * 3600
 # first copy and the first conflicting one).
 SPOOL_QUOTA = 4 * CAPTURE_MAX
 CANDIDATES = 2
+# What lies below a stream's read position is kept in spool files of this
+# many bytes, aligned to the generation's start (review 3 F301): a full one
+# is never written again, so the ticks' records share it.
+COMPACT_CHUNK = 1 << 20
 INBOX_USER = "kozane-inbox"
 ZERO_NONCE = "0" * 32
+# An inbox entry's name, as tools/monitorhost's receive gives it: the
+# inbox's counter, then the gateway.
+INBOX_ENTRY = re.compile(r"([0-9]{20})\.([a-z0-9][a-z0-9_-]{0,62})\.seg")
 SEGMENT = re.compile(rb"kozane-segment v1 gateway=([a-z0-9][a-z0-9_-]{0,62}) gen=(0|[1-9][0-9]{0,17}) "
                      rb"nonce=([0-9a-f]{32}) offset=(0|[1-9][0-9]{0,17}) length=([1-9][0-9]{0,17})\n")
 # Every cause code `run` prints (the set kozane-notify enforces, M11 plan
@@ -320,10 +332,19 @@ QUARANTINE_MAX = 8
 # it keeps, at most; past that the record is marked incomplete.
 RECORD_MAX = 256 << 20
 RECORD_VERSION = 1
+# The names at a record's top level (`run --record`, record_begin and
+# record_end); `replay` copies nothing else (review 3 S301).
+RECORD_NAMES = ("meta.json", "trust.policy", "stdout", "exit", "incomplete", "after", "before", "log")
+# What `replay` copies of a record, at most: its log answers (RECORD_MAX)
+# and the state as the run read it: eight gateways' spools at their quota
+# and the ledgers' slots. A larger record is refused by name. Its deepest
+# directory is before/ledgers/FLEET/approvals/N/, six from its top.
+REPLAY_MAX = RECORD_MAX + 8 * SPOOL_QUOTA + (1 << 30)
+REPLAY_DEPTH = 6
 RECORD_BOUND = "its log responses pass"
 # Test hooks: of the spool child, between its work and its result; and of
-# `drop-segment` (`replace`), another file under the entry's name between
-# its read and its removal.
+# `drop-segment` and `drop-spool --from-entry` (`replace`), another file
+# under the entry's name between its read and its removal.
 HOOKS = ("hang", "crash", "empty", "truncated", "partial", "replace")
 # What `release verify` reads of a release directory; `ack` copies these.
 RELEASE_FILES = ("manifest", "manifest.sig", "manifest.sigsum-proof", "published.img", "boot.desc")
@@ -989,6 +1010,9 @@ def cmd_run(a, d: pathlib.Path) -> int:
         add_findings(state, r["findings"])
         state["cleared"] += r["cleared"]
         causes += [tuple(c) for c in r["causes"]]
+        why = compact(d, gw, r["entry"])
+        if why:
+            causes.append(("other", None, f"gateway {gw}: {why}"))
     for gw in sorted(state["gateways"]):
         g = state["gateways"][gw]
         causes += [(c["code"], c["key"], f"gateway {gw}: {c['detail']}") for c in g["causes"]]
@@ -1124,9 +1148,21 @@ def replay_copy(a, d: pathlib.Path, given: pathlib.Path, rec: pathlib.Path) -> i
     """The replay of the record `given` in `d`, read from `rec` alone: the
     record copied whole into a private directory, no link followed and no
     file past CAPTURE_MAX. A record comes from another host, and nothing
-    of it is read by a path that can still change (review 2 S201)."""
+    of it is read by a path that can still change (review 2 S201). Only a
+    record's own names are copied (review 3 S301)."""
     try:
-        safecopy.copy_in(given, rec, CAPTURE_MAX)
+        fd = os.open(given, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)
+        try:
+            other = sorted(set(os.listdir(fd)) - set(RECORD_NAMES))
+        finally:
+            os.close(fd)
+    except OSError as e:
+        raise Unexaminable(f"replay: {given} is not a whole record of a run ({e.strerror})")
+    if other:
+        raise Unexaminable(f"replay: {given} is not a whole record of a run (it holds {', '.join(map(repr, other))}, "
+                           "which no run records)")
+    try:
+        safecopy.copy_in(given, rec, CAPTURE_MAX, REPLAY_MAX, REPLAY_DEPTH)
     except safecopy.CopyError as e:
         raise Unexaminable(f"replay: {given} is not a whole record of a run ({e})")
     try:
@@ -1953,6 +1989,56 @@ def store(d: pathlib.Path, gw: str, data: bytes) -> str:
     return name
 
 
+def chunk_full(e: dict, p: dict) -> bool:
+    return p["length"] == COMPACT_CHUNK and (p["offset"] - e["start"]) % COMPACT_CHUNK == 0
+
+
+def compact(d: pathlib.Path, gw: str, g: dict) -> str | None:
+    """Merges the pieces of the one stream's read generation that lie
+    wholly below its read position into COMPACT_CHUNK spool files (review
+    3 F301): the shipper's one segment a minute would otherwise leave a
+    piece, a file and a state entry each for the generation's life. The
+    bytes stay, so a copy sent again is still compared with them. A piece
+    across the read position stays whole, and a conflict's streams are
+    left to the run that decides it. The new files are durable before the
+    state names them, and `sweep` removes the old ones after it is saved.
+    Why the pieces stay as they were, or None."""
+    streams = g["spool"]["streams"]
+    if len(streams) != 1:
+        return None
+    s = streams[0]
+    e = next((e for e in s["gens"] if e["gen"] == s["read"][0]), None)
+    if e is None:
+        return None
+    below = 0
+    while below < len(e["pieces"]) and e["pieces"][below]["offset"] + e["pieces"][below]["length"] <= s["read"][1]:
+        below += 1
+    full = 0
+    while full < below and chunk_full(e, e["pieces"][full]):
+        full += 1
+    loose = e["pieces"][full:below]
+    if len(loose) < 2:
+        return None
+    try:
+        data = bytearray()
+        for p in loose:
+            if p["offset"] != loose[0]["offset"] + len(data):
+                raise Unexaminable(f"piece {p['file']} at {e['gen']}:{p['offset']} does not follow the one before it")
+            data += piece_bytes(d, gw, p)
+        merged, at = [], 0
+        while at < len(data):
+            lo = loose[0]["offset"] + at
+            n = min(COMPACT_CHUNK - (lo - e["start"]) % COMPACT_CHUNK, len(data) - at)
+            last = [p for p in loose if p["offset"] < lo + n][-1]
+            merged.append({"file": store(d, gw, bytes(data[at:at + n])), "at": 0, "offset": lo, "length": n,
+                           "receipt": last["receipt"], "received": last["received"]})
+            at += n
+    except (OSError, Unexaminable) as x:
+        return f"its spool's pieces below the read position {s['read'][0]}:{s['read'][1]} stay as they are ({x})"
+    e["pieces"] = e["pieces"][:full] + merged + e["pieces"][below:]
+    return None
+
+
 def spool_size(d: pathlib.Path, gw: str, g: dict) -> int:
     try:
         return sum((spool_dir(d, gw) / f).stat().st_size for f in referenced(g))
@@ -2603,9 +2689,11 @@ def spool_position(d: pathlib.Path, gw: str, g: dict, text: str, what: str) -> t
     return s, to
 
 
-def remove_entry(path: pathlib.Path, data: bytes) -> bool:
+def remove_entry(path: pathlib.Path, data: bytes, hook: str = None) -> bool:
     """Unlinks the inbox entry at `path` while it is still the regular
-    file that holds `data`; anything else there stays, and is the tick's."""
+    file that holds `data`; anything else there stays, and is the tick's.
+    The `replace` test hook puts another file under the name between the
+    read and the unlink."""
     try:
         parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     except OSError:
@@ -2615,6 +2703,9 @@ def remove_entry(path: pathlib.Path, data: bytes) -> bool:
             st = os.fstat(f.fileno())
             if not stat.S_ISREG(st.st_mode) or f.read(CAPTURE_MAX + 1) != data:
                 return False
+        if hook == "replace":
+            os.close(os.open(f".{path.name}.hook", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640, dir_fd=parent))
+            os.rename(f".{path.name}.hook", path.name, src_dir_fd=parent, dst_dir_fd=parent)
         there = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
         if (there.st_dev, there.st_ino) != (st.st_dev, st.st_ino):
             return False
@@ -2625,6 +2716,33 @@ def remove_entry(path: pathlib.Path, data: bytes) -> bool:
         return False
     finally:
         os.close(parent)
+
+
+def earlier_entry(a, d: pathlib.Path, gw: str, s: dict, path: pathlib.Path) -> str | None:
+    """The first inbox entry of `gw` before `path` in the inbox's counter
+    order whose bytes the stream `s` does not hold, or None. The new stream
+    would begin past it, so it would fit as a copy and the tick would
+    delete it unrecorded (review 3 F302); one that cannot be read counts
+    too: the custodian's `drop-segment` takes it first."""
+    m = INBOX_ENTRY.fullmatch(path.name)
+    if not m or m[2] != gw:
+        raise Unexaminable(f"drop-spool: --from-entry {path} is not named as an inbox entry of gateway {gw}'s; nothing "
+                           "changed")
+    try:
+        names = os.listdir(path.parent)
+    except OSError as e:
+        raise Unexaminable(f"drop-spool: {path.parent}: {e.strerror}; nothing changed")
+    for name in sorted(names):
+        n = INBOX_ENTRY.fullmatch(name)
+        if not n or n[2] != gw or int(n[1]) >= int(m[1]):
+            continue
+        try:
+            _, gen, nonce, offset, body = read_segment(a, gw, str(path.parent / name))
+        except Unexaminable:
+            return name
+        if fit(d, gw, s, gen, nonce, offset, body)[0] != "dup":
+            return name
+    return None
 
 
 def drop_spool_from_entry(a, d: pathlib.Path, state: dict, gw: str, g: dict) -> int:
@@ -2662,6 +2780,10 @@ def drop_spool_from_entry(a, d: pathlib.Path, state: dict, gw: str, g: dict) -> 
                 "conflict": "disagrees with bytes the spool holds, which `receive` keeps as a second stream"}[kind]
         raise Unexaminable(f"drop-spool: --from-entry {path} {is_a}: it is no hole, and the tick takes it; nothing "
                            "changed")
+    first = earlier_entry(a, d, gw, streams[0], path)
+    if first:
+        raise Unexaminable(f"drop-spool: --from-entry {path.name} is not gateway {gw}'s earliest entry; {first} comes "
+                           "before it; nothing changed")
     was, last = streams[0], streams[0]["gens"][-1]
     before, now = referenced(g), int(time.time()) if a.now is None else a.now
     g["receipts"] += 1
@@ -2675,7 +2797,7 @@ def drop_spool_from_entry(a, d: pathlib.Path, state: dict, gw: str, g: dict) -> 
     save_state(d, state)
     for name in before - referenced(g):
         (spool_dir(d, gw) / name).unlink(missing_ok=True)
-    left = "" if remove_entry(path, data) else f"; {path} was not removed (the tick counts it as a copy)"
+    left = "" if remove_entry(path, data, a.test_hook) else f"; {path} was not removed (the tick counts it as a copy)"
     print(f"sigsum-monitor: gateway {gw}'s spool begins again at {gen}:{offset}, the inbox entry {path.name}; it was "
           f"read from {was['read'][0]}:{was['read'][1]} and held up to {last['gen']}:{gen_end(last)}: what it held "
           f"unread, and what lay between, is given up{left}")

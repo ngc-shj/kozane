@@ -162,7 +162,8 @@ pub struct Writer {
     /// one.
     limit: Option<u64>,
     /// The limit is the reader's own, from a write: below the threshold no
-    /// rotation lifts it, so free space back at the floor does.
+    /// rotation lifts it, so free space back at the floor does, measured at
+    /// the next write.
     own: bool,
     /// The bytes free where the log is.
     free: Free,
@@ -193,12 +194,21 @@ impl Writer {
         }
         let len = self.len()?;
         // A filesystem smaller than the threshold is full before any
-        // refusal: the floor holds from the generation's first byte.
-        if self.limit.is_none() {
+        // refusal: the floor holds from the generation's first byte. A cap
+        // of the reader's own is measured again at every write, so it lifts
+        // before a chunk that the space back would hold is dropped: one
+        // fstatvfs a write, as uncapped, and none under a refusal's cap.
+        if self.limit.is_none() || self.own {
             let free = (self.free)(&self.log)?;
             if free < self.floor {
-                self.limit = Some(len.saturating_add(free / 2));
-                self.own = true;
+                if self.limit.is_none() {
+                    self.limit = Some(len.saturating_add(free / 2));
+                    self.own = true;
+                }
+            } else if self.own {
+                self.own = false;
+                self.limit = None;
+                self.cap.rotated();
             }
         }
         let max = self.limit.map_or(LOG_MAX, |l| l.min(LOG_MAX));
@@ -231,12 +241,9 @@ impl Writer {
         if self.cap.dropping() {
             // The generation ends at the full marker, a line boundary, and
             // grows no more: each chunk asks, and nothing is split or cut.
+            // A cap of the reader's own lifts in `append`.
             if let Some(next) = ask()? {
                 self.granted(next);
-            } else if self.own && (self.free)(&self.log)? >= self.floor {
-                self.own = false;
-                self.limit = None;
-                self.cap.rotated();
             }
             return self.append(chunk);
         }

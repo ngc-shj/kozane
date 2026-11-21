@@ -650,7 +650,10 @@ def case_units(base) -> list:
                 why is not None and "is not below the timer's period" in why, str(why)))
 
     # Review 2 F201: the inbox's entries against both rendered timers.
-    ship = mh.ship_timer()
+    try:
+        ship = mh.ship_timer()
+    except mh.Refused as e:
+        ship = f"refused: {e}"
     out.append(("F201: the rendered timers (the shipper's every minute, the tick's hourly) hold the inbox's entries",
                 "\nOnUnitActiveSec=60s\n" in ship and mh.INBOX_ENTRIES == INBOX_ENTRIES
                 and mh.inbox_problem(ship, timer, mh.INBOX_ENTRIES) is None, ship))
@@ -669,6 +672,31 @@ def case_units(base) -> list:
         ship.replace("=60s\n", "=0\n"))]
     out.append(("F201 deny: a shipper's timer without one period this tool reads is refused",
                 all(w is not None and "needs one OnUnitActiveSec=" in w for w in why), repr(why)))
+
+    # Review 3 T302: the shipper's timer is read only where it renders as
+    # written: a conversion or a format would render other text.
+    real, line = mh.HOST_SETUP, "OnUnitActiveSec={H.SHIP_PERIOD_S}s"
+    text = real.read_text()
+    try:
+        for i, (label, edited) in enumerate((
+                ("a conversion (!r)", text.replace(line, "OnUnitActiveSec={H.SHIP_PERIOD_S!r}s")),
+                ("a format (:>4)", text.replace(line, "OnUnitActiveSec={H.SHIP_PERIOD_S:>4}s")),
+                ("another module's attribute", text.replace(line, "OnUnitActiveSec={X.SHIP_PERIOD_S}s")),
+                ("a name hostspec does not define", text.replace(line, "OnUnitActiveSec={H.NO_SUCH_PERIOD}s")),
+                ("a bare name", text.replace(line, "OnUnitActiveSec={OTHER}s")),
+                ("no SHIP_TIMER_UNIT", text.replace("\nSHIP_TIMER_UNIT = ", "\nSHIP_TIMER_UNITS = ")))):
+            copy = w.base / f"host-setup-{i}"
+            copy.write_text(edited)
+            mh.HOST_SETUP = copy
+            try:
+                got = mh.ship_timer()
+            except mh.Refused as e:
+                got = f"refused: {e}"
+            out.append((f"F201 deny: host-setup's SHIP_TIMER_UNIT with {label} is refused",
+                        edited != text and got.startswith("refused: ")
+                        and got.endswith("does not define SHIP_TIMER_UNIT as this tool reads it"), got))
+    finally:
+        mh.HOST_SETUP = real
     return out
 
 
@@ -734,6 +762,27 @@ def case_receive(base) -> list:
     out.append(("receive: the other gateway's segment is stored while the first one's share is full",
                 rc == 0 and sum(n.endswith(".gw2.seg") for n in w.entries()) == 1
                 and len(w.entries()) == share // CAPTURE_MAX + 2, so + se))
+    # Review 3 S302: an entry the tick takes between receive's listing and
+    # its count (no lock of the inbox's there) holds nothing; any other
+    # error of the count is a refusal that names itself.
+    w = World(base, "receive-vanish")
+    w.fill(2)
+    rc, so, se = w.mh("receive", "gw1", "--test-hook", "vanish", stdin=segment())
+    out.append(("receive: an entry that leaves the inbox between the listing and the count is not counted, the "
+                "segment stored", rc == 0 and so.startswith("stored ") and len(w.entries()) == 2, so + se))
+    segs = w.p("/var/spool/kozane/inbox/segments")
+    segs.chmod(0o600)
+    rc, so, se = w.receive(segment())
+    segs.chmod(0o755)
+    out.append(("receive deny: an entry that cannot be measured is refused by name and counted",
+                rc == 1 and "cannot be measured (Permission denied)" in se and len(w.entries()) == 2
+                and w.p("/var/spool/kozane/inbox/state/refused").read_text() == "1\n", so + se))
+    r = subprocess.run([sys.executable, "-B", str(w.tree / "tools/monitorhost"), "receive", "gw1", "--test-hook",
+                        "vanish"], input=segment(), capture_output=True, text=False, timeout=60)
+    se = r.stderr.decode(errors="replace")
+    out.append(("receive deny: --test-hook is a test seam, refused without --root and --trusted-uid",
+                r.returncode == 1 and "--test-hook are test seams" in se and len(w.entries()) == 2, se))
+
     w = World(base, "receive-keys")
     w.keys("gw2")
     rc, so, se = w.receive(segment())
@@ -1391,6 +1440,24 @@ def case_tick_custodian(base) -> list:
     out.append(("tick: an entry that left the inbox during the tick is skipped, the next one received, no alert",
                 rc == 0 and received == [f"{1:020d}.gw1.seg", f"{3:020d}.gw1.seg"] and w.entries() == []
                 and "has left the inbox; skipped" in text and d and "kind=heartbeat" in d[0], text + repr(d)))
+
+    # Review 3 (S302's sweep): the entry being received leaves the inbox
+    # before the tick removes it.
+    w = World(base, "vanished-received")
+    segs = w.p("/var/spool/kozane/inbox/segments")
+    for n in (1, 2):
+        w.put_entry(f"{n:020d}.gw1.seg")
+    w.monitor(unlink=str(segs / f"{1:020d}.gw1.seg"))
+    w.file_notify()
+    try:
+        rc, text = w.tick()
+        d = w.deliveries()
+    finally:
+        w.stop()
+    received = [os.path.basename(c[2]) for c in w.mon_calls() if c[0] == "receive"]
+    out.append(("tick: an entry that left the inbox while it was received is done with, the next one received",
+                rc == 0 and received == [f"{1:020d}.gw1.seg", f"{2:020d}.gw1.seg"] and w.entries() == []
+                and d and "kind=heartbeat" in d[0], text + repr(d)))
     return out
 
 

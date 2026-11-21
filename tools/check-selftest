@@ -378,6 +378,12 @@ CASES_FOR_GATE = {
              "rehearse-real-submit",
              # M11 review 2: the shipper's period read from hostspec.
              "monitorhost-ship-timer-shared",
+             # M11 review 3, fix group B: skip past a missing generation, the reader's own cap, P48 literal yes.
+             "capture-ship-skip-next-hole", "check-pins-p48-host-key-computed", "check-pins-p48-host-key-yes-dash", "check-pins-p48-known-hosts-none",
+             "check-pins-p48-known-hosts-none-word", "check-pins-p48-host-key-quoted-yes",
+             # M11 review 3, fix group A: the spool's merge, drop-spool's earliest entry, replay's bounds, receive's vanished entry.
+             "monitorhost-receive-vanished", "monitorhost-receive-measure", "monitorhost-receive-hook-seam", "monitorhost-ship-timer-conversion",
+             "monitorhost-ship-timer-format", "monitorhost-tick-received-vanished", "safecopy-total", "safecopy-depth",
              # M11 plan D5: audit-verify --fresh-boot, reanchor's mode.
              "audit-verify-fresh-srk", "audit-verify-fresh-reset", "audit-verify-fresh-seq0",
              "pins-shipped-after-suites", "release-file-truncated", "policy-tool-key-only-with-proofs", "policy-tool-proof-replaced", "audit-verify-logged-interleave",
@@ -518,6 +524,10 @@ CASES_FOR_GATE = {
                      "monitor-drop-segment-path", "monitor-drop-segment-dot-name", "monitor-drop-segment-regular", "monitor-drop-segment-size",
                      "monitor-drop-segment-other-bytes", "monitor-drop-segment-replaced", "monitor-replay-meta", "monitor-replay-meta-members",
                      "monitor-replay-meta-urls", "monitor-ledger-verifies-line",
+                     # M11 review 3, fix group A: the spool's merge, drop-spool's earliest entry, replay's bounds, receive's vanished entry.
+                     "monitor-spool-merge-run", "monitor-spool-merge-keeps-bytes", "monitor-spool-merge-straddle", "monitor-spool-merge-loud",
+                     "monitor-spool-merge-follows", "monitor-spool-merge-whole-chunks", "monitor-from-entry-earliest", "monitor-from-entry-earlier-copy",
+                     "monitor-from-entry-entry-name", "monitor-from-entry-replaced", "monitor-state-piece-missing", "monitor-replay-record-names",
                      "keyhost-release-pub-sums", "keyhost-release-pub-names", "handoff-constant-windows", "keyhost-config-public", "keyhost-log-release-handoff-first", "keyhost-log-release-once", "keyhost-docker-dotdot", "keyhost-docker-portable", "nodehost-docker-portable", "keyhost-record-keys-sha-kept",
                      "keyhost-docker-eq", "keyhost-abbrev", "nodehost-docker-eq", "nodehost-abbrev",
                      "nodehost-provisioned-regular", "nodehost-srk-record",
@@ -624,6 +634,8 @@ CASES_FOR_GATE = {
              # M11 review 2: the fixes' controls.
              "rotate-early-cap", "rotate-early-cap-floor-eq", "rotate-early-cap-lift", "rotate-early-cap-lift-floor-eq",
              "rotate-early-cap-lift-own-only",
+             # M11 review 3, fix group B: skip past a missing generation, the reader's own cap, P48 literal yes.
+             "rotate-early-cap-lift-before-admit",
              "host-seams-shipped", "vm-launcher-argv", "vm-launcher-seals", "pin-firmware-unsigned",
              "pin-firmware-older",
              # M10 plan C5: verify_release's proof and media checks, as
@@ -3872,8 +3884,8 @@ CASES = {
         '    if False:'),
         'FAIL tick deny: a hard-linked entry is refused, never handed to sigsum-monitor, and kept'),
     "monitorhost-tick-entry-kept": (["pins"], lambda t: edit(
-        t, "tools/monitorhost", '                if r.returncode == 0:\n                    os.unlink',
-        '                if True:\n                    os.unlink'),
+        t, 'tools/monitorhost', '                if r.returncode == 0:\n                    try:\n',
+        '                if True:\n                    try:\n'),
         'FAIL matrix: receive fails: one alert receive-failed, the inbox file stays'),
     "monitorhost-tick-standing": (["pins"], lambda t: edit(
         t, "tools/monitorhost", '"standing" if ident in seen else "new"',
@@ -4714,11 +4726,11 @@ CASES = {
         '        elif not path.is_file():\n            continue\n            out.append(f"P47'),
         'FAIL P47 crates/limits without its tests'),
     "check-pins-p48-strict-host-key": (["pins"], lambda t: edit(
-        t, 'tools/check-pins', 'r"(?i)StrictHostKeyChecking[',
-        'r"(?i)StrictHostKeyCheckin['),
+        t, 'tools/check-pins', 'r"(?i)StrictHostKeyChecking(?!',
+        'r"(?i)StrictHostKeyCheckingX(?!'),
         'FAIL P48 StrictHostKeyChecking=no in a tool'),
     "check-pins-p48-known-hosts": (["pins"], lambda t: edit(
-        t, 'tools/check-pins', '|UserKnownHostsFile[\\s=\\"\']+/dev/null",\n     "both',
+        t, 'tools/check-pins', '|UserKnownHostsFile[\\s=\\"\']+(?:/dev/null|none(?![\\w.-]))",\n     "both',
         '",\n     "both'),
         'FAIL P48 UserKnownHostsFile=/dev/null in a tool'),
     "check-pins-p48-copytruncate": (["pins"], lambda t: edit(
@@ -5235,8 +5247,8 @@ CASES = {
         '        self.limit = None;\n'),
         'a_granted_rotation_lifts_the_cap_and_the_next_generation_counts_the_dropped_bytes ... FAILED'),
     "rotate-floor-asks-while-dropping": (["host"], lambda t: edit(
-        t, 'host/crates/kozane-vm/src/serial.rs', '            if let Some(next) = ask()? {\n                self.granted(next);\n            } else if',
-        '            if false {\n            } else if'),
+        t, 'host/crates/kozane-vm/src/serial.rs', '            if let Some(next) = ask()? {\n                self.granted(next);\n            }\n            return self.append(chunk);',
+        '            return self.append(chunk);'),
         'a_granted_rotation_lifts_the_cap_and_the_next_generation_counts_the_dropped_bytes ... FAILED'),
     "rotate-floor-boundary": (["host"], lambda t: edit(
         t, 'host/crates/kozane-vm/src/rotate.rs', '    if len < at || dir.free()? < floor {',
@@ -5884,7 +5896,7 @@ CASES = {
         '    if False:\n'),
         'FAIL replay refuses a record whose state has other types: not a whole record, never a run'),
     "monitor-replay-private-copy": (["transparency"], lambda t: edit(
-        t, 'tools/sigsum-monitor', '        safecopy.copy_in(given, rec, CAPTURE_MAX)\n',
+        t, 'tools/sigsum-monitor', '        safecopy.copy_in(given, rec, CAPTURE_MAX, REPLAY_MAX, REPLAY_DEPTH)\n',
         '        shutil.copytree(given, rec)\n'),
         'FAIL replay refuses a record one of whose files is a link'),
     "monitor-replay-outside-state": (["transparency"], lambda t: edit(
@@ -6100,20 +6112,20 @@ CASES = {
         'r"StrictHostKeyChecking'),
         'FAIL P48 stricthostkeychecking=no, the name in another case'),
     "check-pins-p48-host-key-space": (["pins"], lambda t: edit(
-        t, 'tools/check-pins', 'StrictHostKeyChecking[\\s=\\"\']+',
-        'StrictHostKeyChecking[=\\"\']+'),
-        'FAIL P48 StrictHostKeyChecking no, a space for the equals sign'),
+        t, 'tools/check-pins', 'StrictHostKeyChecking(?![\\s=\\"\']+yes',
+        'StrictHostKeyChecking(?![=\\"\']+yes'),
+        "FAIL allow capture-ship's own line, StrictHostKeyChecking=yes as an argv word, and the option named in prose"),
     "check-pins-p48-host-key-not-yes": (["pins"], lambda t: edit(
-        t, 'tools/check-pins', '(?!yes\\b)[\\w$-]+',
-        'no\\b'),
+        t, 'tools/check-pins', 'StrictHostKeyChecking(?![\\s=\\"\']+yes(?![\\w-]))',
+        'StrictHostKeyChecking[\\s=\\"\']+no\\b'),
         'FAIL P48 StrictHostKeyChecking=off'),
     "check-pins-p48-host-key-yes-word": (["pins"], lambda t: edit(
-        t, 'tools/check-pins', '(?!yes\\b)',
-        '(?!yes)'),
+        t, 'tools/check-pins', '+yes(?![\\w-]))',
+        '+yes)'),
         'FAIL P48 StrictHostKeyChecking=yesterday'),
     "check-pins-p48-known-hosts-space": (["pins"], lambda t: edit(
-        t, 'tools/check-pins', 'UserKnownHostsFile[\\s=\\"\']+/dev/null',
-        'UserKnownHostsFile=/dev/null'),
+        t, 'tools/check-pins', 'UserKnownHostsFile[\\s=\\"\']+(?:',
+        'UserKnownHostsFile[=\\"\']+(?:'),
         'FAIL P48 UserKnownHostsFile /dev/null, a space for the equals sign'),
     "capture-ship-exchange-deadline": (["pins"], lambda t: edit(
         t, 'tools/capture-ship', '                if not events:\n                    raise subprocess.TimeoutExpired(argv, SSH_TIMEOUT)\n',
@@ -6336,30 +6348,140 @@ CASES = {
         'sigsum-submit: the proof of message'),
         'FAIL allow: the pinned submit transcript is what its producer prints now'),
     "rotate-early-cap": (["host"], lambda t: edit(
-        t, 'host/crates/kozane-vm/src/serial.rs', '            if free < self.floor {\n                self.limit = Some(len.saturating_add(free / 2));\n                self.own = true;\n            }',
-        '            let _ = free;'),
+        t, 'host/crates/kozane-vm/src/serial.rs', '                if self.limit.is_none() {\n                    self.limit = Some(len.saturating_add(free / 2));\n                    self.own = true;\n                }\n',
+        '                let _ = free;\n'),
         'below_the_floor_the_cap_holds_from_the_first_byte_without_a_refusal ... FAILED'),
     "rotate-early-cap-floor-eq": (["host"], lambda t: edit(
         t, 'host/crates/kozane-vm/src/serial.rs', '            if free < self.floor {',
         '            if free <= self.floor {'),
         'exactly_the_floor_free_caps_nothing_and_one_byte_less_caps ... FAILED'),
     "rotate-early-cap-lift": (["host"], lambda t: edit(
-        t, 'host/crates/kozane-vm/src/serial.rs', '            } else if self.own && (self.free)(&self.log)? >= self.floor {\n                self.own = false;\n                self.limit = None;\n                self.cap.rotated();\n            }',
-        '            }'),
+        t, 'host/crates/kozane-vm/src/serial.rs', '            } else if self.own {\n                self.own = false;\n                self.limit = None;\n                self.cap.rotated();\n            }',
+        '            } else if self.own {\n                self.own = false;\n            }'),
         'below_the_threshold_the_cap_lifts_in_place_once_the_floor_is_free ... FAILED'),
     "rotate-early-cap-lift-floor-eq": (["host"], lambda t: edit(
-        t, 'host/crates/kozane-vm/src/serial.rs', '(self.free)(&self.log)? >= self.floor {',
-        '(self.free)(&self.log)? > self.floor {'),
+        t, 'host/crates/kozane-vm/src/serial.rs', '            } else if self.own {\n',
+        '            } else if self.own && free > self.floor {\n'),
         'below_the_threshold_the_cap_lifts_in_place_once_the_floor_is_free ... FAILED'),
     "rotate-early-cap-lift-own-only": (["host"], lambda t: edit(
-        t, 'host/crates/kozane-vm/src/serial.rs', '            } else if self.own && (self.free)',
-        '            } else if (self.free)'),
+        t, 'host/crates/kozane-vm/src/serial.rs', '        if self.limit.is_none() || self.own {\n            let free = (self.free)(&self.log)?;\n            if free < self.floor {\n                if self.limit.is_none() {\n                    self.limit = Some(len.saturating_add(free / 2));\n                    self.own = true;\n                }\n            } else if self.own {\n',
+        '        if true {\n            let free = (self.free)(&self.log)?;\n            if free < self.floor {\n                if self.limit.is_none() {\n                    self.limit = Some(len.saturating_add(free / 2));\n                    self.own = true;\n                }\n            } else {\n'),
         'a_granted_rotation_lifts_the_cap_and_the_next_generation_counts_the_dropped_bytes ... FAILED'),
     # M11 review 2: the shipper's period read from hostspec.
     "monitorhost-ship-timer-shared": (["pins"], lambda t: edit(
         t, 'tools/monitorhost', '                and isinstance(getattr(H, v.attr, None), (int, str)):\n',
         '                and False:\n'),
-        'FAIL case_units: Refused: monitorhost: /tmp/'),
+        "FAIL F201: the rendered timers (the shipper's every minute, the tick's hourly) hold the inbox's entries"),
+    # M11 review 3, fix group B: skip past a missing generation, the reader's own cap, P48 literal yes.
+    "capture-ship-skip-next-hole": (["pins"], lambda t: edit(
+        t, 'tools/capture-ship', '    if state["offset"] and later[0] == gen + 1:\n',
+        '    if state["offset"]:\n'),
+        'FAIL skip-generation F303: with some of the generation acknowledged and the next one there not right after it'),
+    "rotate-early-cap-lift-before-admit": (["host"], lambda t: edit(
+        t, 'host/crates/kozane-vm/src/serial.rs', '            } else if self.own {\n',
+        '            } else if self.own && self.cap.dropping() {\n'),
+        'the_readers_own_cap_lifts_before_a_chunk_past_it_once_the_floor_is_free ... FAILED'),
+    "check-pins-p48-host-key-computed": (["pins"], lambda t: edit(
+        t, 'tools/check-pins', 'StrictHostKeyChecking(?![\\s=\\"\']+yes(?![\\w-]))',
+        'StrictHostKeyChecking[\\s=\\"\']+(?!yes\\b)[\\w$-]+'),
+        'FAIL P48 StrictHostKeyChecking in an f-string, a value computed at run time'),
+    "check-pins-p48-host-key-yes-dash": (["pins"], lambda t: edit(
+        t, 'tools/check-pins', '+yes(?![\\w-]))',
+        '+yes(?!\\w))'),
+        'FAIL P48 StrictHostKeyChecking yes-please, a value that only begins with yes and a dash'),
+    "check-pins-p48-known-hosts-none": (["pins"], lambda t: edit(
+        t, 'tools/check-pins', '|none(?![\\w.-]))',
+        ')'),
+        "FAIL P48 UserKnownHostsFile=none, ssh's own word for no file"),
+    "check-pins-p48-known-hosts-none-word": (["pins"], lambda t: edit(
+        t, 'tools/check-pins', 'none(?![\\w.-])',
+        'none'),
+        'FAIL allow StrictHostKeyChecking="yes" quoted, and a known_hosts file whose name begins with none'),
+    "check-pins-p48-host-key-quoted-yes": (["pins"], lambda t: edit(
+        t, 'tools/check-pins', 'StrictHostKeyChecking(?![\\s=\\"',
+        'StrictHostKeyChecking(?![\\s='),
+        'FAIL allow StrictHostKeyChecking="yes" quoted, and a known_hosts file whose name begins with none'),
+    # M11 review 3, fix group A: the spool's merge, drop-spool's earliest entry, replay's bounds, receive's vanished entry.
+    "monitor-spool-merge-run": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '        why = compact(d, gw, r["entry"])\n',
+        '        why = None\n'),
+        'FAIL bytes below the read position merged, sent again, are a copy (F301)'),
+    "monitor-spool-merge-keeps-bytes": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    e["pieces"] = e["pieces"][:full] + merged + e["pieces"][below:]\n',
+        '    e["pieces"] = e["pieces"][:full] + e["pieces"][below:]\n'),
+        'FAIL clear of one of two standing causes leaves the other'),
+    "monitor-spool-merge-straddle": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', 'e["pieces"][below]["offset"] + e["pieces"][below]["length"] <= s["read"][1]:',
+        'e["pieces"][below]["offset"] < s["read"][1]:'),
+        'FAIL a merge keeps the piece across the read position whole'),
+    "monitor-spool-merge-loud": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '            causes.append(("other", None, f"gateway {gw}: {why}"))\n',
+        '            pass\n'),
+        'FAIL a merge that cannot be written keeps the pieces and says other'),
+    "monitor-spool-merge-follows": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '            if p["offset"] != loose[0]["offset"] + len(data):\n',
+        '            if False:\n'),
+        'FAIL a merge refuses pieces that do not follow one another'),
+    "monitor-spool-merge-whole-chunks": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    while full < below and chunk_full(e, e["pieces"][full]):\n',
+        '    while False:\n'),
+        'FAIL a day of minute pieces merges to whole chunks'),
+    "monitor-from-entry-earliest": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    if first:\n        raise Unexaminable(f"drop-spool: --from-entry {path.name}',
+        '    if False:\n        raise Unexaminable(f"drop-spool: --from-entry {path.name}'),
+        'FAIL drop-spool --from-entry refuses an entry with an earlier one the spool does not hold (F302)'),
+    "monitor-from-entry-earlier-copy": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '        if fit(d, gw, s, gen, nonce, offset, body)[0] != "dup":\n',
+        '        if True:\n'),
+        'FAIL drop-spool --from-entry takes an entry after an earlier one the spool holds as a copy'),
+    "monitor-from-entry-entry-name": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    if not m or m[2] != gw:\n        raise Unexaminable(f"drop-spool: --from-entry {path} is not named',
+        '    if False:\n        raise Unexaminable(f"drop-spool: --from-entry {path} is not named'),
+        'FAIL drop-spool --from-entry refuses a file not named as an inbox entry'),
+    "monitor-from-entry-replaced": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '        if (there.st_dev, there.st_ino) != (st.st_dev, st.st_ino):\n            return False\n',
+        ''),
+        'FAIL drop-spool --from-entry leaves an entry replaced between its read and its unlink (T301)'),
+    "monitor-state-piece-missing": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '            return f"gateway {gw}: its spool is not streams of generations of pieces"\n',
+        '            return None\n'),
+        "FAIL one gateway's piece without its file stops the whole state, every command refused (T303)"),
+    "monitor-replay-record-names": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    if other:\n        raise Unexaminable(f"replay: {given} is not a whole record',
+        '    if False:\n        raise Unexaminable(f"replay: {given} is not a whole record'),
+        'FAIL replay refuses a record with a name at its top level no run records (S301)'),
+    "monitorhost-receive-vanished": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '                except FileNotFoundError:\n                    # The tick, ',
+        '                except ValueError:\n                    # The tick, '),
+        'FAIL receive: an entry that leaves the inbox between the listing and the count is not counted'),
+    "monitorhost-receive-measure": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '                    why = why or f"the inbox entry {name} cannot be measured ({e.strerror})"\n',
+        '                    pass\n'),
+        'FAIL receive deny: an entry that cannot be measured is refused by name and counted'),
+    "monitorhost-receive-hook-seam": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '                                ("--test-hook", getattr(a, "test_hook", None))) if v]\n',
+        '                                ) if v]\n'),
+        'FAIL receive deny: --test-hook is a test seam'),
+    "monitorhost-ship-timer-conversion": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', 'node.conversion == -1 and node.format_spec is None',
+        'node.format_spec is None'),
+        "FAIL F201 deny: host-setup's SHIP_TIMER_UNIT with a conversion (!r) is refused"),
+    "monitorhost-ship-timer-format": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', 'node.conversion == -1 and node.format_spec is None',
+        'node.conversion == -1'),
+        "FAIL F201 deny: host-setup's SHIP_TIMER_UNIT with a format (:>4) is refused"),
+    "monitorhost-tick-received-vanished": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '                    except FileNotFoundError:\n                        # `drop-segment` or `drop-spool --from-entry` took\n',
+        '                    except ValueError:\n                        # `drop-segment` or `drop-spool --from-entry` took\n'),
+        'FAIL tick: an entry that left the inbox while it was received is done with, the next one received'),
+    "safecopy-total": (["pins"], lambda t: edit(
+        t, 'tools/safecopy.py', '        if len(data) > cap:\n',
+        '        if False:\n'),
+        'FAIL replay refuses a record one byte past REPLAY_MAX, its copy gone'),
+    "safecopy-depth": (["pins"], lambda t: edit(
+        t, 'tools/safecopy.py', '        if depth is not None and depth < 1:\n',
+        '        if False:\n'),
+        'FAIL replay refuses a record deeper than a record goes'),
     "capture-ship-ack-ignored": (["pins"], lambda t: edit(t, "tools/capture-ship", "            if not send(conf, seam, seg):\n                return 1\n",
                                                         "            send(conf, seam, seg)\n"),
                                  "FAIL ship: a failed acknowledgement keeps the offset"),

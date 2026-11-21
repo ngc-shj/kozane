@@ -781,6 +781,29 @@ fn below_the_threshold_the_cap_lifts_in_place_once_the_floor_is_free() {
     assert_eq!((&got[..at], rest), (&input[..at], &input[at + dropped..]));
 }
 
+#[test]
+fn the_readers_own_cap_lifts_before_a_chunk_past_it_once_the_floor_is_free() {
+    // Review 3 F304: space back before the stale cap is reached, then a
+    // chunk that crosses it. With one byte under the floor it is dropped.
+    let (input, _) = console(200);
+    let (first, past) = input.split_at(40);
+    assert!(past.len() > 4096);
+    for (name, back, whole) in [("ownlift-eq", 10_000, true), ("ownlift-lt", 9_999, false)] {
+        let l = Logs::seeded(name, Some(b""));
+        let cur = start(&l.dir()).unwrap();
+        let free = std::rc::Rc::new(std::cell::Cell::new(8192));
+        let reader_free = free.clone();
+        let mut w = Writer::with_free(cur.file.try_clone().unwrap(), u64::MAX, 10_000, Box::new(move |_| Ok(reader_free.get())));
+        // The cap: the generation's size then, plus 4 KiB.
+        w.feed(first, &mut || Ok(None)).unwrap();
+        free.set(back);
+        w.feed(past, &mut || Ok(None)).unwrap();
+        let log = l.get(LOG).unwrap();
+        assert_eq!(log == input, whole, "{back} free: {} of {} bytes", log.len(), input.len());
+        assert_eq!(log.ends_with(FULL_MARK), !whole);
+    }
+}
+
 // ---------------------------------------------------------------- the threshold (T117)
 
 #[test]

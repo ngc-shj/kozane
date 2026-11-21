@@ -38,10 +38,11 @@ whose file is gone (`host-setup reseed-gen` after a deleted console.log),
 so `run` refuses. It moves the shipper to the next generation, appends
 the generation, its nonce, the offset reached and the reason to
 /var/lib/kozane/ship/skipped, and says so in the journal. It refuses
-while G's bytes exist. The monitor reads the next generation after an
+while G's bytes exist. The monitor reads generation G+1 after an
 unfinished G; when nothing of G had reached it and it holds an earlier
-generation, it refuses the next one as a hole until its custodian gives
-up the missing bytes there (`sigsum-monitor drop-spool --to --from-entry`).
+generation, or when the next generation there is is not G+1, it refuses
+that one as a hole until its custodian gives up the missing bytes there
+(`sigsum-monitor drop-spool --to --from-entry`).
 
 restart is the owner's too, for a state that is no longer this log
 directory's: its generation has no sidecar, has another nonce, or is
@@ -444,13 +445,18 @@ def skip(seam: H.Seam, gen: int, reason: str) -> int:
         raise Refused(f"capture-ship: generation {gen}'s bytes are there (console.log.{gen}): `run` ships them, "
                       "and unsent bytes are never skipped; nothing was changed")
     # With some of `gen` acknowledged the monitor holds it and takes the
-    # next generation after it; with none, the next one continues nothing
-    # it holds.
-    follows = (f"The monitor reads generation {later[0]} after an unfinished {gen}, and its run reports what is missing"
-               if state["offset"] else
-               f"Nothing of generation {gen} reached the monitor: past an earlier generation it refuses generation "
-               f"{later[0]} as a hole (`receive-failed`) until its custodian runs `sigsum-monitor drop-spool GATEWAY "
-               f"--to {later[0]}:0 --from-entry ENTRY --reason TEXT`; its run then reports `gap`")
+    # generation right after it; with none, or with a generation between
+    # them gone as well, the next one continues nothing it holds.
+    drop = (f"it refuses generation {later[0]} as a hole (`receive-failed`) until its custodian runs "
+            f"`sigsum-monitor drop-spool GATEWAY --to {later[0]}:0 --from-entry ENTRY --reason TEXT`; its run then "
+            "reports `gap`")
+    if state["offset"] and later[0] == gen + 1:
+        follows = f"The monitor reads generation {later[0]} after an unfinished {gen}, and its run reports what is missing"
+    elif state["offset"]:
+        follows = (f"The monitor holds the start of generation {gen}, but the generations between it and {later[0]} are "
+                   f"gone as well: {drop}")
+    else:
+        follows = f"Nothing of generation {gen} reached the monitor: past an earlier generation {drop}"
     said = (f"capture-ship: generation {gen} skipped at offset {state['offset']} by the owner ({reason}); at "
             f"generation {later[0]} offset 0. {follows}")
     # The record before the move: a skip is never without one.

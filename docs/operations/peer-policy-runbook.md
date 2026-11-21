@@ -484,7 +484,9 @@ meets a custodian's command still running reports the cause `busy` (or
     read from the node's
     chain anchor up to the last signed checkpoint. A stretch that passes
     `audit-verify` moves the anchor; the bytes after it wait for the next
-    run. Each acceptance's `policy logged` root is checked against the
+    run. What the spool holds below the read position is then kept in
+    files of 1 MiB (one a minute's segment would leave otherwise), so a
+    copy sent again is still compared with it. Each acceptance's `policy logged` root is checked against the
     monitor's own view of the log; one it cannot decide yet stays
     pending, with an id, and is judged again every run.
   - **The floor.** Per gateway, the highest `release_seq` any verified
@@ -562,7 +564,7 @@ Exit codes and what to do:
   | `policy-unavailable` | standing, key `<node>:policy-unavailable:<boot>:<seq>`: a verified `policy: unavailable` with another reason than BelowFloor | "Recovery", then `clear` the key |
   | `receive-failed` | the tick's own: an inbox entry the monitor refused. It stays, and the gateway's later ones wait behind it | the tick's journal names the entry and the reason. `spool-quota`, a state not migrated, a node not enrolled and a held lock pass once their cause is gone. A rejected header and `conflict-flood` never pass: `drop-segment` (below). A hole (`does not continue the spool`) never passes either: bytes between the spool and the entry never arrived. If the entry is not the console's, `drop-segment`; if the bytes are lost (a generation skipped on the gateway host, an entry dropped), `drop-spool --from-entry` (below) |
   | `inbox-refused`, `tick-failed` | the tick's own: a segment the inbox refused (not a segment, another gateway's, or past what the inbox holds of one gateway: 120 entries, twice what its shipper sends in an hour, and its share of the inbox's 2 GiB); a tick that ended without its notification | the tick's journal names the reason |
-  | `other` | anything else: a crash, a signal, an unexpected exit, one node's verification that died (`gateway <node>: spool verification: …`), a tick's evidence that could not be written | the tick's journal |
+  | `other` | anything else: a crash, a signal, an unexpected exit, one node's verification that died (`gateway <node>: spool verification: …`), a spool that could not be merged (`gateway <node>: its spool's pieces below the read position … stay as they are (…)`: the bytes are all there, the next run tries again), a tick's evidence that could not be written | the tick's journal |
 
 #### `clear`, `drop-spool`, `reanchor`, `drop-segment` and `ledger`
 
@@ -617,6 +619,13 @@ tools/sigsum-monitor ledger --state <dir> <fleet> <ledger copy> --reason "<text>
   - `<entry file>` is the node's first refused entry, the one the tick's
     journal names; `<gen>:<offset>` is the position in its first line
     (`kozane-segment v1 gateway=<node> gen=<gen> … offset=<offset> …`).
+    An earlier entry of the node whose bytes the spool does not hold
+    refuses it: `drop-spool: --from-entry <entry> is not gateway <node>'s
+    earliest entry; <earlier entry> comes before it; nothing changed`.
+    Name that one instead, or `drop-segment` it if it is not the
+    console's. An entry not named as the inbox names them is refused
+    (`… is not named as an inbox entry of gateway <node>'s; nothing
+    changed`).
   - The node's stream begins again at the entry. The chain anchor stays.
     What the spool held unread and what lay between it and the entry are
     given up: the cleared log takes the reason, the old read position,
@@ -727,11 +736,17 @@ has to be checked on another host.
   whole therefore stays within 72 ticks (three days) and 2 GiB plus one
   tick's record. One record holds at most the spools (256 MiB per
   gateway, as hard links while the spool still has the bytes) and 256 MiB
-  of log answers. A run whose log answers pass that keeps none past it
+  of log answers. Whether 72 ticks fit in the 2 GiB depends on what each
+  tick adds of its own: a copy of every fleet's ledger (4.5 MiB a slot),
+  each node's spool that is new since the tick before (a minute's segment
+  each, and one file of up to 1 MiB of what lies below the read position)
+  and the log answers. A ledger of more than six slots therefore keeps
+  fewer than 72 ticks: about 2 GiB divided by the ledgers' size. A run whose log answers pass that keeps none past it
   and marks the record (`run/incomplete`); the first run on a large
   public log does this, and its record cannot be replayed.
 - **Copy a directory before a later tick removes it** if it is evidence
-  for a step: three days is all that is kept.
+  for a step: three days at most is all that is kept, less with a large
+  ledger.
 - **`replay` runs a recorded run again**, anywhere the same tag is built,
   from the record alone:
 
@@ -745,10 +760,12 @@ has to be checked on another host.
     recorded time and the logs' recorded answers. The private copy is
     removed at the end.
   - It uses no network and never touches a monitor's own state. A record
-    is refused before anything is made or run when a file of it is a
-    link, or its state names a gateway, a fleet or a spool file by
-    anything but a plain name: `replay: <record> is not a whole record
-    of a run (…)`, naming the file or the name.
+    is refused before anything is made or run when its top level holds a
+    name no run records, a file of it is a link, the whole passes
+    REPLAY_MAX (about 3.3 GiB), it goes deeper than a record goes, or its
+    state names a gateway, a fleet or a spool file by anything but a plain
+    name: `replay: <record> is not a whole record of a run (…)`, naming
+    the file or the name.
   - `replay: <new directory> is inside the monitor state <dir>; a record
     is replayed outside any state`: choose a directory elsewhere.
   - It prints `sigsum-monitor: replayed <record>: exit <n>, state.json

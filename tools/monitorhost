@@ -102,8 +102,9 @@ is the tick unit's --monitor.
 fixed paths are read under PATH, every chown lands on the caller's own ids,
 and the WSL check reads PATH's /proc and /mnt (T42). Under it alone: tick
 --monitor/--monitor-arg/--notify-timeout/--evidence-max and notify
---deliver-file (the file notifier)/--adapter-timeout. They are refused as
-root.
+--deliver-file (the file notifier)/--adapter-timeout, and receive
+--test-hook vanish (one of the gateway's entries leaves the inbox between
+the listing and its count). They are refused as root.
 """
 
 import argparse
@@ -1086,7 +1087,7 @@ def inbox_share(seam: H.Seam, gateway: str) -> int:
     return INBOX_BYTES // len(gateways)
 
 
-def cmd_receive(seam: H.Seam, gateway: str) -> int:
+def cmd_receive(seam: H.Seam, gateway: str, hook: str = None) -> int:
     # SSH_ORIGINAL_COMMAND is never read: the key line's forced command
     # names the gateway, and nothing the client sends chooses anything.
     if not H.GATEWAY_NAME.fullmatch(gateway):
@@ -1105,7 +1106,19 @@ def cmd_receive(seam: H.Seam, gateway: str) -> int:
                 if ENTRY_TEMP.fullmatch(name):
                     os.unlink(name, dir_fd=segs)
             mine = tuple(name for name, m in zip(names, map(ENTRY.fullmatch, names)) if m and m[2] == gateway)
-            held = sum(blocks(os.stat(name, dir_fd=segs, follow_symlinks=False).st_size) for name in mine)
+            if hook == "vanish" and mine:
+                os.unlink(mine[0], dir_fd=segs)
+            held = 0
+            for name in mine:
+                try:
+                    held += blocks(os.stat(name, dir_fd=segs, follow_symlinks=False).st_size)
+                except FileNotFoundError:
+                    # The tick, `drop-segment` or `drop-spool --from-entry`
+                    # took it since the listing, without this lock (review 3
+                    # S302): it holds nothing of the inbox now.
+                    pass
+                except OSError as e:
+                    why = why or f"the inbox entry {name} cannot be measured ({e.strerror})"
             try:
                 share = inbox_share(seam, gateway)
             except Refused as e:
@@ -1309,7 +1322,12 @@ def inbox(a, items: list, ev: Evidence):
                 print(r.stdout + r.stderr, end="")
                 ev.write("receive", f"{name} exit={r.returncode}\n{r.stdout}{r.stderr}".encode(), append=True)
                 if r.returncode == 0:
-                    os.unlink(name, dir_fd=segs)
+                    try:
+                        os.unlink(name, dir_fd=segs)
+                    except FileNotFoundError:
+                        # `drop-segment` or `drop-spool --from-entry` took
+                        # it while it was received (review 3, S302's sweep).
+                        pass
                     continue
                 why = f"sigsum-monitor receive {name} exited {r.returncode}"
             print(f"monitorhost: tick: gateway {gw}: {why}; the entry stays", file=sys.stderr)
@@ -1582,6 +1600,7 @@ def main(argv=None) -> int:
     i.add_argument("--tick-monitor")
     r = sub.add_parser("receive")
     r.add_argument("gateway")
+    r.add_argument("--test-hook", choices=("vanish",), help=argparse.SUPPRESS)
     t = sub.add_parser("tick")
     t.add_argument("--unit-failed", action="store_true")
     t.add_argument("--monitor", help=argparse.SUPPRESS)
@@ -1602,7 +1621,8 @@ def main(argv=None) -> int:
                                 ("--notify-timeout", getattr(a, "notify_timeout", None)),
                                 ("--evidence-max", getattr(a, "evidence_max", None)),
                                 ("--deliver-file", getattr(a, "deliver_file", None)),
-                                ("--adapter-timeout", getattr(a, "adapter_timeout", None))) if v]
+                                ("--adapter-timeout", getattr(a, "adapter_timeout", None)),
+                                ("--test-hook", getattr(a, "test_hook", None))) if v]
         if seams and not a.seam.seamed:
             raise Refused(f"monitorhost: {', '.join(seams)} are test seams; they need --root and --trusted-uid")
         if a.cmd == "install":
@@ -1617,7 +1637,7 @@ def main(argv=None) -> int:
             (install_loopback if a.prefix else cmd_install)(host, a)
             return 0
         if a.cmd == "receive":
-            return cmd_receive(a.seam, a.gateway)
+            return cmd_receive(a.seam, a.gateway, a.test_hook)
         if a.cmd == "tick":
             a.notify_timeout = a.notify_timeout or NOTIFY_TIMEOUT
             a.evidence_max = EVIDENCE_MAX if a.evidence_max is None else a.evidence_max

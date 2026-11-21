@@ -899,3 +899,38 @@ Not red-proved, owed to the real rehearsal (C8) or production (C9):
   pin-firmware lines, `provision nv`, v0.3.0's `release.py: verified`,
   `monitorhost install --prefix`;
 - round 1's list above, unchanged.
+
+# Round 3
+
+Base: e9d7b78..7830078, three experts, on review(2)'s fixes. Every round-2
+finding is confirmed fixed at its cause (S201–S204, the S12 residue,
+F201–F208, T201–T208, R2-L); five leave a residue, carried as F301–F304,
+S303 and T301–T304 below.
+
+| ID | Sev | Finding | Disposition |
+|---|---|---|---|
+| F301 | Major | Spool pieces are never merged: one piece, file and state entry a minute per gateway; at 180 days 2.5 s per receive, evidence far under 72 ticks, and state.json past CAPTURE_MAX (~day 281) so replay refuses every record | after each run the pieces of a single stream wholly below `read` are merged into 1 MiB digest-named files aligned to the generation's start (full files never rewritten, so records share them by link); crash-safe by store-then-save-then-sweep; at 180 days 22 pieces, 4 KB state, 1 ms a receive. The runbook's "72 ticks" now names the ledger's share of the evidence |
+| F302 | Minor | `drop-spool --from-entry` takes a hole entry that is not the gateway's earliest; earlier entries are then deleted as copies | refused unless no earlier entry of the gateway (unreadable ones included) is outside the spool |
+| F303 | Minor | `skip-generation` at offset > 0 promises the monitor reads on when the next generation is not g+1 | that text only for g+1; otherwise the hole and `drop-spool --to <n>:0 --from-entry` |
+| F304 | Minor | The launcher's own below-floor cap lifts only after the stale cap is hit, dropping one chunk | while the cap is its own, every append measures free space and lifts it before admitting |
+| S301 | Minor | replay's private copy has no record-level byte or depth bound; sparse files fill the filesystem beside NEW_DIR | top-level names outside a record refused before copying; safecopy's optional whole-tree budget (counted as read) and depth; replay passes REPLAY_MAX (RECORD_MAX + 8 spool quotas + 1 GiB) and depth 6 |
+| S302 | Minor | receive's byte share stats entries the tick or a custodian may unlink: traceback | a vanished entry counts as 0; other errors a counted refusal; the tick's unlink tolerates the same race |
+| S303 / T304 | Minor | P48 misses computed values, `yes-…` and `UserKnownHostsFile=none` | one rule: `StrictHostKeyChecking` must be followed by a literal `yes`; `UserKnownHostsFile` red for `/dev/null` and `none` |
+| T301 | Minor | remove_entry's dev/ino re-check has no case | the `replace` hook carried over; deny case and mutant |
+| T302 | Minor | ship_timer proven only by a group-crash needle; shared()'s format guard survives removal | six deny cases on edited host-setup copies; the call wrapped; needle and mutant |
+| T303 | Minor | The isolation case was narrowed to dodge name_problem, unrecorded | fail-closed kept and pinned by a deny case; recorded in the deviation log |
+
+Gates at the fix: `make host transparency lint unit pins` green,
+`check-selftest --dry` 1397 of 1397; check-selftest gains the round's mutants
+(1370 entries). The fixes' deviations are in the deviation log under
+"(review 3)".
+
+Not red-proved, added to round 2's list: the merge under the real hourly
+tick with real evidence links (disk use per tick derived, not measured);
+F304's lift on a real filling filesystem; capture-ship's `run` moving past
+a whole missing middle generation without a record (the monitor refuses
+the hole); the launcher's log directory transcripts (GEN_FIRST,
+GEN_ROTATED) are still hand-derived. Known and left: an entry vanishing
+between the tick's stat and open gives one tick a false `receive-failed`;
+`fit` calls bytes below a stream's start `dup` (drop-spool's earliest-entry
+guard covers the case that mattered).

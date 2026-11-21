@@ -6,7 +6,9 @@ both copy their inputs through `copy_in` and read only the copy.
 Every component below `src` is opened through its parent's descriptor with
 O_NOFOLLOW, so swapping a directory for a link mid-walk cannot redirect the
 read; a link, a device or a FIFO is refused, and so is a file above
-LIMIT bytes (refused by name, never truncated).
+LIMIT bytes (refused by name, never truncated). A caller may also bound
+the whole tree: its bytes, counted as they are read (a sparse file counts
+what it reads as), and how many directories deep it goes.
 """
 
 import os
@@ -22,26 +24,35 @@ class CopyError(ValueError):
     pass
 
 
-def copy_in(src, dst: pathlib.Path, limit: int = LIMIT) -> pathlib.Path:
-    """`src` (a regular file or a tree of them) copied to the new path `dst`."""
+def copy_in(src, dst: pathlib.Path, limit: int = LIMIT, total: int = None, depth: int = None) -> pathlib.Path:
+    """`src` (a regular file or a tree of them) copied to the new path `dst`:
+    no file past `limit` bytes, at most `total` bytes in all and `depth`
+    directories deep (`src` the first), when given."""
     try:
         fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError as e:
         raise CopyError(f"{src}: {e.strerror}")
     try:
-        _copy_fd(fd, pathlib.Path(dst), str(src), limit)
+        _copy_fd(fd, pathlib.Path(dst), str(src), limit, [total, total], depth)
     finally:
         os.close(fd)
     return pathlib.Path(dst)
 
 
-def _copy_fd(fd: int, dst: pathlib.Path, shown: str, limit: int):
+def _copy_fd(fd: int, dst: pathlib.Path, shown: str, limit: int, left: list, depth: int):
+    """`left` is [the bytes the tree may still hold, its total], shared
+    by the whole walk."""
     mode = os.fstat(fd).st_mode
     if stat.S_ISREG(mode):
+        cap = limit if left[0] is None else min(limit, left[0])
         with os.fdopen(os.dup(fd), "rb") as f:
-            data = f.read(limit + 1)
+            data = f.read(cap + 1)
         if len(data) > limit:
             raise CopyError(f"{shown} is larger than {limit} bytes")
+        if len(data) > cap:
+            raise CopyError(f"{shown} passes the {left[1]} bytes the whole may hold")
+        if left[0] is not None:
+            left[0] -= len(data)
         try:
             out = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         except OSError as e:
@@ -49,6 +60,8 @@ def _copy_fd(fd: int, dst: pathlib.Path, shown: str, limit: int):
         with os.fdopen(out, "wb") as f:
             f.write(data)
     elif stat.S_ISDIR(mode):
+        if depth is not None and depth < 1:
+            raise CopyError(f"{shown} is a directory deeper than the tree may go")
         try:
             dst.mkdir(mode=0o700)
         except OSError as e:
@@ -59,7 +72,7 @@ def _copy_fd(fd: int, dst: pathlib.Path, shown: str, limit: int):
             except OSError as e:
                 raise CopyError(f"{shown}/{name}: {e.strerror}")
             try:
-                _copy_fd(child, dst / name, f"{shown}/{name}", limit)
+                _copy_fd(child, dst / name, f"{shown}/{name}", limit, left, None if depth is None else depth - 1)
             finally:
                 os.close(child)
     else:

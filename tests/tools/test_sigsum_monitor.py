@@ -21,6 +21,7 @@ Usage: python3 -B tests/tools/test_sigsum_monitor.py
 Prints "MONITOR-CASES <n>" and exits non-zero on any mismatch.
 """
 
+import argparse
 import base64
 import fcntl
 import hashlib
@@ -2815,6 +2816,21 @@ def case_one_gateways_broken_spool_entry_leaves_the_other_verified(d):
             and c.gateway("gw1")["anchor"] is None, out)
 
 
+def case_one_gateways_piece_without_its_file_stops_the_state(d):
+    """Review 3 T303: a piece without its file is a name the state cannot
+    check (S201), so the whole state is refused by every command, gw2's
+    verification included, and nothing under DIR is removed."""
+    c, g1, g2 = two_gateways(d)
+    state = json.loads(c.snapshot())
+    del state["gateways"]["gw1"]["spool"]["streams"][0]["gens"][0]["pieces"][0]["file"]
+    (c.state / "state.json").write_text(json.dumps(state, indent=1, sort_keys=True) + "\n")
+    before = (c.snapshot(), sorted(str(p.relative_to(c.state)) for p in c.state.rglob("*")))
+    outs = [c.run(), c.monitor("status", "gw2"), g2.send(b"audit: x seq=9\n")]
+    after = (c.snapshot(), sorted(str(p.relative_to(c.state)) for p in c.state.rglob("*")))
+    needle = "gateway gw1: its spool is not streams of generations of pieces; nothing was read or changed"
+    return (all(rc == 2 and needle in out for rc, out in outs) and after == before
+            and c.gateway("gw2")["anchor"] is None, "".join(out for _, out in outs))
+
 def case_one_gateways_hung_verification_leaves_the_other_verified(d):
     """A stub audit-verify that hangs on gw1's key alone: gw1 spends its
     share of the deadline, gw2 is verified on its own."""
@@ -3517,6 +3533,73 @@ def case_from_entry_without_a_reason(d):
     return from_entry_refused(d, "drop-spool needs a non-empty --reason", hole, flags=("--reason", " "))
 
 
+def case_from_entry_not_the_earliest(d):
+    """Review 3 F302: an earlier entry of the gateway the spool does not
+    hold would be deleted as a copy once the stream began past it."""
+    c, g = enrolled(d)
+    data = AV.capture(first_boot(g, tail=2))
+    g.send(data)
+    (d / "inbox").mkdir()
+    early = d / "inbox" / "00000000000000000007.gw1.seg"
+    early.write_bytes(hole(g, data)[0])
+    entry = d / "inbox" / "00000000000000000008.gw1.seg"
+    entry.write_bytes(g.segment(b"audit: x seq=9\n", gen=2, nonce=NONCE2, offset=len(gen_line(2, NONCE2))))
+    before = (c.snapshot(), c.spool())
+    rc, out = c.monitor("drop-spool", "gw1", "--to", f"2:{len(gen_line(2, NONCE2))}", "--from-entry", entry,
+                        "--reason", "r")
+    return (rc == 2 and f"--from-entry {entry.name} is not gateway gw1's earliest entry; {early.name} comes before it"
+            in out and (c.snapshot(), c.spool()) == before and early.exists() and entry.exists(), out)
+
+
+def case_from_entry_after_an_earlier_copy(d):
+    """An earlier entry the spool holds as a copy does not stand in the
+    way (the tick takes it either way)."""
+    at = []
+
+    def setup(c, g, data):
+        (d / "inbox").mkdir()
+        (d / "inbox" / "00000000000000000006.gw1.seg").write_bytes(g.segment(data[:40], offset=0))
+        (d / "inbox" / "00000000000000000006.gw2.seg").write_bytes(b"another gateway's")
+
+    def make(g, data):
+        at.append(g.offset + 1)
+        return g.segment(b"audit: x seq=9\n", offset=at[0]), f"0:{at[0]}"
+    c, g = enrolled(d)
+    data = AV.capture(first_boot(g, tail=2))
+    g.send(data)
+    setup(c, g, data)
+    entry = d / "inbox" / "00000000000000000007.gw1.seg"
+    seg, to = make(g, data)
+    entry.write_bytes(seg)
+    rc, out = c.monitor("drop-spool", "gw1", "--to", to, "--from-entry", entry, "--reason", "r")
+    return rc == 0 and [s["read"] for s in streams(c)] == [[0, at[0]]] and not entry.exists(), out
+
+
+def case_from_entry_not_named_as_an_entry(d):
+    c, g = enrolled(d)
+    data = AV.capture(first_boot(g, tail=2))
+    g.send(data)
+    (d / "inbox").mkdir()
+    entry = d / "inbox" / "7.gw1.seg"
+    entry.write_bytes(hole(g, data)[0])
+    before = c.snapshot()
+    ok, out = unchanged(c, before, *c.monitor("drop-spool", "gw1", "--to", "2:0", "--from-entry", entry, "--reason",
+                                              "r"), "is not named as an inbox entry of gateway gw1's")
+    return ok and entry.exists(), out
+
+
+def case_from_entry_leaves_an_entry_replaced_after_its_read(d):
+    """Review 3 T301: another file renamed over the entry between
+    remove_entry's read and its unlink stays for the tick; the stream
+    begins again and the cleared log has the bytes read."""
+    c, g, entry, dev, head, first = lost_generation(d)
+    data = entry.read_bytes()
+    rc, out = c.monitor("drop-spool", "gw1", "--to", "2:0", "--from-entry", entry, "--reason", "r", "--test-hook",
+                        "replace")
+    return (rc == 0 and f"; {entry} was not removed (the tick counts it as a copy)" in out and entry.exists()
+            and entry.read_bytes() == b"" and [s["read"] for s in streams(c)] == [[2, 0]]
+            and json.loads(c.snapshot())["cleared"][-1]["drop-spool"]["sha256"] == checksum(data), out)
+
 def case_from_entry_removes_only_the_entry_it_read(d):
     """The entry leaves the inbox only while it is the file that was read:
     other bytes under its name, or a link there, stay for the tick."""
@@ -3532,6 +3615,180 @@ def case_from_entry_removes_only_the_entry_it_read(d):
     entry.write_bytes(b"one")
     out += [m.remove_entry(entry, b"one"), entry.exists()]
     return out == [False, True, False, True, True, False], repr(out)
+
+
+# --- review 3: the spool's pieces below the read position are merged (F301) ---
+
+
+def shipped_minutes(d, n: int = 3) -> tuple:
+    """An anchored gateway that then shipped `n` segments, one a signed
+    checkpoint each, as the shipper's minutes leave them: (case, gateway,
+    the boot, [(offset, bytes)] of each segment, the pieces before the
+    next run)."""
+    c, g, first = anchored(d)
+    sent = []
+    for _ in range(n):
+        raw = more(first)
+        sent.append((g.offset, raw))
+        rc, out = g.receive(raw=raw)
+        assert rc == 0, out
+    return c, g, first, sent, streams(c)[0]["gens"][0]["pieces"]
+
+
+def spool_bytes(c: Case, pieces: list) -> bytes:
+    files = c.spool()
+    return b"".join(files[f"spool/gw1/{p['file']}"][p["at"]:p["at"] + p["length"]] for p in pieces)
+
+
+def case_merged_bytes_sent_again_are_a_copy(d):
+    c, g, first, sent, before = shipped_minutes(d)
+    rc, out = c.run()
+    off, raw = sent[1]
+    rc2, out2 = g.send(raw, offset=off)
+    return (rc == 0 and len(streams(c)[0]["gens"][0]["pieces"]) == 1 and rc2 == 0
+            and f"gen=0 offset={off} length={len(raw)} is a copy of bytes held" in out2, out + out2)
+
+
+def case_merged_bytes_sent_again_altered_conflict(d):
+    c, g, first, sent, before = shipped_minutes(d)
+    rc, out = c.run()
+    off, raw = sent[1]
+    rc2, out2 = g.send(raw[:7] + bytes([raw[7] ^ 1]) + raw[8:], offset=off)
+    return (rc == 0 and len(streams(c)[0]["gens"][0]["pieces"]) == 1 and rc2 == 0
+            and f"a conflicting copy from 0:{off + 7}" in out2, out + out2)
+
+
+def case_run_merges_the_pieces_below_the_read_position(d):
+    """Four pieces wholly below the read position become one spool file of
+    the same bytes, with the last piece's receipt; the old files go."""
+    c, g, first, sent, before = shipped_minutes(d)
+    held = spool_bytes(c, before)
+    rc, out = c.run()
+    after = streams(c)[0]
+    name = checksum(held) + ".seg"
+    return (rc == 0 and len(before) == 4 and after["read"] == [0, g.offset] and after["gens"][0]["pieces"] == [
+        {"file": name, "at": 0, "offset": 0, "length": len(held), "receipt": before[-1]["receipt"],
+         "received": before[-1]["received"]}] and list(c.spool()) == [f"spool/gw1/{name}"]
+            and c.spool()[f"spool/gw1/{name}"] == held, out + json.dumps(after))
+
+
+def case_merge_keeps_a_piece_across_the_read_position(d):
+    c, g, first, sent, before = shipped_minutes(d, 2)
+    start = len(first.lines)
+    first.events(1)
+    first.checkpoint()
+    first.events(2)
+    rc0, out0 = g.receive(raw=AV.capture(raw=first.lines[start:]))
+    before = streams(c)[0]["gens"][0]["pieces"]
+    held = spool_bytes(c, before)
+    c.run()
+    after = streams(c)[0]
+    pieces = after["gens"][0]["pieces"]
+    return (rc0 == 0 and len(before) == 4 and before[-1]["offset"] < after["read"][1] < g.offset
+            and len(pieces) == 2 and pieces[-1] == before[-1] and spool_bytes(c, pieces) == held, json.dumps(after))
+
+
+def case_merge_that_cannot_be_written_keeps_the_pieces(d):
+    """The new file cannot be written: the run says so (`other`), and the
+    pieces and their files stay; the next run merges them."""
+    c, g, first, sent, before = shipped_minutes(d)
+    spool = c.state / "spool" / "gw1"
+    files = c.spool()
+    spool.chmod(0o500)
+    try:
+        rc, out = c.run()
+    finally:
+        spool.chmod(0o700)
+    kept, left = streams(c)[0]["gens"][0]["pieces"], c.spool()
+    rc2, out2 = c.run()
+    return (rc == 2 and "CAUSE other - gateway gw1: its spool's pieces below the read position 0:" in out
+            and kept == before and left == files and rc2 == 0
+            and len(streams(c)[0]["gens"][0]["pieces"]) == 1, out + out2)
+
+
+def case_merge_after_a_crash_before_the_save(d):
+    """A merge whose files were written and whose state was never saved
+    (a crash between them), a temporary file half written: the next run
+    takes the state as it is, merges, and leaves only what it names."""
+    c, g, first, sent, before = shipped_minutes(d)
+    held = spool_bytes(c, before)
+    spool = c.state / "spool" / "gw1"
+    (spool / (checksum(held) + ".seg")).write_bytes(held)
+    (spool / (checksum(held) + ".new")).write_bytes(held[:10])
+    rc, out = c.run()
+    return (rc == 0 and list(c.spool()) == [f"spool/gw1/{checksum(held)}.seg"]
+            and spool_bytes(c, streams(c)[0]["gens"][0]["pieces"]) == held, out)
+
+
+def case_merged_run_replays(d):
+    """A run that merges, recorded, replays byte for byte."""
+    c, g, first, sent, before = shipped_minutes(d)
+    rec = d / "record"
+    rc, out = c.monitor("run", "--record", rec)
+    rc2, out2 = replay(c, rec, d / "replayed")
+    return (rc == 0 and len(streams(c)[0]["gens"][0]["pieces"]) == 1 and rc2 == 0
+            and "state.json and status.json" in out2, out + out2)
+
+
+def minute_pieces(d, n: int, read_back: int) -> tuple:
+    """A gateway entry whose generation holds `n` one-line pieces, a
+    shipped minute each, read up to all but the last `read_back`: (the
+    entry, every byte)."""
+    spool = d / "state" / "spool" / "gw1"
+    spool.mkdir(parents=True, exist_ok=True)
+    pieces, data = [], b""
+    for i in range(n):
+        line = f"audit: src=ingress Heartbeat lost=0 seq={i}\n".encode()
+        name = checksum(line) + ".seg"
+        (spool / name).write_bytes(line)
+        pieces.append({"file": name, "at": 0, "offset": len(data), "length": len(line), "receipt": i + 1,
+                       "received": NOW + 60 * i})
+        data += line
+    read = pieces[n - read_back - 1]
+    s = {"id": "0" * 16, "gens": [{"gen": 0, "nonce": ZERO, "start": 0, "pieces": pieces}],
+         "read": [0, read["offset"] + read["length"]], "fork": None, "behind": False, "verified": False}
+    return {"spool": {"streams": [s]}}, data
+
+
+def case_a_day_of_minutes_merges_to_chunks(d):
+    """1440 one-line pieces (a day of the shipper's minutes), all but ten
+    below the read position: whole COMPACT_CHUNKs, one partial one, then
+    the ten, holding the same bytes. An hour more leaves the whole chunks'
+    files as they were, not even read (one made unreadable is no matter)."""
+    m = monitor_module()
+    m.COMPACT_CHUNK = 4096
+    state = d / "state"
+    g, data = minute_pieces(d, 1440, 10)
+    s = g["spool"]["streams"][0]
+    e = s["gens"][0]
+    why = m.compact(state, "gw1", g)
+    chunks = -(-s["read"][1] // 4096)
+    count = len(e["pieces"])
+    whole = [p["file"] for p in e["pieces"][:chunks - 1]]
+    sizes = {p["length"] for p in e["pieces"][:chunks - 1]}
+    same = m.held(state, "gw1", e, 0, len(data)) == data
+    later, data2 = minute_pieces(d, 1500, 10)
+    e["pieces"] += later["spool"]["streams"][0]["gens"][0]["pieces"][1440:]
+    s["read"] = later["spool"]["streams"][0]["read"]
+    (state / "spool" / "gw1" / whole[0]).chmod(0)
+    try:
+        why2 = m.compact(state, "gw1", g)
+    finally:
+        (state / "spool" / "gw1" / whole[0]).chmod(0o600)
+    return (why is None and count == chunks + 10 and sizes == {4096} and same and why2 is None
+            and [p["file"] for p in e["pieces"][:chunks - 1]] == whole
+            and len(e["pieces"]) == -(-s["read"][1] // 4096) + 10
+            and m.held(state, "gw1", e, 0, len(data2)) == data2, f"{why} {why2} {count} {chunks}")
+
+
+def case_merge_refuses_pieces_that_do_not_follow(d):
+    m = monitor_module()
+    g, data = minute_pieces(d, 6, 1)
+    e = g["spool"]["streams"][0]["gens"][0]
+    e["pieces"][2]["offset"] += 1
+    before = json.dumps(g)
+    why = m.compact(d / "state", "gw1", g)
+    return (why is not None and "does not follow the one before it" in why and json.dumps(g) == before, str(why))
 
 
 # --- review 2: the names of a state are paths (S201), replay outside a state (S12) ---
@@ -3620,6 +3877,51 @@ def case_replay_a_linked_file_of_the_record(d):
     rc2, out2 = replay(c, rec, d / "replayed")
     return (rc == 0 and rc2 == 2 and "is not a whole record of a run" in out2 and "/stdout: " in out2
             and not (d / "replayed").exists() and not list(d.glob("replayed.record-*")), out + out2)
+
+
+def case_replay_a_record_with_another_top_level_name(d):
+    """Review 3 S301: a name no run records, at the record's top level, is
+    refused before anything is copied."""
+    c, rec, rc, out, url = recorded(d)
+    with open(rec / "extra", "wb") as f:
+        f.truncate(hostspec.capture_const("CAPTURE_MAX"))
+    rc2, out2 = replay(c, rec, d / "replayed")
+    return (rc == 0 and rc2 == 2 and "is not a whole record of a run (it holds 'extra', which no run records)" in out2
+            and not (d / "replayed").exists() and not list(d.glob("replayed.record-*")), out + out2)
+
+def budget_replay(d, short: int) -> tuple:
+    """A recorded run replayed by the module's cmd_replay under a
+    REPLAY_MAX `short` bytes under the record's own size, and a policy
+    other than the record's (refused past the copy): (what it raised, whether the
+    private copy is gone)."""
+    m = monitor_module()
+    c, rec, rc, out, url = recorded(d)
+    m.REPLAY_MAX = sum(p.stat().st_size for p in rec.rglob("*") if p.is_file()) - short
+    try:
+        m.cmd_replay(argparse.Namespace(args=[str(rec)], policy_text="another"), d / "replayed")
+        said = "replayed"
+    except m.Unexaminable as e:
+        said = str(e)
+    return said, not list(d.glob("replayed.record-*")) and not (d / "replayed").exists()
+
+
+def case_replay_a_record_one_byte_past_its_budget(d):
+    said, gone = budget_replay(d, 1)
+    return "is not a whole record of a run (" in said and "bytes the whole may hold)" in said and gone, said
+
+
+def case_replay_a_record_of_exactly_its_budget(d):
+    said, gone = budget_replay(d, 0)
+    return "was recorded under another trust policy" in said and gone, said
+
+
+def case_replay_a_record_deeper_than_a_record_goes(d):
+    c, rec, rc, out, url = recorded(d)
+    deep = rec / "log" / "a" / "b" / "c" / "d" / "e"
+    deep.mkdir(parents=True)
+    rc2, out2 = replay(c, rec, d / "replayed")
+    return (rc2 == 2 and "/log/a/b/c/d/e is a directory deeper than the tree may go" in out2
+            and not list(d.glob("replayed.record-*")), out + out2)
 
 
 def case_replay_inside_a_monitor_state(d):
@@ -4048,6 +4350,8 @@ CASES = [
     ("an acceptance below the floor shows group=downgrade", case_downgrade_shows_in_status),
     ("one gateway's broken spool entry is its own cause; the other gateway is verified",
      case_one_gateways_broken_spool_entry_leaves_the_other_verified),
+    ("one gateway's piece without its file stops the whole state, every command refused (T303)",
+     case_one_gateways_piece_without_its_file_stops_the_state),
     ("one gateway's hung verification spends its share; the other gateway is verified",
      case_one_gateways_hung_verification_leaves_the_other_verified),
     ("enrol-rebuilder refuses the release signing key", case_enrol_rebuilder_the_release_signing_key),
@@ -4120,6 +4424,27 @@ CASES = [
     ("drop-spool --from-entry refuses without --to", case_from_entry_without_its_position),
     ("drop-spool --from-entry refuses without a reason", case_from_entry_without_a_reason),
     ("drop-spool --from-entry removes only the entry it read", case_from_entry_removes_only_the_entry_it_read),
+    ("drop-spool --from-entry leaves an entry replaced between its read and its unlink (T301)",
+     case_from_entry_leaves_an_entry_replaced_after_its_read),
+    ("drop-spool --from-entry refuses an entry with an earlier one the spool does not hold (F302)",
+     case_from_entry_not_the_earliest),
+    ("drop-spool --from-entry takes an entry after an earlier one the spool holds as a copy",
+     case_from_entry_after_an_earlier_copy),
+    ("drop-spool --from-entry refuses a file not named as an inbox entry", case_from_entry_not_named_as_an_entry),
+    ("bytes below the read position merged, sent again, are a copy (F301)", case_merged_bytes_sent_again_are_a_copy),
+    ("bytes below the read position merged, sent again altered, conflict at the first differing byte",
+     case_merged_bytes_sent_again_altered_conflict),
+    ("a run merges the pieces below the read position into one spool file",
+     case_run_merges_the_pieces_below_the_read_position),
+    ("a merge keeps the piece across the read position whole", case_merge_keeps_a_piece_across_the_read_position),
+    ("a merge that cannot be written keeps the pieces and says other",
+     case_merge_that_cannot_be_written_keeps_the_pieces),
+    ("a merge after a crash before its save: the next run merges, the strays go",
+     case_merge_after_a_crash_before_the_save),
+    ("a run that merges replays", case_merged_run_replays),
+    ("a day of minute pieces merges to whole chunks, which later merges leave unread",
+     case_a_day_of_minutes_merges_to_chunks),
+    ("a merge refuses pieces that do not follow one another", case_merge_refuses_pieces_that_do_not_follow),
     ("replay refuses a record whose gateway is named by an absolute path, the directory unswept (S201)",
      case_replay_a_gateway_named_by_an_absolute_path),
     ("replay refuses a record whose gateway is named ../../victim, the directory unswept",
@@ -4132,6 +4457,11 @@ CASES = [
      case_replay_a_state_of_other_types),
     ("replay refuses a record whose state is not JSON, nothing made", case_replay_a_state_that_is_not_json),
     ("replay refuses a record one of whose files is a link", case_replay_a_linked_file_of_the_record),
+    ("replay refuses a record with a name at its top level no run records (S301)",
+     case_replay_a_record_with_another_top_level_name),
+    ("replay refuses a record one byte past REPLAY_MAX, its copy gone", case_replay_a_record_one_byte_past_its_budget),
+    ("replay copies a record of exactly REPLAY_MAX", case_replay_a_record_of_exactly_its_budget),
+    ("replay refuses a record deeper than a record goes", case_replay_a_record_deeper_than_a_record_goes),
     ("replay refuses a new directory inside a monitor's state (S12)", case_replay_inside_a_monitor_state),
     ("a live state whose gateway is named by a path is refused, the directory unswept",
      case_state_gateway_named_by_a_path),

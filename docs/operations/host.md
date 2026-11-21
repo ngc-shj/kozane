@@ -652,24 +652,26 @@ itself:
 tools/capture-ship skip-generation <g> --reason <what happened>
 ```
 
-- It moves the shipper to the next generation and appends one line to
+- It moves the shipper to `<n>`, the next generation there is (`g+1`
+  unless that one went too), and appends one line to
   `/var/lib/kozane/ship/skipped` (root, 0600): `time=… gen=<g> nonce=…
-  offset=<o> next=<g+1> reason=…`, where `offset` is how far generation
+  offset=<o> next=<n> reason=…`, where `offset` is how far generation
   `g` had been acknowledged. It prints, and writes to the journal,
   `capture-ship: generation <g> skipped at offset <o> by the owner
-  (<reason>); at generation <g+1> offset 0. …`, and then what the monitor
+  (<reason>); at generation <n> offset 0. …`, and then what the monitor
   will do:
-  - `offset` above 0: the monitor holds the start of `g`. It reads
-    generation `g+1` after an unfinished `g`, and its run reports what is
-    missing between them.
-  - `offset` 0: nothing of `g` reached the monitor, so `g+1` continues
-    nothing it holds. It refuses the segment as a hole, and every tick
-    alerts `receive-failed`, until the custodian gives up the missing
-    bytes on the monitor host with `drop-spool <node> --to <g+1>:0
-    --from-entry <entry> --reason "<text>"`
+  - `offset` above 0 and `<n>` is `g+1`: the monitor holds the start of
+    `g`. It reads generation `g+1` after an unfinished `g`, and its run
+    reports what is missing between them.
+  - `offset` 0, or `<n>` past `g+1`: `<n>` continues nothing the monitor
+    holds. It refuses the segment as a hole, and every tick alerts
+    `receive-failed`, until the custodian gives up the missing bytes on
+    the monitor host with `drop-spool <node> --to <n>:0 --from-entry
+    <entry> --reason "<text>"`
     ([peer-policy-runbook.md](peer-policy-runbook.md), `drop-spool`).
-    The monitor's run then reports `gap`, and `reanchor` recovers. The
-    same holds for a second generation skipped in a row.
+    The message names that command. The monitor's run then reports
+    `gap`, and `reanchor` recovers. The same holds for a second
+    generation skipped in a row.
 - It refuses, changing nothing, while generation `g`'s bytes exist
   (`generation <g>'s bytes are there (console.log.<g>): …`), when `g` is
   the current generation, and when the shipper is at another one. Before

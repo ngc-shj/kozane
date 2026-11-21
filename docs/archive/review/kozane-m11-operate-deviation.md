@@ -942,3 +942,49 @@ Each is fixed in Phase 2 by the slice named; none is deferred.
   fixed itself lifts in place, with the dropped-bytes line after the marker
   in the same generation, once the floor is free again; a cap a refusal
   fixed still waits for a granted rotation.
+- **Spool pieces below the read position are merged (review 3):** after each
+  run, the pieces of a gateway's single stream that lie wholly below its
+  read position are merged into 1 MiB digest-named files aligned to the
+  generation's start. A full file is never rewritten, so ticks' records
+  share it; only the partial last one is rewritten. A piece across the read
+  position and a conflict's streams are left as they are. A merge that
+  cannot be written leaves the pieces and is the gateway's `other`. Chosen
+  over one file per merge, which would give each tick's record its own copy
+  of the whole prefix.
+- **The evidence keeps fewer than 72 ticks with a large ledger (review 3):**
+  each record copies the fleets' ledgers (4.5 MiB a slot), so more than six
+  slots keep fewer than 72 ticks in EVIDENCE_MAX. The runbook says so.
+- **drop-spool --from-entry takes only the earliest entry (review 3):** it
+  refuses, changing nothing, when the inbox holds an earlier entry of the
+  gateway the spool does not hold as a copy, or an unreadable one, and when
+  the file is not named as an inbox entry.
+- **A piece without its file stops the whole state (review 3):** a spool
+  piece missing `file`, `at`, `offset` or `length` is a name the state
+  cannot check (S201). Every command refuses the whole state, other gateways
+  included. Per-gateway isolation holds only for members name_problem does
+  not read.
+- **receive counts a vanished entry as gone (review 3):** an entry the tick
+  or a custodian command removed between receive's listing and its count
+  holds nothing; any other error of the count is a counted refusal. The
+  tick's own unlink after a successful receive tolerates the same race.
+- **replay's bounds (review 3):** a name at a record's top level that no run
+  writes is refused before anything is copied; safecopy.copy_in gains an
+  optional whole-tree byte budget (counted as read, so sparse files count)
+  and depth bound, and replay passes REPLAY_MAX = RECORD_MAX + 8 spool
+  quotas + 1 GiB and depth 6. A legitimate record of more than eight full
+  spools is refused by name rather than filling the disk beside the new
+  directory.
+- **Skip past a missing middle generation (review 3):** skip-generation's
+  "reads on" text is used only when the next generation there is g+1;
+  otherwise it names the monitor's hole and `drop-spool --to <n>:0
+  --from-entry`, as the offset-0 case does; host.md says `next=<n>`.
+- **The reader's own cap lifts before admitting (review 3):** while the cap
+  is the reader's own, every append measures free space (as it already did
+  while uncapped) and lifts the cap at free ≥ floor before the chunk is
+  admitted; the lift in feed's dropping branch went; a refusal's cap still
+  waits for a granted rotation.
+- **P48 reads only a literal yes (review 3):** `StrictHostKeyChecking` must
+  be followed by a literal `yes` (computed values, `yes-…`, `true` and bare
+  prose are red), and `UserKnownHostsFile` is red for `/dev/null` and for
+  ssh's own `none`; the security and testing proposals were merged into one
+  rule.

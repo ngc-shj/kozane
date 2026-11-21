@@ -597,6 +597,19 @@ def review2_cases(base: pathlib.Path) -> list:
     out.append(("skip-generation F202: with some of the generation acknowledged the monitor reads on after it",
                 rc == 0 and "The monitor reads generation 4 after an unfinished 3" in text
                 and "drop-spool" not in text, text))
+    # F303: some of generation 3 acknowledged, generation 4 gone with its sidecar.
+    h = Host(base, "skip-two")
+    N5 = "5" * 32
+    h.log("console.gen", b"gen=5\n")
+    h.side(3, N3)
+    h.side(5, N5)
+    h.log("console.log", header_bytes(5, N5) + b"boot line seq=0\n")
+    h.set_state(3, N3, 10)
+    rc, text = h.ship("skip-generation", "3", "--reason", "generations 3 and 4 deleted")
+    out.append(("skip-generation F303: with some of the generation acknowledged and the next one there not right "
+                "after it, it names the monitor's hole and the custodian's command",
+                rc == 0 and h.state() == {"gen": 5, "nonce": N5, "offset": 0} and "reads generation 5" not in text
+                and "`sigsum-monitor drop-spool GATEWAY --to 5:0 --from-entry ENTRY --reason TEXT`" in text, text))
 
     # F205 (b), (c): a state that is no longer the log directory's.
     def left(h):
