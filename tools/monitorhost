@@ -5,6 +5,7 @@ the hourly tick and the notifier (M11 plan C2, D1, D7).
 Usage:
   monitorhost install --uid-base N --notify-url URL --notify-token FILE
                       --ship-key GATEWAY PUB_FILE SHA256:B64 [--ship-key ...] [--dry-run]
+                      [--prefix P --sshd-port N [--tick-monitor FILE]]
   monitorhost receive GATEWAY       kozane-inbox's forced command
   monitorhost tick [--unit-failed]  kozane-monitor.service (and its OnFailure= unit), as kozane-mon
   monitorhost notify                kozane-notify.service, as kozane-notify
@@ -59,6 +60,26 @@ only) to the configured URL with `Authorization: Bearer <token>`, the
 token read from its file for each delivery, no redirect followed, and
 answers `delivered` for a 2xx within ADAPTER_TIMEOUT, else `failed`.
 
+install --prefix P (the rehearsal's loopback, M11 plan C8 legs 4, 5 and 7:
+the monitor host's side on the gateway host itself): past the rehearsal
+prefix's gate (hostspec.prefix_gate) and before anything else, the same
+install with every fixed path under P and nothing outside it but the
+accounts and the units. The accounts are real ones under rehearsal names
+(REHEARSAL_USERS: mon N, notify N+1, inbox N+2, the clients group N+3, and
+hop N+4, the island hop's stand-in), and P's own /etc/passwd and /etc/group
+give the production names their ids: receive, tick and notify then run
+unchanged with `--root P --trusted-uid 0`, which only root is refused. The
+WSL check is not run and the inbox has no filesystem of its own, each said
+in one line. sshd is one of its own on 127.0.0.1:N (--sshd-port) with its
+own host key and configuration under P, admitting the rehearsal inbox
+(production's restrictions) and the hop (a forward to that port and nothing
+else); nothing under /etc/ssh is touched and ssh.service is not reloaded.
+The units (REHEARSAL_UNITS: that sshd, the notifier, the tick and its
+OnFailure= unit; no timer, no mount) go to /run/systemd/system and are
+neither enabled nor started: tools/rehearse-deploy starts them, and names
+them and the accounts in its manifest first. --tick-monitor FILE (under P)
+is the tick unit's --monitor.
+
 --root PATH and --trusted-uid N are the test seam, as in tools/host-setup:
 fixed paths are read under PATH, every chown lands on the caller's own ids,
 and the WSL check reads PATH's /proc and /mnt (T42). Under it alone: tick
@@ -109,6 +130,28 @@ INBOX_MOUNT_UNIT = "var-spool-kozane-inbox.mount"
 INBOX_MAX = 32
 INBOX_KEYS = "/etc/kozane/inbox/authorized_keys"
 SSHD_DROPIN = "/etc/ssh/sshd_config.d/60-kozane-inbox.conf"
+# The loopback under a rehearsal prefix (install --prefix): real accounts
+# and units under rehearsal names, which tools/rehearse-deploy puts in its
+# manifest before install runs, and an sshd of its own, all under the prefix.
+REHEARSAL_MON, REHEARSAL_NOTIFY = "kozane-rehearsal-mon", "kozane-rehearsal-notify"
+REHEARSAL_INBOX, REHEARSAL_HOP = "kozane-rehearsal-inbox", "kozane-rehearsal-hop"
+REHEARSAL_CLIENTS = "kozane-rehearsal-notify-clients"
+REHEARSAL_USERS = (REHEARSAL_MON, REHEARSAL_NOTIFY, REHEARSAL_INBOX, REHEARSAL_HOP)
+REHEARSAL_GROUPS = (*REHEARSAL_USERS, REHEARSAL_CLIENTS)
+REHEARSAL_SSHD_UNIT = "kozane-rehearsal-sshd.service"
+REHEARSAL_NOTIFY_UNIT = "kozane-rehearsal-notify.service"
+REHEARSAL_TICK_UNIT = "kozane-rehearsal-monitor.service"
+REHEARSAL_FAILED_UNIT = "kozane-rehearsal-monitor-failed.service"
+REHEARSAL_UNITS = (REHEARSAL_SSHD_UNIT, REHEARSAL_NOTIFY_UNIT, REHEARSAL_TICK_UNIT, REHEARSAL_FAILED_UNIT)
+assert all(H.REHEARSAL_ACCOUNT.fullmatch(n) for n in REHEARSAL_GROUPS)
+assert all(H.REHEARSAL_UNIT.fullmatch(n) for n in REHEARSAL_UNITS)
+HOP_KEYS = "/etc/kozane/hop/authorized_keys"
+LOOPBACK_SSHD_CONF = "/etc/ssh/sshd_config"
+LOOPBACK_HOST_KEY = "/etc/ssh/ssh_host_ed25519_key"
+# What install --prefix prints, each followed by what it names: the prefix,
+# and `ssh-ed25519 <base64> SHA256:<fingerprint>`.
+WSL_NOT_RUN = "monitorhost: the WSL check (S41) is not run under a prefix: "
+HOST_KEY_LINE = "monitorhost: the loopback sshd's host key: "
 NOTIFY_DIR = "/run/kozane-notify"
 NOTIFY_SOCKET = f"{NOTIFY_DIR}/notify.sock"
 NOTIFY_CONF_DIR = "/etc/kozane/notify"
@@ -321,21 +364,26 @@ def account_ids(host_or_seam, name: str, table: str = "/etc/passwd") -> int:
 # ---------------------------------------------------------------- install
 
 
-def accounts(base: int) -> dict:
+def accounts(base: int, prefix: str = "") -> dict:
     """Each account's uid (its own group's gid too), home and shell, and
-    the clients group's gid."""
-    return {"users": {MON_USER: (base, MON_DIR, "/usr/sbin/nologin"),
-                      NOTIFY_USER: (base + 1, "/nonexistent", "/usr/sbin/nologin"),
-                      INBOX_USER: (base + 2, INBOX_HOME, "/bin/sh")},
-            "clients": base + 3}
+    the clients group's gid; under a prefix the rehearsal's accounts, their
+    homes under it, and the hop."""
+    mon, notify, inbox, group = (REHEARSAL_MON, REHEARSAL_NOTIFY, REHEARSAL_INBOX, REHEARSAL_CLIENTS) if prefix \
+        else (MON_USER, NOTIFY_USER, INBOX_USER, CLIENTS_GROUP)
+    return {"users": {mon: (base, H.prefixed(prefix, MON_DIR), "/usr/sbin/nologin"),
+                      notify: (base + 1, "/nonexistent", "/usr/sbin/nologin"),
+                      inbox: (base + 2, H.prefixed(prefix, INBOX_HOME), "/bin/sh"),
+                      **({REHEARSAL_HOP: (base + 4, "/nonexistent", "/usr/sbin/nologin")} if prefix else {})},
+            "clients": base + 3, "mon": mon, "inbox": inbox, "group": group}
 
 
 def check_accounts(host: Host, plan: dict) -> list:
     """The account changes to make; an existing account or group of another
     shape refuses."""
     passwd, group = host.table("/etc/passwd"), host.table("/etc/group")
+    mon, inbox, clients = plan["mon"], plan["inbox"], plan["group"]
     todo = []
-    for name, gid in [*((n, u[0]) for n, u in plan["users"].items()), (CLIENTS_GROUP, plan["clients"])]:
+    for name, gid in [*((n, u[0]) for n, u in plan["users"].items()), (clients, plan["clients"])]:
         if name in group:
             if int(group[name][2]) != gid:
                 raise Refused(f"monitorhost: group {name} exists with gid {group[name][2]}, not {gid}")
@@ -349,18 +397,18 @@ def check_accounts(host: Host, plan: dict) -> list:
                               f"{home}, shell {shell}")
         else:
             todo.append(["useradd", "--system", "--uid", uid, "--gid", uid, "--no-create-home", "--home-dir", home,
-                         "--shell", shell, *(["--groups", CLIENTS_GROUP] if name == MON_USER else []), name])
+                         "--shell", shell, *(["--groups", clients] if name == mon else []), name])
     # kozane-mon is the clients group's one member; kozane-inbox is in no
     # group but its own (S34).
     for name, f in group.items():
         members = set(filter(None, f[3].split(","))) if len(f) == 4 else set()
-        if name == CLIENTS_GROUP and members - {MON_USER}:
-            raise Refused(f"monitorhost: group {CLIENTS_GROUP} has members {','.join(sorted(members))}; only "
-                          f"{MON_USER} may connect to the notifier")
-        if INBOX_USER in members:
-            raise Refused(f"monitorhost: {INBOX_USER} is a member of group {name}; it has no group but its own")
-    if MON_USER in passwd and (CLIENTS_GROUP not in group or MON_USER not in group[CLIENTS_GROUP][3].split(",")):
-        todo.append(["usermod", "--append", "--groups", CLIENTS_GROUP, MON_USER])
+        if name == clients and members - {mon}:
+            raise Refused(f"monitorhost: group {clients} has members {','.join(sorted(members))}; only "
+                          f"{mon} may connect to the notifier")
+        if inbox in members:
+            raise Refused(f"monitorhost: {inbox} is a member of group {name}; it has no group but its own")
+    if mon in passwd and (clients not in group or mon not in group[clients][3].split(",")):
+        todo.append(["usermod", "--append", "--groups", clients, mon])
     return todo
 
 
@@ -444,24 +492,63 @@ def check_token(data: bytes, shown: str) -> str:
     return text
 
 
+def tick_unit(user: str, tick: str, after: str, failed: str, writable: str) -> str:
+    return f"""[Unit]
+Description=Kozane monitor tick (M11 plan D7)
+After={after}
+OnFailure={failed}
+
+[Service]
+Type=oneshot
+User={user}
+Group={user}
+ExecStart={tick}
+{UNIT_HARDENING}ReadWritePaths={writable}
+TimeoutStartSec={TIMEOUT_START}
+"""
+
+
+def failed_unit(user: str, tick: str) -> str:
+    return f"""[Unit]
+Description=Kozane monitor tick failed: one alert (M11 plan D7)
+
+[Service]
+Type=oneshot
+User={user}
+Group={user}
+ExecStart={tick}
+{UNIT_HARDENING}TimeoutStartSec={NOTIFY_TIMEOUT + 30}
+"""
+
+
+def notify_unit(user: str, group: str, notify: str, directory: str) -> str:
+    """`directory`: how the unit comes by the socket's directory."""
+    return f"""[Unit]
+Description=Kozane notifier (M11 plan D7)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={user}
+Group={group}
+ExecStart={notify}
+{directory}{UNIT_HARDENING}RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
 def unit_files(budget: dict = None) -> dict:
     """The rendered units, by name."""
     tick = f"/usr/bin/python3 -I {ROOT}/tools/monitorhost tick"
     return {
-        "kozane-monitor.service": f"""[Unit]
-Description=Kozane monitor tick (M11 plan D7)
-After=kozane-notify.service {INBOX_MOUNT_UNIT}
-Requires={INBOX_MOUNT_UNIT}
-OnFailure=kozane-monitor-failed.service
-
-[Service]
-Type=oneshot
-User={MON_USER}
-Group={MON_USER}
-ExecStart={tick}
-{UNIT_HARDENING}ReadWritePaths={MON_DIR} {INBOX_SEGMENTS}
-TimeoutStartSec={TIMEOUT_START}
-""",
+        "kozane-monitor.service": tick_unit(
+            MON_USER, tick, f"kozane-notify.service {INBOX_MOUNT_UNIT}\nRequires={INBOX_MOUNT_UNIT}",
+            "kozane-monitor-failed.service", f"{MON_DIR} {INBOX_SEGMENTS}"),
         "kozane-monitor.timer": f"""[Unit]
 Description=Run the Kozane monitor tick hourly
 
@@ -472,35 +559,10 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 """,
-        "kozane-monitor-failed.service": f"""[Unit]
-Description=Kozane monitor tick failed: one alert (M11 plan D7)
-
-[Service]
-Type=oneshot
-User={MON_USER}
-Group={MON_USER}
-ExecStart={tick} --unit-failed
-{UNIT_HARDENING}TimeoutStartSec={NOTIFY_TIMEOUT + 30}
-""",
-        "kozane-notify.service": f"""[Unit]
-Description=Kozane notifier (M11 plan D7)
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-User={NOTIFY_USER}
-Group={CLIENTS_GROUP}
-ExecStart=/usr/bin/python3 -I {ROOT}/tools/monitorhost notify
-RuntimeDirectory={pathlib.PurePosixPath(NOTIFY_DIR).name}
-RuntimeDirectoryMode=0750
-{UNIT_HARDENING}RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-Restart=always
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-""",
+        "kozane-monitor-failed.service": failed_unit(MON_USER, f"{tick} --unit-failed"),
+        "kozane-notify.service": notify_unit(
+            NOTIFY_USER, CLIENTS_GROUP, f"/usr/bin/python3 -I {ROOT}/tools/monitorhost notify",
+            f"RuntimeDirectory={pathlib.PurePosixPath(NOTIFY_DIR).name}\nRuntimeDirectoryMode=0750\n"),
         INBOX_MOUNT_UNIT: f"""[Unit]
 Description=Kozane inbox filesystem (its quota, M11 plan C2)
 
@@ -513,6 +575,30 @@ Options=loop,nodev,nosuid,noexec
 [Install]
 WantedBy=local-fs.target
 """,
+    }
+
+
+def loopback_unit_files(top: str, seam: str, port: int, monitor: str = None) -> dict:
+    """The loopback's units, by name: production's notifier, tick and
+    OnFailure= unit as the rehearsal accounts, every path under `top` and
+    every command under `seam`; no mount, no RuntimeDirectory= (install
+    makes the socket's directory) and no timer (the rehearsal starts each
+    tick); and the loopback's own sshd."""
+    run = f"/usr/bin/python3 -I {ROOT}/tools/monitorhost"
+    return {
+        REHEARSAL_SSHD_UNIT: f"""[Unit]
+Description=Kozane rehearsal loopback sshd on 127.0.0.1:{port} (M11 plan C8)
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/sshd -D -e -f {top}{LOOPBACK_SSHD_CONF}
+""",
+        REHEARSAL_NOTIFY_UNIT: notify_unit(REHEARSAL_NOTIFY, REHEARSAL_CLIENTS, f"{run} notify {seam}",
+                                           f"ReadWritePaths={top}{NOTIFY_DIR}\n"),
+        REHEARSAL_TICK_UNIT: tick_unit(REHEARSAL_MON, f"{run} tick {seam}" + (f" --monitor {monitor}" if monitor else ""),
+                                       REHEARSAL_NOTIFY_UNIT, REHEARSAL_FAILED_UNIT,
+                                       f"{top}{MON_DIR} {top}{INBOX_SEGMENTS}"),
+        REHEARSAL_FAILED_UNIT: failed_unit(REHEARSAL_MON, f"{run} tick --unit-failed {seam}"),
     }
 
 
@@ -547,6 +633,40 @@ Match User {INBOX_USER}
 """
 
 
+def loopback_sshd_text(top: str, port: int) -> str:
+    """The loopback sshd's whole configuration: the loopback and the two
+    rehearsal accounts alone, by public key alone; the inbox under exactly
+    SSHD_TEXT's restrictions; the hop a forward to this sshd and nothing
+    else. System accounts are locked, and PAM admits them for publickey as
+    it does under the system's sshd."""
+    inbox = "".join(f"{line}\n" for line in SSHD_TEXT.splitlines()
+                    if line.startswith("    ") and not line.startswith("    AuthorizedKeysFile "))
+    return f"""# Kozane (tools/monitorhost install --prefix): the rehearsal loopback's sshd (M11 plan C8 leg 5).
+Port {port}
+ListenAddress 127.0.0.1
+HostKey {top}{LOOPBACK_HOST_KEY}
+PidFile none
+UsePAM yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AuthenticationMethods publickey
+AllowUsers {REHEARSAL_INBOX} {REHEARSAL_HOP}
+Match User {REHEARSAL_INBOX}
+    AuthorizedKeysFile {top}{INBOX_KEYS}
+{inbox}Match User {REHEARSAL_HOP}
+    AuthorizedKeysFile {top}{HOP_KEYS}
+    PermitTTY no
+    AllowTcpForwarding local
+    PermitOpen 127.0.0.1:{port}
+    AllowStreamLocalForwarding no
+    AllowAgentForwarding no
+    X11Forwarding no
+    PermitTunnel no
+    PermitUserRC no
+    ForceCommand /usr/sbin/nologin
+"""
+
+
 def pinned(host: Host, fixed: str, data: bytes):
     path = host.p(fixed)
     if os.path.lexists(path) and (path.is_symlink() or not path.is_file() or path.read_bytes() != data):
@@ -564,6 +684,27 @@ def check_tree(seam: H.Seam):
         raise Refused(str(e))
 
 
+def ship_keys(a, receive: str) -> tuple:
+    """(the inbox's AuthorizedKeysFile, each gateway's key blob)."""
+    lines, blobs = [], {}
+    for gateway, path, fingerprint in a.ship_key:
+        blob, line = ship_key_line(gateway, path, fingerprint, receive)
+        if blob in blobs.values() or gateway in blobs:
+            raise Refused(f"monitorhost: --ship-key {gateway}: a gateway or a key is named twice")
+        blobs[gateway] = blob
+        lines.append(line)
+    return "".join(sorted(lines)).encode(), blobs
+
+
+def read_token(a) -> str:
+    with tempfile.TemporaryDirectory(prefix="monitorhost-") as d:
+        try:
+            return check_token(safecopy.copy_in(a.notify_token, pathlib.Path(d) / "token", TOKEN_MAX + 1).read_bytes(),
+                               "--notify-token")
+        except safecopy.CopyError as e:
+            raise Refused(f"monitorhost: --notify-token: {e}")
+
+
 def cmd_install(host: Host, a):
     # Everything decided before anything is written.
     consts = monitor_consts()
@@ -575,21 +716,9 @@ def cmd_install(host: Host, a):
         raise Refused("monitorhost: the WSL check refuses:\n  " + "\n  ".join(problems))
     todo = check_accounts(host, plan)
     receive = f"/usr/bin/python3 -I {ROOT}/tools/monitorhost receive"
-    lines, blobs = [], set()
-    for gateway, path, fingerprint in a.ship_key:
-        blob, line = ship_key_line(gateway, path, fingerprint, receive)
-        if blob in blobs or any(f" {gateway}\" " in x for x in lines):
-            raise Refused(f"monitorhost: --ship-key {gateway}: a gateway or a key is named twice")
-        blobs.add(blob)
-        lines.append(line)
-    keys = "".join(sorted(lines)).encode()
+    keys, _ = ship_keys(a, receive)
     conf = H.render_kv({"url": check_url(a.notify_url)}).encode()
-    with tempfile.TemporaryDirectory(prefix="monitorhost-") as d:
-        try:
-            token = check_token(safecopy.copy_in(a.notify_token, pathlib.Path(d) / "token", TOKEN_MAX + 1).read_bytes(),
-                                "--notify-token")
-        except safecopy.CopyError as e:
-            raise Refused(f"monitorhost: --notify-token: {e}")
+    token = read_token(a)
     units = unit_files()
     why = budget_problem(units["kozane-monitor.service"], units["kozane-monitor.timer"], consts["ACCOUNT_DEADLINE"],
                          consts["SPOOL_DEADLINE"], NOTIFY_TIMEOUT)
@@ -645,6 +774,127 @@ def install_inbox_fs(host: Host) -> bool:
     if not host.dry and host.rc(["findmnt", "-n", "--mountpoint", host.p(INBOX)]) != 0:
         raise Refused(f"monitorhost: {INBOX} is not mounted after {INBOX_MOUNT_UNIT} started")
     return True
+
+
+def tick_monitor(a) -> str | None:
+    """--tick-monitor: a plain absolute path under the prefix that an
+    ExecStart= takes unquoted."""
+    if a.tick_monitor is None:
+        return None
+    p = pathlib.PurePosixPath(a.tick_monitor)
+    if not p.is_absolute() or ".." in p.parts or str(p) != a.tick_monitor \
+            or pathlib.PurePosixPath(a.prefix) not in p.parents or not re.fullmatch(r"[A-Za-z0-9/._-]+", a.tick_monitor):
+        raise Refused(f"monitorhost: --tick-monitor {a.tick_monitor!r} is not a plain absolute path under {a.prefix}")
+    return a.tick_monitor
+
+
+def loopback_host_key(host: Host, fixed: str):
+    """The loopback sshd's host key: made once, never rewritten, and
+    printed with the fingerprint both of capture-ship's aliases are pinned
+    to."""
+    key, pub = host.p(fixed), host.p(f"{fixed}.pub")
+    if not os.path.lexists(key) and not os.path.lexists(pub):
+        host.change([H.SSH_KEYGEN, "-q", "-t", "ed25519", "-N", "", "-C", "kozane-rehearsal-loopback", "-f", key])
+        if host.dry:
+            return
+    try:
+        fields = pub.read_text().split() if key.is_file() and not key.is_symlink() and not pub.is_symlink() else []
+        blob = base64.b64decode(fields[1], validate=True) if len(fields) in (2, 3) else b""
+    except (OSError, UnicodeDecodeError, ValueError) as e:
+        raise Refused(f"monitorhost: {fixed}.pub: {e}")
+    if fields[:1] != ["ssh-ed25519"] or blob[:15] != b"\0\0\0\x0bssh-ed25519" or len(blob) != 51:
+        raise Refused(f"monitorhost: {fixed} and {fixed}.pub are not one ssh-ed25519 host key; remove both to make "
+                      "a new one")
+    print(f"{HOST_KEY_LINE}ssh-ed25519 {fields[1]} "
+          f"SHA256:{base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip('=')}")
+
+
+def install_loopback(host: Host, a):
+    """install --prefix: the monitor host's side under a rehearsal prefix
+    on the gateway host itself (M11 plan C8 legs 4, 5 and 7)."""
+    # The gate before anything under the prefix is read or written: a
+    # production host has no seams launcher there and refuses.
+    try:
+        H.prefix_gate(a.prefix, host.seam, "monitorhost")
+    except H.GateError as e:
+        raise Refused(str(e))
+    # Every rendered path is where this run writes it, and every rendered
+    # command runs under the seam that reads it there: as root, the prefix
+    # itself and `--root <prefix> --trusted-uid 0`.
+    top = str(host.p(a.prefix))
+    if not re.fullmatch(r"[A-Za-z0-9/._-]+", top):
+        raise Refused(f"monitorhost: --prefix {a.prefix} has a character a forced command or ExecStart= would need "
+                      "quoted")
+    pp = lambda fixed: H.prefixed(a.prefix, fixed)  # noqa: E731
+    seam = f"--root {top} --trusted-uid {host.seam.trusted_uid}"
+    # Everything decided before anything is written.
+    consts = monitor_consts()
+    if a.uid_base < 1000 or a.uid_base > 60000:
+        raise Refused(f"monitorhost: --uid-base {a.uid_base} is outside 1000-60000")
+    if a.sshd_port is None or not 1024 <= a.sshd_port <= 65535:
+        raise Refused(f"monitorhost: --prefix needs --sshd-port, the loopback sshd's own, in 1024-65535"
+                      + ("" if a.sshd_port is None else f"; not {a.sshd_port}"))
+    plan = accounts(a.uid_base, a.prefix)
+    todo = check_accounts(host, plan)
+    keys, blobs = ship_keys(a, f"/usr/bin/python3 -I {ROOT}/tools/monitorhost receive {seam}")
+    hop = "".join(sorted(f'restrict,port-forwarding,permitopen="127.0.0.1:{a.sshd_port}" ssh-ed25519 '
+                         f"{base64.b64encode(blob).decode()} kozane-ship@{gateway}\n"
+                         for gateway, blob in blobs.items())).encode()
+    conf = H.render_kv({"url": check_url(a.notify_url)}).encode()
+    token = read_token(a)
+    units = loopback_unit_files(top, seam, a.sshd_port, tick_monitor(a) and str(host.p(a.tick_monitor)))
+    why = budget_problem(units[REHEARSAL_TICK_UNIT], unit_files()["kozane-monitor.timer"], consts["ACCOUNT_DEADLINE"],
+                         consts["SPOOL_DEADLINE"], NOTIFY_TIMEOUT)
+    if why:
+        raise Refused(f"monitorhost: the tick's budget (D5): {why}")
+    # What `--root <prefix>` resolves: the production names, with the
+    # rehearsal accounts' ids and homes.
+    ids = {MON_USER: plan["users"][REHEARSAL_MON], NOTIFY_USER: plan["users"][REHEARSAL_NOTIFY],
+           INBOX_USER: plan["users"][REHEARSAL_INBOX]}
+    passwd = "".join(f"{name}:x:{uid}:{uid}::{home}:{shell}\n" for name, (uid, home, shell) in ids.items())
+    group = "".join(f"{name}:x:{uid}:\n" for name, (uid, _, _) in ids.items()) \
+        + f"{CLIENTS_GROUP}:x:{plan['clients']}:{MON_USER}\n"
+    pinned(host, pp(INBOX_KEYS), keys)
+    pinned(host, pp(HOP_KEYS), hop)
+    pinned(host, pp(NOTIFY_CONF), conf)
+    pinned(host, pp(NOTIFY_TOKEN), f"{token}\n".encode())
+
+    print(f"{WSL_NOT_RUN}{a.prefix}")
+    print(f"monitorhost: the inbox under {a.prefix} has no filesystem of its own: no quota under a prefix")
+    for cmd in todo:
+        host.change(cmd)
+    host.write(pp("/etc/passwd"), passwd.encode(), 0o644)
+    host.write(pp("/etc/group"), group.encode(), 0o644)
+    host.mkdir(pp(INBOX), 0o755)
+    host.mkdir(pp(INBOX_SEGMENTS), 0o2770, REHEARSAL_INBOX, REHEARSAL_MON)
+    host.mkdir(pp(INBOX_STATE), 0o2750, REHEARSAL_INBOX, REHEARSAL_MON)
+    host.mkdir(pp(INBOX_HOME), 0o755)
+    host.mkdir(pp(MON_DIR), 0o700, REHEARSAL_MON, REHEARSAL_MON)
+    host.mkdir(pp(str(pathlib.PurePosixPath(INBOX_KEYS).parent)), 0o755)
+    host.mkdir(pp(str(pathlib.PurePosixPath(HOP_KEYS).parent)), 0o755)
+    host.mkdir(pp(NOTIFY_CONF_DIR), 0o700, REHEARSAL_NOTIFY, REHEARSAL_NOTIFY)
+    # notify_socket's directory: no RuntimeDirectory= makes it under a prefix.
+    host.mkdir(pp(NOTIFY_DIR), 0o750, REHEARSAL_NOTIFY, REHEARSAL_CLIENTS)
+    host.write(pp(INBOX_KEYS), keys, 0o644)
+    host.write(pp(HOP_KEYS), hop, 0o644)
+    host.write(pp(NOTIFY_CONF), conf, 0o400, REHEARSAL_NOTIFY, REHEARSAL_NOTIFY)
+    host.write(pp(NOTIFY_TOKEN), f"{token}\n".encode(), 0o400, REHEARSAL_NOTIFY, REHEARSAL_NOTIFY)
+    host.mkdir(pp(str(pathlib.PurePosixPath(LOOPBACK_SSHD_CONF).parent)), 0o755)
+    loopback_host_key(host, pp(LOOPBACK_HOST_KEY))
+    sshd_conf = pp(LOOPBACK_SSHD_CONF)
+    if host.write(sshd_conf, loopback_sshd_text(top, a.sshd_port).encode(), 0o644) and not host.dry \
+            and host.rc(["sshd", "-t", "-f", host.p(sshd_conf)]) != 0:
+        host.remove(sshd_conf)
+        raise Refused(f"monitorhost: sshd -t refuses {sshd_conf}; it was removed")
+    # Where a reboot removes them (hostspec), and neither enabled nor
+    # started: the rehearsal starts each, and its teardown stops each.
+    changed = False
+    for name, text in units.items():
+        changed |= host.write(f"{H.RUNTIME_UNIT_DIR}/{name}", text.encode(), 0o644)
+    if changed:
+        host.change(["systemctl", "daemon-reload"])
+    print(f"monitorhost: install done under {a.prefix}; the units run {ROOT} and are neither enabled nor started: "
+          f"{' '.join(units)}")
 
 
 # ---------------------------------------------------------------- receive
@@ -1090,6 +1340,9 @@ def main(argv=None) -> int:
     i.add_argument("--notify-token", required=True)
     i.add_argument("--ship-key", nargs=3, action="append", required=True, metavar=("GATEWAY", "PUB", "FINGERPRINT"))
     i.add_argument("--dry-run", action="store_true")
+    i.add_argument("--prefix", default="")
+    i.add_argument("--sshd-port", type=int)
+    i.add_argument("--tick-monitor")
     r = sub.add_parser("receive")
     r.add_argument("gateway")
     t = sub.add_parser("tick")
@@ -1117,10 +1370,12 @@ def main(argv=None) -> int:
             host = Host(a)
             if not host.seam.seamed and os.geteuid() != 0:
                 raise Refused("monitorhost: install: run it as root")
+            if not a.prefix and (a.sshd_port is not None or a.tick_monitor is not None):
+                raise Refused("monitorhost: --sshd-port and --tick-monitor are the loopback's; they need --prefix")
             check_tree(host.seam)
             if a.dry_run:
                 print("monitorhost: dry run; nothing is written and no changing command runs")
-            cmd_install(host, a)
+            (install_loopback if a.prefix else cmd_install)(host, a)
             return 0
         if a.cmd == "receive":
             return cmd_receive(a.seam, a.gateway)

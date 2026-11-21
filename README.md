@@ -62,7 +62,7 @@ clients on other platforms.
 | Transparency: a bundle or release is accepted only with a Sigsum proof under the pinned trust policy and submitter key, checked by an in-tree no_std verifier; the gateway reports the tree it accepted, and a monitor checks it and every logged entry | CHECKED | `make transparency` (the verifier against sigsum-go on every test proof, the monitor's fixtures), `make test` (the unlogged-slot cases), `make image-check` |
 | seL4 enforces isolation for this configuration | ASSUMED | The kernel runs at EL1 with MCS on QEMU `virt`. seL4's verified AArch64 configurations run it in EL2, MCS proofs are in progress, and QEMU `virt` is not a verified platform |
 | The host: hypervisor, QEMU, swtpm and its state, the launcher, the host admin | ASSUMED | A host admin can read guest memory and unseal. See [docs/operations/host.md](docs/operations/host.md) |
-| The launcher's first install | ASSUMED | The operator builds `tools/release` from the signed tag and checks `kozane_vm_sha256` |
+| The launcher's first install | ASSUMED | The operator builds `tools/release` from the signed tag and checks `kozane_vm_sha256`. What vouches for a tag is the owner's signature (below), not GitHub |
 | libcrux primitives, rust-sel4, smoltcp, the Rust toolchain | ASSUMED | Pinned by version and hash, not verified here |
 
 `make check` runs every gate above. `tests/manifest.txt` lists how many
@@ -109,6 +109,18 @@ These are known and accepted, not oversights:
   stops every new bundle, revocations included. A host administrator with
   the signing keys can boot a pre-transparency image. Details: RM10-1 to
   RM10-7 in the [M10 plan](docs/archive/review/kozane-m10-transparency-plan.md).
+- **Source provenance is the owner's signature, not GitHub's.** A tag
+  is anchored in the owner's YubiKey signing key: tags from M11 on are
+  signed with it, and the tags before M11 (v0.1.0 to v0.3.0), signed with
+  an earlier key, are vouched for by a list signed with it
+  (`docs/kozane-release-tags-pre-m11.txt` and its `.sig`). GitHub's
+  "Verified" badge and GitHub's release assets are not provenance: the
+  badge reflects only GitHub's own record of a key (v0.3.0 shows
+  "Unverified" though the same key signed it as v0.1.0 and v0.2.0), and
+  an automated session can push to this repository (RM11-4). How to
+  check a tag: [docs/operations/host.md](docs/operations/host.md), "The
+  signed tag". The tree up to v0.3.0 is trusted on procedure, not on a
+  reviewed diff (RM11-5).
 - **Human procedures.** Two-person approval, provisioning and ledger
   restore depend on the operators following the runbook. What each step
   catches, and what it does not, is listed in the M8 deviation log (D-24).
@@ -186,9 +198,12 @@ it must hold all of the following:
 - [docs/PLAN.md](docs/PLAN.md): milestones and status
 - [docs/operations/peer-policy-runbook.md](docs/operations/peer-policy-runbook.md):
   key custody, provisioning, issuing, logging and rolling out a policy
-  change, the Sigsum monitor, recovery
+  change, code patches, rebuilds, the Sigsum monitor, recovery
 - [docs/operations/host.md](docs/operations/host.md): the KVM host and the
-  launcher
+  launcher, upgrades, the console log and its shipping, what vouches for
+  a tag
+- [docs/operations/deploy.md](docs/operations/deploy.md): a first
+  deployment step by step, the monitor host included
 - [docs/operations/audit-map.md](docs/operations/audit-map.md): who, from
   where, when and under which policy, mapped to the mechanism and the test
 - [docs/research/2026-10-scope.md](docs/research/2026-10-scope.md): why this scope

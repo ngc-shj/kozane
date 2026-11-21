@@ -11,7 +11,12 @@ host-setup runs; production stopped, `host-setup build` run at X):
   rehearse-deploy gateway     --log LOG    leg 1: N installed, booted, monitored
   rehearse-deploy upgrade     --log LOG    leg 1: N+1 over N, retire-package refused, the pin refuses N
   rehearse-deploy fence       --log LOG    leg 2: the floor bundle by write-slot
+  rehearse-deploy below-floor --log LOG    leg 2: N booted below the floor, a gap re-anchored
+  rehearse-deploy rebuild     --log LOG    leg 3: N+1 rebuilt, attested, received; N's package retired
   rehearse-deploy migrate     --log LOG    leg 6: an M10-shaped monitor state migrated
+  rehearse-deploy loopback    --log LOG    leg 5: the monitor host's accounts, sshd and units, deny probes
+  rehearse-deploy ship        --log LOG    leg 4: install-ship's unit over the loopback
+  rehearse-deploy ticks       --log LOG    leg 7: the tick's notifications
   rehearse-deploy reprovision --log LOG
   rehearse-deploy seams0      --log LOG
   rehearse-deploy teardown    --log LOG
@@ -62,6 +67,25 @@ export is signed by a throwaway test signer whose allowed_signers, with
 ship.conf, `prepare` installs under the prefix (T51), where
 retire-package and write-slot read them past their prefix gate.
 
+The later legs (M11 plan C8 legs 2-5, 7). `below-floor` installs N again
+under a root of its own inside the prefix (n-root: N's media, launcher and
+pin, the prefix's slots) and boots it on the prefix's swtpm state, moved
+there for the boot: once writing the prefix's console log, which the
+monitor then reads BelowFloor from, and once writing its own, a boot the
+monitor never sees, whose gap `reanchor` recovers. `rebuild` runs
+tools/rebuild as the invoking user (its containers write as the dev
+image's user) over a clone of this tree under the prefix, logs the
+attestation on the test log and has the monitor receive it, after which
+retire-package removes N's package. `loopback` installs tools/monitorhost
+under the prefix (`install --prefix`: rehearsal accounts, an sshd of its
+own on the loopback, units in /run/systemd/system) and host-setup
+install-ship's key, pins and unit beside it, moves the monitor's state to
+the rehearsal's kozane-mon, and probes what the inbox account may not do.
+`ship` and `ticks` then run only those units: the shipper over ssh, the
+tick, the real kozane-notify and its adapter, with a local stub of the
+notification service behind them. The accounts and units are manifest
+items.
+
 The production tools serve every step they can: keyhost (with the test
 seams the test log needs), nodehost config, package and retire-package,
 host-setup install-node, manufacture-tpm, upgrade and write-slot under
@@ -80,13 +104,16 @@ pinned to the throwaway roster: C9's `host-setup build` rebuilds it.
 """
 
 import argparse
+import base64
 import hashlib
 import importlib.machinery
 import importlib.util
 import json
 import os
 import pathlib
+import pwd
 import re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -109,6 +136,7 @@ def load(name: str, tree: pathlib.Path = ROOT):
 
 
 HS = load("host-setup")
+MH = load("monitorhost")
 Refused = HS.Refused
 
 HOST_SETUP = ROOT / "tools/host-setup"
@@ -118,6 +146,9 @@ NODEHOST = ROOT / "tools/nodehost"
 PROVISION = ROOT / "tools/provision"
 RELEASE_PY = ROOT / "tools/release.py"
 MONITOR = ROOT / "tools/sigsum-monitor"
+MONITORHOST = ROOT / "tools/monitorhost"
+REBUILD = ROOT / "tools/rebuild"
+SUBMIT = ROOT / "tools/sigsum-submit"
 TESTLOG = ROOT / "tools/sigsum-testlog"
 TEST_POLICY_REL = "crates/sigsum-wire/policy/test.policy"
 TEST_POLICY = ROOT / TEST_POLICY_REL
@@ -153,16 +184,25 @@ CLIENT_IP = "10.200.0.10"
 WG_LISTEN, RP_LISTEN = 51830, 51831
 BACKEND_BODY = b"kozane backend\n"
 CONSOLE_WAIT_S = 900
+# The loopback (legs 4, 5, 7): one sshd for both of the shipper's hops, the
+# stub of the notification service beside it, and where the accounts' ids
+# start.
+LOOP_PORT, STUB_PORT, LOOP_UID_BASE = 51822, 51823, 59980
+STUB_UNIT = "kozane-rehearsal-notify-stub.service"
+# Leg 4's KOZANE_TEST_ROTATE_AT: a boot's console passes it several times.
+ROTATE_AT = 8192
+LOOP_WAIT_S = 1800
 # The prefix's ship.conf (write-slot reads the gateway's name from it): the
-# loopback leg's values; nothing ships to them in this tool.
-SHIP_CONF = {"gateway": NODE, "island": "127.0.0.1", "island_port": "22", "hop_user": "kozane-rehearsal-hop",
-             "inbox_user": "kozane-rehearsal-inbox", "inbox_port": "22"}
+# loopback's values.
+SHIP_CONF = {"gateway": NODE, "island": "127.0.0.1", "island_port": str(LOOP_PORT), "hop_user": MH.REHEARSAL_HOP,
+             "inbox_user": MH.REHEARSAL_INBOX, "inbox_port": str(LOOP_PORT)}
 # rehearse-deploy's prefix rule, hostspec's for every caller (M11 F103).
 CLIENT_STATE = H.CLIENT_STATE
 # Which host each phase runs on; `prepare` makes the log.
 PHASES = {"prepare": "gateway", "gateway": "gateway", "upgrade": "gateway", "fence": "gateway",
-          "migrate": "gateway", "reprovision": "gateway", "seams0": "gateway", "teardown": "gateway",
-          "finish": "gateway"}
+          "below-floor": "gateway", "rebuild": "gateway", "migrate": "gateway", "loopback": "gateway",
+          "ship": "gateway", "ticks": "gateway", "reprovision": "gateway", "seams0": "gateway",
+          "teardown": "gateway", "finish": "gateway"}
 FRESH = ("prepare",)
 # What every later phase reads from the log, each root's alone; results.txt
 # too once a check has run.
@@ -172,9 +212,7 @@ LOG_FILES = {"gateway": ("state.json", "manifest", "inventory-before.json")}
 GATEWAY_CHECKS = ("pin-firmware", "console", "swtpm-eacces", "reprovision", "seams0", "host-clean", "inventory",
                   "git-clean")
 # M11 plan C8's legs, each check named once; REHEARSAL-OK needs every one
-# (F100: the gateway's and the legs', no client check). Legs 3, 4, 5 and 7
-# and leg 2's boot of N below the floor have no phase in this tool yet, so
-# their checks never run and REHEARSAL-OK is refused until they do.
+# (F100: the gateway's and the legs', no client check).
 LEG_CHECKS = {
     1: ("n-pinned", "n-verify", "status-n", "upgrade", "console-n1", "generations", "status-n1", "retire-at-2",
         "retire-unmatched", "pin-refuses-n"),
@@ -185,7 +223,7 @@ LEG_CHECKS = {
     6: ("migrate",),
     7: ("tick-heartbeat", "tick-finding", "tick-waiting", "tick-notifier", "tick-onfailure"),
 }
-TEARDOWN_CHECKS = ("worktree-pruned",)
+TEARDOWN_CHECKS = ("worktree-pruned", "accounts-removed")
 REQUIRED_CHECKS = (*GATEWAY_CHECKS, *(c for leg in sorted(LEG_CHECKS) for c in LEG_CHECKS[leg]), *TEARDOWN_CHECKS)
 
 # rehearse-deploy's KOZANE_SIGSUM_SUBMIT: the message logged in the
@@ -431,6 +469,231 @@ def assert_migrate(text: str):
         raise Failed(f"run after migrate exited {f.get('run_after_exit')!r}")
     if f.get("floor") != "2":
         raise Failed(f"the migrated gateway's floor is {f.get('floor')!r}, not the seeded 2")
+
+
+BELOW_FLOOR = "policy: unavailable reason=BelowFloor"
+
+
+def assert_below_floor(text: str):
+    """C5: N, booted on the prefix's swtpm with the floor bundle in its
+    slots, accepts nothing and says BelowFloor, and the monitor, fed that
+    console, raises the finding."""
+    f = kv_lines(text)
+    if not f.get("n_console", "").startswith(BELOW_FLOOR):
+        raise Failed(f"N's console shows no `{BELOW_FLOOR}` line: {f.get('n_console', '')[:200]!r}")
+    if f.get("n_accepted"):
+        raise Failed(f"N accepted a bundle below the floor: {f['n_accepted'][:200]!r}")
+    if f.get("run_exit") != "1":
+        raise Failed(f"the monitor's run exited {f.get('run_exit')!r}, not 1 (a finding)")
+    if not re.fullmatch(r"FINDING [0-9a-f]{16} \S+: .*\(BelowFloor\).*", f.get("finding", "")):
+        raise Failed(f"the monitor raised no BelowFloor finding: {f.get('finding', '')[:200]!r}")
+
+
+def assert_reanchor(text: str, gateway: str):
+    """F39: a boot the monitor never saw leaves a gap; `reanchor` at the next
+    boot's start recovers it, on record as a discontinuity."""
+    f = kv_lines(text)
+    if f.get("n_console") != "yes":
+        raise Failed("the boot outside the capture did not reach its policy line")
+    if not f.get("gap", "").startswith("CAUSE gap "):
+        raise Failed(f"the run after the unseen boot raised no gap: {f.get('gap', '')[:200]!r}")
+    want = f"sigsum-monitor: gateway {gateway} re-anchored at {f.get('to')}"
+    if f.get("reanchor_exit") != "0" or want not in f.get("reanchor", ""):
+        raise Failed(f"reanchor exited {f.get('reanchor_exit')!r}: {f.get('reanchor', '')[:200]!r}")
+    if f.get("run_after_exit") != "1" or f.get("gap_after"):
+        raise Failed(f"the run after reanchor exited {f.get('run_after_exit')!r}, gap: {f.get('gap_after', '')[:200]!r}")
+    if not re.fullmatch(r"FINDING [0-9a-f]{16} discontinuity: .*re-anchored at .*", f.get("discontinuity", "")):
+        raise Failed(f"reanchor left no discontinuity finding: {f.get('discontinuity', '')[:200]!r}")
+
+
+def assert_rebuild(text: str, commit: str):
+    """C6, C7, D17: the rebuild of N+1 attests a match with CT pass for X,
+    the attestation is logged, and the monitor receives and counts it."""
+    f = kv_lines(text)
+    for step in ("rebuild", "submit", "enrol", "receive"):
+        if f.get(f"{step}_exit") != "0":
+            raise Failed(f"{step} exited {f.get(f'{step}_exit')!r}: {f.get(step, '')[:300]!r}")
+    got = {k: f.get(k) for k in ("result", "ct", "commit")}
+    if got != {"result": "match", "ct": "pass", "commit": commit}:
+        raise Failed(f"the attestation says {got}, not a match with CT pass at {commit}")
+    if not f.get("receive", "").endswith(": counted"):
+        raise Failed(f"the monitor did not count the attestation: {f.get('receive', '')[:300]!r}")
+    if f.get("status_match") != "yes":
+        raise Failed(f"the status export shows match={f.get('status_match')!r} for N+1's release")
+
+
+def assert_retired(text: str, rc: int, gone: bool):
+    """D11's end: with N+1 accepted and its rebuild counted, retire-package
+    removes N's package set aside."""
+    if rc != 0:
+        raise Failed(f"retire-package exited {rc}: {text.strip()[-300:]!r}")
+    if not re.search(rf"^nodehost: retired .*accepted release_seq {X_SEQ}\b", text, re.M):
+        raise Failed(f"retire-package printed no retirement at release_seq {X_SEQ}: {text.strip()[-300:]!r}")
+    if not gone:
+        raise Failed("retire-package left the package set aside")
+
+
+# Leg 5's probes, each with the one result that passes. The denials are
+# read beside what proves the path was open: the forced command answered
+# (so the key was accepted), a write inside the inbox, the socket present.
+LOOPBACK_PROBES = {"shell": "forced", "pty": "refused", "forward": "refused", "write-home": "EACCES",
+                   "write-mon": "EACCES", "write-etc": "EACCES", "write-prefix": "EACCES", "write-segments": "ok",
+                   "notify-socket": "present", "notify-inbox": "EACCES"}
+
+
+def assert_loopback_deny(text: str):
+    """C2 on the loopback: the inbox key gets the forced command and no
+    shell, pty or forward; the inbox account writes only its inbox and
+    cannot reach the notifier's socket."""
+    got = dict(re.findall(r"^probe (\S+) result=(\S+)$", text, re.M))
+    for name, want in LOOPBACK_PROBES.items():
+        if got.get(name) != want:
+            raise Failed(f"probe {name} gave {got.get(name)!r}, not {want}")
+
+
+def assert_wsl(text: str, rc: int, prefix: str):
+    """S41 under the prefix: install ran, and says once that the WSL check
+    was not run."""
+    if rc != 0:
+        raise Failed(f"monitorhost install exited {rc}: {text.strip()[-300:]!r}")
+    if text.splitlines().count(MH.WSL_NOT_RUN + prefix) != 1:
+        raise Failed(f"monitorhost install does not say once `{MH.WSL_NOT_RUN}{prefix}`")
+
+
+def assert_rotations(text: str):
+    """C1 over the loopback: at least two generations rotated, each shipped
+    to its end, acknowledged and removed in order; the inbox emptied by the
+    tick; the monitor's stream at the shipper's generation."""
+    f = kv_lines(text)
+    removed = [int(g) for g in f.get("removed", "").split(",") if g.isdigit()]
+    if len(removed) < 2 or removed != list(range(removed[0], removed[0] + len(removed))):
+        raise Failed(f"the shipper removed generations {removed}, not two or more in order")
+    if f.get("ship_result") != "success" or f.get("tick_result") != "success":
+        raise Failed(f"the shipper's unit ended {f.get('ship_result')!r}, the tick's {f.get('tick_result')!r}")
+    if f.get("inbox_left") != "0":
+        raise Failed(f"the inbox still holds {f.get('inbox_left')!r} entries")
+    if not f.get("shipper_gen", "").isdigit() or f.get("shipper_gen") != f.get("monitor_gen"):
+        raise Failed(f"the shipper is at generation {f.get('shipper_gen')!r}, the monitor's stream at "
+                     f"{f.get('monitor_gen')!r}")
+    if int(f["shipper_gen"]) <= removed[-1]:
+        raise Failed(f"the shipper is at generation {f['shipper_gen']}, not past the removed {removed[-1]}")
+
+
+def cause_codes(text: str) -> list:
+    return re.findall(r"CAUSE (\S+) ", text)
+
+
+def assert_reboot_cut(text: str):
+    """D5 over a restart: the monitor verifies the next boot (a higher boot
+    in its last acceptance) with no gap and no failed cut."""
+    f = kv_lines(text)
+    before, after = f.get("boot_before", ""), f.get("boot_after", "")
+    if not (before.isdigit() and after.isdigit() and int(after) > int(before)):
+        raise Failed(f"the last acceptance went from boot {before!r} to {after!r}, not to a later boot")
+    bad = [c for c in cause_codes(f.get("causes", "")) if c in ("gap", "failed", "conflict")]
+    if bad:
+        raise Failed(f"the run across the restart raised {bad[0]}: {f.get('causes', '')[:300]!r}")
+
+
+def assert_cleared(text: str):
+    """D2: the cut left a standing unverified-tail cause, the custodian
+    cleared it by its key, and the next run no longer reports it."""
+    f = kv_lines(text)
+    key = f.get("key", "")
+    if not key or f"CAUSE unverified-tail {key} " not in f.get("before", "") + " ":
+        raise Failed(f"no standing unverified-tail cause arose: {f.get('before', '')[:300]!r}")
+    if f.get("clear_exit") != "0" or f"sigsum-monitor: cleared {key}" not in f.get("clear", ""):
+        raise Failed(f"clear exited {f.get('clear_exit')!r}: {f.get('clear', '')[:200]!r}")
+    if f"CAUSE unverified-tail {key} " in f.get("after", "") + " ":
+        raise Failed("the cleared cause is still reported")
+
+
+def assert_drop_spool(text: str, gateway: str):
+    """D5's custodian step: drop-spool at a line start the spool holds, at or
+    past its read position, and a next run without a gap or a failed cut."""
+    f = kv_lines(text)
+    m = re.search(rf"sigsum-monitor: gateway {gateway}'s spool is read from (\d+):(\d+) \(was (\d+):(\d+)\)",
+                  f.get("drop", ""))
+    if f.get("drop_exit") != "0" or not m:
+        raise Failed(f"drop-spool exited {f.get('drop_exit')!r}: {f.get('drop', '')[:200]!r}")
+    if (int(m[1]), int(m[2])) < (int(m[3]), int(m[4])):
+        raise Failed(f"drop-spool moved the read position back, from {m[3]}:{m[4]} to {m[1]}:{m[2]}")
+    bad = [c for c in cause_codes(f.get("after", "")) if c in ("gap", "failed")]
+    if bad:
+        raise Failed(f"the run after drop-spool raised {bad[0]}")
+
+
+def assert_known_hosts(text: str):
+    """D4's pins: with another host key pinned the shipper sends nothing and
+    keeps its offset; with the pin back it ships again."""
+    f = kv_lines(text)
+    if f.get("ship_result") in (None, "success"):
+        raise Failed(f"the shipper's unit ended {f.get('ship_result')!r} against a host key that is not pinned")
+    if "Host key verification failed" not in f.get("ship", ""):
+        raise Failed(f"the shipper failed for another reason than the host key: {f.get('ship', '')[:300]!r}")
+    if f.get("state_kept") != "yes" or f.get("inbox_new") != "0":
+        raise Failed(f"the refused send moved the offset (kept={f.get('state_kept')!r}) or reached the inbox "
+                     f"({f.get('inbox_new')!r} entries)")
+    if f.get("restored_result") != "success":
+        raise Failed(f"with the pin restored the shipper's unit ended {f.get('restored_result')!r}")
+
+
+# Leg 7's ticks: the head of the payload the stub must have got, and one of
+# its items.
+TICKS = {"heartbeat": ("kozane-monitor v1 kind=heartbeat exit=0 items=0 dropped=0", None),
+         "finding": ("kozane-monitor v1 kind=alert exit=1 ", r"finding [0-9a-f]{16} new \S+"),
+         "waiting": ("kozane-monitor v1 kind=alert exit=2 ", rf"cause waiting (new|standing) {NODE}"),
+         "onfailure": ("kozane-monitor v1 kind=alert exit=other items=1 dropped=0", r"cause tick-failed new -")}
+
+
+def assert_tick(text: str, kind: str):
+    """C2's table under real systemd: the tick's unit succeeded and the
+    service got exactly one notification, of this kind, with the token."""
+    f = kv_lines(text)
+    head, item = TICKS[kind]
+    if f.get("result") != "success":
+        raise Failed(f"the tick's unit ended {f.get('result')!r}")
+    lines = f.get("payload", "").split(" | ")
+    if f.get("deliveries") != "1" or not lines[0].startswith(head):
+        raise Failed(f"the service got {f.get('deliveries')!r} notifications, the last {lines[0][:200]!r}, not one "
+                     f"`{head}`")
+    if item and not any(re.fullmatch(item, line) for line in lines[1:]):
+        raise Failed(f"the notification holds no `{item}` item: {lines[1:][:8]}")
+    if f.get("token") != "yes":
+        raise Failed("the notification did not carry the token")
+
+
+def assert_notifier(text: str):
+    """T50 on the loopback: when the service answers 5xx the tick fails its
+    unit and keeps its state, though the request arrived; the next tick
+    delivers."""
+    f = kv_lines(text)
+    if f.get("stub_status") != "503" or f.get("deliveries") != "1" or f.get("token") != "yes":
+        raise Failed(f"the stub answered {f.get('stub_status')!r} to {f.get('deliveries')!r} requests "
+                     f"(token {f.get('token')!r}), not 503 to one with the token")
+    if f.get("result") in (None, "success"):
+        raise Failed(f"the tick's unit ended {f.get('result')!r} though the service refused the notification")
+    if f.get("state_kept") != "yes":
+        raise Failed("the tick recorded a notification the service refused")
+    if f.get("after_result") != "success" or f.get("after_deliveries") != "1":
+        raise Failed(f"the next tick ended {f.get('after_result')!r} with {f.get('after_deliveries')!r} deliveries")
+
+
+def assert_onfailure(text: str):
+    """T59: a tick killed mid-run fails its unit, and OnFailure= sends the
+    one tick-failed alert."""
+    f = kv_lines(text)
+    if f.get("tick_result") != "signal":
+        raise Failed(f"the killed tick's unit ended {f.get('tick_result')!r}, not by its signal")
+    assert_tick(text, "onfailure")
+
+
+def assert_accounts_removed(passwd: str, group: str, users: list, groups: list):
+    """After teardown no account or group the manifest names is left."""
+    for text, names, what in ((passwd, users, "user"), (group, groups, "group")):
+        left = sorted({line.split(":")[0] for line in text.splitlines()} & set(names))
+        if left:
+            raise Failed(f"{what} {left[0]} is still there")
 
 
 def assert_worktree_pruned(text: str, path: str):
@@ -823,7 +1086,9 @@ class Manifest:
                 raise Refused(f"rehearse-deploy: {value} touches the production path {hit}; never a rehearsal item")
         elif kind == "unit" and not value.startswith("kozane-rehearsal-"):
             raise Refused(f"rehearse-deploy: unit {value} is not a rehearsal unit")
-        if value in (m["paths"] if kind == "path" else m["units"]):
+        elif kind in ("user", "group") and not H.REHEARSAL_ACCOUNT.fullmatch(value):
+            raise Refused(f"rehearse-deploy: {kind} {value} is not a rehearsal account")
+        if value in m[f"{kind}s"]:
             return
         line = f"{kind} {value}\n"
         H.parse_manifest(self.path.read_text() + line)
@@ -1085,32 +1350,39 @@ def verify_n(run: Run) -> str:
     return "\n".join(out) + "\n"
 
 
-def install_n(run: Run) -> str:
+def install_n(run: Run, root: str = None, pkg: str = "pkg") -> str:
     """host-setup install-release's steps for N, under the prefix and for
     N's seams launcher (F93): release-keys, the media, the envelopes and the
     slots into the prefix's node, v0.3.0's seams launcher installed and
     pin-firmware run from it. Its verification is verify_n's, judged before.
+    Under `root` (leg 2's n-root) the slots are the prefix's as they are
+    now, and the envelopes those of N's package set aside (`pkg`).
     Returns pin-firmware's line."""
     work = pathlib.Path(run.state["work"])
-    rel, pub, pkg = work / "h/n-release/release", work / "h/n-release/release-pub", work / "node/pkg"
+    rel, pub, pkg = work / "h/n-release/release", work / "h/n-release/release-pub", work / "node" / pkg
     host = run.host
-    host.mkdir(pp(run, H.RELEASE_KEYS), 0o755)
+    at = lambda fixed: HS.prefixed(root or run.state["prefix"], fixed)  # noqa: E731
+    host.mkdir(at(H.RELEASE_KEYS), 0o755)
     for n in H.RELEASE_KEY_FILES:
-        host.write(pp(run, f"{H.RELEASE_KEYS}/{n}"), (pub / n).read_bytes(), 0o644)
-    node = pp(run, H.NODE)
+        host.write(at(f"{H.RELEASE_KEYS}/{n}"), (pub / n).read_bytes(), 0o644)
+    node = at(H.NODE)
     for name in H.MEDIA:
         host.write(f"{node}/{name}", (rel / name).read_bytes(), 0o644)
     for name in H.ENVELOPES:
         host.write(f"{node}/{name}", (pkg / name).read_bytes(), 0o644)
-    host.write(f"{node}/slot-a.bin", host.p(f"{pp(run, H.PROVISIONED)}/slot-a.bin").read_bytes(), 0o644)
-    host.write(f"{node}/slot-b.bin", bytes(HS.measure.BUNDLE_MAX), 0o644)
-    launcher = pp(run, H.LAUNCHER)
+    if root:
+        for name in H.SLOTS:
+            host.write(f"{node}/{name}", host.p(f"{pp(run, H.NODE)}/{name}").read_bytes(), 0o644)
+    else:
+        host.write(f"{node}/slot-a.bin", host.p(f"{pp(run, H.PROVISIONED)}/slot-a.bin").read_bytes(), 0o644)
+        host.write(f"{node}/slot-b.bin", bytes(HS.measure.BUNDLE_MAX), 0o644)
+    launcher = at(H.LAUNCHER)
     host.mkdir(str(pathlib.PurePosixPath(launcher).parent), 0o755)
     host.write(launcher, (n_tree(run) / VM_SEAMS_REL).read_bytes(), 0o755)
     info = host.ro([host.p(launcher), "--build-info"])
     if info.splitlines()[:1] != ["SEAMS=1"]:
         raise Refused(f"rehearse-deploy: {launcher} reports {info.splitlines()[:1]}, not the seams build")
-    return host.change([host.p(launcher), "--root-prefix", host.p(run.state["prefix"]), "pin-firmware", rel])
+    return host.change([host.p(launcher), "--root-prefix", host.p(root or run.state["prefix"]), "pin-firmware", rel])
 
 
 def pin_refusal(run: Run) -> str:
@@ -1532,7 +1804,205 @@ def cmd_fence(a):
     stop_on_failure(run, wait_console, run, "console-floor", X_SEQ, "1", "B")
     text = stop_on_failure(run, monitor_status, run, "floor")
     run.judge("status-floor", assert_status, text, NODE, int(X_SEQ), 1, "B")
-    print(f"rehearse-deploy: N+1 accepts the floor bundle. Next: sudo tools/rehearse-deploy migrate --log {run.log}")
+    print(f"rehearse-deploy: N+1 accepts the floor bundle. Next: sudo tools/rehearse-deploy below-floor --log {run.log}")
+
+
+# ---------------------------------------------------------------- gx10: below-floor (leg 2, N under the floor)
+
+
+def stop_vm(run: Run):
+    run.host.change(["systemctl", "stop", VM_UNIT], ok_codes=(0, 5))
+
+
+def n_boot(run: Run, nroot: str, shared: tuple) -> tuple:
+    """N's launcher from its own root as the rehearsal's unit, with the
+    prefix's `shared` directories (its swtpm state; its console log, for
+    the boot the monitor reads) moved under that root for the boot and
+    moved back whatever happens. Returns what N's console said of its
+    policy: (its BelowFloor line, its acceptances)."""
+    host = run.host
+    moved, below, accepted = [], "", []
+    try:
+        for fixed in shared:
+            own, ours = host.p(HS.prefixed(nroot, fixed)), host.p(pp(run, fixed))
+            os.rename(own, own.with_name(own.name + ".own"))
+            moved.append((own, None))
+            os.rename(ours, own)
+            moved[-1] = (own, ours)
+        log = host.p(HS.prefixed(nroot, f"{H.LOG_DIR}/console.log"))
+        start = log.stat().st_size if log.exists() else 0
+        HS.start_rehearsal_vm(host, nroot)
+        deadline = time.monotonic() + CONSOLE_WAIT_S
+        while True:
+            raw = log.read_bytes()[start:].decode(errors="replace") if log.exists() else ""
+            lines = console_view(raw).splitlines()
+            below = next((line for line in lines if line.startswith(BELOW_FLOOR)), "")
+            accepted = [line for line in lines if line.startswith("policy: accepted")]
+            if below or accepted or time.monotonic() > deadline \
+                    or host.unit_value(VM_UNIT, "ActiveState") not in ACTIVE:
+                break
+            time.sleep(2)
+    finally:
+        stop_vm(run)
+        for own, ours in reversed(moved):
+            if ours:
+                os.rename(own, ours)
+            os.rename(own.with_name(own.name + ".own"), own)
+    return below, accepted
+
+
+def boot_start(run: Run) -> str:
+    """GEN:OFFSET of the current generation's first guest byte: past its
+    header line, where the boot that made it starts."""
+    logs = run.host.p(pp(run, H.LOG_DIR))
+    try:
+        gen = re.fullmatch(r"gen=(\d+)\n", (logs / "console.gen").read_text())
+        side = (logs / f"console.side.{gen[1]}").read_text() if gen else ""
+    except OSError:
+        gen, side = None, ""
+    nonce = re.search(r"^nonce=([0-9a-f]{32})$", side, re.M)
+    if not nonce:
+        raise Refused(f"rehearse-deploy: {logs} names no current generation with a sidecar")
+    return f"{gen[1]}:{len(f'kozane-vm: generation gen={gen[1]} nonce={nonce[1]}') + 1}"
+
+
+def monitor_run(run: Run) -> subprocess.CompletedProcess:
+    """The console fed, the test log's files written, one `run`."""
+    fed = feed(run)
+    dev(run, "log-api", {"now": int(time.time())})
+    r = monitor(run, "run")
+    run.write("monitor.txt", f"{fed}run: exit {r.returncode}\n{r.stdout}{r.stderr}", append=True)
+    return r
+
+
+def first_line(text: str, head: str, has: str = "") -> str:
+    return next((line for line in text.splitlines() if line.startswith(head) and has in line), "")
+
+
+def cmd_below_floor(a):
+    run = Run(a, a.cmd)
+    refuse_production_active(run)
+    commit, prefix = run.state["commit"], run.state["prefix"]
+    HS.check_commit(commit)
+    # N's own root, inside the prefix: its media, launcher and pin, the
+    # prefix's slots as they are now and its swtpm key.
+    nroot = f"{prefix}/n-root"
+    stop_vm(run)
+    tool(HOST_SETUP, "install-node", "--prefix", nroot, "--expect-commit", commit, *run.seam_args())
+    run.host.write(HS.prefixed(nroot, H.SWTPM_KEY), run.host.p(pp(run, H.SWTPM_KEY)).read_bytes(), 0o600)
+    try:
+        assert_pin(run.transcript("pin-firmware-n-root.txt", install_n(run, nroot, "pkg.old")), N_SEQ)
+    except Failed as e:
+        raise Refused(f"rehearse-deploy: {nroot}: {e}")
+    below, accepted = n_boot(run, nroot, (H.SWTPM_STATE, H.LOG_DIR))
+    r = monitor_run(run)
+    text = (f"n_console={below}\nn_accepted={' / '.join(accepted)}\nrun_exit={r.returncode}\n"
+            f"finding={first_line(r.stdout, 'FINDING ', '(BelowFloor)')}\n")
+    run.judge("below-floor", assert_below_floor, run.transcript("below-floor.txt", text))
+
+    # The same boot outside any capture (F39), then N+1 again.
+    below, accepted = n_boot(run, nroot, (H.SWTPM_STATE,))
+    HS.start_rehearsal_vm(run.host, prefix)
+    stop_on_failure(run, wait_console, run, "console-after-n", X_SEQ, "1", "B")
+    to = boot_start(run)
+    gap = monitor_run(run)
+    re_ = monitor(run, "reanchor", NODE, "--to", to, "--reason", "rehearsal: N booted outside the capture")
+    after = monitor_run(run)
+    text = (f"n_console={'yes' if below and not accepted else 'no'}\ngap={first_line(gap.stdout, 'CAUSE gap ')}\n"
+            f"to={to}\nreanchor_exit={re_.returncode}\nreanchor={flat(re_)}\nrun_after_exit={after.returncode}\n"
+            f"gap_after={first_line(after.stdout, 'CAUSE gap ')}\n"
+            f"discontinuity={first_line(after.stdout, 'FINDING ', ' discontinuity: ')}\n")
+    run.judge("reanchor", assert_reanchor, run.transcript("reanchor.txt", text), NODE)
+    print(f"rehearse-deploy: N refused below the floor. Next: sudo tools/rehearse-deploy rebuild --log {run.log}")
+
+
+# ---------------------------------------------------------------- gx10: rebuild (leg 3)
+
+
+def as_user(ids: tuple, cmd: list, **kw) -> subprocess.CompletedProcess:
+    return sh(["setpriv", f"--reuid={ids[0]}", f"--regid={ids[1]}", "--init-groups", "--", *cmd], **kw)
+
+
+def rebuild_inputs(node: pathlib.Path, dest: pathlib.Path):
+    """D15 for the build container: image.toml with the node directory's
+    files named beside it, and those files alone; nothing else of the node
+    directory (its secrets) goes."""
+    text = (node / "image.toml").read_text().replace(f'"{node}/', '"')
+    dest.mkdir()
+    (dest / "image.toml").write_text(text)
+    for name in dict.fromkeys(re.findall(r'= "([A-Za-z0-9._-]+)"', text)):
+        if (node / name).is_file() and not (node / name).is_symlink():
+            shutil.copyfile(node / name, dest / name)
+
+
+def key_fingerprint(pub: pathlib.Path) -> str:
+    return HS.ssh_fingerprint(base64.b64decode(pub.read_text().split()[1]))
+
+
+def rebuilder_key(keys: pathlib.Path):
+    """A throwaway rebuilder signing key, as `rebuild init` makes its own
+    (openssl's Ed25519 key and its OpenSSH line)."""
+    keys.mkdir(mode=0o700)
+    sh(["openssl", "genpkey", "-algorithm", "ed25519", "-out", keys / "rebuilder.pem"])
+    der = subprocess.run(["openssl", "pkey", "-in", str(keys / "rebuilder.pem"), "-pubout", "-outform", "DER"],
+                         capture_output=True, check=True).stdout
+    blob = b"".join(len(part).to_bytes(4, "big") + part for part in (b"ssh-ed25519", der[-32:]))
+    (keys / "rebuilder.pub").write_text(f"ssh-ed25519 {base64.b64encode(blob).decode()} kozane-rehearsal-rebuilder\n")
+
+
+def cmd_rebuild(a):
+    run = Run(a, a.cmd)
+    commit, prefix = run.state["commit"], run.state["prefix"]
+    HS.check_commit(commit)
+    work = pathlib.Path(run.state["work"])
+    h, node = work / "h", work / "node"
+    # tools/rebuild's containers write its --work as the dev image's user:
+    # it runs as the user who invoked sudo, over a directory and a clone of
+    # this tree (its --x seam) that are theirs. Root fills the directory
+    # first and reads only the attestation back.
+    ids = run.owner()
+    if ids[0] in (0, 65534) and not run.seam.seamed:
+        raise Refused("rehearse-deploy: rebuild runs tools/rebuild as the user who invoked sudo; run it through sudo")
+    rb = run.host.p(f"{prefix}/rebuild")
+    rb.mkdir(mode=0o700)
+    (rb / "release").mkdir()
+    for name in load("rebuild").RELEASE_FILES:
+        shutil.copyfile(h / "release/release" / name, rb / "release" / name)
+    shutil.copytree(h / "release/release-pub", rb / "release-pub")
+    rebuild_inputs(node / "node", rb / "inputs")
+    rebuilder_key(rb / "keys")
+    sh(["git", "clone", "--quiet", "--no-hardlinks", ROOT, rb / "x"])
+    sh(["chown", "-R", "-h", f"{ids[0]}:{ids[1]}", rb])
+    image = sh(["docker", "image", "inspect", "--format", "{{.Id}}", IMAGE], capture=True).stdout.strip()
+    r = as_user(ids, [sys.executable, "-B", REBUILD, "--release", rb / "release", "--release-pub", rb / "release-pub",
+                      "--inputs", rb / "inputs", "--image", image, "--keys", rb / "keys", "--work", rb / "work",
+                      "--release-bin", HS.SEAMS_RELEASE_BIN, "--x", rb / "x"],
+                env=dict(os.environ, HOME=str(rb)), capture=True, check=False)
+    out = [f"rebuild_exit={r.returncode}", f"rebuild={flat(r)}"]
+    out += [line for line in r.stdout.splitlines() if re.fullmatch(r"(result|ct|commit)=\S+", line)]
+    if r.returncode == 0:
+        (work / "rebuild").mkdir(mode=0o700)
+        for name in ("attestation", "attestation.sig"):
+            copy_in(rb / "work" / name, work / "rebuild" / name)
+        copy_in(rb / "keys/rebuilder.pub", work / "rebuild/rebuilder.pub")
+        dev(run, "attest", {})
+        out += (work / "rebuild/submit.txt").read_text().splitlines()
+        pub, submitter = work / "rebuild/rebuilder.pub", work / "submitter.pub"
+        e = monitor(run, "enrol-rebuilder", "rehearsal", "--pub", pub, "--pub-fingerprint", key_fingerprint(pub),
+                    "--submitter", submitter, "--submitter-fingerprint", key_fingerprint(submitter))
+        out += [f"enrol_exit={e.returncode}", f"enrol={flat(e)}"]
+        got = monitor(run, "receive-attestation", work / "rebuild/attestation", work / "rebuild/attestation.sig",
+                      work / "rebuild/proof")
+        out += [f"receive_exit={got.returncode}", f"receive={flat(got)}"]
+        releases = json.loads(stop_on_failure(run, monitor_status, run, "rebuilt"))["releases"].values()
+        out.append("status_match=" + next((x["match"] for x in releases if x.get("commit") == commit), ""))
+    run.judge("rebuild-attested", assert_rebuild, run.transcript("rebuild.txt", "\n".join(out) + "\n"), commit)
+    old = [node / name for name in ("pkg.old", "pkg-public.old")]
+    r = tool(NODEHOST, "retire-package", node, "--status", work / "exports/rebuilt.json", "--prefix", prefix,
+             *run.seam_args(), capture=True, check=False)
+    run.judge("retire-at-3", assert_retired, run.transcript("retire-at-3.txt", r.stdout + r.stderr), r.returncode,
+              not any(os.path.lexists(p) for p in old))
+    print(f"rehearse-deploy: N+1 rebuilt, N's package retired. Next: sudo tools/rehearse-deploy migrate --log {run.log}")
 
 
 # ---------------------------------------------------------------- gx10: migrate (leg 6)
@@ -1561,7 +2031,418 @@ def cmd_migrate(a):
     floor = re.search(rf"^gateway {NODE}: floor=(\d+)$", r.stdout, re.M)
     out.append(f"floor={floor[1] if floor else ''}")
     run.judge("migrate", assert_migrate, run.transcript("migrate.txt", "\n".join(out) + "\n"))
-    print(f"rehearse-deploy: migrated. Next: sudo tools/rehearse-deploy reprovision --log {run.log}")
+    print(f"rehearse-deploy: migrated. Next: sudo tools/rehearse-deploy loopback --log {run.log}")
+
+
+# ---------------------------------------------------------------- gx10: the loopback (legs 5, 4, 7)
+#
+# The monitor host's side on this host, under the prefix: monitorhost's
+# rehearsal accounts, its sshd and its units, with the shipper's unit
+# beside them. The unprivileged commands run under monitorhost's own
+# --root seam, which is refused only as root.
+
+# The tick's --monitor (monitorhost's seam): sigsum-monitor itself with the
+# seams the test log needs, read from a root-owned file each run; while the
+# hold file exists it waits instead, so that leg 7's kill lands mid-tick.
+TICK_MONITOR = "/usr/local/lib/kozane/tick-monitor"
+TICK_ARGS, TICK_HOLD = "/etc/kozane/tick/args", "/etc/kozane/tick/hold"
+SHIM = """#!/usr/bin/python3 -I
+# rehearse-deploy's stand-in for the tick's monitor: tools/sigsum-monitor with its test seams.
+import json, os, sys, time
+if os.path.exists({hold!r}):
+    time.sleep(3600)
+with open({args!r}) as f:
+    extra = json.load(f)
+os.execv(sys.executable, [sys.executable, "-I", {monitor!r}, *sys.argv[1:], *extra])
+"""
+# The notification service's stand-in (C2: a local stub behind the real
+# kozane-notify and its adapter): each POST recorded with whether it bore
+# the token; 503 while DIR/fail exists.
+STUB = """import http.server, json, pathlib, sys
+port, d = int(sys.argv[1]), pathlib.Path(sys.argv[2])
+class Stub(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        status = 503 if (d / "fail").exists() else 204
+        token = self.headers.get("Authorization") == "Bearer " + (d / "token").read_text().strip()
+        with open(d / "record", "a") as f:
+            f.write(json.dumps({"token": token, "status": status, "payload": body.decode(errors="replace")}) + "\\n")
+        self.send_response(status)
+        self.end_headers()
+    def log_message(self, *args):
+        pass
+http.server.HTTPServer(("127.0.0.1", port), Stub).serve_forever()
+"""
+WRITE_PROBE = ("import errno, os, sys\np = sys.argv[1] + '/.kozane-probe'\ntry:\n"
+               "    os.close(os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))\n    os.unlink(p)\n"
+               "    print('ok')\nexcept OSError as e:\n    print(errno.errorcode.get(e.errno, str(e.errno)))\n")
+
+
+def loop_ids(name: str) -> tuple:
+    try:
+        pw = pwd.getpwnam(name)
+    except KeyError:
+        raise Refused(f"rehearse-deploy: no account {name}; run the loopback phase first")
+    return pw.pw_uid, pw.pw_gid
+
+
+def mon_dir(run: Run) -> pathlib.Path:
+    return run.host.p(pp(run, MH.MON_DIR))
+
+
+def mon_args(run: Run) -> list:
+    """The monitor's test seams as the rehearsal's kozane-mon runs it."""
+    return [str(x) for x in ("--release-bin", HS.SEAMS_RELEASE_BIN, "--policy-bin", POLICY_SEAMS, "--policy",
+                             TEST_POLICY, "--log-url", f"{log_key()}=file://{mon_dir(run)}/log-api",
+                             "--inbox-uid", loop_ids(MH.REHEARSAL_INBOX)[0])]
+
+
+def write_tick_args(run: Run, *extra):
+    run.host.write(pp(run, TICK_ARGS), json.dumps([*mon_args(run), *map(str, extra)]).encode(), 0o644)
+
+
+def mon_monitor(run: Run, *args) -> subprocess.CompletedProcess:
+    """A custodian step on the moved state, as the rehearsal's kozane-mon."""
+    return as_user(loop_ids(MH.REHEARSAL_MON), [sys.executable, "-I", MONITOR, *args, "--state",
+                                                run.host.p(pp(run, MH.MON_STATE)), *mon_args(run)],
+                   capture=True, check=False)
+
+
+def log_api(run: Run, now: int = None):
+    """The test log's files where the rehearsal's kozane-mon reads them."""
+    dev(run, "log-api", {"now": now or int(time.time())})
+    dst = mon_dir(run) / "log-api"
+    shutil.rmtree(dst, ignore_errors=True)
+    shutil.copytree(pathlib.Path(run.state["work"]) / "testlog/api", dst)
+    sh(["chown", "-R", "-h", "{}:{}".format(*loop_ids(MH.REHEARSAL_MON)), dst])
+
+
+def start_unit(run: Run, unit: str) -> str:
+    """A oneshot started and waited for; its Result."""
+    run.host.change(["systemctl", "start", unit], ok_codes=(0, 1))
+    return run.host.unit_value(unit, "Result")
+
+
+def journal(run: Run, unit: str, since: int) -> str:
+    run.host.change(["journalctl", "--sync"])
+    return run.host.ro(["journalctl", "-u", unit, "-o", "cat", "--no-pager", f"--since=@{since}"])
+
+
+def deliveries(run: Run) -> list:
+    record = pathlib.Path(run.state["work"]) / "stub/record"
+    return [json.loads(line) for line in record.read_text().splitlines()] if record.exists() else []
+
+
+def tick(run: Run) -> dict:
+    """One run of the tick's unit: its Result, its output and what the stub
+    got meanwhile."""
+    since, n = int(time.time()), len(deliveries(run))
+    result = start_unit(run, MH.REHEARSAL_TICK_UNIT)
+    return {"result": result, "journal": journal(run, MH.REHEARSAL_TICK_UNIT, since), "new": deliveries(run)[n:]}
+
+
+def tick_text(new: list, **fields) -> str:
+    last = new[-1]["payload"].strip().replace("\n", " | ") if new else ""
+    fields |= {"deliveries": len(new), "token": "yes" if new and all(d["token"] for d in new) else "no",
+               "stub_status": new[-1]["status"] if new else "", "payload": last}
+    return "".join(f"{k}={v}\n" for k, v in fields.items())
+
+
+def causes(text: str) -> str:
+    return " / ".join(line for line in text.splitlines() if line.startswith("CAUSE "))
+
+
+def mon_state(run: Run) -> dict:
+    return json.loads((run.host.p(pp(run, MH.MON_STATE)) / "state.json").read_text())
+
+
+def stream(run: Run) -> dict:
+    streams = mon_state(run)["gateways"][NODE]["spool"]["streams"]
+    if len(streams) != 1:
+        raise Refused(f"rehearse-deploy: the monitor holds {len(streams)} spool streams for {NODE}, not one")
+    return streams[0]
+
+
+def boot_seen(run: Run) -> int:
+    last = mon_state(run)["gateways"][NODE]["last_accepted"]
+    return last["boot"] if last else -1
+
+
+def inbox_count(run: Run) -> int:
+    return sum(n.endswith(".seg") for n in os.listdir(run.host.p(pp(run, MH.INBOX_SEGMENTS))))
+
+
+def shipper_state(run: Run) -> dict:
+    r = tool(ROOT / "tools/capture-ship", "status", "--prefix", run.state["prefix"], *run.seam_args(), capture=True)
+    return json.loads(r.stdout)
+
+
+def ship_round(run: Run) -> tuple:
+    """The shipper's unit, then the tick's: (the shipper's Result, tick())."""
+    log_api(run)
+    return start_unit(run, HS.REHEARSAL_SHIP_SERVICE), tick(run)
+
+
+def sidecars(run: Run) -> list:
+    return sorted(int(m[1]) for n in os.listdir(run.host.p(pp(run, H.LOG_DIR)))
+                  if (m := re.fullmatch(r"console\.side\.(\d+)", n)))
+
+
+def ssh_probe(argv: list) -> tuple:
+    try:
+        r = subprocess.run([str(x) for x in argv], input=b"", capture_output=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return -1, b"", str(e).encode()
+    return r.returncode, r.stdout, r.stderr
+
+
+def probe_loopback(run: Run) -> str:
+    """Leg 5's deny probes, with the shipping key and as the inbox account."""
+    cs = load("capture-ship")
+    pseam = H.Seam(str(run.host.p(run.state["prefix"])), run.seam.trusted_uid)
+    base = cs.ssh_argv(cs.load_conf(pseam), pseam)
+    out = []
+
+    def result(name: str, value: str):
+        out.append(f"probe {name} result={value}")
+
+    rc, so, se = ssh_probe([*base, "echo", "kozane-shell-probe"])
+    result("shell", "shell" if b"kozane-shell-probe" in so else "forced"
+           if b"monitorhost: receive: gateway" in se else f"other-{rc}")
+    rc, so, se = ssh_probe([base[0], "-tt", *base[1:]])
+    result("pty", "refused" if b"PTY allocation request failed" in se else f"other-{rc}")
+    rc, so, se = ssh_probe([*base[:-1], "-W", f"127.0.0.1:{LOOP_PORT}", base[-1]])
+    result("forward", "refused" if rc != 0 and (b"administratively prohibited" in se or b"open failed" in se)
+           else f"other-{rc}")
+    inbox = loop_ids(MH.REHEARSAL_INBOX)
+    for name, fixed in (("write-home", MH.INBOX_HOME), ("write-mon", MH.MON_DIR), ("write-etc", H.ETC),
+                        ("write-prefix", ""), ("write-segments", MH.INBOX_SEGMENTS)):
+        r = as_user(inbox, [sys.executable, "-I", "-c", WRITE_PROBE, run.host.p(pp(run, fixed))], capture=True,
+                    check=False)
+        result(name, r.stdout.strip() or f"probe-exit-{r.returncode}")
+    sock = run.host.p(pp(run, MH.NOTIFY_SOCKET))
+    result("notify-socket", "present" if sock.exists() and stat.S_ISSOCK(sock.lstat().st_mode) else "absent")
+    r = as_user(inbox, [sys.executable, "-I", "-c", PROBE, sock], capture=True, check=False)
+    result("notify-inbox", r.stdout.strip() or f"probe-exit-{r.returncode}")
+    return "\n".join(out) + "\n"
+
+
+def wait_for(what: str, ready, seconds: int = 60):
+    deadline = time.monotonic() + seconds
+    while not ready():
+        if time.monotonic() > deadline:
+            raise Refused(f"rehearse-deploy: {what} after {seconds} s")
+        time.sleep(1)
+
+
+def cmd_loopback(a):
+    run = Run(a, a.cmd)
+    refuse_production_active(run)
+    commit, prefix = run.state["commit"], run.state["prefix"]
+    HS.check_commit(commit)
+    work = pathlib.Path(run.state["work"])
+    host = run.host
+    manifest = Manifest(run.log / "manifest")
+    for kind, names in (("user", MH.REHEARSAL_USERS), ("group", MH.REHEARSAL_GROUPS),
+                        ("unit", (*MH.REHEARSAL_UNITS, HS.REHEARSAL_SHIP_SERVICE, STUB_UNIT))):
+        for name in names:
+            manifest.add(kind, name)
+    # The sshd's host key first: install-ship pins it, and monitorhost
+    # keeps a key that is there.
+    key = host.p(pp(run, MH.LOOPBACK_HOST_KEY))
+    host.mkdir(str(pathlib.PurePosixPath(pp(run, MH.LOOPBACK_HOST_KEY)).parent), 0o755)
+    host.change(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "kozane-rehearsal-loopback", "-f", key])
+    pub = key.with_name(key.name + ".pub")
+    pins = [x for flag in ("island", "monitor") for x in (f"--{flag}-host-key", pub, f"--{flag}-fingerprint",
+                                                         key_fingerprint(pub))]
+    tool(HOST_SETUP, "install-ship", *(x for k in H.SHIP_CONF_KEYS for x in (f"--{k.replace('_', '-')}", SHIP_CONF[k])),
+         *pins, "--prefix", prefix, "--expect-commit", commit, *run.seam_args())
+    (work / "stub").mkdir(mode=0o700)
+    (work / "stub/token").write_text(secrets.token_hex(16) + "\n")
+    shim = SHIM.format(hold=str(host.p(pp(run, TICK_HOLD))), args=str(host.p(pp(run, TICK_ARGS))), monitor=str(MONITOR))
+    host.write(pp(run, TICK_MONITOR), shim.encode(), 0o755)
+    host.mkdir(str(pathlib.PurePosixPath(pp(run, TICK_ARGS)).parent), 0o755)
+    ship_pub = host.p(pp(run, H.SHIP_KEY + ".pub"))
+    r = tool(MONITORHOST, "install", "--uid-base", LOOP_UID_BASE, "--notify-url", f"http://127.0.0.1:{STUB_PORT}/",
+             "--notify-token", work / "stub/token", "--ship-key", NODE, ship_pub, key_fingerprint(ship_pub),
+             "--prefix", prefix, "--sshd-port", LOOP_PORT, "--tick-monitor", pp(run, TICK_MONITOR), *run.seam_args(),
+             capture=True, check=False)
+    run.judge("wsl-check", assert_wsl, run.transcript("monitorhost-install.txt", r.stdout + r.stderr), r.returncode,
+              prefix)
+    # The monitor's state goes to the rehearsal's kozane-mon: from here on
+    # only the tick and that account run the monitor.
+    shutil.copytree(work / "monitor/state", host.p(pp(run, MH.MON_STATE)))
+    sh(["chown", "-R", "-h", "{}:{}".format(*loop_ids(MH.REHEARSAL_MON)), host.p(pp(run, MH.MON_STATE))])
+    write_tick_args(run)
+    host.change(["systemd-run", f"--unit={STUB_UNIT}", "--collect", "--quiet", "--", sys.executable, "-I", "-c", STUB,
+                 STUB_PORT, work / "stub"])
+    for unit in (MH.REHEARSAL_SSHD_UNIT, MH.REHEARSAL_NOTIFY_UNIT):
+        host.change(["systemctl", "start", unit])
+    sock = host.p(pp(run, MH.NOTIFY_SOCKET))
+    wait_for("kozane-notify's socket is not there", sock.exists)
+    wait_for("the loopback sshd does not listen",
+             lambda: subprocess.run(["ssh-keyscan", "-p", str(LOOP_PORT), "127.0.0.1"], capture_output=True).stdout)
+    run.judge("loopback-deny", assert_loopback_deny, run.transcript("loopback-probes.txt", probe_loopback(run)))
+    print(f"rehearse-deploy: the loopback stands. Next: sudo tools/rehearse-deploy ship --log {run.log}")
+
+
+def restart_rotating(run: Run):
+    """N+1 again with the seams launcher's small rotation threshold."""
+    stop_vm(run)
+    HS.start_rehearsal_vm(run.host, run.state["prefix"], rotate_at=ROTATE_AT)
+
+
+def cmd_ship(a):
+    run = Run(a, a.cmd)
+    refuse_production_active(run)
+    HS.check_commit(run.state["commit"])
+    work = pathlib.Path(run.state["work"])
+    host = run.host
+    ship = HS.REHEARSAL_SHIP_SERVICE
+
+    # Two rotations, each generation shipped to its end and removed.
+    before, since = sidecars(run), int(time.time())
+    restart_rotating(run)
+    wait_for("the console did not rotate twice", lambda: len(sidecars(run)) >= len(before) + 3, CONSOLE_WAIT_S)
+    for _ in range(40):
+        ship_result, t = ship_round(run)
+        removed = re.findall(r"generation (\d+) acknowledged to its end; removed", journal(run, ship, since))
+        state = shipper_state(run)
+        if ship_result != "success" or (len(removed) >= 2 and not inbox_count(run)
+                                        and state["gen"] == max(e["gen"] for e in stream(run)["gens"])):
+            break
+    text = (f"removed={','.join(removed)}\nship_result={ship_result}\ntick_result={t['result']}\n"
+            f"inbox_left={inbox_count(run)}\nshipper_gen={state['gen']}\n"
+            f"monitor_gen={max(e['gen'] for e in stream(run)['gens'])}\n")
+    run.judge("ship-rotations", assert_rotations, run.transcript("ship-rotations.txt", text))
+
+    # A restart: the cut, and the next boot verified.
+    boot = boot_seen(run)
+    restart_rotating(run)
+    deadline = time.monotonic() + LOOP_WAIT_S
+    while True:
+        _, t = ship_round(run)
+        if boot_seen(run) > boot or time.monotonic() > deadline:
+            break
+        time.sleep(30)
+    seen = causes(t["journal"])
+    text = f"boot_before={boot}\nboot_after={boot_seen(run)}\ncauses={seen}\n"
+    run.judge("ship-reboot-cut", assert_reboot_cut, run.transcript("ship-reboot-cut.txt", text))
+
+    # The standing cause the cut left, cleared by its key.
+    key = re.search(r"CAUSE unverified-tail (\S+) ", seen)
+    r = mon_monitor(run, "clear", key[1], "--reason", "rehearsal: the restart's unverified tail") if key else None
+    _, t = ship_round(run)
+    text = (f"key={key[1] if key else ''}\nbefore={seen}\nclear_exit={r.returncode if r else ''}\n"
+            f"clear={flat(r) if r else ''}\nafter={causes(t['journal'])}\n")
+    run.judge("ship-cleared", assert_cleared, run.transcript("ship-cleared.txt", text))
+
+    read = stream(run)["read"]
+    r = mon_monitor(run, "drop-spool", NODE, "--to", f"{read[0]}:{read[1]}", "--reason", "rehearsal: drop-spool")
+    _, t = ship_round(run)
+    text = f"drop_exit={r.returncode}\ndrop={flat(r)}\nafter={causes(t['journal'])}\n"
+    run.judge("ship-drop-spool", assert_drop_spool, run.transcript("ship-drop-spool.txt", text), NODE)
+
+    # Another host key in the pins: nothing is sent, the offset stays.
+    known = pp(run, H.SHIP_KNOWN_HOSTS)
+    good = host.p(known).read_bytes()
+    (work / "loop").mkdir(mode=0o700)
+    host.change(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "kozane-rehearsal-other", "-f", work / "loop/other"])
+    other = " ".join((work / "loop/other.pub").read_text().split()[:2])
+    state, held = shipper_state(run), inbox_count(run)
+    host.write(known, f"ul9c-island {other}\nul9c {other}\n".encode(), 0o600)
+    try:
+        # The unit fails only once the console holds a line to send.
+        for _ in range(10):
+            since = int(time.time())
+            result = start_unit(run, ship)
+            if result != "success":
+                break
+            time.sleep(30)
+        said = journal(run, ship, since)
+        kept = shipper_state(run) == state
+        new = inbox_count(run) - held
+    finally:
+        host.write(known, good, 0o600)
+    text = (f"ship_result={result}\nship={' '.join(said.split())[:600]}\nstate_kept={'yes' if kept else 'no'}\n"
+            f"inbox_new={new}\nrestored_result={start_unit(run, ship)}\n")
+    run.judge("ship-known-hosts", assert_known_hosts, run.transcript("ship-known-hosts.txt", text))
+    print(f"rehearse-deploy: shipped over the loopback. Next: sudo tools/rehearse-deploy ticks --log {run.log}")
+
+
+def clear_findings(run: Run, reason: str):
+    for f in mon_state(run)["findings"]:
+        r = mon_monitor(run, "clear", f["id"], "--reason", reason)
+        if r.returncode != 0:
+            raise Refused(f"rehearse-deploy: sigsum-monitor clear {f['id']} exited {r.returncode}: {flat(r)}")
+
+
+def cmd_ticks(a):
+    run = Run(a, a.cmd)
+    refuse_production_active(run)
+    HS.check_commit(run.state["commit"])
+    work = pathlib.Path(run.state["work"])
+    host = run.host
+    failed = MH.REHEARSAL_FAILED_UNIT
+
+    # A clean run: the legs' findings cleared with a reason, the console
+    # shipped, and one tick to take what that left (new causes).
+    ship_round(run)
+    clear_findings(run, "rehearsal: the legs' findings, read before the ticks")
+    ship_round(run)
+    _, t = ship_round(run)
+    run.judge("tick-heartbeat", assert_tick, run.transcript("tick-heartbeat.txt", tick_text(t["new"], result=t["result"])),
+              "heartbeat")
+
+    dev(run, "log-junk", {})
+    log_api(run)
+    t = tick(run)
+    run.judge("tick-finding", assert_tick, run.transcript("tick-finding.txt", tick_text(t["new"], result=t["result"])),
+              "finding")
+    clear_findings(run, "rehearsal: the unaccounted leaf logged for the tick")
+    tick(run)
+
+    # The service refusing: the tick fails and keeps its state.
+    state = host.p(pp(run, MH.TICK_STATE)).read_bytes()
+    (work / "stub/fail").touch()
+    try:
+        t = tick(run)
+    finally:
+        (work / "stub/fail").unlink()
+    kept = host.p(pp(run, MH.TICK_STATE)).read_bytes() == state
+    after = tick(run)
+    text = tick_text(t["new"], result=t["result"], state_kept="yes" if kept else "no", after_result=after["result"],
+                     after_deliveries=len(after["new"]))
+    run.judge("tick-notifier", assert_notifier, run.transcript("tick-notifier.txt", text))
+
+    # The monitor's clock past WAIT (its --now seam), the test log's
+    # cosignatures timed there too.
+    now = int(time.time()) + 4 * H.audit_const("HEARTBEAT_S") * H.audit_const("CHECKPOINT_EVERY") + 3600
+    log_api(run, now)
+    write_tick_args(run, "--now", now)
+    try:
+        t = tick(run)
+    finally:
+        write_tick_args(run)
+    run.judge("tick-waiting", assert_tick, run.transcript("tick-waiting.txt", tick_text(t["new"], result=t["result"])),
+              "waiting")
+
+    # T59: the tick held in its monitor, killed; OnFailure= sends the alert.
+    n = len(deliveries(run))
+    host.write(pp(run, TICK_HOLD), b"", 0o644)
+    try:
+        host.change(["systemctl", "start", "--no-block", MH.REHEARSAL_TICK_UNIT])
+        wait_for("the tick did not start", lambda: host.unit_value(MH.REHEARSAL_TICK_UNIT, "MainPID") not in ("", "0"))
+        time.sleep(5)
+        host.change(["systemctl", "kill", "--signal=KILL", MH.REHEARSAL_TICK_UNIT])
+        wait_for("OnFailure= sent nothing", lambda: len(deliveries(run)) > n
+                 and host.unit_value(failed, "ActiveState") not in ACTIVE, 300)
+    finally:
+        host.remove(pp(run, TICK_HOLD))
+    text = tick_text(deliveries(run)[n:], result=host.unit_value(failed, "Result"),
+                     tick_result=host.unit_value(MH.REHEARSAL_TICK_UNIT, "Result"))
+    run.judge("tick-onfailure", assert_onfailure, run.transcript("tick-onfailure.txt", text))
+    print(f"rehearse-deploy: the ticks notified. Next: sudo tools/rehearse-deploy reprovision --log {run.log}")
 
 
 # ---------------------------------------------------------------- gx10: reprovision, seams0
@@ -1591,7 +2472,8 @@ def cmd_seams0(a):
 def cmd_teardown(a):
     run = Run(a, a.cmd)
     commit, prefix = run.state["commit"], run.state["prefix"]
-    for unit in (VM_UNIT, SWTPM_UNIT):
+    m = Manifest(run.log / "manifest").parsed()
+    for unit in dict.fromkeys((VM_UNIT, SWTPM_UNIT, *m["units"])):
         run.host.change(["systemctl", "stop", unit], ok_codes=(0, 5))
     tool(HOST_SETUP, "teardown-rehearsal", run.log / "manifest", "--confirm", prefix, "--expect-commit", commit,
          *run.seam_args())
@@ -1599,6 +2481,8 @@ def cmd_teardown(a):
     HS.git("worktree", "prune")
     run.judge("worktree-pruned", assert_worktree_pruned,
               run.transcript("worktree-list.txt", HS.git("worktree", "list", "--porcelain")), run.state["work"])
+    tables = [run.seam.p(f).read_text() if run.seam.p(f).exists() else "" for f in ("/etc/passwd", "/etc/group")]
+    run.judge("accounts-removed", assert_accounts_removed, *tables, m["users"], m["groups"])
     r = tool(HOST_CHECK, "clean", "--manifest", run.log / "manifest", *run.seam_args(), capture=True, check=False)
     run.judge("host-clean", assert_host_clean, run.transcript("host-check-clean.txt", r.stdout), r.returncode)
     before = json.loads((run.log / "inventory-before.json").read_text())
@@ -1759,6 +2643,19 @@ def dev_main(step: str, p: dict) -> int:
             tool(KEYHOST, "log-release", kd, "--release", work / "release-raw", "--out", h / "release", *seams, env=env)
         elif step == "floor":
             dev_floor(work, kd, h, node, seams, env)
+        elif step == "attest":
+            # The attestation on the rehearsal's test log, under the test
+            # submitter key the stand-in signs every leaf with.
+            rb = work / "rebuild"
+            (rb / "submit.toml").write_text(f'key = "{work / "submitter"}"\ndomain = "rehearsal.invalid"\n')
+            r = tool(SUBMIT, "--rebuild", rb, "--keys-pub", rb / "rebuilder.pub", "--out", rb / "proof",
+                     "--config", rb / "submit.toml", *seams, env=env, capture=True, check=False)
+            (rb / "submit.txt").write_text(f"submit_exit={r.returncode}\nsubmit={flat(r)}\n")
+        elif step == "log-junk":
+            # A leaf under the watched submitter key that nothing accounts
+            # for: leg 7's new finding.
+            subprocess.run([str(work / "sigsum-submit-standin"), "-o", str(work / "testlog/junk.proof")],
+                           input=os.urandom(32).hex(), text=True, check=True, env=env)
         elif step == "log-api":
             t = load("sigsum-testlog")
             logged = json.loads((work / "testlog/entries.json").read_text())
@@ -1886,7 +2783,8 @@ def cmd_check_evidence(a):
 
 
 COMMANDS = {"prepare": cmd_prepare, "gateway": cmd_gateway, "upgrade": cmd_upgrade, "fence": cmd_fence,
-            "migrate": cmd_migrate, "reprovision": cmd_reprovision, "seams0": cmd_seams0, "teardown": cmd_teardown,
+            "below-floor": cmd_below_floor, "rebuild": cmd_rebuild, "migrate": cmd_migrate, "loopback": cmd_loopback,
+            "ship": cmd_ship, "ticks": cmd_ticks, "reprovision": cmd_reprovision, "seams0": cmd_seams0, "teardown": cmd_teardown,
             "finish": cmd_finish, "check-evidence": cmd_check_evidence}
 
 

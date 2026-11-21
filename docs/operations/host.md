@@ -6,6 +6,9 @@ and run. Contract IDs (C1–C15, D1–D13, H1–H3, A17–A20, RM9-n) are those 
 [the M9 plan](../archive/review/kozane-m9-kvm-client-plan.md), as amended by
 [its deviation log](../archive/review/kozane-m9-kvm-client-deviation.md);
 C5 and RM10-n are [the M10 plan](../archive/review/kozane-m10-transparency-plan.md)'s.
+Where a section says M11, its IDs (D3, D4, D11, D13, D18, S39, RM11-n) are
+[the M11 plan](../archive/review/kozane-m11-operate-plan.md)'s, as amended by
+[its deviation log](../archive/review/kozane-m11-operate-deviation.md).
 Provisioning and policy updates follow
 [the peer-policy runbook](peer-policy-runbook.md).
 
@@ -28,6 +31,10 @@ a non-root user can write, or a build recorded at another commit, and
 | `manufacture-tpm` | the TPM state with its EK certificate (below) |
 | `provision clear`, `record`, `nv` | the runbook's provisioning on that state (below) |
 | `install-release HANDOFF --package PKG --expect-release-pub-sha256 F` | the launcher, the release keys, the pin, the media and the node's files (below) |
+| `upgrade HANDOFF --package PKG --expect-release-pub-sha256 F` | release N+1 over a running release N: `install-release`'s steps, then a restart ("Upgrade") |
+| `write-slot FILE --status EXPORT --fleet F --keys-pub DIR` | a bundle into the slot the gateway did not last accept, then a restart ("Upgrade") |
+| `install-ship` with its ten flags | the console log's shipper: its key, its two host-key pins, its units ("Capture shipping") |
+| `reseed-gen` | the console log's generation counter, rebuilt after a refused start ("Running it") |
 
 `tools/host-check install` runs after `install-system`, `install-node`
 and `manufacture-tpm`; `install-release` ends with `host-check start`.
@@ -114,7 +121,7 @@ mode 0600. `kozane-vm` refuses to start otherwise.
 `vm.conf` is canonical `key=value` text: exactly these four keys, in this
 order, one per line, LF line ends, no spaces:
 
-```
+```text
 inside_bridge=br-kozane-in
 outside_bridge=br-kozane-out
 qemu=/opt/kozane-qemu/bin/qemu-system-aarch64
@@ -145,8 +152,9 @@ A tap name already in use, or a missing bridge, refuses the start.
 update path (C4). The bootstrap is ASSUMED (C5): it trusts the owner's
 signed git tag.
 
-1. Check out the owner-signed tag of the release (`git verify-tag`), at the
-   commit the release's manifest names, as a root-owned copy.
+1. Check out the owner-signed tag of the release, at the commit the
+   release's manifest names, as a root-owned copy. Check the tag as
+   "The signed tag" below says, before anything in the checkout runs.
 2. Carry the `sha256sum` lines of the release keys' public halves
    (`ed25519.pub`, `ml-dsa-65.pub`, `sigsum-submitter.pub`) from the key
    host apart from the release's hand-off, and compare them out of band.
@@ -164,11 +172,145 @@ signed git tag.
      root-owned, mode 0755 (`--build-info` prints `SEAMS=0`).
    - It copies the media, the package's four envelopes (each verified for
      its kind), `slot-a.bin` and a zeroed `slot-b.bin` into
-     `/var/lib/kozane/node/`, and ends with `host-check start`.
+     `/var/lib/kozane/node/`.
+   - It seeds the console log's generation counter,
+     `/var/log/kozane/console.gen`, where there is none, and keeps an
+     existing one ("Running it"). It ends with `host-check start`.
+   - It takes no `--prefix`: `host-setup: install-release takes no
+     --prefix; a rehearsal prefix is upgrade's alone, past its gate`.
 
 To rebuild it instead of installing the shipped binary: `make host` builds
 it with `cargo build --release -p kozane-vm --locked` in `host/`, without
 `--features`; the result must match `kozane_vm_sha256`.
+
+### The signed tag
+
+What vouches for a tag is the owner's signature on it, and nothing GitHub
+shows (M11 S39):
+
+- **The anchor is the owner's YubiKey key.** Its public half is the one
+  line of `/etc/kozane/allowed_signers`, which root writes on each host
+  from a fingerprint compared out of band, outside any checkout. A tag
+  from M11 on is signed with that key. [deploy.md](deploy.md)'s
+  signed-source steps (M11 plan D18) check it, and every owner host runs
+  them before it runs anything from a checkout.
+- **The tags made before M11** (v0.1.0, v0.2.0, v0.3.0) were signed with
+  an earlier key. They are vouched for by
+  `docs/kozane-release-tags-pre-m11.txt`, one `<tag object id> <name>`
+  line each, and its signature `docs/kozane-release-tags-pre-m11.txt.sig`,
+  made with the YubiKey key under the namespace `kozane-tags`. Take both
+  files out of the commit into a directory outside the clone, then
+  `ssh-keygen -Y verify -f /etc/kozane/allowed_signers -I github.com@jpng.jp -n kozane-tags -s <sig> < <list>`
+  must succeed. A pre-M11 tag counts only when its tag object id is on
+  that list.
+- **GitHub's "Verified" badge is not provenance.** It says only whether
+  GitHub holds a verification record for a key that was on the account
+  when it looked: v0.1.0 and v0.2.0 show "Verified" and v0.3.0
+  "Unverified", though one key signed all three. The session on the
+  gateway host can push to GitHub (RM11-4), so a branch, a tag or a badge
+  there proves nothing by itself.
+- **GitHub's release assets are not provenance either.** A release is
+  what the key host handed on, verified by `install-release` under the
+  release keys compared out of band, with its Sigsum proof.
+- The gateway host's own `allowed_signers` and the tag-list gate in `make
+  check` are regression checks: the session can write both.
+
+## Upgrade
+
+Release N+1 replaces a running release N with `host-setup upgrade` (M11
+plan D11). The order across the hosts (the signed tag, the package, the
+release and its ack, the rebuild, this step, the old package's removal,
+the fence) is the runbook's
+["Code patches"](peer-policy-runbook.md#code-patches). On this host, as
+root, from the root-owned copy at X, after `host-setup build` at X:
+
+```
+host-setup upgrade <hand-off: release> --package <NODEDIR>/pkg --expect-release-pub-sha256 <release-pub.sha256> --expect-commit X
+```
+
+- It runs `install-release`'s steps on the new release, every check
+  before the first write, and then `systemctl restart kozane-vm.service`.
+  The gateway is down from that restart until the new image has booted.
+- When it works it prints `host-setup: release-pub <name> sha256 <digest>`
+  for each release key, `pin-firmware`'s line, `host-setup: kept the
+  existing …` for the generation counter and for each slot that is
+  already installed, `host-check start`'s lines, and last
+  `host-setup: restarted kozane-vm.service; the monitor's status, not
+  this host, says whether it took`.
+- **The first upgrade from release 2** finds no generation counter and
+  seeds it (`gen=0`). The new launcher's first start then takes the
+  existing `console.log` as generation 0 ("Running it").
+- **Nothing on this host says the upgrade took**: its root can print any
+  line. On the monitor host, after the next tick, `sigsum-monitor status`
+  must show
+  `last_accepted: … release_seq=<N+1>` (runbook, "The monitor").
+- The restart ends a boot, so the monitor raises an `unverified-tail`
+  cause for the old boot's last lines. Check that the restart was this
+  one, then `clear` it by its key (runbook).
+
+What a refusal means:
+
+| It prints | Meaning |
+|---|---|
+| `host-setup: upgrade needs --expect-release-pub-sha256 FILE …` | the release keys' sums, carried apart from the hand-off, were not given |
+| `release_seq: crates/release-seq says <n>, the signed manifest says <m>` | the release was not made at X: this tree installs only its own `release_seq` |
+| `host-setup: the release's release_seq <n> is below the pinned <m>; nothing is installed` | an older release; there is no flag that installs it |
+| `host-setup: /etc/kozane/release-keys differs from the release's release-pub; a key rotation is its own step, never an install` | the hand-off carries other release keys than the host trusts |
+| `host-setup: /var/log/kozane holds … but no console.gen; …` | generations without their counter: `reseed-gen` first ("Running it") |
+| `host-setup: host-check start failed` | the files are installed and the pin is moved, but the gateway was not restarted: read `host-check`'s `FAIL` lines |
+
+There is no rollback. A bad release is fixed forward, with release N+2
+(runbook, "Code patches"). `--prefix` is the rehearsal's
+(`tools/rehearse-deploy` passes it): it is refused unless the launcher
+already at the prefix reports `SEAMS=1`, which no release build does.
+
+### Fencing the old release
+
+After every node runs N+1, a bundle whose `min_release` is N+1's
+`release_seq` keeps N closed (M11 plan D13; runbook, "Code patches").
+`write-slot` writes that bundle's slot file, as root, from the root-owned
+copy at X:
+
+```
+host-setup write-slot <slot file> --status <status.json> --fleet <fleet.toml> --keys-pub <keys-pub> --expect-commit X
+```
+
+- `<slot file>` is `keyhost log-bundle`'s `v<n>.slot`. `--fleet` is
+  `<NODEDIR>/fleet/fleet.toml`, and `--keys-pub` the fleet's `keys-pub/`
+  whose digests were compared at the first deployment (the version 0
+  hand-off's), not a copy that arrives with the new bundle.
+- `--status` is the monitor's `status.json` of a tick that ran after the
+  upgrade, with the owner's signature beside it as `<status.json>.sig`:
+  `ssh-keygen -Y sign -f <the YubiKey key> -n kozane-evidence <status.json>`.
+  `write-slot` verifies it under `/etc/kozane/allowed_signers` for
+  `github.com@jpng.jp` in the namespace `kozane-evidence`.
+- The gateway's name comes from `/etc/kozane/ship.conf`, so
+  `install-ship` has run. The slot comes from the export: the one the
+  gateway did **not** last accept. There is no slot argument.
+- Before it writes, the file must pass `policy verify --keys-pub --slot
+  --fleet`, be exactly one version above the last accepted one, and
+  chain (`prev_sha256`) to the body of the slot last accepted.
+- When it works it prints `host-setup: gateway <name> last accepted
+  version <v> in slot <A|B> (body <sha256>); <file> is version <n>, prev
+  <sha256>`, then `host-setup: wrote version <n> into
+  /var/lib/kozane/node/slot-<a|b>.bin`, and restarts the gateway as
+  `upgrade` does. The fence holds once the monitor's `status` shows
+  version `<n>` accepted under N+1's `release_seq`. This restart leaves
+  an `unverified-tail` cause to clear, too.
+
+| It prints | Meaning |
+|---|---|
+| `--status <file> is not signed by github.com@jpng.jp under kozane-evidence (…)` | no signature beside it, another key, or another namespace |
+| `--status <file> holds no acceptance for the gateway <name>` | the monitor has verified no acceptance of this gateway yet; wait for a tick |
+| `--status <file> is from <t>, older than the export of <t'> already taken` | a stale export (`/var/lib/kozane/status-seen` records the last one taken); export a newer tick |
+| `<file> is version <n>, not <v + 1> (the last accepted + 1); nothing was written` | another bundle than the next one |
+| `<node dir>/<slot> holds version <x>, the monitor's last acceptance is version <v>; nothing was written` | the host's slot and the monitor disagree: find out why before anything is written |
+| `<file>'s prev_sha256 is not the body sha256 of <slot>, the slot last accepted; nothing was written` | the bundle does not chain to what the gateway runs |
+| `policy verify refuses <file>: …` | the slot file does not verify, or has no proof |
+
+Against anyone but root on this host, and through the tools, the fence
+prevents a boot of N. Against root on this host it is detection, as far
+as the monitor sees that boot's console (RM10-7, RM11-1).
 
 ## Pinning the firmware
 
@@ -287,31 +429,172 @@ stop`, `kozane-vm` asks QEMU to exit and stops the rest.
 
 **The console is root-only.** The reader copies the guest console to
 `/var/log/kozane/console.log` (root, 0600); nothing of it goes to the
-journal. Ship that file to the SIEM for `tools/audit-verify`, over a channel
-only root on the host can read. The reader writes one byte to the launcher
+journal. `tools/capture-ship` sends it to the monitor host, which checks
+it with `tools/audit-verify`, over a channel only root on this host can
+use ("Capture shipping"). The reader writes one byte to the launcher
 per `audit` heartbeat line, and the journal shows
 `kozane-vm: guest heartbeat` after the first one: that is the only guest
 liveness root sees, and root never parses guest output. QEMU's own errors
 go to the journal.
 
-**The console log is capped at 1 GiB**, since the guest decides how much it
-prints:
+**The launcher rotates the console log itself** (M11 plan D3). No byte
+is lost at a rotation, and no line is split. `/var/log/kozane` holds,
+each file root's and 0600:
+
+| File | What |
+|---|---|
+| `console.log` | the current generation, which the reader appends to |
+| `console.log.<g>` | generation `g`, closed: its end is its size |
+| `console.side.<g>` | generation `g`'s sidecar, `gen=<g>` and `nonce=<32 hex>`, which the shipper reads |
+| `console.gen` | the counter, `gen=<n>` |
+
+- Once `console.log` reaches 48 MiB, the reader writes up to its last
+  complete line and asks the launcher for the next generation. The
+  launcher renames the file to `console.log.<g>` and opens a new
+  `console.log`, whose first line is `kozane-vm: generation gen=<g+1>
+  nonce=<32 hex>`.
+- A line that has no end 64 KiB past that size is cut: the generation
+  ends with ` kozane-vm: cut`. The monitor reports the cut line
+  (`failed`); it never passes as verified.
+- Generation 0 is the log a release-2 launcher wrote: no header line, and
+  nonce 0.
+- A closed generation is removed by the shipper, and only after the
+  monitor host acknowledged its last byte ("Capture shipping").
+- **Do not rotate this directory with logrotate, in any mode.** The
+  earlier advice on this page to do so is withdrawn. A rule that renames
+  the file takes it from under the counter, and one that truncates it
+  deletes bytes the shipper has not sent, which the shipper then refuses
+  as replaced. `host-setup install-ship` refuses while a logrotate rule
+  names `/var/log/kozane`.
+
+**A generation is capped at 1 GiB**, since the guest decides how much it
+prints. Only a refused rotation lets a generation grow that far: the
+launcher stops rotating while `/var/log/kozane` has less than 128 MiB
+free.
 - At the cap, the reader writes `kozane-vm: console log full; dropping
   console output until it is rotated` and drops console bytes. It keeps
   counting heartbeats, so the VM keeps running.
-- When the file is smaller again, the reader first writes
+- When there is room again, the reader first writes
   `kozane-vm: <n> console bytes dropped while the log was full`, then
   resumes.
 - `audit`'s seq and chain numbers in the log show which records the gap
   took. `tools/audit-verify` reports the gap; it does not pass over it.
-- Rotate with `copytruncate` (logrotate), since the reader keeps its file
-  open. A rename-based rotation leaves it writing to the old file.
 - `/var/log/kozane` is a filesystem of its own (HC-log-quota), so a full
   log cannot exhaust the rest of the host. A failed write stops the
-  reader, and with it the VM.
+  reader, and with it the VM. Free space comes back when the shipper's
+  segments are acknowledged: look there first.
+
+**A start is refused when the counter and the sidecars disagree** (a
+crash in the middle of a rotation, a deleted file). The journal shows
+``kozane-vm: …; the owner's recovery is `host-setup reseed-gen` with
+kozane-vm stopped``, and systemd keeps restarting the unit. Stop it,
+reseed, start it:
+
+```
+systemctl stop kozane-vm
+host-setup reseed-gen --expect-commit X
+systemctl start kozane-vm
+```
+
+`reseed-gen` decides every repair before it makes one, and prints each:
+`host-setup: reseed-gen: sidecar <g> from its header`, `host-setup:
+reseed-gen: removing /var/log/kozane/console.log (empty or header only)`,
+and last `host-setup: reseed-gen: console.gen set to <n>`.
+
+| The start says | `reseed-gen` |
+|---|---|
+| `console.gen: missing`, `console.gen: corrupt (…)`, `counter <n> is behind the highest sidecar <h>`, `counter <n> is more than one ahead of the highest sidecar <h>` | sets the counter to the highest generation that has a sidecar, plus one |
+| `console.log.<g> has no sidecar` | writes sidecar `g` from that file's header line; refuses when the header does not name generation `g` |
+| `console.log: a generation without a sidecar` | removes a `console.log` that is empty or holds only its header, and the start then creates it; writes the sidecar from the header when it holds data; refuses when that header does not parse |
+| `console.log: missing, and the counter names generation <g>` | sets the counter one past the highest sidecar; the start then creates that generation |
+| `counter at <n> and no sidecar at all; restore the generations from the shipped copies` | refuses: `no generation has a sidecar; restore the generations from the copies the monitor received, then run reseed-gen again`. A header is never trusted to say which generation came last |
+
+`reseed-gen` refuses while the unit is neither inactive nor failed
+(`host-setup: kozane-vm.service is <state>; stop it before reseed-gen`),
+and a refusal changes nothing. Three first-start refusals also name
+`reseed-gen`, which refuses them as the last row does, because no sidecar
+exists yet: `counter 0 and no sidecar, but console.log.* exists`,
+`counter 0 and no sidecar, but console.log has a generation header`, and
+`console.log: missing, but it existed when the counter was seeded; the
+unshipped lines are gone (S81)`. No tool recovers these: they mean the
+log directory was changed by hand between `upgrade` and the first start,
+and the owner decides what the directory should hold.
 
 Refusals print `kozane-vm: …` on stderr (the journal) and exit non-zero;
 the message names the file and the check that failed.
+
+## Capture shipping
+
+`tools/capture-ship` sends the console log to the monitor host, as root,
+every minute (M11 plan D4). Root never parses guest output: the shipper
+reads the sidecars, the files' sizes and their bytes. `host-setup
+install-ship` installs it, once, as root, from the root-owned copy at X:
+
+```
+host-setup install-ship --gateway gw1 --island <ul9c-island address> --island-port <n> --hop-user kozane-hop --inbox-user kozane-inbox --inbox-port <n> --island-host-key <ul9c-island host key .pub> --island-fingerprint <its fingerprint> --monitor-host-key <ul9c host key .pub> --monitor-fingerprint <its fingerprint> --expect-commit X
+```
+
+- The segments travel over ssh to `kozane-inbox` on the monitor host
+  (ul9c), through the forwarding-only account `kozane-hop` on its Windows
+  host (ul9c-island); [deploy.md](deploy.md) sets up both. `--inbox-port`
+  is the monitor host's sshd port as the island reaches it on its own
+  loopback.
+- **The two host keys are yours to compare.** Each `--…-host-key` is that
+  host's `ssh-ed25519` public key file, and each `--…-fingerprint` its
+  `SHA256:…` fingerprint, read at that host's own console and carried
+  across apart from the file. `install-ship` computes the fingerprint
+  itself and refuses another: `--island-host-key <file> has fingerprint
+  <got>, not the compared <given>`. It never asks the network for a key.
+- It writes `/etc/kozane/ship.conf` (the six values), the pins
+  `/etc/kozane/ship/known_hosts` (the names `ul9c-island` and `ul9c`),
+  a new key `/etc/kozane/ship/id` unless one is there, the shipper's own
+  copy under `/usr/local/lib/kozane/ship`, and
+  `kozane-capture-ship.service` with `kozane-capture-ship.timer`, which
+  it enables.
+- It ends with `host-setup: the shipping key for monitorhost: ssh-ed25519
+  <base64> (SHA256:<fingerprint>)` and `host-setup: install-ship done`.
+  That key and that fingerprint go to `monitorhost install --ship-key` and
+  to the hop account's key line (deploy.md). Until both exist, each run
+  fails and sends again; nothing is lost.
+- A pin never changes under a re-run: `host-setup: <file> exists and
+  differs; remove it first to change what is pinned`. A changed host key
+  is therefore a refused connection, not a prompt.
+- `host-setup: <file> names /var/log/kozane; kozane-vm rotates the console
+  log itself (M11 plan D3), so remove that rule first`: a logrotate rule
+  is left. Remove it and run `install-ship` again.
+
+What a run does:
+
+- A segment is one header line (`kozane-segment v1 gateway=… gen=… nonce=…
+  offset=… length=…`) and that many bytes of one generation, ending at a
+  line end, at most 64 MiB. A run sends at most 16.
+- The monitor host stores the segment durably and answers `stored
+  <sha256>`. The offset in `/var/lib/kozane/ship/state` moves only on
+  that answer for exactly those bytes, so a failed send is sent again and
+  a second copy is harmless.
+- A closed generation acknowledged to its end is removed with its
+  sidecar: `capture-ship: generation <g> acknowledged to its end;
+  removed`. The current one is sent up to its last complete line.
+- Each run ends with `capture-ship: <n> segment(s) sent; at generation
+  <g> offset <o>` in the journal (`journalctl -u
+  kozane-capture-ship.service`). The position alone, as root:
+
+```
+tools/capture-ship status
+```
+
+| A run prints | Meaning |
+|---|---|
+| `capture-ship: the inbox did not acknowledge (exit <n>): …` | the hop, the monitor host or its inbox refused or was unreachable; the offset stays. The monitor raises `waiting` when this lasts |
+| `capture-ship: generation <g> is <n> bytes, below the acknowledged offset <o>: shipped bytes were replaced` | the log was truncated or replaced after it was shipped. An incident: nothing more is sent until the owner has decided what happened |
+| `capture-ship: generation <g>'s nonce is now …, the shipped bytes were under …` | the generation was made again under the same number; as above |
+| `capture-ship: <file> is owned by uid <n>, not root's`, `… has mode <m>, not 0600`, `… is not a regular file` | a file in the log directory is not the launcher's; nothing of it is read |
+| `capture-ship: /var/log/kozane has a counter but no sidecar; kozane-vm has not started yet` | after `upgrade` seeded the counter and before the first start |
+
+The shipper holds the one key that reaches the monitor host from here,
+and that key can only store segments for this gateway. What root on this
+host can still do is withhold: the latest boot's tail, or a whole boot
+together with a swtpm rollback (RM11-1).
 
 ## libvirt
 

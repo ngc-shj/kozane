@@ -236,8 +236,9 @@ def host_addresses(conf: dict) -> set:
 def parse_manifest(text: str) -> dict:
     """rehearse-deploy's manifest of what it made (deploy plan D10): one
     `prefix <abs path>`, then any `path <abs path>` and `unit <name>`
-    lines. Raises ValueError on anything else."""
-    prefix, paths, units = None, [], []
+    lines, and (M11 plan C8, the loopback) `user <name>` and `group <name>`
+    of rehearsal accounts. Raises ValueError on anything else."""
+    prefix, paths, units, users, groups = None, [], [], [], []
     for n, line in enumerate(text.splitlines(), 1):
         kind, _, value = line.partition(" ")
         if kind in ("prefix", "path"):
@@ -252,11 +253,14 @@ def parse_manifest(text: str) -> dict:
                 paths.append(value)
         elif kind == "unit" and re.fullmatch(r"[A-Za-z0-9@_.:-]+\.(service|socket|mount|timer|slice|scope)", value):
             units.append(value)
+        elif kind in ("user", "group") and REHEARSAL_ACCOUNT.fullmatch(value):
+            (users if kind == "user" else groups).append(value)
         else:
-            raise ValueError(f"line {n}: {line!r} is not `prefix|path <abs path>` or `unit <name>`")
+            raise ValueError(f"line {n}: {line!r} is not `prefix|path <abs path>` or `unit <name>`, nor a "
+                             "rehearsal `user|group <name>`")
     if prefix is None:
         raise ValueError("no prefix line")
-    return {"prefix": prefix, "paths": paths, "units": units}
+    return {"prefix": prefix, "paths": paths, "units": units, "users": users, "groups": groups}
 
 
 def parse_sha256sums(text: str, names: tuple) -> dict:
@@ -283,6 +287,11 @@ def parse_sha256sums(text: str, names: tuple) -> dict:
 
 REHEARSAL_PREFIX_NAME = "kozane-rehearsal"
 REHEARSAL_UNIT = re.compile(r"kozane-rehearsal-[A-Za-z0-9_.@-]+\.service")
+# The loopback's accounts (M11 plan C8 legs 4, 5, 7): the only accounts a
+# manifest names and teardown deletes. Its units' files live where a reboot
+# removes them, and teardown removes each with its unit.
+REHEARSAL_ACCOUNT = re.compile(r"kozane-rehearsal-[a-z0-9-]{1,15}")
+RUNTIME_UNIT_DIR = "/run/systemd/system"
 SYSTEM_DIRS = ("/etc", "/usr", "/var/lib", "/run", "/proc", "/sys", "/dev", "/boot")
 MANIFEST_MAX = 1 << 20
 

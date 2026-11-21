@@ -3,8 +3,8 @@
 root on the gateway host, run by kozane-capture-ship.timer, which
 `host-setup install-ship` installs.
 
-Usage: capture-ship run
-       capture-ship status
+Usage: capture-ship run [--prefix P]
+       capture-ship status [--prefix P]
 
 Byte-level: root never parses guest output. It reads the generations'
 sidecars (never a header), the files' sizes and their bytes. A segment is
@@ -30,6 +30,11 @@ generations: its console.log is generation 0 with nonce 0.
 
 Files it reads are root's, regular, mode 0600, opened without following a
 link. Its state (/var/lib/kozane/ship/state) is root's.
+
+--prefix P is the rehearsal's (M11 plan C8 leg 4, `host-setup install-ship
+--prefix`): past hostspec's prefix gate (the seams launcher already at P,
+the path down to P's ship.conf root's alone), every fixed path above is
+read and written under P instead.
 
 --root PATH and --trusted-uid N are the test seam, as in tools/host-setup;
 the shipped invocation never passes them, and they are refused as root.
@@ -59,6 +64,11 @@ ZERO_NONCE = "0" * 32
 # Segments per run: the timer's next run takes the rest.
 RUN_SEGMENTS = 16
 SSH_TIMEOUT = 600
+
+
+# The test hook is the CLI test seam's alone (main): a seam rooted at a
+# rehearsal prefix, as root, never reaches it.
+TEST_SEAM = False
 
 
 class Refused(Exception):
@@ -193,7 +203,7 @@ def send(conf: dict, seam: H.Seam, segment: bytes) -> bool:
 def test_hook(seam: H.Seam, logs: pathlib.Path, gen: int):
     """Test seam (C1): a rotation between the shipper's look for the renamed
     generation and its open of console.log."""
-    if seam.seamed and os.environ.get("CAPTURE_SHIP_TEST_RENAME") == "1" and (logs / "console.log").exists():
+    if TEST_SEAM and os.environ.get("CAPTURE_SHIP_TEST_RENAME") == "1" and (logs / "console.log").exists():
         os.rename(logs / "console.log", logs / f"console.log.{gen}")
         fd = os.open(logs / "console.log", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         os.write(fd, f"kozane-vm: generation gen={gen + 1} nonce={'1' * 32}\n".encode())
@@ -313,8 +323,10 @@ def run(seam: H.Seam) -> int:
 
 
 def main(argv=None) -> int:
+    global TEST_SEAM
     ap = argparse.ArgumentParser(prog="capture-ship", description=__doc__.split("\n\n")[0])
     ap.add_argument("command", choices=["run", "status"])
+    ap.add_argument("--prefix", default="")
     ap.add_argument("--root", default="/", help=argparse.SUPPRESS)
     ap.add_argument("--trusted-uid", type=int, default=0, help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
@@ -324,6 +336,15 @@ def main(argv=None) -> int:
             raise Refused("capture-ship: --root and --trusted-uid are the test seam; refused as root")
         if not seam.seamed and os.geteuid() != 0:
             raise Refused("capture-ship: run it as root")
+        TEST_SEAM = seam.seamed
+        if a.prefix:
+            # The gate before anything under the prefix is read; then the
+            # prefix is where every fixed path is.
+            try:
+                H.prefix_gate(a.prefix, seam, "capture-ship", trust_files=(H.SHIP_CONF,))
+            except H.GateError as e:
+                raise Refused(str(e))
+            seam = H.Seam(str(seam.p(a.prefix)), seam.trusted_uid)
         if a.command == "status":
             print(json.dumps(load_state(seam), sort_keys=True))
             return 0

@@ -22,7 +22,13 @@ verify and its unknown-directive deny, OnFailure='s one alert, the budget
 pairs, T47, T86, T101); receive (the key binds the gateway, the count cap,
 CAPTURE_MAX, SSH_ORIGINAL_COMMAND, capture-ship's acknowledgement); the
 tick's inbox entry hygiene; install's accounts, files, pins and WSL
-checks (S41, T42).
+checks (S41, T42); install --prefix (the rehearsal's loopback, C8 legs 4, 5
+and 7): the gate, the rehearsal accounts and the prefix's own passwd and
+group, everything under the prefix, the loopback sshd's configuration, the
+units, and the key line's forced command and each unit's ExecStart run as
+install rendered them, against the prefix it made (the accounts' ids there
+replaced by the test's own, as everywhere under the seam; sshd, PAM and
+systemd themselves are the rehearsal's).
 
 Usage: python3 tests/tools/test_monitorhost.py
 Prints "MONITORHOST-CASES <n>" and exits non-zero on any mismatch.
@@ -47,6 +53,9 @@ import tempfile
 import threading
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/tools"))
+import gate_fixture as GF  # noqa: E402
+
 TREE_FILES = ("tools/monitorhost", "tools/hostspec.py", "tools/safecopy.py", "tools/sigsum-monitor",
               "tools/capture-ship", "crates/layout/src/lib.rs")
 UID, GID = os.getuid(), os.getgid()
@@ -849,13 +858,376 @@ def case_wsl(base) -> list:
     return out
 
 
+# ---------------------------------------------------------------- install --prefix (the loopback)
+
+PREFIX = GF.PREFIX
+PORT = 2222
+LOOP_ACCOUNTS = {"kozane-rehearsal-mon": 50000, "kozane-rehearsal-notify": 50001, "kozane-rehearsal-inbox": 50002,
+                 "kozane-rehearsal-notify-clients": 50003, "kozane-rehearsal-hop": 50004}
+LOOP_UNITS = ["kozane-rehearsal-monitor-failed.service", "kozane-rehearsal-monitor.service",
+              "kozane-rehearsal-notify.service", "kozane-rehearsal-sshd.service"]
+
+
+class Loopback(Install):
+    """A host with the launcher already at the prefix (None: absent), and
+    a stand-in monitor under the prefix for --tick-monitor."""
+
+    def __init__(self, base: pathlib.Path, name: str, launcher: bytes | None = b"", prefix: str = PREFIX):
+        super().__init__(base, name)
+        self.prefix, self.top = prefix, self.root / prefix.lstrip("/")
+        self.marker = self.w.base / "launcher-ran"
+        GF.place_launcher(self.root, GF.launcher(marker=self.marker) if launcher == b"" else launcher, prefix)
+        self.mon = GF.put(self.root, f"{prefix}/opt/fake-monitor", FAKE_MON.encode(), 0o755)
+
+    def install(self, *extra, port: int | None = PORT, **kw) -> tuple:
+        return self.run("--prefix", self.prefix, *(["--sshd-port", str(port)] if port else []), *extra, **kw)
+
+    def at(self, fixed: str) -> pathlib.Path:
+        return self.top / fixed.lstrip("/")
+
+    def mode(self, fixed: str) -> int:
+        return self.at(fixed).stat().st_mode & 0o7777
+
+    def text(self, fixed: str) -> str:
+        return self.at(fixed).read_text() if self.at(fixed).is_file() else ""
+
+    def unit(self, name: str) -> str:
+        p = self.p(f"/run/systemd/system/{name}")
+        return p.read_text() if p.is_file() else ""
+
+    def rendered(self, line: str, *extra, stdin: bytes = b"", timeout: float = 60) -> subprocess.CompletedProcess:
+        """A command line as install rendered it (`/usr/bin/python3 -I ...`),
+        run as it is but for the interpreter."""
+        argv = line.split()
+        if argv[:2] != ["/usr/bin/python3", "-I"]:
+            return subprocess.CompletedProcess(argv, 127, b"", f"not a rendered command: {line!r}".encode())
+        return subprocess.run([sys.executable, "-B", *argv[2:], *map(str, extra)], input=stdin, capture_output=True,
+                              timeout=timeout, env={**os.environ, "FAKE_MON": str(self.w.mon_conf)})
+
+    def units(self) -> list:
+        d = self.p("/run/systemd/system")
+        return sorted(os.listdir(d)) if d.is_dir() else []
+
+    def exec_start(self, name: str) -> str:
+        found = re.findall(r"^ExecStart=(.*)$", self.unit(name), re.M)
+        return found[0] if len(found) == 1 else ""
+
+    def own_ids(self, mon_uid: int = UID):
+        """The seam's substitution: the prefix's accounts are the test's own
+        uid, as World's are (install's chowns landed on it)."""
+        self.at("/etc/passwd").write_text(f"kozane-mon:x:{mon_uid}:{GID}::/:/bin/false\n"
+                                          f"kozane-notify:x:{UID}:{GID}::/:/bin/false\n"
+                                          f"kozane-inbox:x:{UID}:{GID}::/:/bin/sh\n")
+        self.at("/etc/group").write_text(f"kozane-notify-clients:x:{GID}:kozane-mon\n")
+
+
+def outside(i: Loopback) -> dict:
+    """Everything under the host's root that is not under the prefix."""
+    return {k: v for k, v in GF.snapshot(i.root).items() if not (k + "/").startswith(f"{i.top}/")}
+
+
+def block(config: str, user: str) -> list:
+    """The lines of `Match User <user>`'s block, sorted."""
+    found = re.findall(rf"^Match User {re.escape(user)}\n((?:    .*\n)*)", config, re.M)
+    return sorted(x.strip() for x in found[0].splitlines()) if len(found) == 1 else []
+
+
+def case_loopback(base) -> list:
+    out = []
+    i = Loopback(base, "loop")
+    mh = load(i.w.tree / "tools/monitorhost", "monitorhost_loopback")
+    # A WSL shape production's check refuses, on the same host.
+    i.p("/proc/sys/fs/binfmt_misc").mkdir(parents=True)
+    i.p("/proc/sys/fs/binfmt_misc/WSLInterop").write_text("enabled\n")
+    before = GF.snapshot(i.root)
+    rc, text = i.run("--dry-run")
+    out.append(("loopback deny: without --prefix the WSL check still refuses its bad shape (production unchanged)",
+                rc == 1 and "binfmt_misc/WSLInterop is present" in text and GF.snapshot(i.root) == before, text))
+    rc, dry = i.install("--dry-run")
+    out.append(("loopback: --dry-run under a prefix writes nothing, runs no changing command, names the rehearsal owners",
+                rc == 0 and GF.snapshot(i.root) == before and i.calls() == []
+                and f"would make {PREFIX}/var/spool/kozane/inbox/segments (2770, kozane-rehearsal-inbox:"
+                    "kozane-rehearsal-mon)" in dry
+                and f"would write {PREFIX}/etc/kozane/notify/token (0400, kozane-rehearsal-notify:"
+                    "kozane-rehearsal-notify" in dry, dry))
+    i.marker.unlink(missing_ok=True)
+    rc, text = i.install("--tick-monitor", f"{PREFIX}/opt/fake-monitor")
+    calls = i.calls()
+    out.append(("loopback: the gate ran the launcher already at the prefix before anything else",
+                rc == 0 and i.marker.exists() and i.marker.read_text() == "--build-info\n", text))
+    out.append(("loopback: the WSL check is not run under a prefix, and exactly one line says so and names the prefix",
+                rc == 0 and text.splitlines().count(mh.WSL_NOT_RUN + PREFIX) == 1 and "WSL check refuses" not in text
+                and mh.WSL_NOT_RUN.startswith("monitorhost: the WSL check"), text))
+    rest = sorted(k[len(str(i.root)):] for k in set(outside(i)) - set(before))
+    out.append(("loopback: nothing is written outside the prefix but the units: no production path, nothing under /etc/ssh",
+                rest == ["/run", "/run/systemd", "/run/systemd/system",
+                         *(f"/run/systemd/system/{n}" for n in LOOP_UNITS)]
+                and {k: v for k, v in outside(i).items() if k in before and k != str(i.p("/etc/passwd"))
+                     and k != str(i.p("/etc/group"))}
+                == {k: v for k, v in before.items() if k in outside(i) and k != str(i.p("/etc/passwd"))
+                    and k != str(i.p("/etc/group"))}, repr(rest)))
+    want = [f"groupadd --system --gid {gid} {name}" for name, gid in LOOP_ACCOUNTS.items()]
+    user = "useradd --system --uid {0} --gid {0} --no-create-home --home-dir {1} --shell {2} {3}"
+    want += [user.format(50000, f"{PREFIX}/var/lib/kozane-mon", "/usr/sbin/nologin",
+                         "--groups kozane-rehearsal-notify-clients kozane-rehearsal-mon"),
+             user.format(50001, "/nonexistent", "/usr/sbin/nologin", "kozane-rehearsal-notify"),
+             user.format(50002, f"{PREFIX}/var/lib/kozane-inbox", "/bin/sh", "kozane-rehearsal-inbox"),
+             user.format(50004, "/nonexistent", "/usr/sbin/nologin", "kozane-rehearsal-hop")]
+    got = [c for c in calls if c.startswith(("groupadd", "useradd", "usermod"))]
+    out.append(("loopback: the accounts are real ones under the rehearsal names, ids --uid-base to +4, the hop nologin, "
+                "the rehearsal mon the clients group's one member",
+                sorted(got) == sorted(want) and "\nkozane-mon:" not in i.p("/etc/passwd").read_text()
+                and sorted(mh.REHEARSAL_GROUPS) == sorted(LOOP_ACCOUNTS)
+                and sorted(mh.REHEARSAL_USERS) == sorted(n for n in LOOP_ACCOUNTS if "clients" not in n),
+                "\n".join(got)))
+    out.append(("loopback: the prefix's own passwd and group map the production names to the rehearsal accounts' ids",
+                i.text("/etc/passwd") == f"kozane-mon:x:50000:50000::{PREFIX}/var/lib/kozane-mon:/usr/sbin/nologin\n"
+                                         "kozane-notify:x:50001:50001::/nonexistent:/usr/sbin/nologin\n"
+                                         f"kozane-inbox:x:50002:50002::{PREFIX}/var/lib/kozane-inbox:/bin/sh\n"
+                and i.text("/etc/group") == "kozane-mon:x:50000:\nkozane-notify:x:50001:\nkozane-inbox:x:50002:\n"
+                                            "kozane-notify-clients:x:50003:kozane-mon\n"
+                and i.mode("/etc/passwd") == 0o644 and i.mode("/etc/group") == 0o644,
+                i.text("/etc/passwd") + i.text("/etc/group")))
+    modes = {d: i.mode(d) if i.at(d).exists() else None for d in (
+        "/var/spool/kozane/inbox/segments", "/var/spool/kozane/inbox/state", "/var/lib/kozane-inbox",
+        "/var/lib/kozane-mon", "/etc/kozane/notify", "/etc/kozane/notify/token", "/etc/kozane/notify/notify.conf",
+        "/run/kozane-notify", "/etc/kozane/inbox/authorized_keys", "/etc/kozane/hop/authorized_keys")}
+    out.append(("loopback: production's directories and files at the same paths under the prefix, with its modes",
+                list(modes.values()) == [0o2770, 0o2750, 0o755, 0o700, 0o700, 0o400, 0o400, 0o750, 0o644, 0o644]
+                and i.text("/etc/kozane/notify/token") == f"{TOKEN}\n" and not any(TOKEN in c for c in calls),
+                repr({k: v and oct(v) for k, v in modes.items()})))
+    out.append(("loopback: the notifier's socket directory is made 0750 (no RuntimeDirectory= under a prefix)",
+                modes["/run/kozane-notify"] == 0o750 and "RuntimeDirectory" not in i.unit("kozane-rehearsal-notify.service")
+                and f"\nReadWritePaths={i.top}/run/kozane-notify\n" in i.unit("kozane-rehearsal-notify.service"),
+                i.unit("kozane-rehearsal-notify.service")))
+    out.append(("loopback: the inbox has no filesystem of its own (no image, no mount unit), and one line says so",
+                not any(c.startswith(("findmnt", "fallocate", "mkfs.ext4", "chmod")) or ".mount" in c for c in calls)
+                and not i.at("/var/lib/kozane-inbox.img").exists() and text.count("no quota under a prefix") == 1,
+                "\n".join(calls) + text))
+    key = " ".join(i.key.split()[:2])
+    out.append(("loopback: the inbox key line's forced command is receive under the prefix's seam, the gateway last",
+                i.text("/etc/kozane/inbox/authorized_keys")
+                == f'restrict,command="/usr/bin/python3 -I {i.w.tree}/tools/monitorhost receive --root {i.top} '
+                   f'--trusted-uid {UID} gw1" {key} kozane-ship@gw1\n', i.text("/etc/kozane/inbox/authorized_keys")))
+    out.append(("loopback: the hop's key line permits one forward, to the loopback sshd's port, and nothing else",
+                i.text("/etc/kozane/hop/authorized_keys")
+                == f'restrict,port-forwarding,permitopen="127.0.0.1:{PORT}" {key} kozane-ship@gw1\n',
+                i.text("/etc/kozane/hop/authorized_keys")))
+
+    conf = i.text("/etc/ssh/sshd_config")
+    head = conf.split("Match User", 1)[0].splitlines()
+    out.append(("loopback: the sshd is the loopback's own: its port on 127.0.0.1, its host key, public key only",
+                all(x in head for x in (f"Port {PORT}", "ListenAddress 127.0.0.1", "PidFile none", "UsePAM yes",
+                                        f"HostKey {i.top}/etc/ssh/ssh_host_ed25519_key", "PasswordAuthentication no",
+                                        "KbdInteractiveAuthentication no", "AuthenticationMethods publickey"))
+                and sum(x.startswith(("Port ", "ListenAddress ", "HostKey ")) for x in head) == 3, conf))
+    out.append(("loopback: the sshd admits the rehearsal inbox and hop and no other account",
+                [x for x in head if x.startswith(("AllowUsers", "AllowGroups"))]
+                == ["AllowUsers kozane-rehearsal-inbox kozane-rehearsal-hop"]
+                and re.findall(r"^Match (.*)$", conf, re.M) == ["User kozane-rehearsal-inbox", "User kozane-rehearsal-hop"],
+                conf))
+    prod = [x for x in block(mh.SSHD_TEXT, "kozane-inbox") if not x.startswith("AuthorizedKeysFile ")]
+    got = block(conf, "kozane-rehearsal-inbox")
+    out.append(("loopback: the rehearsal inbox's sshd restrictions are exactly production's (SSHD_TEXT's)",
+                len(prod) == 8 and "AllowTcpForwarding no" in prod and "PermitTTY no" in prod
+                and got == sorted([*prod, f"AuthorizedKeysFile {i.top}/etc/kozane/inbox/authorized_keys"]), repr(got)))
+    got = block(conf, "kozane-rehearsal-hop")
+    out.append(("loopback: the hop may forward to the loopback sshd's port and do nothing else",
+                got == sorted([f"AuthorizedKeysFile {i.top}/etc/kozane/hop/authorized_keys", "PermitTTY no",
+                               "AllowTcpForwarding local", f"PermitOpen 127.0.0.1:{PORT}", "AllowStreamLocalForwarding no",
+                               "AllowAgentForwarding no", "X11Forwarding no", "PermitTunnel no", "PermitUserRC no",
+                               "ForceCommand /usr/sbin/nologin"]), repr(got)))
+    pub = i.text("/etc/ssh/ssh_host_ed25519_key.pub").split()
+    fp = "SHA256:" + base64.b64encode(hashlib.sha256(base64.b64decode(pub[1])).digest()).decode().rstrip("=") \
+        if len(pub) >= 2 else "no host key"
+    host_key = i.at("/etc/ssh/ssh_host_ed25519_key").read_bytes() if pub else b""
+    out.append(("loopback: the host key is made under the prefix and printed with its fingerprint; sshd -t checks the "
+                "configuration; ssh.service is never reloaded",
+                f"{mh.HOST_KEY_LINE}ssh-ed25519 {pub[1] if pub else ''} {fp}" in text.splitlines()
+                and i.mode("/etc/ssh/ssh_host_ed25519_key") == 0o600
+                and [c for c in calls if c.startswith("sshd")] == [f"sshd -t -f $ROOT{PREFIX}/etc/ssh/sshd_config"]
+                and not any("reload ssh" in c or "ssh.service" in c for c in calls), text + "\n".join(calls)))
+
+    run = f"/usr/bin/python3 -I {i.w.tree}/tools/monitorhost"
+    seam = f"--root {i.top} --trusted-uid {UID}"
+    tick, failed, notify = (i.unit(f"kozane-rehearsal-{n}.service") for n in ("monitor", "monitor-failed", "notify"))
+    out.append(("loopback: the units are the rehearsal's own four in the runtime unit directory: no timer, no mount, "
+                "none in /etc/systemd/system",
+                i.units() == LOOP_UNITS == sorted(mh.REHEARSAL_UNITS)
+                and not i.p("/etc/systemd").exists() and "var-spool-kozane-inbox.mount" not in tick + failed + notify,
+                repr(i.units())))
+    out.append(("loopback: no unit is enabled or started; systemd is only told to reload",
+                [c for c in calls if c.startswith("systemctl")] == ["systemctl daemon-reload"], "\n".join(calls)))
+    out.append(("loopback: the tick unit runs as the rehearsal mon under the prefix's seam with --tick-monitor's monitor, "
+                "its OnFailure= the rehearsal's, production's hardening and TimeoutStartSec",
+                f"\nExecStart={run} tick {seam} --monitor {i.top}/opt/fake-monitor\n" in tick
+                and "\nUser=kozane-rehearsal-mon\nGroup=kozane-rehearsal-mon\n" in tick
+                and re.findall(r"^OnFailure=(.*)$", tick, re.M) == ["kozane-rehearsal-monitor-failed.service"]
+                and re.findall(r"^After=(.*)$", tick, re.M) == ["kozane-rehearsal-notify.service"]
+                and "Requires=" not in tick and f"\nTimeoutStartSec={mh.TIMEOUT_START}\n" in tick
+                and f"\nReadWritePaths={i.top}/var/lib/kozane-mon {i.top}/var/spool/kozane/inbox/segments\n" in tick
+                and mh.UNIT_HARDENING in tick, tick))
+    out.append(("loopback: the OnFailure= unit and the notifier run as the rehearsal accounts under the prefix's seam",
+                f"\nExecStart={run} tick --unit-failed {seam}\n" in failed and "\nUser=kozane-rehearsal-mon\n" in failed
+                and f"\nExecStart={run} notify {seam}\n" in notify
+                and "\nUser=kozane-rehearsal-notify\nGroup=kozane-rehearsal-notify-clients\n" in notify
+                and mh.UNIT_HARDENING in failed and mh.UNIT_HARDENING in notify, failed + notify))
+    out.append(("loopback: the sshd unit runs /usr/sbin/sshd in the foreground on the prefix's configuration",
+                f"\nExecStart=/usr/sbin/sshd -D -e -f {i.top}/etc/ssh/sshd_config\n" in i.unit("kozane-rehearsal-sshd.service")
+                and "User=" not in i.unit("kozane-rehearsal-sshd.service"), i.unit("kozane-rehearsal-sshd.service")))
+    analyze = shutil.which("systemd-analyze")
+    if analyze is None:
+        out.append(("loopback T47: systemd-analyze verify on the rendered units", False, "systemd-analyze is not installed"))
+    else:
+        # The image has no sshd for the sshd unit's ExecStart= to name.
+        r = subprocess.run([analyze, "verify", "--man=no", *(str(i.p(f"/run/systemd/system/{n}")) for n in LOOP_UNITS
+                                                             if "sshd" not in n)],
+                           capture_output=True, text=True, timeout=120)
+        out.append(("loopback T47: systemd-analyze verify passes on the rendered tick, OnFailure= and notify units",
+                    r.returncode == 0 and (r.stdout + r.stderr).strip() == "", r.stdout + r.stderr))
+
+    i.log.unlink(missing_ok=True)
+    rc, again = i.install("--tick-monitor", f"{PREFIX}/opt/fake-monitor")
+    out.append(("loopback: a re-run changes no account or file, runs no command, and keeps the host key",
+                rc == 0 and i.calls() == [] and i.at("/etc/ssh/ssh_host_ed25519_key").read_bytes() == host_key
+                and [x for x in again.splitlines() if x.startswith(mh.HOST_KEY_LINE)]
+                == [x for x in text.splitlines() if x.startswith(mh.HOST_KEY_LINE)] != [], again + "\n".join(i.calls())))
+    other, other_fp = ed25519_pub(5)
+    (i.w.base / "gw1.pub").write_text(other)
+    rc, text = i.install(fp=other_fp)
+    out.append(("loopback deny: a different shipping key is never written over the pinned key lines",
+                rc == 1 and "authorized_keys exists and differs" in text
+                and key in i.text("/etc/kozane/inbox/authorized_keys") and key in i.text("/etc/kozane/hop/authorized_keys"),
+                text))
+    (i.w.base / "gw1.pub").write_text(i.key)
+
+    # The point of the loopback: the commands run unchanged under the
+    # prefix's seam, exactly as install rendered them.
+    i.own_ids()
+    seg = segment()
+    forced = re.findall(r'command="([^"]*)"', i.text("/etc/kozane/inbox/authorized_keys"))
+    r = i.rendered(forced[0] if len(forced) == 1 else "", stdin=seg)
+    stored = sorted(os.listdir(i.at("/var/spool/kozane/inbox/segments")))
+    out.append(("loopback: the key line's forced command, run as rendered, stores the segment in the prefix's inbox",
+                r.returncode == 0 and r.stdout.decode() == f"stored {hashlib.sha256(seg).hexdigest()}\n"
+                and stored == ["00000000000000000001.gw1.seg"]
+                and (i.at("/var/spool/kozane/inbox/segments") / stored[0]).read_bytes() == seg
+                and not i.p("/var/spool").exists(), (r.stdout + r.stderr).decode() + repr(stored)))
+    notified = i.w.base / "loop-notified.jsonl"
+    deliveries = lambda: [json.loads(x)["payload"] for x in notified.read_text().splitlines()] \
+        if notified.exists() else []  # noqa: E731
+    argv = i.exec_start("kozane-rehearsal-notify.service").split()
+    p = subprocess.Popen([sys.executable, "-B", *argv[2:], "--deliver-file", str(notified)], stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, text=True)
+    i.w.procs.append(p)
+    try:
+        line = p.stdout.readline()
+        out.append(("loopback: the notify unit's ExecStart, run as rendered, listens on the prefix's socket",
+                    "listening" in line and i.at("/run/kozane-notify/notify.sock").is_socket()
+                    and not i.p("/run/kozane-notify").exists(), line))
+        r = i.rendered(i.exec_start("kozane-rehearsal-monitor.service"))
+        d = deliveries()
+        out.append(("loopback: the tick unit's ExecStart, run as rendered, hands the inbox entry to --tick-monitor's "
+                    "monitor with the prefix's state, and delivers a heartbeat",
+                    r.returncode == 0 and d == ["kozane-monitor v1 kind=heartbeat exit=0 items=0 dropped=0\n"]
+                    and [c[:2] for c in i.w.mon_calls()] == [["receive", "gw1"], ["run", "--state"]]
+                    and i.w.mon_calls()[0][2:] == [str(i.at("/var/spool/kozane/inbox/segments") / stored[0]), "--state",
+                                                   str(i.at("/var/lib/kozane-mon/state"))]
+                    and os.listdir(i.at("/var/spool/kozane/inbox/segments")) == []
+                    and i.at("/var/lib/kozane-mon/tick.json").is_file(),
+                    (r.stdout + r.stderr).decode() + repr(d) + repr(i.w.mon_calls())))
+        r = i.rendered(i.exec_start("kozane-rehearsal-monitor-failed.service"))
+        d = deliveries()[1:]
+        out.append(("loopback: the OnFailure= unit's ExecStart, run as rendered, gives one tick-failed alert",
+                    r.returncode == 0
+                    and d == ["kozane-monitor v1 kind=alert exit=other items=1 dropped=0\ncause tick-failed new -\n"],
+                    (r.stdout + r.stderr).decode() + repr(d)))
+    finally:
+        i.w.stop()
+    # The prefix's passwd is what the commands resolve: another uid as its
+    # kozane-mon, and the notifier refuses this one.
+    i.own_ids(mon_uid=UID + 1)
+    p = subprocess.Popen([sys.executable, "-B", *argv[2:], "--deliver-file", str(notified)], stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, text=True)
+    i.w.procs.append(p)
+    try:
+        p.stdout.readline()
+        r = i.rendered(i.exec_start("kozane-rehearsal-monitor.service"))
+    finally:
+        i.w.stop()
+    out.append(("loopback deny: the prefix's passwd naming another uid as kozane-mon, the notifier refuses the tick",
+                r.returncode != 0 and f"refused a connection from uid {UID}" in p.log and len(deliveries()) == 2,
+                (r.stdout + r.stderr).decode() + p.log + repr(deliveries())))
+
+    i = Loopback(base, "loop-sshd-t")
+    i.conf.write_text(json.dumps({**json.loads(i.conf.read_text()), "sshd": 1}))
+    rc, text = i.install()
+    out.append(("loopback deny: a configuration sshd -t refuses is removed, no unit written, install refused",
+                rc == 1 and "sshd -t refuses" in text and not i.at("/etc/ssh/sshd_config").exists()
+                and not i.p("/run/systemd").exists() and not any(c.startswith("systemctl") for c in i.calls()), text))
+    i = Loopback(base, "loop-account")
+    i.p("/etc/passwd").write_text("root:x:0:0::/root:/bin/bash\nkozane-rehearsal-inbox:x:50002:50002::/home/x:/bin/bash\n")
+    before = GF.snapshot(i.root)
+    rc, text = i.install()
+    out.append(("loopback deny: an existing rehearsal account of another shape refuses, nothing written",
+                rc == 1 and "user kozane-rehearsal-inbox exists as" in text and GF.snapshot(i.root) == before
+                and i.calls() == [], text))
+    return out
+
+
+def case_loopback_gate(base) -> list:
+    out = []
+    for name, launcher, prefix, needle in (
+            ("no launcher at the prefix", None, PREFIX, "is absent"),
+            ("the real release build (SEAMS=0) at the prefix", GF.release_launcher(), PREFIX, "not SEAMS=1"),
+            ("a prefix that is no rehearsal prefix", b"", "/srv/other", "must start with kozane-rehearsal")):
+        i = Loopback(base, f"gate-{name.split()[1]}", launcher, prefix)
+        before = GF.snapshot(i.root)
+        rc, text = i.install()
+        out.append((f"loopback gate deny: {name} is refused, nothing written, no command run",
+                    rc == 1 and needle in text and GF.snapshot(i.root) == before and i.calls() == []
+                    and (launcher != b"" or not i.marker.exists()), text + "\n".join(i.calls())))
+    i = Loopback(base, "gate-good")
+    rc, text = i.install("--dry-run")
+    out.append(("loopback gate: the seams launcher at a rehearsal prefix (paired) is allowed", rc == 0, text))
+    return out
+
+
+def case_loopback_flags(base) -> list:
+    out = []
+    i = Loopback(base, "flags")
+    before = GF.snapshot(i.root)
+    untouched = lambda: GF.snapshot(i.root) == before and i.calls() == []  # noqa: E731
+    for flag, value in (("--sshd-port", str(PORT)), ("--tick-monitor", f"{PREFIX}/opt/fake-monitor")):
+        rc, text = i.run(flag, value)
+        out.append((f"loopback flags deny: {flag} without --prefix is refused, nothing written",
+                    rc == 1 and "need --prefix" in text and untouched(), text))
+    rc, text = i.install(port=None)
+    out.append(("loopback flags deny: --prefix without --sshd-port is refused, nothing written",
+                rc == 1 and "--prefix needs --sshd-port" in text and untouched(), text))
+    for port in (22, 65536):
+        rc, text = i.install(port=port)
+        out.append((f"loopback flags deny: --sshd-port {port} (outside 1024-65535) is refused, nothing written",
+                    rc == 1 and f"not {port}" in text and untouched(), text))
+    for label, path in (("outside the prefix", "/srv/other/fake-monitor"),
+                        ("leaving the prefix by ..", f"{PREFIX}/../other/fake-monitor"),
+                        ("the prefix itself", PREFIX), ("relative", "opt/fake-monitor"),
+                        ("with a space", f"{PREFIX}/opt/fake monitor")):
+        rc, text = i.install("--tick-monitor", path)
+        out.append((f"loopback flags deny: --tick-monitor {label} is refused, nothing written",
+                    rc == 1 and "is not a plain absolute path under" in text and untouched(), text))
+    rc, text = i.install("--dry-run", "--tick-monitor", f"{PREFIX}/opt/fake-monitor")
+    out.append(("loopback flags: --tick-monitor under the prefix, with --sshd-port (paired), is allowed", rc == 0, text))
+    return out
+
+
 def main() -> int:
     os.umask(0o022)
     results = []
     with tempfile.TemporaryDirectory(prefix="mh-") as d:
         base = pathlib.Path(d)
         for case in (case_matrix, case_real_path, case_causes, case_units, case_receive, case_hygiene, case_install,
-                     case_wsl):
+                     case_wsl, case_loopback, case_loopback_gate, case_loopback_flags):
             results += case(base)
     bad = 0
     for name, ok, text in results:

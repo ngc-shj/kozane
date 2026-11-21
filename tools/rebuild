@@ -568,7 +568,8 @@ def rebuild(a) -> None:
     sign(keys, work, data)
     sys.stdout.write(data.decode())
     print(f"rebuild: wrote {work / 'attestation'} and its signature; "
-          f"log it with `sigsum-submit --rebuild {work} --keys-pub {keys / 'rebuilder.pub'}`")
+          f"log it with `sigsum-submit --rebuild {work} --keys-pub {keys / 'rebuilder.pub'} "
+          f"--config {keys / 'sigsum-submit.toml'} --out PROOF`")
 
 
 # --- verify -------------------------------------------------------------

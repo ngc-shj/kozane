@@ -128,6 +128,10 @@ rehearse-deploy prepare --log <rehearsal log> --expect-commit X --template <NODE
 
 - Give `--log` a path that does not exist, under parents only root can
   write (for example `/root/<name>`).
+- Run every phase through `sudo` from the account that runs docker: the
+  `rebuild` phase runs `tools/rebuild` as that account. The `loopback`
+  phase adds `kozane-rehearsal-*` accounts and an sshd on 127.0.0.1 port
+  51822, which `teardown` removes.
 - Follow what each phase prints. It ends with `finish`, which prints
   `REHEARSAL-OK <commit>`; that commit must be X. Keep the log.
 - The rehearsal removes itself (`teardown`), and checks that nothing of it
@@ -299,6 +303,177 @@ section describes. The first `run` must exit 0.
 - An entry the monitor cannot account for, and whose cause is known (a
   release logged but never handed on), is cleared with its reason; the
   reason is printed on every later run.
+
+Run by hand like this, the monitor reports only when someone runs it.
+Step 12 makes it a service.
+
+## 12. The monitor host
+
+The gateway host pushes its console to the monitor host every minute, a
+tick there runs the monitor every hour, and every tick ends in a
+heartbeat or an alert to the owner (M11 plan C2, D1, D7). In the first
+deployment the monitor host is ul9c, a WSL2 Ubuntu 22.04 with systemd as
+PID 1, reached through its Windows host, ul9c-island (step 13). The
+steps, in this order:
+
+**12.1 A checkout the session cannot write.** On the monitor host, check
+the tag X by the signed-source steps, and keep the checkout root-owned,
+writable by root alone down to `/`. `monitorhost install` refuses any
+other tree. The units and the inbox's forced command run this checkout
+with `python3 -I`, so it stays where it is.
+
+**12.2 The static tools.** Build `release`, `policy` (pinned to the
+roster) and sigsum-go's `sigsum-verify` from that tag with the command at
+the head of `docker/Dockerfile.monitor`. Its output directory holds the
+three and `SHA256SUMS`; keep those sums, which are compared with a build
+of the same tag on the gateway host. No tool places the three yet. As
+root, copy them to where the monitor looks:
+
+| Built file | Path |
+|---|---|
+| `release` | `<checkout>/build/release/target/release/release` |
+| `policy` | `<checkout>/build/policy/target/release/policy` |
+| `sigsum-verify` | `/opt/sigsum/bin/sigsum-verify`, with `/opt/sigsum/SOURCE` holding the one line `v1.0.0` |
+
+**12.3 WSL.** `monitorhost install` refuses (`monitorhost: the WSL check
+refuses:`, then one line per finding) unless:
+
+- interop is off (`[interop] enabled=false` in `/etc/wsl.conf`), so
+  `/proc/sys/fs/binfmt_misc` holds no `WSLInterop` entry;
+- `/mnt/c` is mounted with drvfs `umask=077`, under a uid and gid of no
+  `kozane-*` account;
+- `/mnt/wsl` is writable by none of them.
+
+**12.4 The shipping key (gateway host).** As root, from the root-owned
+copy, with the two host keys' fingerprints compared as
+[host.md](host.md) "Capture shipping" says:
+
+```
+host-setup install-ship --gateway gw1 --island <ul9c-island address> --island-port <n> --hop-user kozane-hop --inbox-user kozane-inbox --inbox-port <n> --island-host-key <ul9c-island host key .pub> --island-fingerprint <its fingerprint> --monitor-host-key <ul9c host key .pub> --monitor-fingerprint <its fingerprint> --expect-commit X
+```
+
+- It prints `host-setup: the shipping key for monitorhost: ssh-ed25519
+  <base64> (SHA256:<fingerprint>)`. Carry the key line to the monitor
+  host as a `.pub` file, and the fingerprint apart from it.
+- Its timer starts at once. Each run fails, and sends the same bytes
+  again, until steps 12.5 and 13 are done.
+
+**12.5 Install (monitor host).** As root, from the checkout:
+
+```
+monitorhost install --uid-base <n> --notify-url https://<alert service>/<path> --notify-token <token file> --ship-key gw1 <shipping key .pub> <its fingerprint>
+```
+
+- `--uid-base` (1000 to 60000) gives the accounts explicit ids:
+  `kozane-mon` that number, `kozane-notify` the next, `kozane-inbox` the
+  one after, each with a group of its own, and the group
+  `kozane-notify-clients` the fourth. Choose ids
+  no account of the host has held, a removed one included.
+- `--ship-key` takes the gateway's name, its key file and the
+  fingerprint read across; another fingerprint is refused. Repeat it for
+  each gateway.
+- `--notify-token` names a file holding the token on one line. The token
+  is copied to `/etc/kozane/notify/token`, readable by `kozane-notify`
+  alone; it is never on a command line.
+- It makes the inbox a filesystem of its own, mounted at
+  `/var/spool/kozane/inbox`. It writes
+  `/etc/kozane/inbox/authorized_keys`, one line per gateway
+  (`restrict,command="… monitorhost receive <gateway>"`), and the sshd
+  drop-in `/etc/ssh/sshd_config.d/60-kozane-inbox.conf`, which gives
+  `kozane-inbox` public-key login only, no terminal and no forwarding.
+- It installs and enables `kozane-notify.service` and
+  `kozane-monitor.timer` (hourly), with `kozane-monitor.service` and its
+  `OnFailure=` unit `kozane-monitor-failed.service`.
+- It ends with `monitorhost: install done; the units run <checkout>;
+  initialise the monitor's state as kozane-mon with …`.
+- The keys, the URL and the token are pins: `monitorhost: <file> exists
+  and differs; remove it first to change what is pinned`. `--dry-run`
+  prints each change instead of making it.
+
+**12.6 The monitor's state** is `/var/lib/kozane-mon/state`, and
+`kozane-mon` runs the checkout's `tools/sigsum-monitor` on it.
+
+- **A new deployment:** step 11's `init`, `enrol` and `ack`, with that
+  `--state`. `init` records each ledger copy's absolute path: keep the
+  copies where `kozane-mon` can read them, and not under `/home` (the
+  unit runs with `ProtectHome=yes`).
+- **A state made by hand in step 11 (M10):** copy it to that path, owned
+  by `kozane-mon`. Then compare what it trusts with the key host's public
+  files, sha256 by sha256, each read on its own host: `release-keys/`,
+  `ack.allowed-signers`, `record-keys`, each `fleets/<name>/keys-pub/`,
+  and `genesis_pin` in `state.json` against `roster.sha256` (RM11-5).
+  Only then migrate it, naming the directory of every release it has
+  acked:
+
+```
+tools/sigsum-monitor migrate --state /var/lib/kozane-mon/state --release <acked release dir>
+```
+
+- It prints `sigsum-monitor: migrated <dir>: <n> gateway(s), <m> acked
+  release(s)`; the runbook has its refusals. Until then every other
+  command refuses the state as M10-shaped.
+
+**12.7 The first tick.** Start one by hand and read its journal:
+
+```
+systemctl start kozane-monitor.service
+```
+
+- `monitorhost: tick: heartbeat exit=0 items=0: delivered`: the monitor
+  found nothing, and the alert service took the heartbeat.
+- `monitorhost: tick: alert exit=<1|2|other> items=<n>: delivered`: the
+  monitor's findings (1) or causes (2) went out as an alert. The lines
+  above it are the monitor's own (runbook, "The monitor").
+- Any other answer than `delivered` fails the unit, and
+  `kozane-monitor-failed.service` sends one `tick-failed` alert.
+
+**12.8 Probes.** From the gateway host, as root, with the shipping key:
+asking the monitor host for a shell, a terminal or a port forward must
+each fail. Whatever is sent is read as a segment and refused
+(`monitorhost: receive: gateway gw1: refused: it does not begin with a
+kozane-segment v1 header line`), and the next tick's alert carries
+`inbox-refused`.
+
+**The alert service is not chosen yet (M11 open item O1).** What is built
+is its interface: `kozane-notify` POSTs each notification as `text/plain`
+to `--notify-url` with `Authorization: Bearer <token>`, follows no
+redirect, and counts only a 2xx answer within 90 s as delivered. The URL
+must be `https` (plain `http` only to the loopback). The body is one head
+line, `kozane-monitor v1 kind=<heartbeat|alert> exit=<0|1|2|other>
+items=<n> dropped=<n>`, then one line per item: `finding <id>
+<new|standing> <gateway|->` or `cause <code> <new|standing>
+<gateway|->`. Whatever service the owner names must do one thing by
+itself: alarm when an hourly heartbeat is missing. That alarm is what
+reports a tick that never ran, and a notifier that is down (RM11-3). Once
+it is chosen, test the three alarms: a deliberate alert, a tick killed so
+that the `OnFailure=` alert arrives, and the timer stopped until the
+missed-heartbeat alarm fires.
+
+## 13. The hop account (ul9c-island)
+
+The gateway host reaches the monitor host's sshd only through its
+Windows host. One Windows account carries that hop and nothing else
+(M11 plan D1). No tool makes it: the owner does, on Windows.
+
+- The account is `kozane-hop`: not an administrator, and not the owner
+  of the WSL distro.
+- Its only authorized key is the shipping key that `install-ship`
+  printed, on one line with these options:
+  `restrict,port-forwarding,permitopen="127.0.0.1:<inbox port>",command="exit 1"`.
+  `<inbox port>` is `install-ship`'s `--inbox-port`.
+- Password login over ssh is off.
+- The host's `ssh-ed25519` host key is the one whose fingerprint
+  `install-ship` took as `--island-fingerprint`, read at the Windows
+  console.
+- Probe it from the gateway host, as root, with the shipping key: a
+  command or a shell must exit at once, and a forward to any other
+  address or port must be refused.
+
+## 14. Later releases
+
+A later release is not steps 8 and 9 again. It is an upgrade:
+[host.md](host.md) "Upgrade", in the order of the runbook's "Code
+patches".
 
 ## Re-provisioning
 

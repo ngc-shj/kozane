@@ -17,7 +17,7 @@ Usage (every subcommand also takes --expect-commit X and --dry-run):
   host-setup reseed-gen
   host-setup install-ship --gateway NAME --island ADDR --island-port N --hop-user U --inbox-user U
              --inbox-port N --island-host-key F --island-fingerprint SHA256:B64
-             --monitor-host-key F --monitor-fingerprint SHA256:B64
+             --monitor-host-key F --monitor-fingerprint SHA256:B64 [--prefix P]
   host-setup teardown-rehearsal MANIFEST --confirm PREFIX
 
 Before anything else every subcommand refuses unless the tree it runs from
@@ -114,11 +114,18 @@ hostspec.py and crates/layout's source in /usr/local/lib/kozane/ship, and
 kozane-capture-ship.timer enabled. It refuses, before writing anything,
 while a logrotate rule names /var/log/kozane (D3 rotates it) and when an
 existing ship.conf or known_hosts differs: a pin is changed by removing it
-first. teardown-rehearsal
+first. With --prefix (the rehearsal's loopback, M11 plan C8 leg 4) the
+prefix gate runs first; the conf, the pins, the key, the state directory
+and the program are the prefix's, and the one unit is
+kozane-rehearsal-capture-ship.service in /run/systemd/system, the same
+service running the prefix's copy with `--prefix P`: no timer, nothing
+enabled or started, nothing at a production path. teardown-rehearsal
 removes what rehearse-deploy's manifest lists: a root-owned manifest whose
 paths lie in --confirm's prefix (or are this tree's build/rehearsal) and
 whose units are kozane-rehearsal-*.service, removed by a walk that never
-follows a link.
+follows a link; each unit's file in /run/systemd/system goes with it, and
+the manifest's `user` and `group` lines (kozane-rehearsal-* accounts, the
+loopback's) are deleted with userdel and groupdel once the units stopped.
 
 Never: an overwrite of swtpm.key, the TPM state or the pin; swtpm_setup's
 overwrite flag; the CA on disk.
@@ -1685,15 +1692,42 @@ def installed_seams(host: Host, prefix: str, launcher: pathlib.Path):
     print(f"host-setup: installed the seams launcher at {fixed}")
 
 
-def start_rehearsal_vm(host: Host, prefix: str):
+def start_rehearsal_vm(host: Host, prefix: str, rotate_at: int = None):
     """The prefix's launcher as the rehearsal's transient unit, with the
-    production unit's limits and cores (rehearse-deploy's boot)."""
+    production unit's limits and cores (rehearse-deploy's boot). With
+    `rotate_at`, the seams launcher's rotation threshold in bytes (M11 plan
+    C8 leg 4: rotations within a rehearsal's console)."""
+    if rotate_at is not None and (type(rotate_at) is not int or rotate_at <= 0):
+        raise Refused(f"host-setup: the rotation threshold {rotate_at!r} is not a positive integer")
+    rotate = [f"--setenv=KOZANE_TEST_ROTATE_AT={rotate_at}"] if rotate_at is not None else []
     cpuset = host_conf(host)["cpuset"]
     host.change(["systemd-run", f"--unit={H.REHEARSAL_VM_UNIT}", f"--slice={H.VM_SLICE}", "--collect", "--quiet",
                  "--property=KillMode=mixed", "--property=TimeoutStopSec=30", "--property=LimitMEMLOCK=infinity",
-                 "--property=LimitCORE=0", f"--property=CPUAffinity={cpuset}", "--",
+                 "--property=LimitCORE=0", f"--property=CPUAffinity={cpuset}", *rotate, "--",
                  host.p(prefixed(prefix, H.LAUNCHER)), *root_prefix(host, prefix)])
     print(f"host-setup: started {H.REHEARSAL_VM_UNIT} on the prefix's launcher")
+
+
+# The loopback's shipper (M11 plan C8 leg 4): install-ship's service under
+# the prefix. Its file lives where a reboot removes it and teardown removes
+# it with the unit; rehearse-deploy starts the oneshot itself.
+REHEARSAL_SHIP_SERVICE = "kozane-rehearsal-capture-ship.service"
+# What a prefix may hold to be written into a unit: no blank, `%`, `$` or
+# quote that systemd would read as more than a path.
+UNIT_PATH = re.compile(r"[A-Za-z0-9._/-]+")
+
+
+def rehearsal_ship_unit(prefix: str) -> bytes:
+    if not UNIT_PATH.fullmatch(prefix):
+        raise Refused(f"host-setup: --prefix {prefix!r} cannot be written into a unit ([A-Za-z0-9._/-] only)")
+    return ship_unit(prefix).encode()
+
+
+def install_rehearsal_ship_unit(host: Host, unit: bytes):
+    """One unit, in the runtime directory: never a timer, never enabled,
+    never started here."""
+    if host.write(f"{H.RUNTIME_UNIT_DIR}/{REHEARSAL_SHIP_SERVICE}", unit, 0o644):
+        host.change(["systemctl", "daemon-reload"])
 
 
 # ---------------------------------------------------------------- install-ship
@@ -1704,16 +1738,22 @@ SHIP_LIB = "/usr/local/lib/kozane/ship"
 SHIP_FILES = (("tools/capture-ship", 0o755), ("tools/hostspec.py", 0o644), ("crates/layout/src/lib.rs", 0o644))
 SHIP_SERVICE = "kozane-capture-ship.service"
 SHIP_TIMER = "kozane-capture-ship.timer"
-SHIP_UNIT = f"""[Unit]
+
+
+def ship_unit(prefix: str = "") -> str:
+    """The shipper's service; under a rehearsal prefix the same service on
+    the prefix's copy and paths (rehearsal_ship_unit)."""
+    at = f" --prefix {prefix}" if prefix else ""
+    return f"""[Unit]
 Description=Kozane console log shipper (M11 plan D4)
 Wants=network-online.target
 After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 -I {SHIP_LIB}/tools/capture-ship run
+ExecStart=/usr/bin/python3 -I {prefixed(prefix, SHIP_LIB)}/tools/capture-ship run{at}
 ProtectSystem=strict
-ReadWritePaths={H.LOG_DIR} {pathlib.PurePosixPath(H.SHIP_STATE).parent}
+ReadWritePaths={prefixed(prefix, H.LOG_DIR)} {pathlib.PurePosixPath(prefixed(prefix, H.SHIP_STATE)).parent}
 ProtectHome=yes
 PrivateTmp=yes
 NoNewPrivileges=yes
@@ -1721,6 +1761,9 @@ CapabilityBoundingSet=
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 TimeoutStartSec=1h
 """
+
+
+SHIP_UNIT = ship_unit()
 SHIP_TIMER_UNIT = f"""[Unit]
 Description=Ship the Kozane console log every minute
 
@@ -1800,6 +1843,12 @@ def ship_conf(a) -> bytes:
 
 
 def cmd_install_ship(host: Host, a):
+    # Under a prefix (the rehearsal's loopback) the gate comes first, before
+    # the prefix is read or anything is written.
+    prefix = a.prefix
+    if prefix:
+        gate(host, prefix)
+    unit = rehearsal_ship_unit(prefix) if prefix else SHIP_UNIT.encode()
     # Everything decided before anything is written.
     conf = ship_conf(a)
     rules = logrotate_rules(host)
@@ -1808,38 +1857,50 @@ def cmd_install_ship(host: Host, a):
                       "itself (M11 plan D3), so remove that rule first")
     known = (f"ul9c-island {host_key(a.island_host_key, a.island_fingerprint, '--island-host-key')}\n"
              f"ul9c {host_key(a.monitor_host_key, a.monitor_fingerprint, '--monitor-host-key')}\n").encode()
-    pinned(host, H.SHIP_CONF, conf)
-    pinned(host, H.SHIP_KNOWN_HOSTS, known)
-    program = [(f"{SHIP_LIB}/{rel}", (ROOT / rel).read_bytes(), mode) for rel, mode in SHIP_FILES]
+    ship_conf_at, known_at, key = (prefixed(prefix, f) for f in (H.SHIP_CONF, H.SHIP_KNOWN_HOSTS, H.SHIP_KEY))
+    pinned(host, ship_conf_at, conf)
+    pinned(host, known_at, known)
+    program = [(prefixed(prefix, f"{SHIP_LIB}/{rel}"), (ROOT / rel).read_bytes(), mode) for rel, mode in SHIP_FILES]
 
-    key_dir = str(pathlib.PurePosixPath(H.SHIP_KEY).parent)
+    key_dir = str(pathlib.PurePosixPath(key).parent)
     host.mkdir(key_dir, 0o700)
-    host.mkdir(str(pathlib.PurePosixPath(H.SHIP_STATE).parent), 0o700)
-    host.write(H.SHIP_CONF, conf, 0o600)
-    host.write(H.SHIP_KNOWN_HOSTS, known, 0o600)
-    if not os.path.lexists(host.p(H.SHIP_KEY)):
+    host.mkdir(str(pathlib.PurePosixPath(prefixed(prefix, H.SHIP_STATE)).parent), 0o700)
+    host.write(ship_conf_at, conf, 0o600)
+    host.write(known_at, known, 0o600)
+    if not os.path.lexists(host.p(key)):
         host.change(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"kozane-ship@{a.gateway}",
-                     "-f", host.p(H.SHIP_KEY)])
+                     "-f", host.p(key)])
     changed = False
     for fixed, data, mode in program:
         changed |= host.write(fixed, data, mode)
-    changed |= host.write(f"{H.UNIT_DIR}/{SHIP_SERVICE}", SHIP_UNIT.encode(), 0o644)
-    changed |= host.write(f"{H.UNIT_DIR}/{SHIP_TIMER}", SHIP_TIMER_UNIT.encode(), 0o644)
-    if changed:
-        host.change(["systemctl", "daemon-reload"])
-    if host.unit_value(SHIP_TIMER, "UnitFileState") != "enabled" or changed:
-        host.change(["systemctl", "enable", "--now", SHIP_TIMER])
+    if prefix:
+        install_rehearsal_ship_unit(host, unit)
+    else:
+        changed |= host.write(f"{H.UNIT_DIR}/{SHIP_SERVICE}", unit, 0o644)
+        changed |= host.write(f"{H.UNIT_DIR}/{SHIP_TIMER}", SHIP_TIMER_UNIT.encode(), 0o644)
+        if changed:
+            host.change(["systemctl", "daemon-reload"])
+        if host.unit_value(SHIP_TIMER, "UnitFileState") != "enabled" or changed:
+            host.change(["systemctl", "enable", "--now", SHIP_TIMER])
     if not host.dry:
         try:
-            pub = host.p(H.SHIP_KEY + ".pub").read_text().split()
+            pub = host.p(key + ".pub").read_text().split()
             line = f"{pub[0]} {pub[1]} ({ssh_fingerprint(base64.b64decode(pub[1], validate=True))})"
         except (OSError, IndexError, ValueError) as e:
-            raise Refused(f"host-setup: {H.SHIP_KEY}.pub: {e}")
+            raise Refused(f"host-setup: {key}.pub: {e}")
         print(f"host-setup: the shipping key for monitorhost: {line}")
-    print("host-setup: install-ship done")
+    if prefix:
+        print(f"host-setup: install-ship done under the prefix {prefix}: {REHEARSAL_SHIP_SERVICE} is written, "
+              "not started")
+    else:
+        print("host-setup: install-ship done")
 
 
 # ---------------------------------------------------------------- teardown-rehearsal
+
+
+# userdel's and groupdel's exit for an account that does not exist.
+ACCOUNT_ABSENT = 6
 
 
 def read_manifest(host: Host, path: str) -> dict:
@@ -1880,6 +1941,21 @@ def cmd_teardown(host: Host, a):
             raise Refused(f"host-setup: the manifest names the unit {unit}, not a kozane-rehearsal-*.service")
     for unit in m["units"]:
         host.change(["systemctl", "stop", unit], ok_codes=(0, 5))
+    # The loopback's units have a file (M11 plan C8); a transient unit has
+    # none. The membership check above keeps the name inside the directory.
+    for unit in m["units"]:
+        fixed = pathlib.PurePosixPath(H.RUNTIME_UNIT_DIR, unit)
+        if not os.path.lexists(host.p(str(fixed))):
+            continue
+        if host.dry:
+            print(f"dry-run: would remove {fixed}")
+        else:
+            remove_at(host.seam.root, fixed.parts[1:], str(fixed))
+    # The loopback's accounts, users first: the parser admits only
+    # kozane-rehearsal-* names, and one already gone (exit 6) is fine.
+    for tool, names in (("userdel", m["users"]), ("groupdel", m["groups"])):
+        for name in names:
+            host.change([tool, name], ok_codes=(0, ACCOUNT_ABSENT))
     # The prefix and every item under it, reached from the seam's root;
     # the build from this tree, whose path check_tree vouched for.
     for p in [*map(pathlib.PurePosixPath, m["paths"]), prefix]:
@@ -1942,7 +2018,7 @@ def main(argv=None) -> int:
     t = sub.add_parser("teardown-rehearsal")
     t.add_argument("manifest")
     t.add_argument("--confirm", required=True)
-    for q in (n, m, mi, p, r, u, ws):
+    for q in (n, m, mi, p, r, u, ws, sh):
         q.add_argument("--prefix", default="")
     for q in (s, n, b, m, mi, nk, p, r, u, ws, rg, sh, t):
         if q not in (mi, nk):

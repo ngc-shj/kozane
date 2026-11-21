@@ -465,11 +465,159 @@ Each is fixed in Phase 2 by the slice named; none is deferred.
   M10-shaped state; on a copy X's monitor refuses `run`, the first `migrate
   --release` changes the state, the second changes nothing, and a migrated
   `run` may exit 2 (an empty spool can raise `unaligned`).
-- **Legs not yet built (slice 8):** legs 3, 4, 5 and 7, and leg 2's N boot
-  below the floor, have no phase yet; their check names are in `LEG_CHECKS`,
-  so `finish` refuses REHEARSAL-OK until they exist. They need: a prefix
-  mode for `install-ship` and capture-ship plus KOZANE_TEST_ROTATE_AT on the
-  transient unit (leg 4); a prefix mode for `monitorhost install` and its
-  WSL check (legs 5, 7); a trust-policy seam in tools/rebuild, since the
-  rehearsal's N+1 embeds the test trust policy (leg 3); and N's media,
-  launcher and pin under a sibling root sharing the swtpm (leg 2). Slice 8b.
+- **Phases for legs 2-5 and 7 (slice 8):** rehearse-deploy gains
+  `below-floor`, `rebuild`, `loopback`, `ship` and `ticks`, run in that
+  order between `fence` and `reprovision` (`migrate` after `rebuild`); every
+  `LEG_CHECKS` name now has a phase, so `finish` no longer refuses for an
+  unbuilt leg. None of these phases has run as root yet: their checks are
+  proven on synthetic transcripts only.
+- **Rehearsal accounts in the manifest (slice 8):** the manifest takes `user
+  <name>` and `group <name>` lines, names matching
+  `kozane-rehearsal-[a-z0-9-]{1,15}` only (hostspec's parser is the one
+  check); teardown-rehearsal runs `userdel`/`groupdel` (exit 0 or 6) and
+  removes each manifest unit's file from `/run/systemd/system`;
+  rehearse-deploy's `accounts-removed` teardown check reads passwd and group
+  afterwards. `host-check clean` gained no account check.
+- **N's own root (slice 8):** the "sibling root" is `P/n-root`, inside the
+  prefix so teardown removes it: `install-node --prefix`, the prefix's swtpm
+  key, N's media, launcher and pin, the prefix's current slots and the
+  envelopes of `pkg.old`. Sharing the swtpm is a rename of the prefix's
+  swtpm state directory under n-root for the boot and back in a `finally`;
+  the captured boot moves the prefix's log directory the same way, so N
+  appends to the current generation and the shipper's stream stays one.
+- **reanchor's position (slice 8):** `--to` is the current generation after
+  N+1's restart, at its header line's length (the boot's first guest byte);
+  the run after reanchor must exit 1 with the discontinuity finding and no
+  gap.
+- **No trust-policy seam in tools/rebuild (slice 8):** none was needed:
+  `--release-bin` verifies under the test policy and image.toml names the
+  tree's `test.policy` by its container path. The rehearsal passes inputs
+  with image.toml's node-directory paths made relative and only the files it
+  names, never the node directory's secrets.
+- **Who runs the rebuild (slice 8):** tools/rebuild's containers write
+  `--work` as the dev image's user, so the phase runs it with setpriv as the
+  user who invoked sudo, over `P/rebuild` (theirs, filled by root first) and
+  a clone of the tree given as `--x`. The image is the dev image present
+  (`kozane-dev:latest`'s ID), not a `--no-cache` build.
+- **The rehearsal's rebuilder (slice 8):** a throwaway openssl Ed25519
+  signing key made as `rebuild init` makes its own; its Sigsum submitter key
+  is the test log's one submitter key, because the stand-in signs every leaf
+  with it. F43's separate key is the suites'.
+- **The loopback (slice 8):** `monitorhost install --prefix` makes real
+  accounts `kozane-rehearsal-{mon,notify,inbox,hop}` and group
+  `kozane-rehearsal-notify-clients` (uid base 59980), an sshd of its own on
+  127.0.0.1:51822 serving both hop aliases under one host key, and units in
+  `/run/systemd/system`, never enabled, no timer. The unprivileged commands
+  run under monitorhost's `--root P --trusted-uid 0` seam, with
+  `P/etc/passwd` and `group` mapping the production names. The inbox has no
+  filesystem or quota of its own. The WSL check is not run, and the
+  install's line saying so is `wsl-check`.
+- **install-ship and capture-ship under a prefix (slice 8):** one service in
+  the runtime directory, no timer, started by the rehearsal; `capture-ship
+  --prefix` gates on the prefix's launcher and ship.conf
+  (`trust_files=(H.SHIP_CONF,)`), while `install-ship --prefix` uses the
+  plain gate because it may be the one writing ship.conf.
+- **capture-ship's test hook is the CLI seam's alone (slice 8):** the hook
+  was armed by `seam.seamed`, which a seam rooted at a prefix (as root, or
+  rehearse-deploy's `feed()`) also satisfies; it is now armed only by
+  `main()` from `--root/--trusted-uid` (`TEST_SEAM`).
+- **The tick's monitor stand-in (slice 8):** the tick unit's `--monitor` is
+  a root-owned script under the prefix that execs sigsum-monitor with the
+  test seams read from `P/etc/kozane/tick/args`, and sleeps while
+  `P/etc/kozane/tick/hold` exists, so that T59's kill lands mid-tick.
+- **The notification stub (slice 8):** a transient unit, HTTP on
+  127.0.0.1:51823, behind the real kozane-notify and the production adapter;
+  it records each POST and whether it bore the token, and answers 503 on
+  demand.
+- **Leg 7's inputs (slice 8):** the legs' standing findings are
+  custodian-cleared with a reason before the heartbeat tick; the new finding
+  is an unaccounted leaf logged on the test log; `waiting` comes from the
+  monitor's `--now` set past WAIT with the test log re-timed.
+- **drop-spool at the read position (slice 8):** leg 4 runs `drop-spool
+  --to` the stream's current read position (the command, its record, the
+  next run); dropping held bytes would open a gap needing a second reanchor.
+- **The monitor's state moves (slice 8):** `loopback` copies
+  work/monitor/state to the rehearsal kozane-mon's directory; from then on
+  only the tick and that account run the monitor, so root-run monitor legs
+  (1, 2, 3, 6) come first.
+- **One service text for production and the prefix (slice 8):** `SHIP_UNIT`
+  is now `ship_unit()`; `ship_unit(P)` is the same hardened service with
+  only ExecStart and ReadWritePaths under P, so leg 4 exercises
+  install-ship's real unit. A new case pins production's unit text whole.
+- **A prefix must be unit-safe (slice 8):** `install-ship --prefix` refuses
+  a prefix outside `[A-Za-z0-9._/-]` after the gate and before any write;
+  the prefix is written into ExecStart/ReadWritePaths, where a blank, `%` or
+  `$` would be read by systemd as more than a path.
+- **Teardown order (slice 8):** units stopped, runtime unit files removed,
+  `userdel` for every user, then `groupdel` for every group, and only then
+  the paths and the prefix. A `userdel`/`groupdel` exit other than 0 or 6
+  stops teardown with the prefix and manifest still there, so it can be
+  re-run. A group removed by `userdel` as the user's own group answers 6 at
+  `groupdel` and is accepted.
+- **`rotate_at` is validated (slice 8):** `start_rehearsal_vm` refuses
+  anything but a positive `int` (bool and str included) before systemd-run.
+- **logrotate check stays production's (slice 8):** under `--prefix` the
+  refusal still looks at the host's `/etc/logrotate*` for `/var/log/kozane`;
+  a rule naming the prefix's log directory is not looked for.
+- **`--sshd-port` is bounded to 1024-65535 (slice 8):** the loopback sshd
+  never takes a well-known port; the plan named no range.
+- **The hop's Match block is tighter than the plan's list (slice 8):** it
+  also sets `AllowStreamLocalForwarding no` and `PermitUserRC no`, and its
+  key line is `restrict,port-forwarding,permitopen=...`.
+- **The hop's key file is a pin (slice 8):**
+  `P/etc/kozane/hop/authorized_keys` is refused when it exists and differs,
+  like the inbox's; the host key is made once and both halves must be
+  removed to renew it.
+- **The loopback's budget check uses production's timer (slice 8):** there
+  is no timer under a prefix, so `budget_problem` runs on the rendered
+  rehearsal tick unit against production's `kozane-monitor.timer` text.
+- **The loopback renders its paths and seam through the Host seam (slice
+  8):** `install --prefix` writes `--root <host.p(P)> --trusted-uid
+  <seam.trusted_uid>` and `host.p`-resolved paths into the forced command,
+  the sshd configuration and the units. As root this is exactly `--root P
+  --trusted-uid 0`; under the test seam it is where the suite's files really
+  are, so the suite runs the forced command and each unit's ExecStart
+  exactly as rendered.
+- **The suite substitutes the prefix's ids before the end-to-end cases
+  (slice 8):** under the seam every chown lands on the caller, so after
+  asserting that `P/etc/passwd` and `P/etc/group` carry ids N..N+3, the
+  suite rewrites them to its own uid and gid before running receive, notify,
+  tick and the OnFailure handler. The mapping to the real rehearsal
+  accounts' ids is exercised only by the root rehearsal.
+- **The rehearsal notify unit keeps production's `[Install]` section (slice
+  8):** it shares production's template; the unit is never enabled, so the
+  section is inert.
+- **The documents' order (slice 10):** deploy.md runs `host-setup
+  install-ship` before `monitorhost install`, the reverse of C9 steps 1–2,
+  because `monitorhost install --ship-key` is required and only
+  `install-ship` makes that key. The shipper's runs fail and resend until
+  the inbox and the hop exist.
+- **Code patches (slice 10):** the runbook follows C9's order (sign,
+  package, release and ack, rebuild, upgrade, retire-package, the pin
+  refusal, the fence). The rebuild may run any time after the ack but must
+  be counted before `retire-package`.
+- **By hand, no tool (slice 10):** placing the static `release`, `policy`,
+  `sigsum-verify` and `/opt/sigsum/SOURCE` on the monitor host; the
+  trust-field comparison before `migrate`; the `kozane-hop` Windows account;
+  finding a boot's `GEN:OFFSET` for `reanchor`. The documents say so in each
+  place.
+- **reseed-gen's reach (slice 10):** the three first-start refusals (counter
+  0 with a `console.log.*`, with a header-bearing console.log, and S81's
+  missing log) name `reseed-gen`, which refuses them because no sidecar
+  exists. host.md records that no tool recovers these states.
+- **The ledger path (slice 10):** `init` records each ledger copy's absolute
+  path and `migrate` keeps it, while `kozane-monitor.service` runs with
+  `ProtectHome=yes`. deploy.md requires the copies outside `/home`; a
+  migrated state has no command to move the path.
+- **test_deploy_doc's reach (slice 10):** a bare fenced block of host.md and
+  the runbook is commands. `[Unit]` blocks and blocks opened as `text`,
+  `toml` or `sh` are not parsed, and their number is pinned per document.
+  Inline spans are held to subcommand and flag names only. What
+  sigsum-monitor refuses only at run time is a table in the test, tied to
+  the tool by a drift case over its refusal texts.
+- **Left as they were (slice 10):** host.md's `[HC-log-quota]` wording (read
+  by host-check's drift guard), the runbook's "Moving a fleet to M10" (an
+  M10 procedure that speaks of captures), and deploy.md step 11's glibc
+  bullet.
+- **PLAN.md (slice 10):** the M11 row is written as "in progress"; it is
+  reworded at closing, once C8, C9 and C10 are done.

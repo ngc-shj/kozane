@@ -11,12 +11,19 @@ generation is removed only after its end is acknowledged, never the
 highest sidecar; release 2's sidecar-less log ships as generation 0, nonce
 0; wrong owner, wrong mode and a symlink are refused, each paired with the
 allowed shape; ssh's argv pins both hops and names no other identity.
+--prefix (M11 plan C8 leg 4): past the prefix gate the prefix's log ships
+with the prefix's state, key and pins; each gate denial sends nothing and
+leaves the state as it was; the test hook is the CLI seam's alone.
 
 Usage: python3 tests/tools/test_capture_ship.py
 Prints "CAPTURE-SHIP-CASES <n>" and exits non-zero on any mismatch.
 """
 
+import contextlib
 import hashlib
+import importlib.machinery
+import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -26,6 +33,9 @@ import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/tools"))
+import gate_fixture as GF  # noqa: E402
+
 TOOL = ROOT / "tools/capture-ship"
 LOG_DIR = "var/log/kozane"
 NONCE = "ab" * 16
@@ -54,14 +64,22 @@ print(f"stored {hashlib.sha256(data).hexdigest()}")
 
 
 class Host:
-    def __init__(self, base: pathlib.Path, name: str):
+    """`prefix`: the shipper's files under a rehearsal prefix of the seam's
+    root instead (--prefix), its seams launcher in place; `root` is then
+    the prefix's top."""
+
+    def __init__(self, base: pathlib.Path, name: str, prefix: str = ""):
         self.base = base / name
-        self.root = self.base / "root"
+        self.seam_root = self.base / "root"
+        self.prefix = prefix
+        self.root = self.seam_root / prefix.lstrip("/")
         self.bin, self.box = self.base / "bin", self.base / "inbox"
         for d in (self.root / LOG_DIR, self.root / "etc/kozane/ship", self.root / "var/lib/kozane/ship", self.bin,
                   self.box):
             d.mkdir(parents=True)
-        for d in [self.root, *self.root.rglob("*")]:
+        if prefix:
+            GF.place_launcher(self.seam_root, GF.launcher(), prefix)
+        for d in [self.seam_root, *self.seam_root.rglob("*")]:
             d.chmod(0o755)
         (self.bin / "ssh").write_text(FAKE_SSH)
         (self.bin / "ssh").chmod(0o755)
@@ -88,9 +106,10 @@ class Host:
     def has(self, name: str) -> bool:
         return os.path.lexists(self.root / LOG_DIR / name)
 
-    def ship(self, **env) -> tuple:
-        r = subprocess.run([sys.executable, "-B", str(TOOL), "run", "--root", str(self.root), "--trusted-uid",
-                            str(os.getuid())], capture_output=True, text=True,
+    def ship(self, command: str = "run", **env) -> tuple:
+        r = subprocess.run([sys.executable, "-B", str(TOOL), command, *(["--prefix", self.prefix] if self.prefix else []),
+                            "--root", str(self.seam_root), "--trusted-uid", str(os.getuid())],
+                           capture_output=True, text=True,
                            env={**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "SHIP_INBOX": str(self.box),
                                 **env})
         return r.returncode, r.stdout + r.stderr
@@ -228,10 +247,90 @@ def cases(base: pathlib.Path) -> list:
     return out
 
 
+PREFIX_STATE = b'{"gen": 0, "nonce": "' + b"0" * 32 + b'", "offset": 4}'
+
+
+def prefix_host(base: pathlib.Path, name: str, prefix: str = GF.PREFIX) -> Host:
+    """A rehearsal prefix whose console is `prefix line` past an
+    acknowledged offset of 4, beside a production log at the same root that
+    a prefixed run must never ship."""
+    h = Host(base, name, prefix)
+    h.log("console.gen", b"gen=0\n")
+    h.side(0, "0" * 32)
+    h.log("console.log", b"old\nprefix line\n")
+    h.put("var/lib/kozane/ship/state", PREFIX_STATE)
+    outside = h.seam_root / LOG_DIR
+    outside.mkdir(parents=True)
+    for rel, data in (("console.gen", b"gen=0\n"), ("console.side.0", b"gen=0\nnonce=" + b"0" * 32 + b"\n"),
+                      ("console.log", b"production line\n")):
+        (outside / rel).write_bytes(data)
+        (outside / rel).chmod(0o600)
+    return h
+
+
+def prefix_cases(base: pathlib.Path) -> list:
+    """M11 plan C8 leg 4: --prefix, past hostspec's prefix gate."""
+    out = []
+    state = "var/lib/kozane/ship/state"
+
+    h = prefix_host(base, "prefix")
+    rc, text = h.ship()
+    argv = " ".join(json.loads((h.base / "ssh-argv.json").read_text())) if (h.base / "ssh-argv.json").exists() else ""
+    out.append(("ship prefix allow: past the gate the prefix's log ships from the prefix's offset, its state moves, "
+                "nothing outside the prefix is read or written",
+                rc == 0 and [(f["offset"], body) for f, body in h.segments()] == [("4", b"prefix line\n")]
+                and json.loads((h.root / state).read_text())["offset"] == 16
+                and not (h.seam_root / state).exists(), text))
+    out.append(("ship prefix allow: ssh takes the prefix's key and known_hosts",
+                f"UserKnownHostsFile={h.root}/etc/kozane/ship/known_hosts" in argv
+                and f"-i {h.root}/etc/kozane/ship/id" in argv, argv))
+    rc, text = h.ship("status")
+    out.append(("ship prefix allow: status reads the prefix's state",
+                rc == 0 and json.loads(text)["offset"] == 16, text))
+
+    for name, setup, needle in (
+            ("an absent launcher", "absent", "is absent"),
+            ("the real release build (SEAMS=0)", "release", "not SEAMS=1"),
+            ("a group-writable directory above the prefix's ship.conf", "conf-dir", "has mode 0775"),
+            ("a prefix no rehearsal makes", "other", "its last component must start with kozane-rehearsal")):
+        h = prefix_host(base, f"prefix-{setup}", "/srv/other" if setup == "other" else GF.PREFIX)
+        if setup == "absent":
+            GF.place_launcher(h.seam_root, None)
+        elif setup == "release":
+            GF.place_launcher(h.seam_root, GF.release_launcher())
+        elif setup == "conf-dir":
+            (h.root / "etc/kozane").chmod(0o775)
+        before = GF.snapshot(h.seam_root)
+        results = [h.ship(), h.ship("status")]
+        out.append((f"ship prefix deny: {name}: run and status refused, nothing sent, the state untouched",
+                    all(rc == 1 and needle in text for rc, text in results) and h.segments() == []
+                    and GF.snapshot(h.seam_root) == before, results[0][1] + results[1][1]))
+
+    # The hook is main()'s to arm, from --root/--trusted-uid alone: a seam
+    # rooted at a prefix (what --prefix makes as root, and rehearse-deploy's
+    # feed) never renames a log.
+    loader = importlib.machinery.SourceFileLoader("capture_ship", str(TOOL))
+    cs = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(cs)
+    h = prefix_host(base, "prefix-hook")
+    sent = []
+    cs.send = lambda conf, seam, segment: sent.append(segment) or True
+    os.environ["CAPTURE_SHIP_TEST_RENAME"] = "1"
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = cs.run(cs.H.Seam(str(h.root), os.getuid()))
+    finally:
+        os.environ.pop("CAPTURE_SHIP_TEST_RENAME", None)
+    out.append(("ship prefix deny: the test hook is not armed by a seam rooted at a prefix",
+                rc == 0 and len(sent) == 1 and not h.has("console.log.0") and not h.has("console.side.1"),
+                repr(sorted(os.listdir(h.root / LOG_DIR)))))
+    return out
+
+
 def main() -> int:
     os.umask(0o022)
     with tempfile.TemporaryDirectory(prefix="capture-ship-") as d:
-        results = cases(pathlib.Path(d))
+        results = cases(pathlib.Path(d)) + prefix_cases(pathlib.Path(d))
     bad = 0
     for name, ok, text in results:
         bad += not ok

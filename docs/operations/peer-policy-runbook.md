@@ -9,6 +9,10 @@ amended by [its deviation log](../archive/review/kozane-m8-peer-policy-deviation
 Sigsum transparency (D1–D9, RM10-n, here C4–C6) is
 [the M10 plan](../archive/review/kozane-m10-transparency-plan.md)'s, as amended by
 [its deviation log](../archive/review/kozane-m10-transparency-deviation.md).
+The unattended monitor, the upgrade, the fence's slot write and the
+rebuilds (D1–D19, RM11-n, where a section says M11) are
+[the M11 plan](../archive/review/kozane-m11-operate-plan.md)'s, as amended by
+[its deviation log](../archive/review/kozane-m11-operate-deviation.md).
 Auditors start from [the audit map](audit-map.md).
 
 `policy` below is the binary `make policy-tool` builds
@@ -32,8 +36,10 @@ SIEM.
 | Release operator | the release signing keys (`make release-keys`), separate from the bundle keys (D1) | as today (RM5-1) | `make release` |
 | Submitter custodian | the Sigsum submitter key (`sigsum-key`), and with it the DNS rate-limit token | its own host: never the signing or approval hosts, never the repository (M10 D4) | `tools/sigsum-submit`, for every bundle and every release |
 | Owner | the release ack key (an OpenSSH Ed25519 key) | apart from the release signing and submitter keys | signing each built release's checksum for the monitor |
-| Monitor custodian | the monitor's state: a ledger copy per fleet, the release keys, the ack allowed-signers file, the record keys | a host none of the signing, approval or submitter custodians can write (M10 D9) | `tools/sigsum-monitor` |
-| SIEM | each node's `audit.pub` (from `make package`) and provisioning record | the SIEM | `tools/audit-verify`; ships every capture to the monitor |
+| Owner | the source and evidence key (a YubiKey key; its public half is each host's `/etc/kozane/allowed_signers`) | the owner's desk; never a file on a host | signing each release's tag after reviewing its diff (M11 D18), and each status export handed to the gateway host (namespace `kozane-evidence`) |
+| Monitor custodian | the monitor's state: a ledger copy per fleet, the release keys, the ack allowed-signers file, the record keys, the rebuilders' keys | a host none of the signing, approval or submitter custodians can write (M10 D9), as the account `kozane-mon` (M11 D7) | `tools/sigsum-monitor` |
+| Rebuilder | the attestation signing key and a Sigsum submitter key of its own (`rebuild init`) | the rebuilder host, outside any checkout | `tools/rebuild`, `tools/sigsum-submit --rebuild` ("Rebuilds") |
+| SIEM | each node's `audit.pub` (from `make package`) and provisioning record | the SIEM | `tools/audit-verify`. The monitor gets the console from the gateway host's own shipper ([host.md](host.md), "Capture shipping") |
 
 No person holds two of these roles for the same fleet. The two approvers,
 the two record operators and the two delete operators are distinct people
@@ -165,8 +171,15 @@ on a `noswap` tmpfs for that step only.
    `make package` with the same two, `SRK_PUBLIC=srk.pub` and the node's
    four secrets blobs. Only a release kernel is packaged, and the package
    needs `make ct`'s pass record for this tree, so `make ct` must have
-   passed first (once per tree; it is long). Zeroize the
-   audit blob once the package has exported `audit.pub`. The package also
+   passed first (once per tree; it is long). Keep the node's
+   four secrets blobs (`secrets.bin`, `pqkey-secrets.bin`,
+   `tls-secrets.bin`, `audit-secrets.bin`) where they are: every package
+   of the node needs all four, and an upgrade packages the node again
+   ("Code patches"). Earlier versions of this runbook said to zeroize the
+   audit blob once the package had exported `audit.pub`. That step is
+   withdrawn (M11 D12); the first deployment never carried it out, so its
+   blobs are whole. On a KVM host they stay in the node directory, which
+   only its owner reads (RM10-P6 says what that is worth). The package also
    holds `node.sha256`, the digest of the node's `NodeConfig` as the image
    compiles it (C2). Check it against the fleet file:
    `policy verify --fleet fleet.toml --package-node <package>/node.sha256`
@@ -358,7 +371,7 @@ anchor (PrevMismatch).
 
 ### Logging a release
 
-After `make release` (Code patches, step 1):
+After `make release` (Code patches, step 3):
 
 1. `tools/sigsum-submit --release <release dir> --keys-pub <release public keys> --out release.proof`:
    the manifest and both signatures are checked (`release check-sig`)
@@ -368,7 +381,7 @@ After `make release` (Code patches, step 1):
 3. The owner signs the release's checksum with the ack key and sends
    `ack.sig` to the monitor custodian. In the release directory:
 
-   ```
+   ```sh
    { printf 'kozane-release-v1\0'; cat manifest manifest.sig; } \
      | openssl dgst -sha256 -binary | openssl dgst -sha256 -binary \
      | ssh-keygen -Y sign -f <ack key> -n kozane-release-ack > ack.sig
@@ -381,8 +394,13 @@ After `make release` (Code patches, step 1):
 ### The monitor
 
 One monitor per deployment, on a host none of the signing, approval or
-submitter custodians can write, run on demand or from cron, at least
-daily. It is a report, not a gate: nothing waits for it.
+submitter custodians can write. It is a report, not a gate: nothing waits
+for it. Since M11 it runs by itself: on the monitor host a timer runs a
+tick every hour as `kozane-mon`, the tick takes in what the gateway host
+shipped, runs the monitor, and sends the owner a heartbeat or an alert
+([deploy.md](deploy.md), "The monitor host"). The custodian's commands
+below run on that host as `kozane-mon`, from the root-owned checkout the
+units run, with `--state /var/lib/kozane-mon/state` (`<dir>` below).
 
 - **Set up, once:**
   `tools/sigsum-monitor init --state <dir> --release-keys <release keys> --ack-signers <allowed signers> --record-keys <record-keys> --roster-sha256 <roster.sha256> --fleet <name> <keys> <ledger copy> [--fleet ...]`.
@@ -396,93 +414,215 @@ daily. It is a report, not a gate: nothing waits for it.
   log's first run fetches every leaf from 0 to recompute its root, which
   takes long on a public log; a tree head recorded earlier
   (`--checkpoint <log>=<size>:<root>`) must then be reached exactly.
-- **Where it runs:** from a checkout at the deployed commit, with
-  `tools/policy` built pinned to the roster (`make policy-tool
-  GENESIS_PIN_FILE=<roster.sha256>`) and `tools/release` built (`make
-  release-tool`), both in the dev image. A host whose glibc is older than
-  the image's runs the monitor inside the image as well, mounting the
-  checkout, the inputs and the state's parent directory.
+- **A state from M10** is taken over with `migrate`, once, after its
+  trust-bearing files were compared with the key host's (deploy.md):
+
+  ```
+  tools/sigsum-monitor migrate --state <dir> --release <acked release dir>
+  ```
+
+  - `--release` names the directory of every release the state has
+    acked. Each checksum is recomputed: `migrate: <dir> (checksum …)
+    matches no ack` and `migrate: acked checksum(s) … have no --release
+    directory` both refuse, and change nothing.
+  - `migrate: M10 captures are held (…)`: the spool cannot place a
+    capture, so `drop-capture` each one first, with a reason.
+  - Each gateway starts with floor 2 and an empty spool that begins at
+    its anchor line. A migrated ack's time is the time of the migrate,
+    which starts its rebuild grace ("Rebuilds").
+  - It prints `sigsum-monitor: migrated <dir>: <n> gateway(s), <m> acked
+    release(s)`. A second `migrate` prints `already migrated; nothing
+    changed`. Every other command refuses an M10 state: ``the monitor
+    state <dir>/state.json is M10-shaped; run `sigsum-monitor migrate`
+    first``.
+- **Where it runs:** from the root-owned checkout at the verified tag,
+  with the static `release` and `policy` builds and sigsum-go's
+  `sigsum-verify` placed as deploy.md says. Both builds must report
+  `SEAMS=0`, and `policy` the roster as its `--genesis-pin`.
 - **Each node, once:** `tools/sigsum-monitor enrol --state <dir> <node> --pub audit.pub --from-provisioning <node>.record --record-sigs <sig1> <sig2>`,
   before its first boot after provisioning. The record must carry the
   two record operators' signatures by its own fleet's record keys, as
   for `--reprovision`, so its `fleet_id` and node cannot be forged. A
   node already running (the M10 move) adds
   `--from-anchor '<anchor line>'` ("Moving a fleet to M10").
-- **Captures:** `tools/sigsum-monitor receive --state <dir> <node> <capture>`,
-  for every capture the SIEM takes, in the order taken ("SIEM
-  operations").
-- **Each run:** `tools/sigsum-monitor run --state <dir>`. For every log it
-  requires a tree head cosigned by a quorum within the last 24 h, checks
-  consistency with its stored checkpoint and accounts for every leaf
-  under a watched submitter key. For every node it verifies each capture
-  on its own, in the order received, from the node's chain anchor: a
-  capture that passes `audit-verify` moves the anchor to its `anchor:`
-  line and is deleted, so the SIEM's next capture, which repeats the
-  unsigned tail, resumes from it. Each acceptance's `policy logged` root
-  is checked against the monitor's own view of the log; one it cannot
-  decide yet stays pending, with an id, and is judged again every run.
+- **The console arrives as segments.** The gateway host's shipper sends
+  them to the inbox, and the tick hands each to `tools/sigsum-monitor
+  receive`, in order; there is no custodian step. The monitor spools a
+  segment by its generation, nonce and offset:
+  - bytes it already holds are counted, and bytes that continue the
+    stream are kept;
+  - other bytes at an offset it holds, a lower generation, or another
+    nonce within a generation are never decided on unverified bytes: they
+    start a second stream, and the run keeps the one `audit-verify`
+    accepts (`conflict` below);
+  - a segment that leaves a hole, one past the two streams, and one past
+    the spool's quota (256 MiB per gateway) are refused.
+- **Each run** (the tick's `tools/sigsum-monitor run --state <dir>`):
+  - **The logs first**, within 15 minutes, written before any spool
+    work. For every log it requires a tree head cosigned by a quorum
+    within the last 24 h, checks consistency with its stored checkpoint
+    and accounts for every leaf under a watched submitter key, the
+    rebuilders' included.
+  - **Then every gateway's spool**, within 30 minutes, from the node's
+    chain anchor up to the last signed checkpoint. A stretch that passes
+    `audit-verify` moves the anchor; the bytes after it wait for the next
+    run. Each acceptance's `policy logged` root is checked against the
+    monitor's own view of the log; one it cannot decide yet stays
+    pending, with an id, and is judged again every run.
+  - **The floor.** Per gateway, the highest `release_seq` any verified
+    line showed (2 to begin with), and the last verified acceptance.
+- **What a gateway runs**, from verified lines only:
+
+  ```
+  tools/sigsum-monitor status --state <dir> <node>
+  ```
+
+  It prints `gateway <node>: floor=<n>`, then `last_accepted: boot=<i>
+  seq=<n> version=<v> slot=<A|B> release_seq=<n> receipt=<n> group=<…>`
+  (or `last_accepted: none`), then per acked release `release
+  <checksum>: manifest_sha256=<…> match=<yes|no>`. Each run also writes
+  the same as `<dir>/status.json`: the export that `host-setup
+  write-slot` and `nodehost retire-package` take once the owner has
+  signed it.
+
+`run` prints `cleared <id> at <time>: <reason>` for everything cleared so
+far, `FINDING <id> <kind>: <detail>` for each finding, and `CAUSE <code>
+<key|-> <detail>` for each cause. A cause's key is what `clear` takes;
+`-` marks a cause that goes by itself. The alert carries the ids and the
+codes, each marked new or standing, never the details: read those in the
+tick's journal on the monitor host.
 
 Exit codes and what to do:
 
-- **0:** everything is accounted for.
+- **0:** everything is accounted for, and the tick sends a heartbeat.
 - **1, a finding:** each is printed on every run until accounted for.
-  - An unaccounted log entry: a bundle or release was signed and logged
-    that the ledger copy or the ack list does not hold. Check the ledger
-    replication and pending acks first. Otherwise a signing key and the
-    submitter key are compromised: incident response, as for
+  - `unaccounted`: a bundle, a release or a rebuild attestation was
+    logged that the ledger copy, the ack list or the received
+    attestations do not hold. Check the ledger replication, pending acks
+    and attestations not yet received first. Otherwise a signing key and
+    a submitter key are compromised: incident response, as for
     Equivocation.
-  - A split view: a node accepted a root the monitor's log view does not
-    contain. Incident response, and keep the node's captures (RM10-1).
-  - A downgrade: a node accepted a bundle while running a release below
-    `RELEASE_SEQ` 2 (RM10-7). Take it out of service and check its host.
-  - A finding that turns out to be explained is cleared, with the reason
-    kept in the cleared log every run prints:
-    `tools/sigsum-monitor clear --state <dir> <finding> --reason "<text>"`.
-- **2, not examinable:** a log head without a fresh quorum, a failed or
-  missing consistency proof, a missing capture (more than 24 h), or a
-  pending acceptance. Fix the input (fetch, ship the capture) and run
-  again. Every refused command and any internal error of the monitor is
-  exit 2 too; exit 1 is only ever a finding.
-  - A root above the log's head not yet cosigned (the node saw a newer
-    head than the monitor): it is decided on a later run once the log's
-    view reaches it, with or without another capture.
-  - An acceptance after its boot's last signed checkpoint waits silently
-    for the next capture, which repeats it. If that capture starts a new
-    boot instead, the old boot's tail can never be signed (`audit-verify`
-    notes it as unverifiable; the SIEM keeps it). That, an incomplete
-    group, a missing `release_seq` line, or a log not examined this run
-    is printed with `(pending <id>)` on every run until it is decided or
-    cleared: check the SIEM's copy of the lines, then
-    `tools/sigsum-monitor clear --state <dir> <id> --reason "<text>"`.
-  - A FAILED capture (an edited, deleted or forged line) stays, and the
-    captures received after it wait behind it. It is an incident, as in
-    "SIEM operations". Either obtain an unaltered copy, drop the bad one
-    (below) and receive the copy, or re-provision the node.
-  - A capture that does not resume at the chain anchor (a gap, a capture
-    that skips or repeats lines, one from another boot or TPM, one
-    received out of order) changes nothing and stays. Find the missing
-    capture or the cause, then remove it with
-    `tools/sigsum-monitor drop-capture --state <dir> <node> <capture file> --reason "<text>"`
-    (the file name the run prints; the reason is kept in the cleared
-    log) and receive the captures again in order.
+  - `split-view`: a node accepted a root the monitor's log view does not
+    contain. Incident response, and keep the node's console (RM10-1).
+  - `downgrade`: a node accepted a bundle under a `release_seq` below
+    its floor: it ran an older release after a newer one (RM10-7). Take
+    it out of service and check its host.
+  - `below-floor`: a verified `policy: unavailable reason=BelowFloor`.
+    Someone booted a fenced release. It stayed closed; find out who.
+  - `equivocation`: two streams of one gateway's console differ and both
+    verify under its audit key. The audit key signed two histories:
+    incident response.
+  - `discontinuity`: a `reanchor` or a re-provisioning. It records what
+    the chain no longer spans; review it and clear it.
+  - `unrebuilt`, `mismatch`, `ct-fail`: "Rebuilds".
+  - A finding that turns out to be explained is cleared, with its
+    reason (below).
+- **2, not examinable:** one `CAUSE` line each. Every refused command and
+  any internal error of the monitor is exit 2 too; exit 1 is only ever a
+  finding.
+
+  | Code | Meaning | What to do |
+  |---|---|---|
+  | `accounting`, `log` | the log side did not finish (15 minutes), or a log has no fresh quorum or no consistency proof | the next tick tries again; if it stays, check the network and the log |
+  | `pending` | an acceptance the log's view cannot decide yet, or whose boot ended before a checkpoint signed it; the key is its id | it is judged again every run; if its boot ended, check the lines and `clear` it |
+  | `waiting` | no signed checkpoint verified for more than four checkpoint intervals (4 × 64 minutes) | the gateway is down, or shipping stopped: the gateway host's `capture-ship` journal |
+  | `lagging` | fewer lines verified in the last 24 h than half the heartbeat rate | as `waiting`; bytes arrive but too few verify |
+  | `unaligned` | a migrated gateway's anchor line is not in its spool yet | it waits for the line; if the line was never shipped, `reanchor` |
+  | `gap` | the spool does not resume at the chain anchor: a boot outside the capture, lost generations | `drop-spool` or `reanchor` (below) |
+  | `failed` | `audit-verify` FAILED the stretch: an edited, deleted or forged line, or a line cut at a rotation | an incident unless the cut is explained; it stays, and everything after it waits. `drop-spool` past it, `reanchor`, or re-provision |
+  | `unverified-tail` | standing, key `<node>:<boot>:<reset>:<restart>`: a boot ended with lines no signed checkpoint covers, and a later boot began | every restart leaves one. Check that the restart was yours, then `clear` its key. Unexplained, it is RM11-1's shape |
+  | `conflict` | two streams differ and neither alone verifies yet; the key is the second stream's id | the run decides it when one verifies; `clear` removes an unverified stream |
+  | `conflict-flood` | standing, key `<node>:conflict-flood`: conflicting segments past the two streams, refused | someone is sending with the shipping key: an incident. `clear` the key afterwards |
+  | `spool-quota` | standing, key `<node>:spool-quota`: a segment refused at the quota | the spool is not being read: resolve the `failed` or `gap` before it, then `clear` the key |
+  | `spool-timeout` | spool verification passed 30 minutes and was stopped; the spool is unchanged | the next tick tries again |
+  | `anchor` | the stored anchor does not verify under the node's `audit.pub` | the audit key changed: enrol it (below) |
+  | `policy-unavailable` | standing, key `<node>:policy-unavailable:<boot>:<seq>`: a verified `policy: unavailable` with another reason than BelowFloor | "Recovery", then `clear` the key |
+  | `receive-failed`, `inbox-refused`, `tick-failed` | the tick's own: an inbox entry the monitor refused (it stays, and the gateway's later ones wait behind it); a segment the inbox refused; a tick that ended without its notification | the tick's journal names the entry and the reason |
+  | `other` | anything else: a crash, a signal, an unexpected exit | the tick's journal |
+
+#### `clear`, `drop-spool` and `reanchor`
+
+The custodian's three decisions. Each needs `--reason`, which is kept in
+the cleared log that every run prints; without one each refuses
+(`clear needs a non-empty --reason`).
+
+```
+tools/sigsum-monitor clear --state <dir> <key> --reason "<text>"
+tools/sigsum-monitor drop-spool --state <dir> <node> --to <gen>:<offset> --reason "<text>"
+tools/sigsum-monitor reanchor --state <dir> <node> --to <gen>:<offset> --reason "<text>"
+```
+
+- **`clear <key>`** removes one finding (its id), one pending acceptance
+  (its id), one standing cause (its exact key, as the `CAUSE` line prints
+  it) or one unverified stream of a conflict (its id).
+  - It prints `sigsum-monitor: cleared <key>`.
+  - `clear: no finding <key> (nor a pending acceptance, standing cause or
+    conflict stream)`: the key must match exactly. Part of a key, or
+    another node's key, clears nothing.
+  - `clear: stream <id> of gateway <node> verified past the conflict;
+    only an unverified stream is cleared`: the run decides between
+    verified streams, never the custodian.
+  - A cleared `unrebuilt` is not raised again.
+- **`drop-spool <node> --to <gen>:<offset>`** moves the node's read
+  position forward to the start of a line the spool holds. The bytes
+  before it are given up unread.
+  - Use it when the next boot is the direct successor of the anchor's
+    boot and only the stretch between them cannot verify. If whole boots
+    are missing, what follows is still a `gap`: use `reanchor`.
+  - It prints `sigsum-monitor: gateway <node>'s spool is read from
+    <gen>:<offset> (was <gen>:<offset>)`.
+  - `drop-spool: --to … is not in gateway <node>'s spool at or past its
+    read position <gen>:<offset>` and `… is not at the start of a line`:
+    the position is wrong; nothing moved.
+  - `drop-spool: gateway <node> has 2 spool streams, not one (clear a
+    conflict first)`.
+- **`reanchor <node> --to <gen>:<offset>`** recovers a gap: it starts
+  the chain again at a boot that begins at that position.
+  - The boot is verified from its seq 0 to its last signed checkpoint
+    with `audit-verify --fresh-boot` and the stored anchor: the same TPM
+    (srk) as the anchor, a reset count above the anchor's, a signed first
+    checkpoint. Its lines feed the floor and `status`, so an acceptance
+    or a BelowFloor in it is not lost.
+  - It prints `sigsum-monitor: gateway <node> re-anchored at
+    <gen>:<offset>` and records a `discontinuity` finding with the
+    reason. The boots between the old anchor and this one are unknown,
+    and stay so: that is what the finding says. Review it, then `clear`
+    it.
+  - `reanchor: the spool from <gen>:<offset> holds no signed checkpoint
+    yet`: wait until the boot's first checkpoint has shipped.
+  - `reanchor: audit-verify --fresh-boot refused the boot at
+    <gen>:<offset>: …`: the position is not a boot's seq 0 line, the boot
+    is on another TPM, its reset is not above the anchor's, or a line in
+    it does not verify. Nothing changed.
+  - `reanchor: gateway <node> has no anchor line yet`: nothing of this
+    node was ever verified; there is no gap to recover.
+- **`<gen>:<offset>`** is a generation of the gateway's console log and a
+  byte offset in that generation's file, header line included
+  ([host.md](host.md), "Running it"). A `gap` or `failed` cause prints the
+  node's read position in that form. No tool lists the boots a spool
+  holds yet: find the line that starts the boot (its `seq=0` line) in the
+  generation's file on the gateway host, or in the bytes under
+  `<dir>/spool/<node>/`.
 
 A node re-keyed or re-provisioned is enrolled again ("Moving a fleet to
 M10" and "Provisioning a node"):
 
-- a new `audit.pub` on the same TPM, after the old key's last capture
-  passed and no capture is waiting, and before the first capture under
-  the new key: `tools/sigsum-monitor enrol --state <dir> <node> --pub <new audit.pub> --rotate`.
-  Pending acceptances do not block it: they keep being judged. The first
-  boot under the new key must be a successor of the anchor (the next TPM
-  Reset with Restart 0, or the same Reset with the next Restart), so the
-  first capture under the new key starts at that boot's seq 0, not after
-  the anchor; the old boot's lines after the anchor stay with the SIEM;
-- after a re-provisioning (`TPM2_Clear`), every capture before it
-  examined (a capture that does not resume is dropped first; captures
-  waiting behind a FAILED one are recorded as findings):
+- a new `audit.pub` on the same TPM, after a run has verified the old
+  key's last signed checkpoint, and before the first boot under the new
+  key ships: `tools/sigsum-monitor enrol --state <dir> <node> --pub <new audit.pub> --rotate`.
+  It refuses while the spool holds a signed checkpoint past the anchor
+  (`enrol --rotate: the spool holds a signed checkpoint past the anchor;
+  run first`). Pending acceptances do not block it: they keep being
+  judged. The first boot under the new key must be a successor of the
+  anchor (the next TPM Reset with Restart 0, or the same Reset with the
+  next Restart), and is read from its seq 0;
+- after a re-provisioning (`TPM2_Clear`), once a run has examined every
+  segment received before it (`enrol --reprovision: segments received
+  since the last run are not examined; run first`):
   `tools/sigsum-monitor enrol --state <dir> <node> --pub <audit.pub> --reprovision <node>.record --record-sigs <sig1> <sig2>`.
-  It records a discontinuity finding to review and clear. Receive the
-  first capture under the new record only after this.
+  It discards the spool, keeps the floor, the last acceptance and the
+  standing causes, and records a `discontinuity` finding to review and
+  clear (and a `failed-spool` one when the last stretch had FAILED).
 
 ### Moving a fleet to M10
 
@@ -629,27 +769,216 @@ and the same slot satisfies it (I5.1). Do not rewrite its slots.
 
 ### Code patches
 
-A code patch uses the same procedure, with `release_seq` as the version:
+A code patch is a new release, N+1, over the running release N. It is
+never a reflash alone: the source is signed first, and the release is
+logged, acked, rebuilt and fenced (M11 D18, D11, D13). The steps, in
+order; who runs each is in brackets. With the hosts of the first
+deployment, the commands are those of [deploy.md](deploy.md) and
+[host.md](host.md).
 
-1. Raise `RELEASE_SEQ` in `crates/release-seq/src/lib.rs`, build, package
-   each node and `make release KEYS=<dir> PKG=<package> OUT=<dir>`.
-   `release.py` signs the source's value; check-pins P30 keeps it the only
-   source. Log the release and attach its proof ("Logging a release"
-   below), then `make release-verify PUB=<dir> REL=<dir>`, which refuses a
-   release without one. The owner acks it to the monitor.
-2. Roll the release out as above; the version check is
-   `policy: release_seq=<new>`.
-3. To fence the old release (D5): issue a bundle whose `min_release` is the
-   new `release_seq`, after every node runs the new release. A node
-   reflashed with an older release then keeps its parsing PDs closed
-   (`unavailable reason=BelowFloor`), and the floor cannot be rolled back
-   because it rides on the bundle's counter. The NIC drivers stay outside
-   that barrier (RM8-8).
+1. **Review and sign the source** [the owner]. The commit to release, X,
+   raises `RELEASE_SEQ` in `crates/release-seq/src/lib.rs`: `release.py`
+   signs the source's value, and check-pins P30 keeps it the only source.
+   - The owner reviews the diff from the last tag they verified to X. For
+     the first M11 release that base is the v0.3.0 tag object on the
+     signed pre-M11 list, never a base someone proposes. A prepared
+     summary helps; the review is the owner's.
+   - The owner signs the tag of X with the YubiKey key.
+   - From here on, no owner host (the key host, the monitor host, the
+     rebuilder) runs anything from a checkout before deploy.md's
+     signed-source steps have checked that tag on that host, in a new
+     clone. GitHub's "Verified" badge is not that check (host.md, "The
+     signed tag").
+2. **Package** [the gateway host's session, then root]. In the node
+   directory, set N's package aside (`mv pkg pkg.old` and `mv pkg-public
+   pkg-public.old`), then package the node again at X, against the
+   provisioning outputs it already has:
 
-A bad release is recovered by fixing forward (`release_seq + 1`), or by a
-two-person-approved bundle that lowers `min_release` so the older release
-may run again: rolling back is a signed decision, never a reflash alone.
-The older release still needs a package sealed to its own PCRs.
+   ```
+   tools/nodehost-docker package <NODEDIR> --keys-pub <keys-pub> --pin-file <roster.sha256> --provisioned <provisioned>
+   ```
+
+   - No provisioning: the TPM, its SRK and the node's keys stay. The
+     package needs the node's four secrets blobs ("Provisioning a node",
+     step 5).
+   - As root, at X: `host-setup build --pin-file <roster.sha256>
+     --expect-commit X`, which `upgrade` requires.
+   - Hand `<NODEDIR>/pkg-public` to the key host.
+3. **Release, log, ack** [the key host, then the monitor custodian].
+   `keyhost release` and `keyhost log-release` as in deploy.md step 8
+   (on a fleet with separate custodians: `make release KEYS=<dir>
+   PKG=<package> OUT=<dir>`, "Logging a release", then `make
+   release-verify PUB=<dir> REL=<dir>`, which refuses a release without
+   a proof). Then the ack, on the monitor host:
+
+   ```
+   tools/sigsum-monitor ack --state <dir> <release dir> <ack.sig>
+   ```
+
+   It prints `sigsum-monitor: acked release checksum <hex>`. Until then
+   the release's log entry is an `unaccounted` finding. The ack starts
+   the release's seven days of rebuild grace.
+4. **Rebuild** [the rebuilder]: "Rebuilds" below. It can run at any time
+   after the ack, but step 6 waits for it: `status` must show the release
+   with `match=yes`.
+5. **Upgrade** [root on the gateway host]: `host-setup upgrade` (host.md,
+   "Upgrade"). The gateway restarts into N+1.
+   - On the monitor, after the next tick: `status` shows `last_accepted:
+     … release_seq=<N+1>` for the node.
+   - The restart left an `unverified-tail` cause; `clear` it by its key.
+   - With more than one node, roll out as above: drain, upgrade, check,
+     rejoin, one node or one HA-sized batch at a time.
+6. **Retire N's package** [the owner, then the gateway host's session].
+   The owner signs a status export of a tick that shows both N+1
+   accepted and its rebuild matched (`ssh-keygen -Y sign -f <the YubiKey
+   key> -n kozane-evidence <status.json>`). The session then runs, on the
+   host itself and not in the container, from its checkout at X:
+
+   ```
+   tools/nodehost retire-package <NODEDIR> --status <status.json>
+   ```
+
+   - It prints `nodehost: retired pkg.old, pkg-public.old: gateway <node>
+     accepted release_seq <n>, release <checksum> of <commit> rebuilt
+     with a match`.
+   - It keeps both directories and exits 1 otherwise: `… last accepted
+     under release_seq <m>, not this tree's <n>; the package set aside is
+     kept`; `… holds no release of commit <commit> with a counted rebuild
+     match; the package set aside is kept`; `--status <file> is not
+     signed by github.com@jpng.jp under kozane-evidence`; or an export
+     older than the last one it took.
+   - Until then N's package is the only way back to N, and stays.
+7. **Check the refusal** [root on the gateway host]. `kozane-vm
+   pin-firmware <N's release directory>` must refuse with `release_seq
+   <N> is below the pinned <N+1>`, and `sha256sum /etc/kozane/firmware.pin`
+   must print the same digest before and after.
+8. **Fence N** (D5; M11 D13) [the approvers and signer, then root on the
+   gateway host]. After every node runs N+1, issue a bundle whose
+   `min_release` is N+1's `release_seq` ("Issuing a policy change"; on a
+   single key host, `keyhost sign` and `keyhost log-bundle`), and write
+   its slot with `host-setup write-slot` (host.md, "Fencing the old
+   release"), never by hand.
+   - The fence holds once `status` shows that version accepted under
+     N+1's `release_seq`. The restart leaves another `unverified-tail`
+     cause to clear.
+   - A node booted on N afterwards keeps its parsing PDs closed
+     (`unavailable reason=BelowFloor`), and the floor cannot be rolled
+     back because it rides on the bundle's counter. The NIC drivers stay
+     outside that barrier (RM8-8).
+   - The monitor reports that boot as a `below-floor` finding when its
+     console reaches the spool, and as a `gap` when it was booted outside
+     the capture.
+
+A bad release is recovered by fixing forward (`release_seq + 1`, these
+steps again), or by a two-person-approved bundle that lowers
+`min_release` so the older release may run again: rolling back is a
+signed decision, never a reflash alone. The older release still needs a
+package sealed to its own PCRs.
+
+## Rebuilds
+
+A rebuild shows that a logged release is what its commit builds (M11
+D14–D17). A rebuilder builds the release's commit again in a container
+with no network and no key, compares the result with the signed manifest
+field by field, signs an attestation of the outcome and logs it. The
+monitor counts a `match` and reports a release that has none. It is
+detection only: no gateway asks for an attestation (SC64). In the first
+deployment the rebuilder is the owner on another host, which is not an
+independent party (RM11-2).
+
+**Once per rebuilder.** On the rebuilder host, from a checkout verified
+by deploy.md's signed-source steps, with a key directory outside it:
+
+```
+tools/rebuild init <KEYDIR> --domain <domain>
+```
+
+- It prints `rebuilder signing key SHA256:… (<file>)`, `rebuilder
+  submitter key SHA256:… (<file>)` and `TXT _sigsum_v1.<domain> = <hex>`.
+- Whether the rebuilder's submitter key can use the fleet's domain token
+  or needs a domain of its own is not settled yet (M11 probe P5): settle
+  it before the first attestation is logged.
+- The monitor custodian enrols both public keys, with the two
+  fingerprints read across from the rebuilder host, apart from the files:
+
+```
+tools/sigsum-monitor enrol-rebuilder --state <dir> <name> --pub <rebuilder.pub> --pub-fingerprint <its fingerprint> --submitter <sigsum-submitter.pub> --submitter-fingerprint <its fingerprint>
+```
+
+- It prints `sigsum-monitor: enrolled rebuilder <name>: signing key
+  <fingerprint>, submitter key <fingerprint>`, and watches the submitter
+  key from then on. A key whose fingerprint differs is refused (`…has
+  fingerprint <got>, not the compared <given>`), and so is a name or a
+  key enrolled before.
+
+**Each release**, after its ack. On the rebuilder host, from the verified
+checkout X, clean, with the dev image that the signed-source steps built
+from X, named by its image ID:
+
+```
+tools/rebuild --release <release> --release-pub <release-pub> --inputs <inputs> --image <image id> --keys <KEYDIR> --work <work>
+```
+
+- `--release` and `--release-pub` are the key host's hand-off. `--inputs`
+  holds the release's `image.toml` and the files it names. `--work` must
+  not exist.
+- It refuses before it builds anything when the release does not verify,
+  X has uncommitted changes, the manifest's commit is neither an ancestor
+  of X nor of a tag on the signed pre-M11 list, the build inputs that
+  must be equal differ between that commit and X, or `--image` is a tag
+  and not an ID.
+- It prints the attestation, then `rebuild: wrote <work>/attestation and
+  its signature; …`. The attestation is six lines: `kozane-rebuild-v1`,
+  `manifest_sha256=`, `commit=`, `result=match` or
+  `result=mismatch:<manifest field>`, `image=sha256:…`, and `ct=pass` or
+  `ct=fail`, the rebuilder's own `make ct`.
+- A difference is attested, not refused: a `mismatch` is the finding the
+  rebuild exists to make.
+
+Check it, then log it under the rebuilder's own submitter key:
+
+```
+tools/rebuild verify --attestation <work>/attestation --sig <work>/attestation.sig --pub <KEYDIR>/rebuilder.pub --manifest <release>/manifest
+tools/sigsum-submit --rebuild <work> --keys-pub <KEYDIR>/rebuilder.pub --config <KEYDIR>/sigsum-submit.toml --out <attestation.proof>
+```
+
+- `rebuild verify` prints the fields and `rebuild: the attestation
+  verifies: a match with CT pass`, exit 0. Anything else authentic exits
+  1: `rebuild: the attestation verifies, but it is not a counted match
+  (<result>, ct=<pass|fail>)`.
+- `sigsum-submit --rebuild` checks the signature before it logs
+  anything. A non-zero exit means nothing is assumed logged; run it
+  again.
+
+Hand the attestation, its signature and its proof to the monitor
+custodian:
+
+```
+tools/sigsum-monitor receive-attestation --state <dir> <attestation> <attestation.sig> <attestation.proof>
+```
+
+- `sigsum-monitor: attestation <leaf> from rebuilder <name> for release
+  <checksum>: counted`, exit 0: `status` now shows the release with
+  `match=yes`.
+- `… not counted`, exit 1, with a `mismatch` or a `ct-fail` finding
+  (below). Its log entry is accounted for all the same.
+- A refusal is exit 2 and changes nothing; the log entry then stays an
+  `unaccounted` finding. It is refused unless the attestation parses,
+  names an acked release's manifest and that manifest's commit, verifies
+  under an enrolled rebuilder's signing key, and carries a proof under
+  that same rebuilder's submitter key which both verifiers accept.
+
+What the monitor reports:
+
+| Finding | Meaning | What to do |
+|---|---|---|
+| `unrebuilt` | an acked release has no counted match seven days after its ack (a migrated ack: after the migrate) | rebuild it. It goes when a match is counted |
+| `mismatch` | a rebuild differs from the signed manifest in the named field | treat the release as not built from its source until the difference is explained |
+| `ct-fail` | the rebuilder's `make ct` failed at that commit; the match is not counted | find out whether the source or the rebuilder is at fault before relying on the release |
+
+The first deployment's release 2 was made before M11. It is rebuilt at
+its own commit all the same: that commit is an ancestor of the v0.3.0 tag
+on the signed pre-M11 list.
 
 ## Recovery
 
@@ -781,12 +1110,11 @@ anchored:
   (`audit-verify` notes it): keep that tail from the previous capture.
 - After a re-provisioning, the next capture starts again with
   `--from-provisioning` and the new record.
-- Every capture also goes to the monitor, at least once a day and in the
-  order taken, exactly as verified here:
-  `tools/sigsum-monitor receive --state <dir> <node> <capture>` on the monitor
-  host. The monitor keeps its own chain anchor, which moves with each
-  capture that passes, as the SIEM's does. More than 24 h without one is
-  the monitor's exit 2.
+- The monitor does not take captures from the SIEM any more (M11). The
+  gateway host's shipper sends it the console as segments, and it keeps
+  its own chain anchor, which moves with each stretch that passes, as the
+  SIEM's does. More than four checkpoint intervals without a verified
+  signed checkpoint is the monitor's `waiting` cause.
 - After a key rotation (`--anchor-pub`), the first capture under the new
   key starts at the new boot's seq 0; the old boot's lines after the
   anchor stay with the SIEM, unverifiable.
@@ -864,7 +1192,8 @@ Who connected, from where, and when (C12):
 - **RM10-3** Both logs and all three witnesses of the pinned policy share
   one parent company: the quorum is not independent of the logs.
 - **RM10-4** Detection needs the monitor run, on a host the signers
-  cannot write.
+  cannot write. M11 makes the run a service with a heartbeat; what stays
+  is RM11-3 and the missed-heartbeat alarm of the alert service.
 - **RM10-5** The DNS token is static and replayable: a captured one can
   burn the quota until the key is rotated.
 - **RM10-6** A log or witness outage stops every new bundle, revocations
@@ -872,6 +1201,19 @@ Who connected, from where, and when (C12):
 - **RM10-7** A host administrator with the signing keys and the old
   package can boot a pre-M10 image, which accepts unlogged bundles;
   M10 neither prevents nor reliably detects it.
+
+- **RM11-1** Root on the gateway host can withhold the latest boot's
+  tail, or a whole boot together with a swtpm rollback: treat an
+  unexplained `unverified-tail` or `gap` as that.
+- **RM11-2** The rebuilder is the owner on another host: a `match` shows
+  the build is repeatable, not that a second party saw it.
+- **RM11-3** While the notifier is down, alerts are lost until the alert
+  service's missed-heartbeat alarm fires: keep that alarm on.
+- **RM11-4** The automated session can push to GitHub: no owner host runs
+  or trusts a checkout before the signed-tag check.
+- **RM11-5** Keys and state made before M11, the tree up to v0.3.0 and
+  release 2's code are trusted on procedure, not under the signed-tag
+  check.
 
 The first production deployment ([M10 deploy plan](../archive/review/kozane-m10-deploy-plan.md),
 [deploy.md](deploy.md)) adds its own:

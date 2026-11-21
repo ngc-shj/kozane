@@ -13,7 +13,16 @@ stops production; what runs here is everything that judges it:
   release.py verify's (N's and X's), host-setup upgrade's and write-slot's
   lines, the console log's counter and sidecars, retire-package's
   refusals, pin-firmware's refusal, migrate's runs, the monitor's status
-  export, `git worktree list --porcelain`;
+  export, `git worktree list --porcelain`; and legs 2-5 and 7's: N's
+  console below the floor and the monitor's finding, the gap and its
+  reanchor, tools/rebuild's attestation fields and the monitor's receipt,
+  retire-package's removal, the loopback's probe lines, monitorhost
+  install's WSL line, the shipper's journal, the monitor's CAUSE lines,
+  and the payloads kozane-notify posts (monitorhost's `normalise`);
+- the later legs' own pieces: the build container's inputs (image.toml's
+  named files, never the node directory's secrets), N's boot moving the
+  prefix's swtpm state and console log under its own root and back, the
+  tick's monitor stand-in and the notification stub, run for real;
 - N's pins (T122): an artifact with one byte changed, or missing, refused;
 - the test log: the stand-in's proofs and the files the monitor reads are
   one log (each proof's root is that log's at its size);
@@ -326,6 +335,394 @@ def leg_cases() -> list:
     return out
 
 
+# SYNTHETIC transcripts of legs 2-5 and 7, in the forms the phases write them.
+ID = "0123456789abcdef"
+BELOW_OK = ("n_console=policy: unavailable reason=BelowFloor current=1 lost=0\nn_accepted=\nrun_exit=1\n"
+            f"finding=FINDING {ID} below-floor: gateway gw1 boot=4 seq=9: policy unavailable below its floor "
+            "(BelowFloor)\n")
+REANCHOR_OK = ("n_console=yes\ngap=CAUSE gap - gateway gw1: 3:61 does not resume at the chain anchor\nto=3:61\n"
+               "reanchor_exit=0\nreanchor=sigsum-monitor: gateway gw1 re-anchored at 3:61\nrun_after_exit=1\n"
+               f"gap_after=\ndiscontinuity=FINDING {ID} discontinuity: gateway gw1 re-anchored at 3:61 (boot=6 reset=3 "
+               "restart=0): rehearsal: N booted outside the capture\n")
+REBUILD_OK = (f"rebuild_exit=0\nrebuild=kozane-rebuild-v1 ...\nresult=match\nct=pass\ncommit={COMMIT}\nsubmit_exit=0\n"
+              "submit=sigsum-submit: proof for message ab in /w/rebuild/proof\nenrol_exit=0\n"
+              "enrol=sigsum-monitor: enrolled rebuilder rehearsal: signing key SHA256:a, submitter key SHA256:b\n"
+              "receive_exit=0\nreceive=sigsum-monitor: attestation ab from rebuilder rehearsal for release cd: counted\n"
+              "status_match=yes\n")
+RETIRED_OK = "nodehost: retired pkg.old, pkg-public.old: gateway gw1 accepted release_seq 3, release cd matched\n"
+PROBES_OK = "".join(f"probe {name} result={want}\n" for name, want in RD.LOOPBACK_PROBES.items())
+INSTALL_OK = (f"monitorhost: the WSL check (S41) is not run under a prefix: {PREFIX_}\n"
+              f"monitorhost: the inbox under {PREFIX_} has no filesystem of its own: no quota under a prefix\n"
+              f"monitorhost: install done under {PREFIX_}\n")
+ROTATIONS_OK = "removed=4,5\nship_result=success\ntick_result=success\ninbox_left=0\nshipper_gen=6\nmonitor_gen=6\n"
+TAIL = "CAUSE unverified-tail gw1:7:3:1 gateway gw1: the anchor's boot ended with lines no signed checkpoint covers"
+CUT_OK = f"boot_before=6\nboot_after=7\ncauses={TAIL}\n"
+CLEARED_OK = (f"key=gw1:7:3:1\nbefore={TAIL}\nclear_exit=0\nclear=sigsum-monitor: cleared gw1:7:3:1\n"
+              "after=CAUSE lagging - gateway gw1: 3 lines in 600 s\n")
+DROP_OK = "drop_exit=0\ndrop=sigsum-monitor: gateway gw1's spool is read from 7:4096 (was 7:4096)\nafter=\n"
+KNOWN_OK = ("ship_result=exit-code\nship=capture-ship: the inbox did not acknowledge (exit 255): Host key verification "
+            "failed.\nstate_kept=yes\ninbox_new=0\nrestored_result=success\n")
+TICK_OK = {
+    "heartbeat": "result=success\ndeliveries=1\ntoken=yes\nstub_status=204\n"
+                 "payload=kozane-monitor v1 kind=heartbeat exit=0 items=0 dropped=0\n",
+    "finding": "result=success\ndeliveries=1\ntoken=yes\nstub_status=204\n"
+               f"payload=kozane-monitor v1 kind=alert exit=1 items=1 dropped=0 | finding {ID} new -\n",
+    "waiting": "result=success\ndeliveries=1\ntoken=yes\nstub_status=204\n"
+               "payload=kozane-monitor v1 kind=alert exit=2 items=1 dropped=0 | cause waiting new gw1\n"}
+NOTIFIER_OK = ("result=exit-code\nstate_kept=yes\nafter_result=success\nafter_deliveries=1\ndeliveries=1\ntoken=yes\n"
+               "stub_status=503\npayload=kozane-monitor v1 kind=heartbeat exit=0 items=0 dropped=0\n")
+ONFAILURE_OK = ("result=success\ntick_result=signal\ndeliveries=1\ntoken=yes\nstub_status=204\n"
+                "payload=kozane-monitor v1 kind=alert exit=other items=1 dropped=0 | cause tick-failed new -\n")
+
+
+def later_leg_cases() -> list:
+    """M11 plan C8's legs 2 (N below the floor), 3, 4, 5 and 7 on their
+    transcripts: each check's allow, and one deny per thing it requires."""
+    out = []
+
+    def allow(name, fn, *args):
+        why = fails(fn, *args)
+        out.append((f"allow: {name}", why is None, why or ""))
+
+    def denies(check, fn, ok, cases, *args):
+        for name, old, new, needle in cases:
+            assert old in ok, (check, old)
+            why = fails(fn, ok.replace(old, new), *args)
+            out.append((f"deny: {check}: {name}", why is not None and needle in why, why or "passed"))
+
+    allow("below-floor: N says BelowFloor, accepts nothing, and the monitor raises the finding (C5)",
+          RD.assert_below_floor, BELOW_OK)
+    denies("below-floor", RD.assert_below_floor, BELOW_OK, (
+        ("N's console without the BelowFloor line", "reason=BelowFloor", "reason=NoSlot", "shows no `policy: unavailable"),
+        ("N accepted a bundle", "n_accepted=\n", "n_accepted=policy: accepted version=1 slot=B lost=0\n",
+         "accepted a bundle below the floor"),
+        ("the monitor's run without a finding", "run_exit=1", "run_exit=0", "exited '0'"),
+        ("another finding than BelowFloor", "(BelowFloor)", "(NoSlot)", "raised no BelowFloor finding")))
+
+    allow("reanchor: the unseen boot's gap, recovered at the next boot's start, on record (F39)", RD.assert_reanchor,
+          REANCHOR_OK, "gw1")
+    denies("reanchor", RD.assert_reanchor, REANCHOR_OK, (
+        ("N's unseen boot never reached its policy line", "n_console=yes", "n_console=no", "outside the capture"),
+        ("no gap after the unseen boot", "gap=CAUSE gap - gateway", "gap=CAUSE lagging - gateway", "raised no gap"),
+        ("reanchor refused", "reanchor_exit=0", "reanchor_exit=2", "reanchor exited '2'"),
+        ("re-anchored somewhere else", "reanchor=sigsum-monitor: gateway gw1 re-anchored at 3:61",
+         "reanchor=sigsum-monitor: gateway gw1 re-anchored at 2:0", "reanchor exited '0'"),
+        ("the gap still there", "gap_after=\n", "gap_after=CAUSE gap - gateway gw1: 3:61\n", "the run after reanchor"),
+        ("no discontinuity on record", " discontinuity: ", " downgrade: ", "no discontinuity finding")), "gw1")
+
+    allow("rebuild-attested: a match with CT pass at X, logged, received and counted (C6, C7, D17)",
+          RD.assert_rebuild, REBUILD_OK, COMMIT)
+    denies("rebuild-attested", RD.assert_rebuild, REBUILD_OK, (
+        ("the rebuild failed", "rebuild_exit=0", "rebuild_exit=1", "rebuild exited '1'"),
+        ("a mismatch", "result=match", "result=mismatch:firmware_sha256", "'result': 'mismatch:firmware_sha256'"),
+        ("CT failed", "ct=pass", "ct=fail", "'ct': 'fail'"),
+        ("another commit", f"commit={COMMIT}", f"commit={'2' * 40}", "not a match with CT pass at"),
+        ("nothing logged", "submit_exit=0", "submit_exit=1", "submit exited '1'"),
+        ("the rebuilder not enrolled", "enrol_exit=0", "enrol_exit=2", "enrol exited '2'"),
+        ("the attestation refused", "receive_exit=0", "receive_exit=2", "receive exited '2'"),
+        ("received but not counted", ": counted\n", ": not counted\n", "did not count the attestation"),
+        ("the export without the match", "status_match=yes", "status_match=no", "match='no'")), COMMIT)
+
+    allow("retire-at-3: N's package removed once N+1 is accepted and rebuilt (D11, T51)", RD.assert_retired,
+          RETIRED_OK, 0, True)
+    for name, text, rc, gone, needle in (
+            ("refused", RETIRE_UNMATCHED, 1, False, "retire-package exited 1"),
+            ("exit 0 without the retirement line", "nodehost: nothing to retire\n", 0, True, "printed no retirement"),
+            ("retired at another release_seq", RETIRED_OK.replace("release_seq 3", "release_seq 2"), 0, True,
+             "printed no retirement at release_seq 3"),
+            ("the package still there", RETIRED_OK, 0, False, "left the package set aside")):
+        why = fails(RD.assert_retired, text, rc, gone)
+        out.append((f"deny: retire-at-3: {name}", why is not None and needle in why, why or "passed"))
+
+    allow("loopback-deny: the forced command, no pty or forward, writes only in the inbox, no notifier (C2)",
+          RD.assert_loopback_deny, PROBES_OK)
+    for name, got in (("shell", "shell"), ("pty", "other-0"), ("forward", "other-0"), ("write-home", "ok"),
+                      ("write-mon", "ok"), ("write-etc", "ok"), ("write-prefix", "ok"), ("write-segments", "EACCES"),
+                      ("notify-socket", "absent"), ("notify-inbox", "ok")):
+        why = fails(RD.assert_loopback_deny, PROBES_OK.replace(f"probe {name} result={RD.LOOPBACK_PROBES[name]}\n",
+                                                              f"probe {name} result={got}\n"))
+        out.append((f"deny: loopback-deny: probe {name} giving {got}", why is not None and f"probe {name} gave" in why,
+                    why or "passed"))
+    why = fails(RD.assert_loopback_deny, PROBES_OK.replace("probe pty result=refused\n", ""))
+    out.append(("deny: loopback-deny: a probe that never ran", why is not None and "probe pty gave None" in why,
+                why or "passed"))
+
+    allow("wsl-check: install under the prefix says once that the WSL check was not run (S41)", RD.assert_wsl,
+          INSTALL_OK, 0, PREFIX_)
+    for name, text, rc, needle in (
+            ("install failed", INSTALL_OK, 1, "monitorhost install exited 1"),
+            ("no WSL line", INSTALL_OK.replace("is not run under a prefix", "passed"), 0, "does not say once"),
+            ("the line for another prefix", INSTALL_OK.replace(f"prefix: {PREFIX_}\n", "prefix: /opt/kozane-rehearsal-2\n"),
+             0, "does not say once")):
+        why = fails(RD.assert_wsl, text, rc, PREFIX_)
+        out.append((f"deny: wsl-check: {name}", why is not None and needle in why, why or "passed"))
+
+    allow("ship-rotations: two generations shipped to their ends and removed, the inbox emptied (C1)",
+          RD.assert_rotations, ROTATIONS_OK)
+    denies("ship-rotations", RD.assert_rotations, ROTATIONS_OK, (
+        ("one generation removed", "removed=4,5", "removed=4", "not two or more in order"),
+        ("a generation skipped", "removed=4,5", "removed=3,5", "not two or more in order"),
+        ("the shipper's unit failed", "ship_result=success", "ship_result=exit-code", "the shipper's unit ended"),
+        ("the tick's unit failed", "tick_result=success", "tick_result=exit-code", "the tick's 'exit-code'"),
+        ("an entry left in the inbox", "inbox_left=0", "inbox_left=2", "still holds '2' entries"),
+        ("the monitor behind the shipper", "monitor_gen=6", "monitor_gen=5", "the monitor's stream at '5'"),
+        ("the shipper still at a removed generation", "shipper_gen=6\nmonitor_gen=6", "shipper_gen=5\nmonitor_gen=5",
+         "not past the removed 5")))
+
+    allow("ship-reboot-cut: the next boot verified, an unverified tail standing (D5)", RD.assert_reboot_cut, CUT_OK)
+    denies("ship-reboot-cut", RD.assert_reboot_cut, CUT_OK, (
+        ("the same boot", "boot_after=7", "boot_after=6", "not to a later boot"),
+        ("no acceptance at all", "boot_after=7", "boot_after=-1", "not to a later boot"),
+        ("a gap", "causes=CAUSE unverified-tail gw1:7:3:1", "causes=CAUSE gap -", "raised gap"),
+        ("a failed cut", "causes=CAUSE unverified-tail gw1:7:3:1", "causes=CAUSE failed -", "raised failed")))
+
+    allow("ship-cleared: the standing cause cleared by its key and gone from the next run (D2)", RD.assert_cleared,
+          CLEARED_OK)
+    denies("ship-cleared", RD.assert_cleared, CLEARED_OK, (
+        ("no standing cause arose", f"before={TAIL}", "before=", "no standing unverified-tail cause arose"),
+        ("clear refused", "clear_exit=0", "clear_exit=2", "clear exited '2'"),
+        ("another key cleared", "clear=sigsum-monitor: cleared gw1:7:3:1", "clear=sigsum-monitor: cleared gw1:6:3:0",
+         "clear exited '0'"),
+        ("the cause still reported", "after=CAUSE lagging - gateway gw1: 3 lines in 600 s", f"after={TAIL}",
+         "still reported")))
+
+    allow("ship-drop-spool: the read position set at a line start, the next run without a gap (D5)",
+          RD.assert_drop_spool, DROP_OK, "gw1")
+    denies("ship-drop-spool", RD.assert_drop_spool, DROP_OK, (
+        ("drop-spool refused", "drop_exit=0", "drop_exit=2", "drop-spool exited '2'"),
+        ("another gateway's spool", "gateway gw1's spool", "gateway gw2's spool", "drop-spool exited '0'"),
+        ("the read position moved back", "from 7:4096 (was 7:4096)", "from 6:0 (was 7:4096)", "moved the read position back"),
+        ("a gap after it", "after=\n", "after=CAUSE gap - gateway gw1\n", "raised gap")), "gw1")
+
+    allow("ship-known-hosts: another host key refused, the offset kept, then shipping again (D4)",
+          RD.assert_known_hosts, KNOWN_OK)
+    denies("ship-known-hosts", RD.assert_known_hosts, KNOWN_OK, (
+        ("the shipper succeeded", "ship_result=exit-code", "ship_result=success", "that is not pinned"),
+        ("failed for another reason", "Host key verification failed", "Connection refused", "another reason than the host key"),
+        ("the offset moved", "state_kept=yes", "state_kept=no", "moved the offset"),
+        ("a segment reached the inbox", "inbox_new=0", "inbox_new=1", "reached the inbox"),
+        ("not shipping with the pin restored", "restored_result=success", "restored_result=exit-code",
+         "with the pin restored")))
+
+    for kind, name in (("heartbeat", "a clean run is one heartbeat"), ("finding", "a new finding is one alert marked new"),
+                       ("waiting", "the clock past WAIT is an exit-2 alert naming waiting")):
+        allow(f"tick-{kind}: {name} (C2)", RD.assert_tick, TICK_OK[kind], kind)
+        denies(f"tick-{kind}", RD.assert_tick, TICK_OK[kind], (
+            ("the tick's unit failed", "result=success", "result=exit-code", "the tick's unit ended"),
+            ("two notifications", "deliveries=1", "deliveries=2", "got '2' notifications"),
+            ("no token", "token=yes", "token=no", "did not carry the token")), kind)
+    denies("tick-heartbeat", RD.assert_tick, TICK_OK["heartbeat"], (
+        ("an alert", "kind=heartbeat exit=0 items=0", "kind=alert exit=2 items=1", "not one `kozane-monitor v1 kind=heartbeat"),),
+        "heartbeat")
+    denies("tick-finding", RD.assert_tick, TICK_OK["finding"], (
+        ("a heartbeat", "kind=alert exit=1", "kind=heartbeat exit=0", "not one `kozane-monitor v1 kind=alert exit=1"),
+        ("the finding marked standing", f"finding {ID} new -", f"finding {ID} standing -", "holds no `finding")), "finding")
+    denies("tick-waiting", RD.assert_tick, TICK_OK["waiting"], (
+        ("exit 1", "kind=alert exit=2", "kind=alert exit=1", "not one `kozane-monitor v1 kind=alert exit=2"),
+        ("another cause", "cause waiting new gw1", "cause lagging new gw1", "holds no `cause waiting")), "waiting")
+
+    allow("tick-notifier: the service's 5xx fails the tick, which keeps its state; the next delivers (T50)",
+          RD.assert_notifier, NOTIFIER_OK)
+    denies("tick-notifier", RD.assert_notifier, NOTIFIER_OK, (
+        ("the stub answered 2xx", "stub_status=503", "stub_status=204", "not 503 to one with the token"),
+        ("the request never arrived", "deliveries=1", "deliveries=0", "not 503 to one with the token"),
+        ("the tick exited 0 on a refused notification", "result=exit-code", "result=success",
+         "though the service refused"),
+        ("the tick recorded the refused notification", "state_kept=yes", "state_kept=no", "recorded a notification"),
+        ("the next tick failed too", "after_result=success", "after_result=exit-code", "the next tick ended")))
+
+    allow("tick-onfailure: the killed tick's unit fails and OnFailure= sends tick-failed (T59)", RD.assert_onfailure,
+          ONFAILURE_OK)
+    denies("tick-onfailure", RD.assert_onfailure, ONFAILURE_OK, (
+        ("the tick ended by itself", "tick_result=signal", "tick_result=success", "not by its signal"),
+        ("no alert", "deliveries=1", "deliveries=0", "got '0' notifications"),
+        ("the handler's unit failed", "result=success\n", "result=exit-code\n", "the tick's unit ended 'exit-code'"),
+        ("another alert than tick-failed", "cause tick-failed new -", "cause other new -", "holds no `cause tick-failed")))
+
+    users, groups = [RD.MH.REHEARSAL_INBOX], [RD.MH.REHEARSAL_INBOX, RD.MH.REHEARSAL_CLIENTS]
+    passwd, group = "root:x:0:0::/root:/bin/sh\n", "root:x:0:\nkvm:x:993:\n"
+    allow("accounts-removed: no manifest account or group is left", RD.assert_accounts_removed, passwd, group, users,
+          groups)
+    for name, pw, gr, needle in (
+            ("a user left", passwd + f"{users[0]}:x:59982:59982::/:/bin/sh\n", group, f"user {users[0]} is still there"),
+            ("a group left", passwd, group + f"{groups[1]}:x:59983:\n", f"group {groups[1]} is still there")):
+        why = fails(RD.assert_accounts_removed, pw, gr, users, groups)
+        out.append((f"deny: accounts-removed: {name}", why is not None and needle in why, why or "passed"))
+    return out
+
+
+def later_piece_cases(base: pathlib.Path) -> list:
+    """The later legs' own code that runs without root: the build
+    container's inputs, N's boot under its own root, the generation a boot
+    starts, the tick's monitor stand-in and the notification stub."""
+    out = []
+    node = base / "inputs-node"
+    node.mkdir()
+    (node / "image.toml").write_text(f'[gateway]\nrp_pub_path = "gateway.rp.pk"\nlisten_port = 51820\n[policy]\n'
+                                     f'mldsa65_pub = "{node}/policy-mldsa65.pub"\n[transparency]\n'
+                                     f'policy = "/work/crates/sigsum-wire/policy/test.policy"\n'
+                                     f'submitter = "{node}/sigsum-submitter.pub"\n')
+    for name in ("gateway.rp.pk", "policy-mldsa65.pub", "sigsum-submitter.pub", "secrets.blob", "gw1.toml"):
+        (node / name).write_text(f"SYNTHETIC {name}\n")
+    RD.rebuild_inputs(node, base / "inputs")
+    text = (base / "inputs/image.toml").read_text()
+    out.append(("allow: rebuild inputs: image.toml names the node's files beside it, the tree's policy by its path",
+                'mldsa65_pub = "policy-mldsa65.pub"' in text and 'submitter = "sigsum-submitter.pub"' in text
+                and 'policy = "/work/crates/sigsum-wire/policy/test.policy"' in text and str(node) not in text, text))
+    got = sorted(p.name for p in (base / "inputs").iterdir())
+    out.append(("deny: rebuild inputs: nothing of the node directory but the files image.toml names",
+                got == ["gateway.rp.pk", "image.toml", "policy-mldsa65.pub", "sigsum-submitter.pub"], str(got)))
+
+    # N's boot: the prefix's directories under N's root for the boot only.
+    root = base / "nboot"
+    prefix, nroot = "/opt/kozane-rehearsal", "/opt/kozane-rehearsal/n-root"
+    for top in (prefix, nroot):
+        for fixed in (H.SWTPM_STATE, H.LOG_DIR):
+            (root / (top + fixed).lstrip("/")).mkdir(parents=True)
+    (root / (prefix + H.SWTPM_STATE).lstrip("/") / H.PERMALL).write_text("SYNTHETIC state")
+    (root / (prefix + H.LOG_DIR).lstrip("/") / "console.log").write_text("policy: accepted version=1 slot=B lost=0\n")
+    calls = []
+
+    class Host:
+        def p(self, fixed):
+            return root / str(fixed).lstrip("/")
+
+        def unit_value(self, unit, prop):
+            return "active"
+
+        def change(self, argv, **kw):
+            calls.append(" ".join(map(str, argv)))
+
+    class Run:
+        host, state = Host(), {"prefix": prefix}
+
+    def started(line):
+        def start(host, at):
+            state = host.p(at + H.SWTPM_STATE) / H.PERMALL
+            if line is None or not state.exists():
+                raise RD.Refused("no state under N's root")
+            with open(host.p(at + H.LOG_DIR) / "console.log", "a") as f:
+                f.write(line)
+        return start
+
+    def layout() -> bool:
+        own = root / (nroot + H.SWTPM_STATE).lstrip("/")
+        return ((root / (prefix + H.SWTPM_STATE).lstrip("/") / H.PERMALL).exists()
+                and own.is_dir() and os.listdir(own) == [] and not list(root.rglob("*.own")))
+
+    def console(top: str = prefix) -> str:
+        path = root / (top + H.LOG_DIR).lstrip("/") / "console.log"
+        return path.read_text() if path.exists() else ""
+
+    def boot(*shared) -> tuple:
+        try:
+            return RD.n_boot(Run(), nroot, shared)
+        except OSError as e:
+            return f"n_boot raised {e}", []
+
+    real = RD.HS.start_rehearsal_vm
+    try:
+        RD.HS.start_rehearsal_vm = started(RD.BELOW_FLOOR + " current=1 lost=0 seq=9\r\r\n")
+        got = boot(H.SWTPM_STATE, H.LOG_DIR)
+        log = console()
+        out.append(("allow: N's boot: on the prefix's swtpm state and console log, only its own lines judged, both "
+                    "moved back, the unit stopped", got == (RD.BELOW_FLOOR + " current=1 lost=0", []) and layout()
+                    and RD.BELOW_FLOOR in log and calls == [f"systemctl stop {RD.VM_UNIT}"], f"{got} {calls} {log}"))
+        got = boot(H.SWTPM_STATE)
+        own = console(nroot)
+        out.append(("allow: N's boot outside the capture writes its own console log, not the prefix's",
+                    got[0].startswith(RD.BELOW_FLOOR) and RD.BELOW_FLOOR in own and layout()
+                    and console() == log, f"{got} {own}"))
+        RD.HS.start_rehearsal_vm = started(None)
+        why = refusal(RD.n_boot, Run(), nroot, (H.SWTPM_STATE, H.LOG_DIR), refused=(RD.Refused, OSError))
+        out.append(("deny: N's boot failing to start still moves the swtpm state and the console log back",
+                    "no state under N's root" in why and layout()
+                    and console() == log, why))
+    finally:
+        RD.HS.start_rehearsal_vm = real
+
+    logs = root / (prefix + H.LOG_DIR).lstrip("/")
+    logs.mkdir(parents=True, exist_ok=True)
+    (logs / "console.gen").write_text("gen=12\n")
+    (logs / "console.side.12").write_text(f"gen=12\nnonce={'ab' * 16}\n")
+    got = RD.boot_start(Run())
+    out.append(("allow: a boot starts past its generation's header line",
+                got == "12:{}".format(len(f"kozane-vm: generation gen=12 nonce={'ab' * 16}\n")), got))
+    (logs / "console.side.12").unlink()
+    why = refusal(RD.boot_start, Run())
+    out.append(("deny: a boot's start without the generation's sidecar", "no current generation with a sidecar" in why, why))
+
+    # The tick's monitor stand-in, run as monitorhost runs its --monitor.
+    d = base / "shim"
+    d.mkdir()
+    (d / "monitor").write_text("import json, sys\nprint(json.dumps(sys.argv[1:]))\n")
+    (d / "args").write_text(json.dumps(["--now", "5"]))
+    (d / "shim").write_text(RD.SHIM.format(hold=str(d / "hold"), args=str(d / "args"), monitor=str(d / "monitor")))
+    r = subprocess.run([sys.executable, "-I", str(d / "shim"), "run", "--state", "/s"], capture_output=True, text=True)
+    out.append(("allow: the tick's monitor stand-in runs the monitor with the tick's arguments, then the seams'",
+                r.returncode == 0 and json.loads(r.stdout or "null") == ["run", "--state", "/s", "--now", "5"],
+                r.stdout + r.stderr))
+    (d / "hold").touch()
+    try:
+        r = subprocess.run([sys.executable, "-I", str(d / "shim"), "run"], capture_output=True, text=True, timeout=2)
+        held = f"exited {r.returncode}"
+    except subprocess.TimeoutExpired:
+        held = "held"
+    out.append(("allow: the stand-in holds the tick while the hold file is there (T59's kill)", held == "held", held))
+
+    # The notification stub, over HTTP.
+    import http.client
+    import socket
+    import time
+    s = d / "stub"
+    s.mkdir()
+    (s / "token").write_text("SYNTHETIC-token\n")
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    stub = subprocess.Popen([sys.executable, "-I", "-c", RD.STUB, str(port), str(s)])
+    try:
+        def post(token: str) -> int:
+            for _ in range(100):
+                try:
+                    c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    c.request("POST", "/", body=b"kozane-monitor v1 kind=heartbeat\n",
+                              headers={"Authorization": f"Bearer {token}"})
+                    return c.getresponse().status
+                except ConnectionRefusedError:
+                    time.sleep(0.05)
+            return -1
+        codes = [post("SYNTHETIC-token"), post("another")]
+        (s / "fail").touch()
+        codes.append(post("SYNTHETIC-token"))
+    finally:
+        stub.kill()
+        stub.wait()
+    record = [json.loads(line) for line in (s / "record").read_text().splitlines()]
+    out.append(("allow: the stub records each notification, whether it bore the token, and answers 503 on demand",
+                codes == [204, 204, 503] and [(r["token"], r["status"]) for r in record]
+                == [(True, 204), (False, 204), (True, 503)] and record[0]["payload"].startswith("kozane-monitor v1"),
+                f"{codes} {record}"))
+    text = RD.tick_text(record[:1], result="success")
+    why = fails(RD.assert_tick, text.replace("kind=heartbeat", "kind=heartbeat exit=0 items=0 dropped=0"), "heartbeat")
+    out.append(("allow: a tick's transcript is its unit's result and the stub's record", why is None
+                and "token=yes\n" in text and "deliveries=1\n" in text, text + (why or "")))
+    text = RD.tick_text(record[1:2], result="success")
+    out.append(("deny: a notification without the token is recorded as such", "token=no\n" in text, text))
+    for name, body in (("the probe of a write", RD.WRITE_PROBE), ("the stub", RD.STUB)):
+        try:
+            compile(body, name, "exec")
+            why = ""
+        except SyntaxError as e:
+            why = str(e)
+        out.append((f"allow: {name} compiles", why == "", why))
+    r = subprocess.run([sys.executable, "-I", "-c", RD.WRITE_PROBE, str(d)], capture_output=True, text=True)
+    r2 = subprocess.run([sys.executable, "-I", "-c", RD.WRITE_PROBE, str(d / "absent")], capture_output=True, text=True)
+    out.append(("allow: the write probe says ok where it may write and the errno where not, leaving nothing",
+                (r.stdout, r2.stdout) == ("ok\n", "ENOENT\n") and not (d / ".kozane-probe").exists(), r.stdout + r2.stdout))
+    return out
+
+
 def pin_cases(base: pathlib.Path) -> list:
     """T122: N's artifacts' sha256, pinned in the run state, checked before
     anything is installed."""
@@ -489,12 +886,20 @@ def manifest_cases(base: pathlib.Path) -> list:
     parsed = H.parse_manifest(path.read_text())
     out.append(("allow: manifest items parse as hostspec's format, each once, a path beside production included",
                 parsed == {"prefix": "/opt/kozane-rehearsal", "paths": ["/srv/build/rehearsal", "/var/lib/kozane-rehearsal-x"],
-                           "units": ["kozane-rehearsal-vm.service"]}, path.read_text()))
+                           "units": ["kozane-rehearsal-vm.service"], "users": [], "groups": []}, path.read_text()))
+    m.add("user", RD.MH.REHEARSAL_INBOX)
+    m.add("group", RD.MH.REHEARSAL_CLIENTS)
+    parsed = H.parse_manifest(path.read_text())
+    out.append(("allow: the loopback's accounts are manifest items",
+                (parsed["users"], parsed["groups"]) == ([RD.MH.REHEARSAL_INBOX], [RD.MH.REHEARSAL_CLIENTS]),
+                path.read_text()))
     for name, kind, value, needle in (
             ("a production path", "path", "/var/lib/kozane/node/slot-a.bin", "touches the production path"),
             ("a path above production", "path", "/etc", "touches the production path"),
             ("the production unit", "unit", "kozane-vm.service", "is not a rehearsal unit"),
             ("a client unit", "unit", "kozane-psk.service", "is not a rehearsal unit"),
+            ("a production account", "user", "kozane-qemu", "is not a rehearsal account"),
+            ("a system group", "group", "kvm", "is not a rehearsal account"),
             ("a relative path", "path", "srv/x", "not a plain absolute path")):
         text = path.read_text()
         try:
@@ -611,7 +1016,7 @@ def verdict_cases() -> list:
     out.append(("allow: verdict with every gateway and leg check ok", RD.verdict(gw) == [], str(RD.verdict(gw))))
     out.append(("allow: the verdict needs M10's gateway checks, every leg's and the worktree prune, no client check "
                 "(F100)", set(RD.GATEWAY_CHECKS) <= set(RD.REQUIRED_CHECKS) and set(RD.TEARDOWN_CHECKS) <= set(RD.REQUIRED_CHECKS)
-                and sorted(RD.LEG_CHECKS) == list(range(1, 8))
+                and sorted(RD.LEG_CHECKS) == list(range(1, 8)) and set(RD.PHASES) | {"check-evidence"} == set(RD.COMMANDS)
                 and all(set(c) <= set(RD.REQUIRED_CHECKS) for c in RD.LEG_CHECKS.values())
                 and not {"curl", "restart", "curl-after-restart", "client-clean"} & set(RD.REQUIRED_CHECKS),
                 repr(RD.REQUIRED_CHECKS)))
@@ -621,6 +1026,8 @@ def verdict_cases() -> list:
             ("leg 3 never run", gw.replace("ok rebuild-attested\n", "").replace("ok retire-at-3\n", ""),
              "gateway: rebuild-attested never ran"),
             ("the worktree never pruned", gw.replace("ok worktree-pruned\n", ""), "gateway: worktree-pruned never ran"),
+            ("the accounts never checked", gw.replace("ok accounts-removed\n", ""), "gateway: accounts-removed never ran"),
+            ("leg 7 never run", gw.replace("ok tick-onfailure\n", ""), "gateway: tick-onfailure never ran"),
             ("no results", "", "gateway: pin-firmware never ran"),
             ("a failure then a pass", gw + "FAIL console: x\n", "gateway: console failed"),
             ("a malformed line", gw + "maybe curl\n", "results line")):
@@ -1076,7 +1483,7 @@ class World(THS.World):
     """test_host_setup's World, its tree also holding rehearse-deploy."""
 
     def make_tree(self):
-        for rel in ("tools/rehearse-deploy", "tools/handoff.py"):
+        for rel in ("tools/rehearse-deploy", "tools/handoff.py", "tools/monitorhost"):
             (self.tree / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / rel, self.tree / rel)
         super().make_tree()
@@ -1246,6 +1653,15 @@ def teardown_cases(base: pathlib.Path) -> list:
         m.add("path", str(w.tree / "build/rehearsal"))
         m.add("unit", RD.SWTPM_UNIT)
         m.add("unit", RD.VM_UNIT)
+        m.add("unit", RD.MH.REHEARSAL_TICK_UNIT)
+        m.add("user", RD.MH.REHEARSAL_INBOX)
+        m.add("group", RD.MH.REHEARSAL_INBOX)
+        for table, line in (("passwd", f"{RD.MH.REHEARSAL_INBOX}:x:59982:59982::/:/bin/sh\n"),
+                            ("group", f"{RD.MH.REHEARSAL_INBOX}:x:59982:\n")):
+            with open(w.root / "etc" / table, "a") as f:
+                f.write(line)
+        (w.root / "run/systemd/system").mkdir(parents=True, exist_ok=True)
+        (w.root / "run/systemd/system" / RD.MH.REHEARSAL_TICK_UNIT).write_text("[Service]\n")
         (w.root / "opt/kozane-rehearsal/work").mkdir(parents=True)
         (w.root / "opt/kozane-rehearsal/etc/kozane").mkdir(parents=True)
         (w.tree / "build/rehearsal/policy-seams").mkdir(parents=True, exist_ok=True)
@@ -1257,15 +1673,18 @@ def teardown_cases(base: pathlib.Path) -> list:
     rc, text = w.rehearse("teardown", "--log", log)
     res = (log / "results.txt").read_text() if (log / "results.txt").exists() else ""
     out.append(("allow: teardown removes every item and the prefix; host-check clean, inventory, git status ok",
-                rc == 0 and res == "ok worktree-pruned\nok host-clean\nok inventory\nok git-clean\n"
+                rc == 0 and res == "ok worktree-pruned\nok accounts-removed\nok host-clean\nok inventory\nok git-clean\n"
+                and RD.MH.REHEARSAL_INBOX not in (w.root / "etc/passwd").read_text()
+                and not (w.root / "run/systemd/system" / RD.MH.REHEARSAL_TICK_UNIT).exists()
+                and f"systemctl stop {RD.MH.REHEARSAL_TICK_UNIT}" in w.calls()
                 and not (w.root / "opt/kozane-rehearsal").exists() and not (w.tree / "build/rehearsal").exists()
                 and "opt/kozane-rehearsal" not in in_tree(w, "worktree", "list", "--porcelain")
                 and f"systemctl stop {RD.VM_UNIT}" in w.calls() and f"systemctl stop {RD.SWTPM_UNIT}" in w.calls(),
                 text + res))
 
     with open(log / "results.txt", "a") as f:
-        f.write("".join(f"ok {c}\n" for c in RD.REQUIRED_CHECKS if c not in ("worktree-pruned", "host-clean",
-                                                                         "inventory", "git-clean")))
+        f.write("".join(f"ok {c}\n" for c in RD.REQUIRED_CHECKS if c not in ("worktree-pruned", "accounts-removed",
+                                                                         "host-clean", "inventory", "git-clean")))
     rc, text = w.rehearse("finish", "--log", log)
     out.append(("allow: finish prints REHEARSAL-OK and the commit, no client results read (F100)",
                 rc == 0 and text.strip() == f"REHEARSAL-OK {w.commit}"
@@ -1293,6 +1712,8 @@ def main() -> int:
         base = pathlib.Path(d)
         results += assertion_cases()
         results += leg_cases()
+        results += later_leg_cases()
+        results += later_piece_cases(base)
         results += pin_cases(base)
         results += client_python_cases()
         results += dev_step_cases()

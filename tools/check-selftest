@@ -262,6 +262,34 @@ CASES_FOR_GATE = {
              "rehearse-write-slot-target", "rehearse-migrate-second", "rehearse-worktree-prune", "rehearse-verdict-legs",
              "rehearse-standin-one-log", "rehearse-feed-receive", "rehearse-trust-namespace", "rehearse-prepare-build",
              "rehearse-dev-git-mount", "rehearse-console-floor",
+             # M11 plan C8: legs 2-5 and 7, and their prefix modes.
+             "rehearse-below-floor-console", "rehearse-below-floor-accepted", "rehearse-below-floor-finding", "rehearse-reanchor-gap",
+             "rehearse-reanchor-at", "rehearse-reanchor-after", "rehearse-reanchor-discontinuity", "rehearse-rebuild-result",
+             "rehearse-rebuild-counted", "rehearse-rebuild-status", "rehearse-retired-seq", "rehearse-retired-gone",
+             "rehearse-loopback-probes", "rehearse-wsl-line", "rehearse-rotations-two", "rehearse-rotations-inbox",
+             "rehearse-rotations-monitor", "rehearse-reboot-cut-boot", "rehearse-reboot-cut-gap", "rehearse-cleared-arose",
+             "rehearse-cleared-gone", "rehearse-drop-spool-back", "rehearse-drop-spool-gap", "rehearse-known-hosts-refused",
+             "rehearse-known-hosts-reason", "rehearse-known-hosts-kept", "rehearse-tick-kind", "rehearse-tick-one",
+             "rehearse-tick-item", "rehearse-tick-token", "rehearse-notifier-failed", "rehearse-notifier-state",
+             "rehearse-onfailure-signal", "rehearse-accounts-removed", "rehearse-manifest-account", "rehearse-verdict-leg7",
+             "rehearse-verdict-accounts", "rehearse-n-boot-restore", "rehearse-n-boot-own-lines", "rehearse-rebuild-inputs-named",
+             "rehearse-stub-token", "rehearse-shim-hold", "host-setup-teardown-account-name", "host-setup-ship-prefix-gate",
+             "host-setup-ship-prefix-paths", "host-setup-ship-prefix-runtime-dir", "host-setup-ship-prefix-unit", "host-setup-ship-prefix-unit-chars",
+             "host-setup-rotate-at", "host-setup-rotate-at-positive", "host-setup-teardown-unit-file", "host-setup-teardown-accounts",
+             "host-setup-teardown-account-absent", "host-setup-teardown-account-busy", "host-setup-teardown-unit-file-dry", "capture-ship-prefix-gate",
+             "capture-ship-prefix-trust", "capture-ship-prefix-paths", "capture-ship-prefix-hook", "monitorhost-loopback-gate",
+             "monitorhost-loopback-flags-need-prefix", "monitorhost-loopback-tick-monitor-under-prefix", "monitorhost-loopback-sshd-port-range", "monitorhost-loopback-sshd-listen",
+             "monitorhost-loopback-sshd-allow-users", "monitorhost-loopback-inbox-restrictions", "monitorhost-loopback-hop-permitopen", "monitorhost-loopback-hop-key-permitopen",
+             "monitorhost-loopback-sshd-t", "monitorhost-loopback-units-runtime-dir", "monitorhost-loopback-host-key-kept", "monitorhost-loopback-passwd-ids",
+             "monitorhost-loopback-notify-dir", "monitorhost-loopback-receive-seam", "monitorhost-loopback-tick-seam", "monitorhost-loopback-pinned-keys",
+             # M11 plan C11: test_deploy_doc over host.md and the runbook.
+             "ops-doc-host-command", "ops-doc-runbook-command", "ops-doc-host-fence", "ops-doc-runbook-pinned",
+             "ops-doc-indented-fence", "ops-doc-inline-subcommand", "ops-doc-inline-flag", "ops-doc-deploy-monitorhost",
+             "ops-doc-ship-conf", "ops-doc-notify-url", "ops-doc-upgrade-sums", "ops-doc-slot-argument",
+             "ops-doc-ship-key-required", "ops-doc-monitor-reason", "ops-doc-monitor-position", "ops-doc-monitor-count",
+             "ops-doc-monitor-count-source", "ops-doc-monitor-drift", "ops-doc-retire-status", "ops-doc-rebuild-verify",
+             "ops-doc-unknown-fence", "ops-doc-pinned-count", "ops-doc-inline-no-subcommand", "ops-doc-inline-no-flag",
+             "ops-doc-inline-flat", "ops-doc-inline-wrapped", "ops-doc-inline-double",
              # M11 plan D5: audit-verify --fresh-boot, reanchor's mode.
              "audit-verify-fresh-srk", "audit-verify-fresh-reset", "audit-verify-fresh-seq0",
              "pins-shipped-after-suites", "release-file-truncated", "policy-tool-key-only-with-proofs", "policy-tool-proof-replaced", "audit-verify-logged-interleave",
@@ -4044,6 +4072,420 @@ CASES = {
         t, 'tools/rehearse-deploy', '    accepted = f"policy: accepted version={version} slot={slot} lost=0"',
         '    accepted = f"policy: accepted version={version} slot=A lost=0"'),
         'FAIL allow: console: version 1 from slot B under release_seq 3 (the floor, D13)'),
+    # M11 plan C8: each check of legs 2-5 and 7, and of the prefix modes they run on, dropped reddens its case.
+    "rehearse-below-floor-console": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if not f.get("n_console", "").startswith(BELOW_FLOOR):\n',
+        '    if False:\n'),
+        "FAIL deny: below-floor: N's console without the BelowFloor line"),
+    "rehearse-below-floor-accepted": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if f.get("n_accepted"):\n',
+        '    if False:\n'),
+        'FAIL deny: below-floor: N accepted a bundle'),
+    "rehearse-below-floor-finding": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if not re.fullmatch(r"FINDING [0-9a-f]{16} \\S+: .*\\(BelowFloor\\).*", f.get("finding", "")):\n',
+        '    if False:\n'),
+        'FAIL deny: below-floor: another finding than BelowFloor'),
+    "rehearse-reanchor-gap": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if not f.get("gap", "").startswith("CAUSE gap "):\n',
+        '    if False:\n'),
+        'FAIL deny: reanchor: no gap after the unseen boot'),
+    "rehearse-reanchor-at": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', ' or want not in f.get("reanchor", ""):',
+        ':'),
+        'FAIL deny: reanchor: re-anchored somewhere else'),
+    "rehearse-reanchor-after": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if f.get("run_after_exit") != "1" or f.get("gap_after"):',
+        '    if f.get("run_after_exit") != "1":'),
+        'FAIL deny: reanchor: the gap still there'),
+    "rehearse-reanchor-discontinuity": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if not re.fullmatch(r"FINDING [0-9a-f]{16} discontinuity: .*re-anchored at .*", f.get("discontinuity", "")):\n',
+        '    if False:\n'),
+        'FAIL deny: reanchor: no discontinuity on record'),
+    "rehearse-rebuild-result": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if got != {"result": "match", "ct": "pass", "commit": commit}:\n',
+        '    if False:\n'),
+        'FAIL deny: rebuild-attested: a mismatch'),
+    "rehearse-rebuild-counted": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if not f.get("receive", "").endswith(": counted"):\n',
+        '    if False:\n'),
+        'FAIL deny: rebuild-attested: received but not counted'),
+    "rehearse-rebuild-status": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if f.get("status_match") != "yes":\n',
+        '    if False:\n'),
+        'FAIL deny: rebuild-attested: the export without the match'),
+    "rehearse-retired-seq": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'rf"^nodehost: retired .*accepted release_seq {X_SEQ}\\b"',
+        'rf"^nodehost: retired "'),
+        'FAIL deny: retire-at-3: retired at another release_seq'),
+    "rehearse-retired-gone": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if not gone:\n',
+        '    if False:\n'),
+        'FAIL deny: retire-at-3: the package still there'),
+    "rehearse-loopback-probes": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '        if got.get(name) != want:\n',
+        '        if False:\n'),
+        'FAIL deny: loopback-deny: probe shell giving shell'),
+    "rehearse-wsl-line": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if text.splitlines().count(MH.WSL_NOT_RUN + prefix) != 1:\n',
+        '    if False:\n'),
+        'FAIL deny: wsl-check: no WSL line'),
+    "rehearse-rotations-two": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if len(removed) < 2 or removed != ',
+        '    if removed != '),
+        'FAIL deny: ship-rotations: one generation removed'),
+    "rehearse-rotations-inbox": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if f.get("inbox_left") != "0":\n',
+        '    if False:\n'),
+        'FAIL deny: ship-rotations: an entry left in the inbox'),
+    "rehearse-rotations-monitor": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', ' or f.get("shipper_gen") != f.get("monitor_gen"):',
+        ':'),
+        'FAIL deny: ship-rotations: the monitor behind the shipper'),
+    "rehearse-reboot-cut-boot": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'int(after) > int(before)',
+        'int(after) >= int(before)'),
+        'FAIL deny: ship-reboot-cut: the same boot'),
+    "rehearse-reboot-cut-gap": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'if c in ("gap", "failed", "conflict")]',
+        'if c in ()]'),
+        'FAIL deny: ship-reboot-cut: a gap'),
+    "rehearse-cleared-arose": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if not key or f"CAUSE unverified-tail {key} " not in f.get("before", "") + " ":\n',
+        '    if False:\n'),
+        'FAIL deny: ship-cleared: no standing cause arose'),
+    "rehearse-cleared-gone": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if f"CAUSE unverified-tail {key} " in f.get("after", "") + " ":\n',
+        '    if False:\n'),
+        'FAIL deny: ship-cleared: the cause still reported'),
+    "rehearse-drop-spool-back": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if (int(m[1]), int(m[2])) < (int(m[3]), int(m[4])):\n',
+        '    if False:\n'),
+        'FAIL deny: ship-drop-spool: the read position moved back'),
+    "rehearse-drop-spool-gap": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'if c in ("gap", "failed")]',
+        'if c in ()]'),
+        'FAIL deny: ship-drop-spool: a gap after it'),
+    "rehearse-known-hosts-refused": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if f.get("ship_result") in (None, "success"):\n',
+        '    if False:\n'),
+        'FAIL deny: ship-known-hosts: the shipper succeeded'),
+    "rehearse-known-hosts-reason": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if "Host key verification failed" not in f.get("ship", ""):\n',
+        '    if False:\n'),
+        'FAIL deny: ship-known-hosts: failed for another reason'),
+    "rehearse-known-hosts-kept": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if f.get("state_kept") != "yes" or f.get("inbox_new") != "0":',
+        '    if f.get("inbox_new") != "0":'),
+        'FAIL deny: ship-known-hosts: the offset moved'),
+    "rehearse-tick-kind": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', ' or not lines[0].startswith(head):',
+        ':'),
+        'FAIL deny: tick-heartbeat: an alert'),
+    "rehearse-tick-one": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if f.get("deliveries") != "1" or not',
+        '    if not'),
+        'FAIL deny: tick-heartbeat: two notifications'),
+    "rehearse-tick-item": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if item and not any(re.fullmatch(item, line) for line in lines[1:]):\n',
+        '    if False:\n'),
+        'FAIL deny: tick-finding: the finding marked standing'),
+    "rehearse-tick-token": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if f.get("token") != "yes":\n',
+        '    if False:\n'),
+        'FAIL deny: tick-heartbeat: no token'),
+    "rehearse-notifier-failed": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if f.get("result") in (None, "success"):\n',
+        '    if False:\n'),
+        'FAIL deny: tick-notifier: the tick exited 0 on a refused notification'),
+    "rehearse-notifier-state": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if f.get("state_kept") != "yes":\n',
+        '    if False:\n'),
+        'FAIL deny: tick-notifier: the tick recorded the refused notification'),
+    "rehearse-onfailure-signal": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if f.get("tick_result") != "signal":\n',
+        '    if False:\n'),
+        'FAIL deny: tick-onfailure: the tick ended by itself'),
+    "rehearse-accounts-removed": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '        if left:\n',
+        '        if False:\n'),
+        'FAIL deny: accounts-removed: a user left'),
+    "rehearse-manifest-account": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '        elif kind in ("user", "group") and not H.REHEARSAL_ACCOUNT.fullmatch(value):\n',
+        '        elif False:\n'),
+        'FAIL deny: manifest item a production account'),
+    "rehearse-verdict-leg7": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '"tick-notifier", "tick-onfailure"),',
+        '"tick-notifier"),'),
+        'FAIL deny: verdict with leg 7 never run'),
+    "rehearse-verdict-accounts": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'TEARDOWN_CHECKS = ("worktree-pruned", "accounts-removed")',
+        'TEARDOWN_CHECKS = ("worktree-pruned",)'),
+        'FAIL deny: verdict with the accounts never checked'),
+    "rehearse-n-boot-restore": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '            if ours:\n                os.rename(own, ours)\n            os.rename(own.with_name(own.name + ".own"), own)\n',
+        '            pass\n'),
+        "FAIL allow: N's boot: on the prefix's swtpm state"),
+    "rehearse-n-boot-own-lines": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'log.read_bytes()[start:]',
+        'log.read_bytes()'),
+        "FAIL allow: N's boot: on the prefix's swtpm state"),
+    "rehearse-rebuild-inputs-named": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'for name in dict.fromkeys(re.findall(r\'= "([A-Za-z0-9._-]+)"\', text)):',
+        'for name in sorted(set(os.listdir(node)) - {"image.toml"}):'),
+        'FAIL deny: rebuild inputs: nothing of the node directory'),
+    "rehearse-stub-token": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '        token = self.headers.get("Authorization") == "Bearer " + (d / "token").read_text().strip()\n',
+        '        token = True\n'),
+        'FAIL allow: the stub records each notification'),
+    "rehearse-shim-hold": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'if os.path.exists({hold!r}):\n',
+        'if False:\n'),
+        'FAIL allow: the stand-in holds the tick'),
+    "host-setup-teardown-account-name": (["pins"], lambda t: edit(
+        t, 'tools/hostspec.py', 'elif kind in ("user", "group") and REHEARSAL_ACCOUNT.fullmatch(value):',
+        'elif kind in ("user", "group"):'),
+        'FAIL teardown deny: `user root` in the manifest is no rehearsal account'),
+    "host-setup-ship-prefix-gate": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', '        gate(host, prefix)\n    unit = ',
+        '        pass\n    unit = '),
+        'FAIL install-ship gate deny: the real release build (SEAMS=0)'),
+    "host-setup-ship-prefix-paths": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', 'ship_conf_at, known_at, key = (prefixed(prefix, f) for f in',
+        'ship_conf_at, known_at, key = (prefixed("", f) for f in'),
+        'FAIL install-ship prefix allow: the conf, both pins, the key'),
+    "host-setup-ship-prefix-runtime-dir": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', '    if host.write(f"{H.RUNTIME_UNIT_DIR}/{REHEARSAL_SHIP_SERVICE}", unit, 0o644):',
+        '    if host.write(f"{H.UNIT_DIR}/{REHEARSAL_SHIP_SERVICE}", unit, 0o644):'),
+        'FAIL install-ship prefix allow: nothing is written at a production path'),
+    "host-setup-ship-prefix-unit": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', '    at = f" --prefix {prefix}" if prefix else ""\n',
+        '    at = ""\n'),
+        'FAIL install-ship prefix allow: one unit in the runtime directory'),
+    "host-setup-ship-prefix-unit-chars": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', '    if not UNIT_PATH.fullmatch(prefix):\n',
+        '    if False:\n'),
+        'FAIL install-ship prefix deny: a prefix systemd would read as more than a path'),
+    "host-setup-rotate-at": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', '*rotate, "--",',
+        '"--",'),
+        'FAIL start_rehearsal_vm allow: a threshold reaches the launcher'),
+    "host-setup-rotate-at-positive": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', '    if rotate_at is not None and (type(rotate_at) is not int or rotate_at <= 0):\n',
+        '    if False:\n'),
+        'FAIL start_rehearsal_vm deny: the threshold 0 is refused'),
+    "host-setup-teardown-unit-file": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', '            remove_at(host.seam.root, fixed.parts[1:], str(fixed))\n',
+        '            pass\n'),
+        "FAIL teardown allow: a manifest unit's file in the runtime directory is removed"),
+    "host-setup-teardown-accounts": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', '            host.change([tool, name], ok_codes=(0, ACCOUNT_ABSENT))\n',
+        '            pass\n'),
+        "FAIL teardown allow: the manifest's users, then its groups, are deleted"),
+    "host-setup-teardown-account-absent": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', 'ok_codes=(0, ACCOUNT_ABSENT))',
+        'ok_codes=(0,))'),
+        'FAIL teardown allow: an account that is already gone is fine'),
+    "host-setup-teardown-account-busy": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', 'ok_codes=(0, ACCOUNT_ABSENT))',
+        'ok_codes=(0, ACCOUNT_ABSENT, 8))'),
+        'FAIL teardown deny: a userdel failing for another reason (exit 8)'),
+    "host-setup-teardown-unit-file-dry": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', '        if host.dry:\n            print(f"dry-run: would remove {fixed}")\n        else:\n            remove_at(host.seam.root, fixed.parts[1:], str(fixed))\n',
+        '        remove_at(host.seam.root, fixed.parts[1:], str(fixed))\n'),
+        'FAIL teardown: --dry-run names the unit file and each account'),
+    "capture-ship-prefix-gate": (["pins"], lambda t: edit(
+        t, 'tools/capture-ship', '                H.prefix_gate(a.prefix, seam, "capture-ship", trust_files=(H.SHIP_CONF,))\n',
+        '                pass\n'),
+        'FAIL ship prefix deny: an absent launcher'),
+    "capture-ship-prefix-trust": (["pins"], lambda t: edit(
+        t, 'tools/capture-ship', 'trust_files=(H.SHIP_CONF,))',
+        'trust_files=())'),
+        "FAIL ship prefix deny: a group-writable directory above the prefix's ship.conf"),
+    "capture-ship-prefix-paths": (["pins"], lambda t: edit(
+        t, 'tools/capture-ship', '            seam = H.Seam(str(seam.p(a.prefix)), seam.trusted_uid)\n',
+        '            pass\n'),
+        "FAIL ship prefix allow: past the gate the prefix's log ships"),
+    "capture-ship-prefix-hook": (["pins"], lambda t: edit(
+        t, 'tools/capture-ship', '    if TEST_SEAM and os.environ.get(',
+        '    if seam.seamed and os.environ.get('),
+        'FAIL ship prefix deny: the test hook is not armed by a seam rooted at a prefix'),
+    "monitorhost-loopback-gate": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '        H.prefix_gate(a.prefix, host.seam, "monitorhost")\n',
+        '        pass\n'),
+        'FAIL loopback: the gate ran the launcher'),
+    "monitorhost-loopback-flags-need-prefix": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '            if not a.prefix and (a.sshd_port is not None or a.tick_monitor is not None):',
+        '            if False:'),
+        'FAIL loopback flags deny: --sshd-port without --prefix'),
+    "monitorhost-loopback-tick-monitor-under-prefix": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '            or pathlib.PurePosixPath(a.prefix) not in p.parents or not re.fullmatch',
+        '            or not re.fullmatch'),
+        'FAIL loopback flags deny: --tick-monitor outside the prefix'),
+    "monitorhost-loopback-sshd-port-range": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', 'not 1024 <= a.sshd_port <= 65535',
+        'not 1 <= a.sshd_port <= 65535'),
+        'FAIL loopback flags deny: --sshd-port 22'),
+    "monitorhost-loopback-sshd-listen": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', 'ListenAddress 127.0.0.1\n',
+        ''),
+        "FAIL loopback: the sshd is the loopback's own"),
+    "monitorhost-loopback-sshd-allow-users": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', 'AllowUsers {REHEARSAL_INBOX} {REHEARSAL_HOP}\n',
+        ''),
+        'FAIL loopback: the sshd admits the rehearsal inbox and hop'),
+    "monitorhost-loopback-inbox-restrictions": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', 'if line.startswith("    ") and not line.startswith("    AuthorizedKeysFile "))',
+        'if line.startswith("    PermitTTY"))'),
+        "FAIL loopback: the rehearsal inbox's sshd restrictions"),
+    "monitorhost-loopback-hop-permitopen": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '    PermitOpen 127.0.0.1:{port}\n',
+        ''),
+        'FAIL loopback: the hop may forward'),
+    "monitorhost-loopback-hop-key-permitopen": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', 'restrict,port-forwarding,permitopen="127.0.0.1:{a.sshd_port}" ssh-ed25519 ',
+        'restrict,port-forwarding ssh-ed25519 '),
+        "FAIL loopback: the hop's key line"),
+    "monitorhost-loopback-sshd-t": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '        host.remove(sshd_conf)\n        raise Refused(f"monitorhost: sshd -t refuses {sshd_conf}; it was removed")',
+        '        pass'),
+        'FAIL loopback deny: a configuration sshd -t refuses'),
+    "monitorhost-loopback-units-runtime-dir": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', 'host.write(f"{H.RUNTIME_UNIT_DIR}/{name}"',
+        'host.write(f"{H.UNIT_DIR}/{name}"'),
+        'FAIL loopback: nothing is written outside the prefix'),
+    "monitorhost-loopback-host-key-kept": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '    if not os.path.lexists(key) and not os.path.lexists(pub):\n        host.change([H.SSH_KEYGEN',
+        '    if True:\n        host.change([H.SSH_KEYGEN'),
+        'FAIL loopback: a re-run changes no account or file'),
+    "monitorhost-loopback-passwd-ids": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', 'INBOX_USER: plan["users"][REHEARSAL_INBOX]}',
+        'INBOX_USER: plan["users"][REHEARSAL_MON]}'),
+        "FAIL loopback: the prefix's own passwd and group"),
+    "monitorhost-loopback-notify-dir": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', 'host.mkdir(pp(NOTIFY_DIR), 0o750, REHEARSAL_NOTIFY, REHEARSAL_CLIENTS)',
+        'host.mkdir(pp(NOTIFY_DIR), 0o755, REHEARSAL_NOTIFY, REHEARSAL_CLIENTS)'),
+        "FAIL loopback: production's directories and files"),
+    "monitorhost-loopback-receive-seam": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', 'tools/monitorhost receive {seam}")',
+        'tools/monitorhost receive")'),
+        "FAIL loopback: the inbox key line's forced command"),
+    "monitorhost-loopback-tick-seam": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', 'f"{run} tick {seam}" + ',
+        'f"{run} tick" + '),
+        'FAIL loopback: the tick unit runs as the rehearsal mon'),
+    "monitorhost-loopback-pinned-keys": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '    pinned(host, pp(INBOX_KEYS), keys)\n    pinned(host, pp(HOP_KEYS), hop)\n',
+        ''),
+        'FAIL loopback deny: a different shipping key'),
+    # M11 plan C11: each document check dropped, or a document line made wrong, reddens its case.
+    "ops-doc-host-command": (["pins"], lambda t: edit(
+        t, 'docs/operations/host.md', 'host-setup reseed-gen --expect-commit X',
+        'host-setup reseed-gen'),
+        'FAIL allow: host.md host-setup reseed-gen'),
+    "ops-doc-runbook-command": (["pins"], lambda t: edit(
+        t, 'docs/operations/peer-policy-runbook.md', 'reanchor --state <dir> <node> --to <gen>:<offset> --reason "<text>"',
+        'reanchor --state <dir> <node> --to <gen>:<offset>'),
+        'FAIL allow: peer-policy-runbook.md tools/sigsum-monitor reanchor'),
+    "ops-doc-host-fence": (["pins"], lambda t: edit(
+        t, 'docs/operations/host.md', '```text\ninside_bridge',
+        '```ini\ninside_bridge'),
+        "FAIL blocks: host.md's fenced blocks"),
+    "ops-doc-runbook-pinned": (["pins"], lambda t: edit(
+        t, 'docs/operations/peer-policy-runbook.md', '```\ntools/rebuild init <KEYDIR> --domain <domain>',
+        '```sh\ntools/rebuild init <KEYDIR> --domain <domain>'),
+        "FAIL blocks: peer-policy-runbook.md's fenced blocks"),
+    "ops-doc-indented-fence": (["pins"], lambda t: edit(
+        t, 'tests/tools/test_deploy_doc.py', '        s = line.strip()\n        if s.startswith("```"):\n            if cur is None:',
+        '        s = line.strip()\n        if line.startswith("```"):\n            if cur is None:'),
+        "FAIL blocks: peer-policy-runbook.md's fenced blocks"),
+    "ops-doc-inline-subcommand": (["pins"], lambda t: edit(
+        t, 'docs/operations/host.md', '`host-setup install-node` creates the key once',
+        '`host-setup install-nodes` creates the key once'),
+        'FAIL allow: host.md names `host-setup install-nodes`'),
+    "ops-doc-inline-flag": (["pins"], lambda t: edit(
+        t, 'docs/operations/peer-policy-runbook.md', '`tools/rebuild`, `tools/sigsum-submit --rebuild`',
+        '`tools/rebuild`, `tools/sigsum-submit --rebuilt`'),
+        'FAIL allow: peer-policy-runbook.md names `tools/sigsum-submit --rebuilt`'),
+    "ops-doc-deploy-monitorhost": (["pins"], lambda t: edit(
+        t, 'docs/operations/deploy.md', '--ship-key gw1 <shipping key .pub> <its fingerprint>',
+        '--ship-key gw1 <shipping key .pub>'),
+        'FAIL allow: deploy.md:'),
+    "ops-doc-ship-conf": (["pins"], lambda t: edit(
+        t, 'tests/tools/test_deploy_doc.py', '            module.ship_conf(ns)\n',
+        '            pass\n'),
+        'FAIL deny: install-ship with a port that is none'),
+    "ops-doc-notify-url": (["pins"], lambda t: edit(
+        t, 'tests/tools/test_deploy_doc.py', '            module.check_url(ns.notify_url)\n',
+        '            pass\n'),
+        'FAIL deny: monitorhost install with a plain http URL'),
+    "ops-doc-upgrade-sums": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', '    if a.cmd in ("install-release", "upgrade") and not a.expect_release_pub_sha256:',
+        '    if a.cmd in ("install-release",) and not a.expect_release_pub_sha256:'),
+        'FAIL deny: an upgrade without the release-pub sums'),
+    "ops-doc-slot-argument": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', '    ws.add_argument("file")\n',
+        '    ws.add_argument("file")\n    ws.add_argument("--slot")\n'),
+        'FAIL deny: write-slot with a slot argument'),
+    "ops-doc-ship-key-required": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', 'i.add_argument("--ship-key", nargs=3, action="append", required=True,',
+        'i.add_argument("--ship-key", nargs=3, action="append",'),
+        'FAIL deny: monitorhost install without a shipping key'),
+    "ops-doc-monitor-reason": (["pins"], lambda t: edit(
+        t, 'tests/tools/test_deploy_doc.py', '    "drop-spool": ("--to", "--reason"),',
+        '    "drop-spool": ("--to",),'),
+        'FAIL deny: drop-spool without a reason'),
+    "ops-doc-monitor-position": (["pins"], lambda t: edit(
+        t, 'tests/tools/test_deploy_doc.py', '    if ns.command in ("drop-spool", "reanchor") and not POSITION.fullmatch(ns.to):',
+        '    if False:'),
+        'FAIL deny: reanchor at a position that is none'),
+    "ops-doc-monitor-count": (["pins"], lambda t: edit(
+        t, 'tests/tools/test_deploy_doc.py', '    if want != len(ns.args):',
+        '    if False:'),
+        'FAIL deny: clear with two keys'),
+    "ops-doc-monitor-count-source": (["pins"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '"clear": 1, "drop-spool": 1,',
+        '"clear": 2, "drop-spool": 1,'),
+        'FAIL allow: peer-policy-runbook.md tools/sigsum-monitor clear'),
+    "ops-doc-monitor-drift": (["pins"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '"clear needs a non-empty --reason"',
+        '"clear wants a reason"'),
+        "FAIL drift: sigsum-monitor's refusals name every flag"),
+    "ops-doc-retire-status": (["pins"], lambda t: edit(
+        t, 'tools/nodehost', 'p["retire-package"].add_argument("--status", required=True)',
+        'p["retire-package"].add_argument("--status")'),
+        'FAIL deny: retire-package without the status export'),
+    "ops-doc-rebuild-verify": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', '        for opt in ("attestation", "sig", "pub"):\n            ap.add_argument(f"--{opt}", required=True)',
+        '        for opt in ("attestation", "sig", "pub"):\n            ap.add_argument(f"--{opt}")'),
+        "FAIL deny: rebuild verify without the rebuilder's key"),
+    "ops-doc-unknown-fence": (["pins"], lambda t: edit(
+        t, 'tests/tools/test_deploy_doc.py', '            unknown.append(f"{name}:{n} opens ```{info}")',
+        '            lines += body'),
+        'FAIL deny: a fenced block opened as bash'),
+    "ops-doc-pinned-count": (["pins"], lambda t: edit(
+        t, 'tests/tools/test_deploy_doc.py', '    if other != pinned:',
+        '    if False:'),
+        'FAIL deny: one more block that is not commands'),
+    "ops-doc-inline-no-subcommand": (["pins"], lambda t: edit(
+        t, 'tests/tools/test_deploy_doc.py', '        if first not in subs:\n',
+        '        if False:\n'),
+        'FAIL deny: inline: a subcommand the tool lacks'),
+    "ops-doc-inline-no-flag": (["pins"], lambda t: edit(
+        t, 'tests/tools/test_deploy_doc.py', '        if m and m[1] not in known:',
+        '        if False:'),
+        'FAIL deny: inline: a flag the subcommand lacks'),
+    "ops-doc-inline-flat": (["pins"], lambda t: edit(
+        t, 'tests/tools/test_deploy_doc.py', '        if not a.option_strings and a.choices:\n            return dict.fromkeys(a.choices)\n',
+        ''),
+        'FAIL deny: inline: a command a flat tool lacks'),
+    "ops-doc-inline-wrapped": (["pins"], lambda t: edit(
+        t, 'tests/tools/test_deploy_doc.py', '\\1(?!`)", re.S)',
+        '\\1(?!`)")'),
+        'FAIL deny: inline: a flag in a span wrapped over two lines'),
+    "ops-doc-inline-double": (["pins"], lambda t: edit(
+        t, 'tests/tools/test_deploy_doc.py', '(?<!`)(`+)(?!`)',
+        '(?<!`)(`)(?!`)'),
+        'FAIL deny: inline: a flag inside a double-backtick span'),
     "capture-ship-ack-ignored": (["pins"], lambda t: edit(t, "tools/capture-ship", "            if not send(conf, seam, seg):\n                return 1\n",
                                                         "            send(conf, seam, seg)\n"),
                                  "FAIL ship: a failed acknowledgement keeps the offset"),

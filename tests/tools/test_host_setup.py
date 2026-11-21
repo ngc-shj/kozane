@@ -20,16 +20,20 @@ walk denials (S1, T8); the pin's floor and pin-firmware before the launcher
 (S4); the release-pub sha256 list (S5); the sources in the tree check (S6);
 the pin file's name (S7); the unmount when the wipe raises (S8); handoff
 over each output (S9); the seam refused as root (S10); provision's inputs
-from their own flags (F2).
+from their own flags (F2). M11 plan C8 (the loopback): install-ship under
+a rehearsal prefix past the gate, the rehearsal launcher's rotation
+threshold, and teardown's unit files and rehearsal accounts.
 
 Usage: python3 tests/tools/test_host_setup.py
 Prints "HOST-SETUP-CASES <n>" and exits non-zero on any mismatch.
 """
 
 import base64
+import contextlib
 import hashlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -39,6 +43,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import types
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -108,6 +113,15 @@ elif name == "useradd":
     gid = os.getgid() if argv[-1] == "kozane-swtpm" else 4243
     with open(P("/etc/passwd"), "a") as f:
         f.write(f"{argv[-1]}:x:{uid}:{gid}::/nonexistent:/usr/sbin/nologin\n")
+elif name in ("userdel", "groupdel"):
+    # Exit 6, as shadow's: the account does not exist.
+    db = P("/etc/passwd" if name == "userdel" else "/etc/group")
+    lines = db.read_text().splitlines(keepends=True)
+    kept = [line for line in lines if line.split(":")[0] != argv[-1]]
+    if kept == lines:
+        sys.stderr.write(f"{name}: '{argv[-1]}' does not exist\n")
+        sys.exit(6)
+    db.write_text("".join(kept))
 elif name == "netplan":
     # apply moves the uplink when kozane's file is there, and moves it back
     # when it is gone; generate changes nothing. "stuck": apply moves nothing.
@@ -366,7 +380,8 @@ class World:
         (self.bin / "fakehost").chmod(0o755)
         for name in ("dpkg-query", "apt-get", "useradd", "netplan", "swapoff", "systemctl", "findmnt", "fallocate",
                      "chmod", "mkfs.ext4", "curl", "tar", "make", "ip", "openssl", "pgrep", "unshare", "setpriv",
-                     "mount", "umount", "swtpm_setup", "systemd-run", "docker", "apparmor_parser", "ssh-keygen"):
+                     "mount", "umount", "swtpm_setup", "systemd-run", "docker", "apparmor_parser", "ssh-keygen",
+                     "userdel", "groupdel"):
             os.symlink("fakehost", self.bin / name)
         self.make_tree()
         self.make_root()
@@ -605,6 +620,19 @@ def rehearse_deploy():
         loader.exec_module(module)
         _RD.append(module)
     return _RD[0]
+
+
+_HS = []
+
+
+def host_setup():
+    """tools/host-setup as a module, as rehearse-deploy loads it."""
+    if not _HS:
+        loader = importlib.machinery.SourceFileLoader("host_setup", str(ROOT / "tools/host-setup"))
+        module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(module)
+        _HS.append(module)
+    return _HS[0]
 
 
 def rehearsal_manifest(w: World, path: pathlib.Path, prefix: str = "/srv/kozane-rehearsal") -> pathlib.Path:
@@ -966,6 +994,96 @@ def case_teardown(base) -> list:
     rc, got = w.setup("teardown-rehearsal", mf, "--confirm", "/srv/kozane-rehearsal")
     out.append(("teardown deny: a link on the way to an item is never followed",
                 rc == 1 and "is a link or not a directory" in got and (victim / "lib/keep").exists(), got))
+    return out
+
+
+LOOPBACK_UNIT = "kozane-rehearsal-capture-ship.service"
+LOOPBACK_USERS = ("kozane-rehearsal-hop", "kozane-rehearsal-inbox")
+LOOPBACK_GROUP = "kozane-rehearsal-inbox"
+
+
+def case_teardown_loopback(base) -> list:
+    """M11 plan C8: what the loopback adds to a manifest: a unit's file in
+    the runtime directory, and its accounts."""
+    out = []
+    unit_file = f"{H.RUNTIME_UNIT_DIR}/{LOOPBACK_UNIT}"
+
+    def world(name: str, *, accounts=LOOPBACK_USERS, raw: str = "") -> tuple:
+        """A rehearsal with the loopback's unit file and accounts beside
+        another unit's file and the host's own accounts."""
+        w = fresh(base, name)
+        (w.root / "srv/kozane-rehearsal/etc").mkdir(parents=True)
+        GF.put(w.root, unit_file, b"SYNTHETIC unit\n")
+        GF.put(w.root, f"{H.RUNTIME_UNIT_DIR}/ssh.service", b"SYNTHETIC unit\n")
+        with open(w.p("/etc/passwd"), "a") as f:
+            f.write("".join(f"{u}:x:{4300 + i}:{4300 + i}::/nonexistent:/usr/sbin/nologin\n"
+                            for i, u in enumerate(accounts)))
+        with open(w.p("/etc/group"), "a") as f:
+            f.write(f"{LOOPBACK_GROUP}:x:4301:\n")
+        m = rehearsal_manifest(w, w.base / "m")
+        with open(m, "a") as f:
+            f.write(raw or f"unit {LOOPBACK_UNIT}\n" + "".join(f"user {u}\n" for u in LOOPBACK_USERS)
+                    + f"group {LOOPBACK_GROUP}\n")
+        return w, m
+
+    def names(w: World, db: str) -> list:
+        return [line.split(":")[0] for line in w.p(db).read_text().splitlines()]
+
+    def teardown(w: World, m, *extra) -> tuple:
+        return w.setup("teardown-rehearsal", m, "--confirm", "/srv/kozane-rehearsal", *extra)
+
+    w, m = world("td-loopback")
+    rc, got = teardown(w, m)
+    calls = w.calls()
+    out.append(("teardown allow: a manifest unit's file in the runtime directory is removed, another unit's kept",
+                rc == 0 and not w.p(unit_file).exists() and w.p(f"{H.RUNTIME_UNIT_DIR}/ssh.service").exists()
+                and not (w.root / "srv/kozane-rehearsal").exists(), got))
+    deleted = [c for c in calls if c.startswith(("userdel", "groupdel"))]
+    out.append(("teardown allow: the manifest's users, then its groups, are deleted once the units stopped; no other "
+                "account",
+                rc == 0 and deleted == [*(f"userdel {u}" for u in LOOPBACK_USERS), f"groupdel {LOOPBACK_GROUP}"]
+                and max(i for i, c in enumerate(calls) if c.startswith("systemctl stop")) < calls.index(deleted[0])
+                and names(w, "/etc/passwd") == ["root"] and names(w, "/etc/group") == ["root", "kvm"],
+                got + "\n".join(calls)))
+
+    w, m = world("td-absent", accounts=LOOPBACK_USERS[:1])
+    rc, got = teardown(w, m)
+    out.append(("teardown allow: an account that is already gone is fine",
+                rc == 0 and f"userdel {LOOPBACK_USERS[1]}" in w.calls() and names(w, "/etc/passwd") == ["root"]
+                and not (w.root / "srv/kozane-rehearsal").exists(), got))
+
+    w, m = world("td-busy")
+    w.settings["fail"] = {"userdel": 8}
+    w.save()
+    rc, got = teardown(w, m)
+    out.append(("teardown deny: a userdel failing for another reason (exit 8) stops the teardown, the prefix kept",
+                rc == 1 and "userdel kozane-rehearsal-hop exited 8" in got
+                and (w.root / "srv/kozane-rehearsal").exists(), got))
+
+    for line in ("user root", "user kozane-qemu", "group kvm", "user kozane-rehearsal-hop extra"):
+        w, m = world("td-" + line.replace(" ", "-"), raw=f"unit {LOOPBACK_UNIT}\n{line}\n")
+        before = (names(w, "/etc/passwd"), names(w, "/etc/group"))
+        rc, got = teardown(w, m)
+        out.append((f"teardown deny: `{line}` in the manifest is no rehearsal account: nothing stopped, removed or "
+                    "deleted",
+                    rc == 1 and "nor a rehearsal `user|group <name>`" in got and w.calls() == []
+                    and w.p(unit_file).exists() and (w.root / "srv/kozane-rehearsal").exists()
+                    and (names(w, "/etc/passwd"), names(w, "/etc/group")) == before, got))
+
+    w, m = world("td-other-unit", raw="unit ssh.service\n")
+    rc, got = teardown(w, m)
+    out.append(("teardown deny: a unit that is not the rehearsal's keeps its file in the runtime directory",
+                rc == 1 and "names the unit ssh.service" in got and w.p(f"{H.RUNTIME_UNIT_DIR}/ssh.service").exists()
+                and w.calls() == [], got))
+
+    w, m = world("td-dry")
+    snap = snapshot(w.root)
+    rc, got = teardown(w, m, "--dry-run")
+    out.append(("teardown: --dry-run names the unit file and each account, removes and deletes nothing",
+                rc == 0 and f"dry-run: would remove {unit_file}" in got
+                and all(f"dry-run: would run: userdel {u}" in got for u in LOOPBACK_USERS)
+                and f"dry-run: would run: groupdel {LOOPBACK_GROUP}" in got and snapshot(w.root) == snap
+                and changing(w.calls()) == [], got + "\n".join(w.calls())))
     return out
 
 
@@ -1720,6 +1838,8 @@ def case_install_ship(base) -> list:
                        "--island-host-key", w.base / "island.pub", "--island-fingerprint", fps[0],
                        "--monitor-host-key", w.base / "monitor.pub", "--monitor-fingerprint", fps[1], *extra)
 
+    known = f"ul9c-island {' '.join(island.split()[:2])}\nul9c {' '.join(monitor.split()[:2])}\n"
+
     def nothing_written(w: World) -> bool:
         return not any(w.p(f).exists() for f in (H.SHIP_CONF, H.SHIP_KNOWN_HOSTS, H.SHIP_KEY,
                                                  "/etc/systemd/system/kozane-capture-ship.timer")) \
@@ -1807,6 +1927,148 @@ def case_install_ship(base) -> list:
     out.append(("install-ship: --dry-run writes nothing and runs no changing command",
                 rc == 0 and changing(w.calls()) == [] and snapshot(w.root) == snap and "dry-run: would" in text,
                 text + "\n".join(changing(w.calls()))))
+
+    # M11 plan C8 leg 4: under a rehearsal prefix, past the gate.
+    P = GF.PREFIX
+    pp = lambda w, fixed: w.p(H.prefixed(P, fixed))
+    text_at = lambda path: path.read_text() if path.is_file() else ""
+    runtime_unit = f"{H.RUNTIME_UNIT_DIR}/kozane-rehearsal-capture-ship.service"
+    conf_text = ("gateway=gw1\nisland=192.0.2.13\nisland_port=22\nhop_user=kozane-hop\ninbox_user=kozane-inbox\n"
+                 "inbox_port=3843\n")
+
+    def outside(w: World) -> dict:
+        """Everything under the root but the prefix and the one runtime unit
+        (with its directory's mtime)."""
+        return {k: v for k, v in snapshot(w.root).items()
+                if not k.startswith(str(w.p(P))) and k not in (str(w.p(runtime_unit)), str(w.p(H.RUNTIME_UNIT_DIR)))}
+
+    def ship_prefix(w: World, prefix: str = P, **kw) -> tuple:
+        return ship(w, extra=("--prefix", prefix), **kw)
+
+    w = prefix_world(base, "ship-prefix")
+    # rehearse-deploy's prepare wrote the prefix's ship.conf already.
+    GF.put(w.root, H.prefixed(P, H.SHIP_CONF), conf_text.encode(), 0o600)
+    w.p(H.RUNTIME_UNIT_DIR).mkdir(parents=True)
+    before = outside(w)
+    rc, text = ship_prefix(w)
+    lib = pp(w, "/usr/local/lib/kozane/ship")
+    out.append(("install-ship prefix allow: the conf, both pins, the key, the state directory and the program are "
+                "the prefix's",
+                rc == 0 and text_at(pp(w, H.SHIP_CONF)) == conf_text
+                and text_at(pp(w, H.SHIP_KNOWN_HOSTS)) == known
+                and all(stat.S_IMODE(pp(w, f).stat().st_mode) == 0o600 for f in (H.SHIP_CONF, H.SHIP_KNOWN_HOSTS))
+                and f"ssh-keygen -q -t ed25519 -N  -C kozane-ship@gw1 -f $ROOT{P}/etc/kozane/ship/id" in w.calls()
+                and stat.S_IMODE(pp(w, "/etc/kozane/ship").stat().st_mode) == 0o700
+                and stat.S_IMODE(pp(w, "/var/lib/kozane/ship").stat().st_mode) == 0o700
+                and (lib / "tools/capture-ship").read_bytes() == (ROOT / "tools/capture-ship").read_bytes()
+                and (lib / "tools/hostspec.py").is_file() and (lib / "crates/layout/src/lib.rs").is_file()
+                and re.search(r"shipping key for monitorhost: ssh-ed25519 \S+ \(SHA256:[A-Za-z0-9+/]{43}\)", text)
+                and text.rstrip().endswith(f"install-ship done under the prefix {P}: "
+                                           "kozane-rehearsal-capture-ship.service is written, not started"),
+                text + "\n".join(w.calls())))
+    out.append(("install-ship prefix allow: nothing is written at a production path",
+                rc == 0 and outside(w) == before,
+                "\n".join(sorted(k for k in {*outside(w), *before} if outside(w).get(k) != before.get(k)))))
+    unit = text_at(w.p(runtime_unit))
+    out.append(("install-ship prefix allow: one unit in the runtime directory running the prefix's copy with "
+                "--prefix on the prefix's paths; no timer, nothing enabled or started",
+                rc == 0 and os.listdir(w.p(H.RUNTIME_UNIT_DIR)) == ["kozane-rehearsal-capture-ship.service"]
+                and f"ExecStart=/usr/bin/python3 -I {P}/usr/local/lib/kozane/ship/tools/capture-ship run --prefix {P}\n" in unit
+                and f"ReadWritePaths={P}/var/log/kozane {P}/var/lib/kozane/ship\n" in unit
+                and "ProtectSystem=strict\n" in unit and "CapabilityBoundingSet=\n" in unit
+                and [c for c in w.calls() if c.startswith("systemctl")] == ["systemctl daemon-reload"]
+                and not any("timer" in c for c in w.calls()), unit + "\n".join(w.calls())))
+    pub = text_at(pp(w, H.SHIP_KEY + ".pub"))
+    w.log.unlink()
+    rc, text = ship_prefix(w)
+    out.append(("install-ship prefix allow: a re-run changes nothing and keeps the key",
+                rc == 0 and changing(w.calls()) == [] and pub and text_at(pp(w, H.SHIP_KEY + ".pub")) == pub,
+                text + "\n".join(w.calls())))
+    rc, text = ship_prefix(w, gateway="gw2")
+    out.append(("install-ship prefix deny: a ship.conf at the prefix that differs is never rewritten",
+                rc == 1 and f"{P}/etc/kozane/ship.conf exists and differs" in text
+                and text_at(pp(w, H.SHIP_CONF)) == conf_text, text))
+
+    def ship_target(w: World) -> tuple:
+        return snapshot(w.root), [c for c in w.calls() if c.startswith(("ssh-keygen", "systemctl"))]
+
+    out += gate_cases(base, "install-ship", ship_prefix, ship_target, lambda name, l: prefix_world(base, name, l))
+    for name, prefix, needle in (
+            ("a prefix no rehearsal makes", "/srv/other", "its last component must start with kozane-rehearsal"),
+            ("a prefix systemd would read as more than a path", "/srv/kozane-rehearsal %h",
+             "cannot be written into a unit")):
+        w = prefix_world(base, f"ship-prefix-{prefix.split('/')[-1].replace(' ', '-').replace('%', '')}")
+        GF.place_launcher(w.root, GF.launcher(), prefix=prefix)
+        before = snapshot(w.root)
+        rc, text = ship_prefix(w, prefix)
+        out.append((f"install-ship prefix deny: {name} ({prefix}): refused, nothing written",
+                    rc == 1 and needle in text and snapshot(w.root) == before
+                    and not any(c.startswith(("ssh-keygen", "systemctl")) for c in w.calls()), text))
+
+    w = fresh(base, "ship-prod-bytes")
+    rc, text = ship(w)
+    out.append(("install-ship: without --prefix the service is production's own text, nothing in the runtime "
+                "directory or under a prefix",
+                rc == 0 and w.p("/etc/systemd/system/kozane-capture-ship.service").read_text() == PRODUCTION_SHIP_UNIT
+                and not w.p(H.RUNTIME_UNIT_DIR).exists() and not w.p(P).exists()
+                and text.rstrip().endswith("host-setup: install-ship done"), text))
+    return out
+
+
+# install-ship's service as M11 slice 1 shipped it, whole: a prefix's
+# variant must never change it.
+PRODUCTION_SHIP_UNIT = """[Unit]
+Description=Kozane console log shipper (M11 plan D4)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/lib/kozane/ship/tools/capture-ship run
+ProtectSystem=strict
+ReadWritePaths=/var/log/kozane /var/lib/kozane/ship
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+TimeoutStartSec=1h
+"""
+
+
+def case_rehearsal_vm(base) -> list:
+    """M11 plan C8 leg 4: the rehearsal's transient unit, with and without
+    the seams launcher's rotation threshold."""
+    out = []
+    hs = host_setup()
+    w = fresh(base, "rehearsal-vm")
+    host_conf_file(w)
+    host = hs.Host(types.SimpleNamespace(root=str(w.root), trusted_uid=os.getuid(), dry_run=True))
+
+    def start(*args) -> str:
+        said = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(said):
+                hs.start_rehearsal_vm(host, GF.PREFIX, *args)
+        except hs.Refused as e:
+            return f"refused: {e}"
+        return said.getvalue()
+
+    top = w.p(GF.PREFIX)
+    head = ("dry-run: would run: systemd-run --unit=kozane-rehearsal-vm.service --slice=kozane.slice --collect --quiet "
+            "--property=KillMode=mixed --property=TimeoutStopSec=30 --property=LimitMEMLOCK=infinity "
+            f"--property=LimitCORE=0 --property=CPUAffinity={CPUSET}")
+    tail = f" -- {top}/usr/local/sbin/kozane-vm --root-prefix {top}\n"
+    got = start()
+    out.append(("start_rehearsal_vm: without a threshold the unit's argv is the one upgrade and write-slot start",
+                got.startswith(head + tail), got))
+    got = start(4096)
+    out.append(("start_rehearsal_vm allow: a threshold reaches the launcher as KOZANE_TEST_ROTATE_AT in the unit's "
+                "environment", got.startswith(head + " --setenv=KOZANE_TEST_ROTATE_AT=4096" + tail), got))
+    for bad in (0, -1, "4096", True):
+        got = start(bad)
+        out.append((f"start_rehearsal_vm deny: the threshold {bad!r} is refused, nothing started",
+                    got.startswith("refused: ") and "is not a positive integer" in got, got))
     return out
 
 
@@ -1860,9 +2122,10 @@ def main() -> int:
     results = []
     with tempfile.TemporaryDirectory(prefix="host-setup-") as d:
         base = pathlib.Path(d)
-        for case in (case_empty_root, case_dry_run, case_netplan, case_reruns, case_tree_guards, case_teardown, case_provision,
-                     case_delete_keys, case_install_release, case_generations, case_upgrade, case_build_seams, case_gate,
-                     case_write_slot, case_install_ship, case_qemu, case_text, case_one_mksecrets):
+        for case in (case_empty_root, case_dry_run, case_netplan, case_reruns, case_tree_guards, case_teardown,
+                     case_teardown_loopback, case_provision, case_delete_keys, case_install_release, case_generations,
+                     case_upgrade, case_build_seams, case_gate, case_write_slot, case_install_ship, case_rehearsal_vm,
+                     case_qemu, case_text, case_one_mksecrets):
             results += case(base)
     bad = 0
     for name, ok, text in results:

@@ -8,8 +8,10 @@ operators keep), and the tests that prove the mechanism holds. Contract IDs
 [the M8 plan](../archive/review/kozane-m8-peer-policy-plan.md); the
 deviations (D-1…D-21) in
 [its log](../archive/review/kozane-m8-peer-policy-deviation.md) are already
-reflected here. Operators follow
-[the runbook](peer-policy-runbook.md).
+reflected here. RM10-n are [the M10 plan](../archive/review/kozane-m10-transparency-plan.md)'s
+and RM11-n [the M11 plan](../archive/review/kozane-m11-operate-plan.md)'s,
+as amended by [its deviation log](../archive/review/kozane-m11-operate-deviation.md).
+Operators follow [the runbook](peer-policy-runbook.md).
 
 Every console line `audit` prints ends in ` seq=<n>`; that trailer is
 omitted below. The SIEM's checker is `tools/audit-verify` (C10).
@@ -102,9 +104,17 @@ drops records and counts them in `lost`.
 | RM8-11 | Record-key holders trust the provisioning host's TPM read of `srk_name` |
 | RM8-12 | The first capture after provisioning starts at the first boot on its custodian's word |
 | RM10-1 | A gateway does not prevent a split view; the monitor detects one after the fact |
+| RM10-2 | The transparency layer is Ed25519 only, while bundle and release signatures stay hybrid. Unchanged by M11: a rebuild attestation's signature and its log proof are Ed25519 only too |
 | RM10-3 | Both logs and all three witnesses of the pinned policy share one parent company |
+| RM10-4 | Detection needs the monitor run, on a host the signers cannot write. Narrowed by M11: the run is an hourly service on the monitor host, and every tick ends in a heartbeat or an alert (M11 C2, D7). What remains is RM11-3, the alert service not yet chosen (M11 open item O1), and RM10-P1: the monitor host is the same owner's |
+| RM10-5 | The DNS rate-limit token is static and replayable: a captured one can burn the quota (288 entries per 24 h) until the submitter key is rotated. Unchanged by M11. A rebuilder submits under a key of its own; whether that key shares the domain's token is not settled (M11 probe P5) |
 | RM10-6 | A log or witness outage stops new bundles, revocations included; eviction is the fallback |
-| RM10-7 | A host administrator with the signing keys and the old package can boot a pre-M10 image, undetected if it also edits captures and rolls back swtpm state |
+| RM10-7 | A host administrator with the signing keys and the old package can boot a pre-M10 image, undetected if it also edits captures and rolls back swtpm state. Extended by M11 (D13): the fence on an upgraded-from release prevents its boot for non-root and through the tools; against root on the gateway host it is detection, as far as RM11-1 allows |
+| RM11-1 | Root on the gateway host can withhold the latest boot's unsigned tail, or a whole boot together with a swtpm rollback; the monitor sees neither. Open: a gateway-signed end-of-boot checkpoint (SC67) closes it |
+| RM11-2 | The rebuilder is the owner on another host, not an independent party: a counted match shows a repeatable build, not a second witness. Open: an outside rebuilder (SC65) |
+| RM11-3 | While the notifier or the alert service is down, alerts are lost until the service's missed-heartbeat alarm fires. Open, accepted: the alarm is the control, and it exists only once the service is chosen (O1) |
+| RM11-4 | The automated session on the gateway host can push to GitHub; its GitHub key and token stay (the owner, 2026-11-18). Mitigated: no owner host runs or trusts a checkout before the signed-tag check (M11 D18), and GitHub's badges and release assets are not provenance. The token's scopes are recorded at the production run |
+| RM11-5 | Trusted on procedure, not under the signed-tag check: the keys and state made from M5 to M10, while the session could reach the key host and the client; the tree up to v0.3.0, the first review base; release 2's code, which is rebuilt contained. Fleet keys are not rotated in M11; the monitor's trust-bearing files are compared with the key host's before its state is migrated |
 | RM10-P1 | First deployment: one person holds every separated role (both approvers, record and delete operators; signing, submitter and monitor hosts together); hygiene only |
 | RM10-P2 | First deployment: a router-less outside segment serves one client host only |
 | RM10-P3 | The swtpm EK CA stops a substituted TPM endpoint only for non-root; no control against root, and a clone of the decrypted state is indistinguishable |
