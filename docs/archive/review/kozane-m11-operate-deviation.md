@@ -998,3 +998,24 @@ Each is fixed in Phase 2 by the slice named; none is deferred.
   two standing causes leaves the other" runs after the merge cases, so a
   merge that loses bytes is first caught by the F301 copy case, not by a
   case about clear.
+- **Self-test worker hosts (closing self-test):** the full self-test on one
+  host takes about two days, and every worker host is an owner host under
+  D18. The owner chose to split it anyway, with D18's one exception
+  decided as follows: the session's key on a worker host runs only
+  tools/selftest-worker (authorized_keys `command=`, `restrict`), a copy
+  the owner reviewed and installed; the commit under test runs only in the
+  container kozane-st, which the worker refuses unless it is unprivileged
+  and mounts nothing but the work tree, the git directory read-only and
+  the cargo registry. The git directory lives outside the work tree: a
+  container that could write its config could name a filter host git
+  runs. Setup and use: docs/operations/selftest-workers.md.
+- **test_monitorhost under /tmp (closing self-test):** the first split run
+  failed the eight audit-verify cases, whose needle comes after
+  test_monitorhost in the pins gate: under selftest-split's per-instance
+  TMPDIR the loopback's notify socket path passed AF_UNIX's 107 bytes
+  ("AF_UNIX path too long"); `make check`, under /tmp, never saw it. The
+  suite's base is now under /tmp. Proved by running the suite before and
+  after under TMPDIR=/tmp/kozane-selftest-split/rest-10-of-12 (not a
+  check-selftest case: it depends on the runner's TMPDIR). check-selftest
+  now also prints the suites' `FAIL <text>` lines of a failed case; it
+  printed only cargo's `FAIL [`, which hid this cause.

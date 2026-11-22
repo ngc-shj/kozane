@@ -1907,7 +1907,10 @@ def case_install_guards(base) -> list:
 def main() -> int:
     os.umask(0o022)
     results, broken = [], False
-    with tempfile.TemporaryDirectory(prefix="mh-") as d:
+    # Under /tmp, not $TMPDIR: the loopback's notify socket sits ~80 bytes
+    # below the base, and an AF_UNIX path holds 107. selftest-split's
+    # per-instance TMPDIR pushed it past that (the M11 split run).
+    with tempfile.TemporaryDirectory(prefix="mh-", dir="/tmp") as d:
         base = pathlib.Path(d)
         for case in (case_matrix, case_real_path, case_causes, case_units, case_receive, case_hygiene, case_install,
                      case_wsl, case_loopback, case_loopback_gate, case_loopback_flags, case_tick_state_durable,

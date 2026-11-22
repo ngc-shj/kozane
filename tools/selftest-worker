@@ -1,0 +1,128 @@
+#!/bin/sh
+# The only command a self-test worker host (z1mn, mrx33) runs for the
+# session's key: authorized_keys names it in `command="...",restrict`, so
+# SSH_ORIGINAL_COMMAND carries the request. The owner reviews this file
+# and installs a copy outside any clone; the session can change the clone,
+# never this copy.
+#
+#   start COMMIT PARTITION COUNT INSTANCES   stdin: a tar of `bundle` (a git
+#                                            bundle with refs/heads/selftest)
+#                                            and `inputs.tar` (selftest-split pack)
+#   status COMMIT                            each run's own output
+#   log COMMIT PARTITION INSTANCE COUNT      one instance's log
+#
+# INSTANCES is one number or a comma list (rest 9,10,11,12). Repo code
+# runs only inside the container KOZANE_ST_CONTAINER (default kozane-st):
+# the self-test's exception to M11 plan D18 is that container. Of the
+# host it sees the work tree at /work, the git directory read-only at
+# /work/.git and the cargo registry volume, nothing else, unprivileged.
+# The git directory lives outside the work tree: a container that could
+# write its config could name a filter that host git would run. On the
+# host only git touches the commit, with hooks, attributes and global
+# configuration off, and puts the tree back to the commit (checkout -f,
+# clean) over whatever the last run left. One run at a time: a start
+# refuses while any run has not ended.
+set -euf
+umask 077
+# sshd's PATH for a forced command lacks where macOS keeps docker.
+PATH=$PATH:/usr/local/bin:/opt/homebrew/bin
+dir=${KOZANE_SELFTEST_DIR:-$HOME/kozane-selftest}
+container=${KOZANE_ST_CONTAINER:-kozane-st}
+clone=$dir/clone
+gitdir=$dir/git
+die() { echo "selftest-worker: $*" >&2; exit 1; }
+
+hex40() { case "$1" in *[!0-9a-f]*|'') return 1 ;; esac; [ ${#1} -eq 40 ]; }
+# A count or instance: 1 to 999, no sign, no leading zero.
+number() { case "$1" in [1-9]|[1-9][0-9]|[1-9][0-9][0-9]) return 0 ;; esac; return 1; }
+partition() { case "$1" in kvm|kzc|qemu|solver|pds|rest) return 0 ;; esac; return 1; }
+instances() {
+	case "$1" in ''|,*|*,|*,,*) return 1 ;; esac
+	(IFS=,; for i in $1; do number "$i" || exit 1; [ "$i" -le "$2" ] || exit 1; done)
+}
+
+g() {
+	GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git --git-dir="$gitdir" --work-tree="$clone" -c core.hooksPath=/dev/null \
+		-c core.autocrlf=false -c core.attributesFile=/dev/null -c core.fsmonitor=false "$@"
+}
+
+# A run has ended when its output carries the marker the container's
+# shell appends after selftest-split returns.
+running() {
+	set +f
+	for out in "$clone"/build/st-*/*-run.out; do
+		[ -f "$out" ] || continue
+		tail -n 1 "$out" | grep -q '^SELFTEST-WORKER-END ' || { set -f; echo "$out"; return 0; }
+	done
+	set -f
+	return 1
+}
+
+set -- ${SSH_ORIGINAL_COMMAND:-}
+verb=${1:-}
+case "$verb" in
+start)
+	[ $# -eq 5 ] || die "usage: start COMMIT PARTITION COUNT INSTANCES"
+	commit=$2 part=$3 count=$4 insts=$5
+	hex40 "$commit" || die "commit must be 40 hex"
+	partition "$part" || die "unknown partition $part"
+	number "$count" || die "count must be 1-999"
+	instances "$insts" "$count" || die "instances must be numbers 1-$count, comma separated"
+	[ -f "$gitdir/HEAD" ] && [ -d "$clone" ] || die "no $gitdir and $clone; the owner's setup makes them"
+	seen=$(docker inspect -f '{{.HostConfig.Privileged}}{{range .Mounts}} {{.Type}}:{{.Destination}}:{{.RW}}:{{.Source}}{{end}}' "$container") \
+		|| die "no container $container"
+	want="bind:/work/.git:false:$(cd "$gitdir" && pwd -P) bind:/work:true:$(cd "$clone" && pwd -P)"
+	set -- $seen
+	privileged=$1
+	shift
+	got=$(for m in "$@"; do case "$m" in volume:/home/dev/.cargo/registry:true:*) ;; *) echo "$m" ;; esac; done | LC_ALL=C sort | tr '\n' ' ')
+	[ "$privileged" = false ] && [ "$got" = "$want " ] \
+		|| die "$container must be unprivileged and mount only $clone at /work, $gitdir read-only at /work/.git and the cargo registry: $seen"
+	busy=$(running) && die "a run has not ended: $busy"
+	in=$dir/in/$commit
+	mkdir -p "$in"
+	rm -f "$in/bundle" "$in/inputs.tar"
+	tar -x -f - -C "$in" bundle inputs.tar || die "stdin is no tar of bundle and inputs.tar"
+	# Plain files only: a link member would copy a host file into the clone,
+	# where the container reads it.
+	for f in bundle inputs.tar; do
+		[ -n "$(find "$in/$f" -prune -type f -links 1)" ] || die "$f in stdin is no plain file"
+	done
+	g bundle verify -q "$in/bundle" >/dev/null 2>&1 || die "bundle does not verify against $clone"
+	g fetch -q "$in/bundle" "+refs/heads/selftest:refs/selftest/head" || die "bundle has no refs/heads/selftest"
+	g checkout -q -f --detach "$commit" || die "$commit is not in the bundle"
+	g clean -q -f -d
+	[ "$(g rev-parse HEAD)" = "$commit" ] || die "HEAD is not $commit"
+	[ -z "$(g status --porcelain)" ] || die "$clone is not clean at $commit"
+	logs=build/st-$commit
+	mkdir -p "$clone/$logs"
+	cp "$in/inputs.tar" "$clone/build/selftest-inputs.tar"
+	out=$logs/$part-run.out
+	: > "$clone/$out"
+	docker exec -d -w /work "$container" sh -c \
+		'python3 -B tools/selftest-split run "$1" --instances "$2" --instance "$3" --inputs build/selftest-inputs.tar --log-dir "$4" > "$5" 2>&1; echo "SELFTEST-WORKER-END $?" >> "$5"' \
+		sh "$part" "$count" "$insts" "$logs" "$out"
+	echo "selftest-worker: started $part $insts of $count at $commit"
+	;;
+status)
+	[ $# -eq 2 ] && hex40 "$2" || die "usage: status COMMIT"
+	set +f
+	for out in "$clone/build/st-$2"/*-run.out; do
+		[ -f "$out" ] || die "no run at $2"
+		echo "== ${out##*/}"
+		cat "$out"
+	done
+	;;
+log)
+	[ $# -eq 5 ] || die "usage: log COMMIT PARTITION INSTANCE COUNT"
+	hex40 "$2" || die "commit must be 40 hex"
+	partition "$3" || die "unknown partition $3"
+	number "$4" && number "$5" || die "instance and count must be 1-999"
+	f=$clone/build/st-$2/$3-$4-of-$5.log
+	[ -f "$f" ] || die "no log $3-$4-of-$5 at $2"
+	cat "$f"
+	;;
+*)
+	die "unknown request; one of start, status, log"
+	;;
+esac

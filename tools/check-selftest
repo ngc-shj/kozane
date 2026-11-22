@@ -384,6 +384,10 @@ CASES_FOR_GATE = {
              # M11 review 3, fix group A: the spool's merge, drop-spool's earliest entry, replay's bounds, receive's vanished entry.
              "monitorhost-receive-vanished", "monitorhost-receive-measure", "monitorhost-receive-hook-seam", "monitorhost-ship-timer-conversion",
              "monitorhost-ship-timer-format", "monitorhost-tick-received-vanished", "safecopy-total", "safecopy-depth",
+             # Self-test worker hosts: the forced command's request, container and run checks; selftest-split's instance list and pack image.
+             "worker-commit-hex", "worker-partition", "worker-instance-bound", "worker-noglob",
+             "worker-unprivileged", "worker-mount-set", "worker-plain-members", "worker-one-run",
+             "worker-clean", "worker-checkout-force", "split-choose-exact", "split-pack-image",
              # M11 plan D5: audit-verify --fresh-boot, reanchor's mode.
              "audit-verify-fresh-srk", "audit-verify-fresh-reset", "audit-verify-fresh-seq0",
              "pins-shipped-after-suites", "release-file-truncated", "policy-tool-key-only-with-proofs", "policy-tool-proof-replaced", "audit-verify-logged-interleave",
@@ -6489,6 +6493,55 @@ CASES = {
         t, 'tools/sigsum-monitor', '        if fit(d, gw, new, gen, nonce, offset, body)[0] != "dup":\n',
         '        if False:\n'),
         'FAIL drop-spool --from-entry refuses an entry after an earlier copy of an older generation (R4-1)'),
+    # Self-test worker hosts: the forced command's request, container and run checks; selftest-split's instance list and pack image.
+    "worker-commit-hex": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', 'hex40() { case "$1" in *[!0-9a-f]*|\'\') return 1 ;; esac; [ ${#1} -eq 40 ]; }',
+        'hex40() { return 0; }'),
+        'FAIL deny: a commit of 39 hex'),
+    "worker-partition": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', 'partition() { case "$1" in kvm|kzc|qemu|solver|pds|rest) return 0 ;; esac; return 1; }',
+        'partition() { return 0; }'),
+        'FAIL deny: an unknown partition'),
+    "worker-instance-bound": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', ' [ "$i" -le "$2" ] || exit 1;',
+        ''),
+        'FAIL deny: an instance above the count'),
+    "worker-noglob": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', 'set -euf\n',
+        'set -eu\n'),
+        'FAIL deny: a glob as the commit'),
+    "worker-unprivileged": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', '\t[ "$privileged" = false ] && [ "$got" = "$want " ] \\\n',
+        '\t[ "$got" = "$want " ] \\\n'),
+        'FAIL deny: a privileged container'),
+    "worker-mount-set": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', '\t[ "$privileged" = false ] && [ "$got" = "$want " ] \\\n',
+        '\t[ "$privileged" = false ] \\\n'),
+        'FAIL deny: a container with the docker socket mounted'),
+    "worker-plain-members": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', '\t\t[ -n "$(find "$in/$f" -prune -type f -links 1)" ] || die "$f in stdin is no plain file"\n',
+        '\t\t:\n'),
+        'FAIL deny: a link member in stdin'),
+    "worker-one-run": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', 'tail -n 1 "$out" | grep -q \'^SELFTEST-WORKER-END \' || { set -f; echo "$out"; return 0; }',
+        'true'),
+        'FAIL deny: a start while a run has not ended'),
+    "worker-clean": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', '\tg clean -q -f -d\n',
+        ''),
+        'FAIL allow: a tree the last run changed is put back'),
+    "worker-checkout-force": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', 'g checkout -q -f --detach',
+        'g checkout -q --detach'),
+        'FAIL allow: a tree the last run changed is put back'),
+    "split-choose-exact": (["pins"], lambda t: edit(
+        t, 'tools/selftest-split', '    if not chosen or (wanted is not None and {x[1] for x in chosen} != wanted):\n',
+        '    if not chosen:\n'),
+        'FAIL choose: a list with one past the count'),
+    "split-pack-image": (["pins"], lambda t: edit(
+        t, 'tools/selftest-split', '        if theirs != image:\n',
+        '        if False:\n'),
+        'FAIL unpack: a pack with another image'),
     "capture-ship-ack-ignored": (["pins"], lambda t: edit(t, "tools/capture-ship", "            if not send(conf, seam, seg):\n                return 1\n",
                                                         "            send(conf, seam, seg)\n"),
                                  "FAIL ship: a failed acknowledgement keeps the offset"),
@@ -6849,8 +6902,9 @@ def run_case(name: str) -> bool:
     if not ok:
         # The gate logs follow make's own output in `text`, so its tail can be
         # all unit-test noise (as integration-count's first long-run failure
-        # was). Show every failure line, then make's own tail.
-        for line in re.findall(r"(?m)^FAIL \[[^\n]*", text):
+        # was). Show the failure lines, cargo's `FAIL [` and the suites'
+        # `FAIL <text>`, then make's own tail.
+        for line in re.findall(r"(?m)^FAIL[ \[][^\n]*", text)[:40]:
             print(line[:300])
         print((out.stdout + out.stderr)[-2000:])
     return ok

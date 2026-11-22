@@ -5,7 +5,7 @@ and merges their logs into one verdict (post-M6 plan P4(b), T12).
 Usage:
   selftest-split plan [--instances N]
   selftest-split pack <out.tar>
-  selftest-split run <partition> [--instances N] [--instance I] [--inputs <tar>] [--log-dir DIR]
+  selftest-split run <partition> [--instances N] [--instance I[,I...]] [--inputs <tar>] [--log-dir DIR]
   selftest-split merge <log> ...
 
 Partitions, from each case's make targets and their closure over the
@@ -26,7 +26,9 @@ runs beside Kani or Verus on that host (VE23); solver waits for kvm.
 
 On another host: check out the same commit, `pack` on the `make check` host,
 copy the tar over and `run <partition> --inputs <tar>` (build/counts and the
-proof caches; the cache keys use relative paths, so the copies hold). Then
+proof caches; the cache keys use relative paths, so the copies hold). The
+pack names its host's image, and a host with another refuses it before
+any case runs (tools/selftest-worker runs this on a worker host). Then
 `merge` every instance's log on one host at that commit: it requires every
 case run exactly once, every instance exited and printed SELFTEST-LAYERS,
 and one commit and one image (check-manifest's IMAGE and QEMU) throughout.
@@ -206,9 +208,10 @@ def cmd_pack(args) -> int:
         return 1
     commit = commit_id(ROOT)
     with tarfile.open(args.out, "w") as tar:
-        info = tarfile.TarInfo("commit")
-        info.size = len(commit) + 1
-        tar.addfile(info, io.BytesIO(commit.encode() + b"\n"))
+        for name, value in (("commit", commit), ("image", image_record())):
+            info = tarfile.TarInfo(name)
+            info.size = len(value) + 1
+            tar.addfile(info, io.BytesIO(value.encode() + b"\n"))
         for d in INPUTS:
             if d not in missing:
                 tar.add(ROOT / "build" / d, arcname=d)
@@ -216,27 +219,31 @@ def cmd_pack(args) -> int:
     return 0
 
 
-def unpack(path: pathlib.Path, commit: str):
+def unpack(path: pathlib.Path, commit: str, image: str, build: pathlib.Path = ROOT / "build"):
     """build/{counts,kani-cache,verus-cache} replaced by the pack's. Refuses
-    a pack made at another commit, and any member outside those three."""
+    a pack made at another commit or with another image (its logs would not
+    merge, found only hours later), and any member outside those three."""
     with tarfile.open(path) as tar:
         members = tar.getmembers()
         for m in members:
             parts = pathlib.PurePosixPath(m.name).parts
-            if m.name == "commit" and m.isfile():
+            if m.name in ("commit", "image") and m.isfile():
                 continue
             if not parts or parts[0] not in INPUTS or ".." in parts or m.name.startswith("/") \
                     or not (m.isfile() or m.isdir()):
                 raise SystemExit(f"selftest-split: {path}: refusing member {m.name!r}")
-        packed = tar.extractfile("commit").read().decode().strip()
+        names = {m.name for m in members}
+        packed = tar.extractfile("commit").read().decode().strip() if "commit" in names else None
         if packed != commit:
             raise SystemExit(f"selftest-split: {path} was packed at {packed}, this checkout is {commit}")
-        build = ROOT / "build"
+        theirs = tar.extractfile("image").read().decode().strip() if "image" in names else None
+        if theirs != image:
+            raise SystemExit(f"selftest-split: {path} was packed with image {theirs}, this host has {image}")
         for d in INPUTS:
             shutil.rmtree(build / d, ignore_errors=True)
         build.mkdir(exist_ok=True)
         for m in members:
-            if m.name != "commit":
+            if m.name not in ("commit", "image"):
                 tar.extract(m, build, filter="data")
 
 
@@ -254,21 +261,30 @@ def launch(part: str, i: int, count: int, names: list, commit: str, log_dir: pat
     return proc, f, log
 
 
+def choose(parts: dict, n: int, partition: str, wanted) -> list:
+    """The instances of `partition` to run: all, or exactly the `wanted`
+    numbers; None when one of those is no instance (nothing half-run)."""
+    chosen = [x for x in instances(parts, n) if x[0] == partition and (wanted is None or x[1] in wanted)]
+    if not chosen or (wanted is not None and {x[1] for x in chosen} != wanted):
+        return None
+    return chosen
+
+
 def cmd_run(args) -> int:
     _, parts, n = selftest_parts(args.instances)
-    commit = commit_id(ROOT)
-    if args.inputs:
-        unpack(args.inputs, commit)
-    chosen = [x for x in instances(parts, n) if x[0] == args.partition and args.instance in (None, x[1])]
-    if not chosen:
-        print(f"selftest-split: no {args.partition} instance {args.instance or ''} at --instances {n}")
+    chosen = choose(parts, n, args.partition, args.instance)
+    if chosen is None:
+        print(f"selftest-split: no {args.partition} instance {','.join(map(str, sorted(args.instance or ())))} at --instances {n}")
         return 1
+    commit = commit_id(ROOT)
+    image = image_record()
+    if args.inputs:
+        unpack(args.inputs, commit, image)
     args.log_dir.mkdir(parents=True, exist_ok=True)
     if args.partition == "kvm" and not os.path.exists(kvm_device()):
         print(f"selftest-split: kvm needs {kvm_device()} (VE21: gx10 only)")
         return 1
     locks = take_locks(args.partition, lock_paths())  # noqa: F841  (held until exit)
-    image = image_record()
     running = [launch(*x, commit, args.log_dir, image) for x in chosen]
     rc = 0
     for proc, f, log in running:
@@ -340,6 +356,16 @@ def cmd_merge(args) -> int:
     return 1 if problems or failed else 0
 
 
+def instance_list(text: str) -> set:
+    try:
+        wanted = {int(w) for w in text.split(",")}
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a comma list of numbers: {text!r}") from None
+    if min(wanted) < 1:
+        raise argparse.ArgumentTypeError("instances are 1-based")
+    return wanted
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(prog="selftest-split")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -350,7 +376,7 @@ def main() -> int:
     p = sub.add_parser("run")
     p.add_argument("partition", choices=PARTITIONS)
     p.add_argument("--instances", type=int, default=4, help="rest instances in the whole split")
-    p.add_argument("--instance", type=int, help="run only this one (1-based), e.g. on another host")
+    p.add_argument("--instance", type=instance_list, help="run only these (1-based, comma separated), e.g. on another host")
     p.add_argument("--inputs", type=pathlib.Path, help="a `pack` tar from the make check host")
     p.add_argument("--log-dir", type=pathlib.Path, default=ROOT / "build/selftest-split")
     p = sub.add_parser("merge")

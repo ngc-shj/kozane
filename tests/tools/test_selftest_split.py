@@ -12,8 +12,10 @@ Prints "SELFTEST-SPLIT-FIXTURES <n>" and exits non-zero on any mismatch.
 import fcntl
 import importlib.machinery
 import importlib.util
+import io
 import pathlib
 import sys
+import tarfile
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -172,6 +174,55 @@ def main() -> int:
     ok = all(counts.get((n, c)) == 1 for n in (1, 4, 500) for c in st.CASES) and len(counts) == 3 * len(st.CASES)
     failures += not ok
     print(f"{'ok  ' if ok else 'FAIL'} instances: every case exactly once at N = 1, 4, 500")
+
+    # A worker host runs a list of rest instances; a list naming one that
+    # does not exist runs none of them (tools/selftest-worker).
+    def chosen(name, wanted, want):
+        nonlocal failures, ran
+        ran += 1
+        got = split.choose(real, 12, "rest", wanted)
+        got = None if got is None else [x[1] for x in got]
+        ok = got == want
+        failures += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} choose: {name}: {got}")
+
+    chosen("a list of four rest instances", {9, 10, 11, 12}, [9, 10, 11, 12])
+    chosen("a list with one past the count", {12, 13}, None)
+
+    # The pack names its host's image; another host's refuses it before
+    # touching build/ (its logs would not merge). The allow side unpacks.
+    def unpacked(name, packed_image, needle):
+        nonlocal failures, ran
+        ran += 1
+        with tempfile.TemporaryDirectory() as d:
+            build = pathlib.Path(d) / "build"
+            (build / "counts").mkdir(parents=True)
+            (build / "counts/old").write_text("kept\n")
+            src = pathlib.Path(d) / "src/counts"
+            src.mkdir(parents=True)
+            (src / "pins").write_text("PINS 1\n")
+            tar = pathlib.Path(d) / "inputs.tar"
+            with tarfile.open(tar, "w") as tf:
+                for member, value in (("commit", COMMIT), ("image", packed_image)):
+                    if value is not None:
+                        info = tarfile.TarInfo(member)
+                        info.size = len(value) + 1
+                        tf.addfile(info, io.BytesIO(value.encode() + b"\n"))
+                tf.add(src, arcname="counts")
+            try:
+                split.unpack(tar, COMMIT, IMAGE, build)
+                result = "unpacked"
+            except SystemExit as e:
+                result = str(e)
+            untouched = (build / "counts/old").exists()
+            fresh = (build / "counts/pins").exists() and not untouched
+        ok = (needle in result and untouched) if needle else (result == "unpacked" and fresh)
+        failures += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} unpack: {name}: {result}")
+
+    unpacked("a pack with this host's image", IMAGE, None)
+    unpacked("a pack with another image", "ffff 934a", "was packed with image ffff 934a, this host has ca72 934a")
+    unpacked("a pack that names no image", None, "was packed with image None")
     print(f"SELFTEST-SPLIT-FIXTURES {ran}")
     return 1 if failures else 0
 
