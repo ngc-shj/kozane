@@ -82,4 +82,6 @@ The other instances run on the `make check` host itself
     python3 -B tools/selftest-split merge build/st-C/*-of-*.log
 
 `start` refuses while a run on that host has not ended; a run's own output
-ends with `SELFTEST-WORKER-END <exit>`.
+ends with `SELFTEST-WORKER-END <exit>`, or `SELFTEST-WORKER-END stopped`
+after `ssh ... <worker> stop`, which restarts the container and so kills
+the run.

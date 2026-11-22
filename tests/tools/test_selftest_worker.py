@@ -26,12 +26,16 @@ case "$1" in
 inspect)
 	cat "$STUB_DIR/seen" ;;
 exec) shift; printf '%s\\n' "$@" > "$STUB_DIR/exec" ;;
+restart) shift; printf '%s\\n' "$@" > "$STUB_DIR/restart" ;;
 esac
 """
 
 
 def git(cwd, *args):
-    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=True).stdout.strip()
+    # check-selftest's make sets GIT_DIR to the repository under test.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=True,
+                          env=env).stdout.strip()
 
 
 class Host:
@@ -132,6 +136,13 @@ def main() -> int:
         check("deny: log of an instance with no log", rc == 1 and "no log rest-10-of-12" in text, text)
         rc, text = h.run(f"status {h.commit}")
         check("allow: status prints each run's output", rc == 0 and "== rest-run.out\nSELFTEST-WORKER-END 0" in text, text)
+        rc, text = h.run("stop")
+        check("deny: stop with no run", rc == 1 and "no run to stop" in text and not (h.stub / "restart").exists(), text)
+        out.write_text("selftest-split: running\n")
+        rc, text = h.run("stop")
+        check("allow: stop restarts the container and ends the run",
+              rc == 0 and (h.stub / "restart").exists() and (h.stub / "restart").read_text() == "-t\n5\nkozane-st\n"
+              and out.read_text().endswith("SELFTEST-WORKER-END stopped\n"), text)
 
     malformed = (
         ("a commit of 39 hex", "start {c39} rest 12 9", "commit must be 40 hex"),

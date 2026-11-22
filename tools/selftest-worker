@@ -10,6 +10,7 @@
 #                                            and `inputs.tar` (selftest-split pack)
 #   status COMMIT                            each run's own output
 #   log COMMIT PARTITION INSTANCE COUNT      one instance's log
+#   stop                                     restart the container, ending the run
 #
 # INSTANCES is one number or a comma list (rest 9,10,11,12). Repo code
 # runs only inside the container KOZANE_ST_CONTAINER (default kozane-st):
@@ -121,6 +122,20 @@ status)
 		cat "$out"
 	done
 	;;
+stop)
+	# A restart kills every process of the run; its shell never appends the
+	# marker, so the worker does.
+	[ $# -eq 1 ] || die "usage: stop"
+	running >/dev/null || die "no run to stop"
+	docker restart -t 5 "$container" >/dev/null || die "cannot restart $container"
+	set +f
+	for out in "$clone"/build/st-*/*-run.out; do
+		[ -f "$out" ] || continue
+		tail -n 1 "$out" | grep -q '^SELFTEST-WORKER-END ' || echo "SELFTEST-WORKER-END stopped" >> "$out"
+	done
+	set -f
+	echo "selftest-worker: stopped"
+	;;
 log)
 	[ $# -eq 5 ] || die "usage: log COMMIT PARTITION INSTANCE COUNT"
 	hex40 "$2" || die "commit must be 40 hex"
@@ -131,6 +146,6 @@ log)
 	cat "$f"
 	;;
 *)
-	die "unknown request; one of start, status, log"
+	die "unknown request; one of start, status, log, stop"
 	;;
 esac

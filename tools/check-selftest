@@ -387,7 +387,7 @@ CASES_FOR_GATE = {
              # Self-test worker hosts: the forced command's request, container and run checks; selftest-split's instance list and pack image.
              "worker-commit-hex", "worker-partition", "worker-instance-bound", "worker-noglob",
              "worker-unprivileged", "worker-mount-set", "worker-plain-members", "worker-one-run",
-             "worker-clean", "worker-checkout-force", "split-choose-exact", "split-pack-image",
+             "worker-clean", "worker-checkout-force", "worker-stop-marks", "split-choose-exact", "split-pack-image",
              # M11 plan D5: audit-verify --fresh-boot, reanchor's mode.
              "audit-verify-fresh-srk", "audit-verify-fresh-reset", "audit-verify-fresh-seq0",
              "pins-shipped-after-suites", "release-file-truncated", "policy-tool-key-only-with-proofs", "policy-tool-proof-replaced", "audit-verify-logged-interleave",
@@ -6534,6 +6534,10 @@ CASES = {
         t, 'tools/selftest-worker', 'g checkout -q -f --detach',
         'g checkout -q --detach'),
         'FAIL allow: a tree the last run changed is put back'),
+    "worker-stop-marks": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', '|| echo "SELFTEST-WORKER-END stopped" >> "$out"',
+        '|| true'),
+        'FAIL allow: stop restarts the container and ends the run'),
     "split-choose-exact": (["pins"], lambda t: edit(
         t, 'tools/selftest-split', '    if not chosen or (wanted is not None and {x[1] for x in chosen} != wanted):\n',
         '    if not chosen:\n'),

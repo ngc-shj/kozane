@@ -1025,3 +1025,14 @@ Each is fixed in Phase 2 by the slice named; none is deferred.
   line. The mount filter is now a function. Proved with the `bash:3.2`
   image as `sh`: the suite fails with the old worker (2 FAIL, syntax error)
   and passes with the new (27). Not a gate: the dev image has no bash 3.2.
+- **test_selftest_worker under check-selftest (closing self-test):** the
+  first split run failed every pins case whose needle comes after
+  test_selftest_worker: check-selftest's make sets GIT_DIR to the tree
+  under test, and the suite's own git calls inherited it, so `git init`
+  reinitialised that repository instead of making the fixture's (the
+  checkout's content was unchanged; the suite failed before any commit).
+  The suite's git now drops GIT_*. Proved by running the suite under a
+  decoy GIT_DIR: the old suite fails, the new one passes. The worker
+  itself names its git directory and work tree on every call. The run
+  also showed a worker host cannot stop a run: `stop` restarts the
+  container and marks the run ended (2 cases, case worker-stop-marks).
