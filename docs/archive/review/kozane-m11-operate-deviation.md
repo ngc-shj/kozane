@@ -1019,3 +1019,9 @@ Each is fixed in Phase 2 by the slice named; none is deferred.
   check-selftest case: it depends on the runner's TMPDIR). check-selftest
   now also prints the suites' `FAIL <text>` lines of a failed case; it
   printed only cargo's `FAIL [`, which hid this cause.
+- **selftest-worker under macOS's /bin/sh (closing self-test):** both worker
+  hosts run macOS, whose /bin/sh is bash 3.2; it cannot parse a `case`
+  inside `$(...)`, and the installed worker failed every request at that
+  line. The mount filter is now a function. Proved with the `bash:3.2`
+  image as `sh`: the suite fails with the old worker (2 FAIL, syntax error)
+  and passes with the new (27). Not a gate: the dev image has no bash 3.2.

@@ -58,6 +58,14 @@ running() {
 	return 1
 }
 
+# The mounts other than the cargo registry, sorted on one line. A function
+# because macOS's /bin/sh, bash 3.2, cannot parse a case inside $(...).
+mounts() {
+	for m in "$@"; do
+		case "$m" in volume:/home/dev/.cargo/registry:true:*) ;; *) echo "$m" ;; esac
+	done | LC_ALL=C sort | tr '\n' ' '
+}
+
 set -- ${SSH_ORIGINAL_COMMAND:-}
 verb=${1:-}
 case "$verb" in
@@ -75,7 +83,7 @@ start)
 	set -- $seen
 	privileged=$1
 	shift
-	got=$(for m in "$@"; do case "$m" in volume:/home/dev/.cargo/registry:true:*) ;; *) echo "$m" ;; esac; done | LC_ALL=C sort | tr '\n' ' ')
+	got=$(mounts "$@")
 	[ "$privileged" = false ] && [ "$got" = "$want " ] \
 		|| die "$container must be unprivileged and mount only $clone at /work, $gitdir read-only at /work/.git and the cargo registry: $seen"
 	busy=$(running) && die "a run has not ended: $busy"
