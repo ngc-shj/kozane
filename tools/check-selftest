@@ -528,6 +528,8 @@ CASES_FOR_GATE = {
                      "monitor-spool-merge-run", "monitor-spool-merge-keeps-bytes", "monitor-spool-merge-straddle", "monitor-spool-merge-loud",
                      "monitor-spool-merge-follows", "monitor-spool-merge-whole-chunks", "monitor-from-entry-earliest", "monitor-from-entry-earlier-copy",
                      "monitor-from-entry-entry-name", "monitor-from-entry-replaced", "monitor-state-piece-missing", "monitor-replay-record-names",
+                     # M11 review 4: drop-spool's earlier copy against the restarted stream.
+                     "monitor-from-entry-earlier-copy-new-stream",
                      "keyhost-release-pub-sums", "keyhost-release-pub-names", "handoff-constant-windows", "keyhost-config-public", "keyhost-log-release-handoff-first", "keyhost-log-release-once", "keyhost-docker-dotdot", "keyhost-docker-portable", "nodehost-docker-portable", "keyhost-record-keys-sha-kept",
                      "keyhost-docker-eq", "keyhost-abbrev", "nodehost-docker-eq", "nodehost-abbrev",
                      "nodehost-provisioned-regular", "nodehost-srk-record",
@@ -5908,7 +5910,7 @@ CASES = {
         ''),
         "FAIL RECORD_MAX bounds the run's and its spool children's answers together, to the byte (F207)"),
     "monitor-from-entry-restart": (["transparency"], lambda t: edit(
-        t, 'tools/sigsum-monitor', '    g["spool"]["streams"] = [first_stream(stream_id(gw, gen, nonce, offset, body), gen, nonce, offset, piece)]\n',
+        t, 'tools/sigsum-monitor', '    g["spool"]["streams"] = [new]\n',
         ''),
         'FAIL drop-spool --from-entry: a lost generation: the stream begins again at the entry and the boot verifies (F202 A)'),
     "monitor-from-entry-recorded": (["transparency"], lambda t: edit(
@@ -6409,7 +6411,7 @@ CASES = {
     "monitor-spool-merge-keeps-bytes": (["transparency"], lambda t: edit(
         t, 'tools/sigsum-monitor', '    e["pieces"] = e["pieces"][:full] + merged + e["pieces"][below:]\n',
         '    e["pieces"] = e["pieces"][:full] + e["pieces"][below:]\n'),
-        'FAIL clear of one of two standing causes leaves the other'),
+        'FAIL bytes below the read position merged, sent again, are a copy (F301)'),
     "monitor-spool-merge-straddle": (["transparency"], lambda t: edit(
         t, 'tools/sigsum-monitor', 'e["pieces"][below]["offset"] + e["pieces"][below]["length"] <= s["read"][1]:',
         'e["pieces"][below]["offset"] < s["read"][1]:'),
@@ -6482,6 +6484,11 @@ CASES = {
         t, 'tools/safecopy.py', '        if depth is not None and depth < 1:\n',
         '        if False:\n'),
         'FAIL replay refuses a record deeper than a record goes'),
+    # M11 review 4: drop-spool's earlier copy against the restarted stream.
+    "monitor-from-entry-earlier-copy-new-stream": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '        if fit(d, gw, new, gen, nonce, offset, body)[0] != "dup":\n',
+        '        if False:\n'),
+        'FAIL drop-spool --from-entry refuses an entry after an earlier copy of an older generation (R4-1)'),
     "capture-ship-ack-ignored": (["pins"], lambda t: edit(t, "tools/capture-ship", "            if not send(conf, seam, seg):\n                return 1\n",
                                                         "            send(conf, seam, seg)\n"),
                                  "FAIL ship: a failed acknowledgement keeps the offset"),

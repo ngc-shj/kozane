@@ -623,9 +623,13 @@ tools/sigsum-monitor ledger --state <dir> <fleet> <ledger copy> --reason "<text>
     refuses it: `drop-spool: --from-entry <entry> is not gateway <node>'s
     earliest entry; <earlier entry> comes before it; nothing changed`.
     Name that one instead, or `drop-segment` it if it is not the
-    console's. An entry not named as the inbox names them is refused
-    (`… is not named as an inbox entry of gateway <node>'s; nothing
-    changed`).
+    console's. An earlier copy of bytes the spool holds refuses it too
+    when the stream begun at the entry would not hold them (a generation
+    before the entry's): `… comes before it, a copy the new stream would
+    not hold; let the tick take it first; nothing changed`. The next tick
+    deletes it as a copy; then run the command again. An entry not named
+    as the inbox names them is refused (`… is not named as an inbox entry
+    of gateway <node>'s; nothing changed`).
   - The node's stream begins again at the entry. The chain anchor stays.
     What the spool held unread and what lay between it and the entry are
     given up: the cleared log takes the reason, the old read position,

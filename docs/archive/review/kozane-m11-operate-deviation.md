@@ -988,3 +988,13 @@ Each is fixed in Phase 2 by the slice named; none is deferred.
   prose are red), and `UserKnownHostsFile` is red for `/dev/null` and for
   ssh's own `none`; the security and testing proposals were merged into one
   rule.
+- **An earlier copy the restarted stream would not hold (review 4):**
+  drop-spool --from-entry passes an earlier inbox entry only when it is a
+  copy both of the old stream and of the stream begun at the entry; an
+  earlier copy of an older generation is refused ("let the tick take it
+  first"), since after the drop the tick would take it as a conflict
+  standing until `clear`.
+- **The clear case after the merge's cases (review 4):** "clear of one of
+  two standing causes leaves the other" runs after the merge cases, so a
+  merge that loses bytes is first caught by the F301 copy case, not by a
+  case about clear.

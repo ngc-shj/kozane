@@ -2718,12 +2718,19 @@ def remove_entry(path: pathlib.Path, data: bytes, hook: str = None) -> bool:
         os.close(parent)
 
 
-def earlier_entry(a, d: pathlib.Path, gw: str, s: dict, path: pathlib.Path) -> str | None:
-    """The first inbox entry of `gw` before `path` in the inbox's counter
-    order whose bytes the stream `s` does not hold, or None. The new stream
-    would begin past it, so it would fit as a copy and the tick would
-    delete it unrecorded (review 3 F302); one that cannot be read counts
-    too: the custodian's `drop-segment` takes it first."""
+def earlier_entry(a, d: pathlib.Path, gw: str, s: dict, new: dict, path: pathlib.Path) -> str | None:
+    """Why `path` is not `gw`'s earliest inbox entry, or None: the first
+    entry before it in the inbox's counter order that is not a copy both of
+    bytes the stream `s` holds and of bytes the stream `new` that would
+    replace it holds. One `s` does not hold, the new stream would begin
+    past: it would fit as a copy and the tick would delete it unrecorded
+    (review 3 F302). One `s` holds but `new` does not (an older
+    generation's) the tick would take after the drop as a conflict that
+    stands until `clear` (review 4 R4-1); before it, the tick deletes it as
+    the copy it is. One that cannot be read counts too: the custodian's
+    `drop-segment` takes it first. A copy of `s` ends at or below what `s`
+    holds, below the start of `new`, so `new`'s piece, not yet stored, is
+    never read."""
     m = INBOX_ENTRY.fullmatch(path.name)
     if not m or m[2] != gw:
         raise Unexaminable(f"drop-spool: --from-entry {path} is not named as an inbox entry of gateway {gw}'s; nothing "
@@ -2739,9 +2746,11 @@ def earlier_entry(a, d: pathlib.Path, gw: str, s: dict, path: pathlib.Path) -> s
         try:
             _, gen, nonce, offset, body = read_segment(a, gw, str(path.parent / name))
         except Unexaminable:
-            return name
+            return f"{name} comes before it"
         if fit(d, gw, s, gen, nonce, offset, body)[0] != "dup":
-            return name
+            return f"{name} comes before it"
+        if fit(d, gw, new, gen, nonce, offset, body)[0] != "dup":
+            return f"{name} comes before it, a copy the new stream would not hold; let the tick take it first"
     return None
 
 
@@ -2780,16 +2789,19 @@ def drop_spool_from_entry(a, d: pathlib.Path, state: dict, gw: str, g: dict) -> 
                 "conflict": "disagrees with bytes the spool holds, which `receive` keeps as a second stream"}[kind]
         raise Unexaminable(f"drop-spool: --from-entry {path} {is_a}: it is no hole, and the tick takes it; nothing "
                            "changed")
-    first = earlier_entry(a, d, gw, streams[0], path)
-    if first:
-        raise Unexaminable(f"drop-spool: --from-entry {path.name} is not gateway {gw}'s earliest entry; {first} comes "
-                           "before it; nothing changed")
-    was, last = streams[0], streams[0]["gens"][-1]
-    before, now = referenced(g), int(time.time()) if a.now is None else a.now
-    g["receipts"] += 1
-    piece = {"file": store(d, gw, body), "at": 0, "offset": offset, "length": len(body), "receipt": g["receipts"],
+    now = int(time.time()) if a.now is None else a.now
+    piece = {"file": None, "at": 0, "offset": offset, "length": len(body), "receipt": g["receipts"] + 1,
              "received": now}
-    g["spool"]["streams"] = [first_stream(stream_id(gw, gen, nonce, offset, body), gen, nonce, offset, piece)]
+    new = first_stream(stream_id(gw, gen, nonce, offset, body), gen, nonce, offset, piece)
+    first = earlier_entry(a, d, gw, streams[0], new, path)
+    if first:
+        raise Unexaminable(f"drop-spool: --from-entry {path.name} is not gateway {gw}'s earliest entry; {first}; "
+                           "nothing changed")
+    was, last = streams[0], streams[0]["gens"][-1]
+    before = referenced(g)
+    g["receipts"] += 1
+    piece["file"] = store(d, gw, body)
+    g["spool"]["streams"] = [new]
     g["spool"]["failed"] = False
     lost = {"gateway": gw, "from": was["read"], "held": [last["gen"], gen_end(last)], "to": [gen, offset],
             "entry": path.name, "sha256": sha256(data).hex()}

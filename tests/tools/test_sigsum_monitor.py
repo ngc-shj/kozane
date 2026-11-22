@@ -3575,6 +3575,37 @@ def case_from_entry_after_an_earlier_copy(d):
     return rc == 0 and [s["read"] for s in streams(c)] == [[0, at[0]]] and not entry.exists(), out
 
 
+def case_from_entry_after_an_earlier_copy_of_an_older_generation(d):
+    """Review 4 R4-1: an earlier entry the old stream holds as a copy, of a
+    generation older than the entry's, the restarted stream would take as
+    a conflict that stands until `clear`; it is refused, and the tick takes
+    it first."""
+    c, g, entry, dev, head, first = lost_generation(d)
+    early = d / "inbox" / "00000000000000000006.gw1.seg"
+    early.write_bytes(g.segment(spool_bytes(c, streams(c)[0]["gens"][0]["pieces"]), gen=0, nonce=ZERO, offset=0))
+    before = (c.snapshot(), c.spool(), early.read_bytes(), entry.read_bytes())
+    rc, out = c.monitor("drop-spool", "gw1", "--to", "2:0", "--from-entry", entry, "--reason", "r")
+    return (rc == 2 and f"--from-entry {entry.name} is not gateway gw1's earliest entry; {early.name} comes before it, "
+            "a copy the new stream would not hold; let the tick take it first; nothing changed" in out
+            and (c.snapshot(), c.spool(), early.read_bytes(), entry.read_bytes()) == before, out)
+
+
+def case_from_entry_after_an_earlier_copy_up_to_the_held_end(d):
+    """The boundary of R4-1's guard: an earlier copy of the entry's own
+    generation that ends exactly where the old stream's bytes end, the
+    nearest a copy comes to the entry, is a copy of both streams."""
+    c, g = enrolled(d)
+    data = AV.capture(first_boot(g, tail=2))
+    g.send(data)
+    (d / "inbox").mkdir()
+    early = d / "inbox" / "00000000000000000006.gw1.seg"
+    early.write_bytes(g.segment(data[-40:], offset=g.offset - 40))
+    entry = d / "inbox" / "00000000000000000007.gw1.seg"
+    entry.write_bytes(g.segment(b"audit: x seq=9\n", offset=g.offset + 1))
+    rc, out = c.monitor("drop-spool", "gw1", "--to", f"0:{g.offset + 1}", "--from-entry", entry, "--reason", "r")
+    return rc == 0 and [s["read"] for s in streams(c)] == [[0, g.offset + 1]] and not entry.exists(), out
+
+
 def case_from_entry_not_named_as_an_entry(d):
     c, g = enrolled(d)
     data = AV.capture(first_boot(g, tail=2))
@@ -4212,7 +4243,6 @@ CASES = [
     ("clear of a partial key leaves the standing cause", case_clear_a_partial_key_leaves_the_cause),
     ("clear of another key leaves the standing cause", case_clear_another_key_leaves_the_cause),
     ("clear of another gateway's key leaves the standing cause", case_clear_another_gateways_key_leaves_the_cause),
-    ("clear of one of two standing causes leaves the other", case_clear_one_of_two_standing_causes),
     ("enrol --from-anchor a node already running, aligned at its exact anchor line", case_enrol_from_anchor),
     ("the anchor line absent from the spool is a cause", case_enrol_from_anchor_the_line_absent),
     ("enrol --from-anchor refuses a gateway already enrolled", case_enrol_from_anchor_already_enrolled),
@@ -4430,6 +4460,10 @@ CASES = [
      case_from_entry_not_the_earliest),
     ("drop-spool --from-entry takes an entry after an earlier one the spool holds as a copy",
      case_from_entry_after_an_earlier_copy),
+    ("drop-spool --from-entry refuses an entry after an earlier copy of an older generation (R4-1)",
+     case_from_entry_after_an_earlier_copy_of_an_older_generation),
+    ("drop-spool --from-entry takes an entry after an earlier copy up to the held end",
+     case_from_entry_after_an_earlier_copy_up_to_the_held_end),
     ("drop-spool --from-entry refuses a file not named as an inbox entry", case_from_entry_not_named_as_an_entry),
     ("bytes below the read position merged, sent again, are a copy (F301)", case_merged_bytes_sent_again_are_a_copy),
     ("bytes below the read position merged, sent again altered, conflict at the first differing byte",
@@ -4445,6 +4479,10 @@ CASES = [
     ("a day of minute pieces merges to whole chunks, which later merges leave unread",
      case_a_day_of_minutes_merges_to_chunks),
     ("a merge refuses pieces that do not follow one another", case_merge_refuses_pieces_that_do_not_follow),
+    # After the merge's cases: its second receive needs the bytes the first
+    # run merged, and a merge that lost them is the merge's cases' to catch
+    # first (review 4 R4-2).
+    ("clear of one of two standing causes leaves the other", case_clear_one_of_two_standing_causes),
     ("replay refuses a record whose gateway is named by an absolute path, the directory unswept (S201)",
      case_replay_a_gateway_named_by_an_absolute_path),
     ("replay refuses a record whose gateway is named ../../victim, the directory unswept",

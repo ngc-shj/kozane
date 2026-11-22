@@ -934,3 +934,23 @@ GEN_ROTATED) are still hand-derived. Known and left: an entry vanishing
 between the tick's stat and open gives one tick a false `receive-failed`;
 `fit` calls bytes below a stream's start `dup` (drop-spool's earliest-entry
 guard covers the case that mattered).
+
+# Round 4
+
+Base: 7830078..21edda4. One reviewer, all three perspectives, on the
+round-3 fixes. Every round-3 finding is confirmed fixed. F301's merge was
+exercised beyond the suite's cases: twelve recorded and replayed ticks at a
+256-byte chunk (every byte held once, in order, chunks aligned, no stray
+file), resends of all segments and of a slice across chunk boundaries as
+copies, one altered byte as a conflict at its offset, crashes between the
+merged stores, before the save and between save and sweep, and the
+generation boundary.
+
+| ID | Sev | Finding | Disposition |
+|---|---|---|---|
+| R4-1 | Minor | drop-spool `--from-entry` passes an earlier copy of an older generation, which after the restart the tick takes as a conflict standing until `clear` | an earlier entry passes only when it is a copy of both the old stream and the stream begun at the entry; otherwise refused, nothing changed ("let the tick take it first"); deny, boundary and mutant; runbook |
+| R4-2 | Minor | `monitor-spool-merge-keeps-bytes`'s needle names an unrelated case that fails first | the clear case runs after the merge's cases; the needle is the F301 copy case, proven first |
+
+No Critical or Major finding is open: the review ends here. What stays
+unproven until the real rehearsal and production is listed under rounds
+1–3.
