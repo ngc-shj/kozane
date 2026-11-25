@@ -114,7 +114,7 @@ def main() -> int:
         with tempfile.TemporaryDirectory() as d:
             saved = (g["warm_tree"], g["run_make"])
             g["warm_tree"] = lambda: pathlib.Path(d)
-            g["run_make"] = lambda tree, *targets: subprocess.CompletedProcess(["make"], code, "selftest-needle\n", "")
+            g["run_make"] = lambda tree, *targets, keep_going=False: subprocess.CompletedProcess(["make"], code, "selftest-needle\n", "")
             g["CASES"]["selftest-fixture"] = (["unit"], lambda t: None, "selftest-needle")
             try:
                 with contextlib.redirect_stdout(io.StringIO()):
@@ -129,6 +129,33 @@ def main() -> int:
     timed("a timed-out case fails though its needle printed", g["TIMED_OUT"], False)
     timed("an ordinary failure with the needle passes", 2, True)
 
+    # An earlier control that stops make first: the case reruns under make -i
+    # and passes only if a recipe still failed and the named control printed.
+    def preempted(name, rerun, want):
+        nonlocal failures, ran
+        ran += 1
+        with tempfile.TemporaryDirectory() as d:
+            saved = (g["warm_tree"], g["run_make"])
+            g["warm_tree"] = lambda: pathlib.Path(d)
+            g["run_make"] = lambda tree, *targets, keep_going=False: subprocess.CompletedProcess(
+                ["make"], *(rerun if keep_going else (2, "FAIL an earlier control\n")), "")
+            g["CASES"]["selftest-fixture"] = (["pins"], lambda t: None, "selftest-needle")
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    got = g["run_case"]("selftest-fixture")
+            finally:
+                g["warm_tree"], g["run_make"] = saved
+                del g["CASES"]["selftest-fixture"]
+        ok = got == want
+        failures += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} run_case: {name}: got {got} want {want}")
+
+    ignored = "make: [Makefile:478: pins] Error 1 (ignored)\n"
+    preempted("a preempted control that still fires under make -i passes", (0, ignored + "selftest-needle\n"), True)
+    preempted("a preempted control silent under make -i fails", (0, ignored + "FAIL an earlier control\n"), False)
+    preempted("a needle with no failed recipe under make -i fails", (0, "selftest-needle\n"), False)
+    preempted("a make -i rerun that times out fails", (g["TIMED_OUT"], ignored + "selftest-needle\n"), False)
+
     # M8 plan C10: needles see the console's ` seq=` trailers stripped at the
     # line end (run.py's view), except a RAW_NEEDLE case's.
     def viewed(name, case, needle, want):
@@ -137,7 +164,7 @@ def main() -> int:
         with tempfile.TemporaryDirectory() as d:
             saved = (g["warm_tree"], g["run_make"])
             g["warm_tree"] = lambda: pathlib.Path(d)
-            g["run_make"] = lambda tree, *targets: subprocess.CompletedProcess(
+            g["run_make"] = lambda tree, *targets, keep_going=False: subprocess.CompletedProcess(
                 ["make"], 2, "audit: src=hs Halted reason=3 lost=0 seq=41\r\r\nanchor: x seq=7\n", "")
             original = g["CASES"].get(case)
             g["CASES"][case] = (["unit"], lambda t: None, needle)
@@ -221,7 +248,7 @@ def main() -> int:
         (pathlib.Path(d) / "x.rs").write_text("fn x() {}\n")
         saved = (g["warm_tree"], g["run_make"])
         g["warm_tree"] = lambda: pathlib.Path(d)
-        g["run_make"] = lambda tree, *targets: subprocess.CompletedProcess(["make"], 2, "selftest-needle\n", "")
+        g["run_make"] = lambda tree, *targets, keep_going=False: subprocess.CompletedProcess(["make"], 2, "selftest-needle\n", "")
         g["CASES"]["selftest-anchor"] = (["unit"], lambda t: g["edit"](t, "x.rs", "absent", "x"), "selftest-needle")
         g["CASES"]["selftest-after"] = (["unit"], lambda t: None, "selftest-needle")
         out = io.StringIO()
@@ -244,10 +271,11 @@ def main() -> int:
     ran += 1
     with tempfile.TemporaryDirectory() as d:
         real_gates = g["check_gates"]()
-        saved = (g["ROOT"], g["WORK"], g["check_gates"], g["run_case"], sys.argv)
+        saved = (g["ROOT"], g["WORK"], g["check_gates"], g["run_case"], g["layer_problems"], sys.argv)
         started = []
         g["ROOT"], g["WORK"] = pathlib.Path(d), pathlib.Path(d) / "work"
         g["check_gates"] = lambda: real_gates
+        g["layer_problems"] = lambda: []
         g["run_case"] = lambda name: started.append(name) or True
         sys.argv = ["check-selftest", "unit", "manifest"]
         out = io.StringIO()
@@ -255,7 +283,7 @@ def main() -> int:
             with contextlib.redirect_stdout(out):
                 code = g["main"]()
         finally:
-            g["ROOT"], g["WORK"], g["check_gates"], g["run_case"], sys.argv = saved
+            g["ROOT"], g["WORK"], g["check_gates"], g["run_case"], g["layer_problems"], sys.argv = saved
     ok = code == 1 and not started and "selftest: build/counts missing; run `make check` first" in out.getvalue()
     failures += not ok
     print(f"{'ok  ' if ok else 'FAIL'} main: build/counts missing stops the run: code {code}, started {started}")
@@ -297,6 +325,31 @@ def main() -> int:
     covered("an extra gate missing from CASES_FOR_GATE fails", {"a": {"x"}}, {"x": 0},
             "check-selftest: no cases for test-kzc")
     covered("an extra gate's case not in CASES fails", {"a": {"x"}, "test-kzc": {"y"}}, {"x": 0}, "case mismatch ['y']")
+    # A needle one suite prints must come from a suite the case's targets,
+    # or their prerequisites, run.
+    def layered(name, targets, owner, want):
+        nonlocal failures, ran
+        ran += 1
+        makefile = "a: b\n\tpython3 tests/tools/test_a.py\n\n# note\n\tcargo test\nb:\n\tpython3 tests/tools/test_b.py\nc:\n\tpython3 tests/tools/test_c.py\n"
+        suites = {f"tests/tools/test_{s}.py": "" for s in "abc"}
+        for rel in owner:
+            suites[rel] = '("deny: the planted needle", case)'
+        got = g["layer_problems"]({"x": (targets, None, "FAIL deny: the planted needle")}, makefile, suites)
+        ok = got == [] if want is None else any(want in p for p in got)
+        failures += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} layer_problems: {name}: {got}")
+
+    layered("a needle from the target's own suite", ["a"], ["tests/tools/test_a.py"], None)
+    layered("a needle from a prerequisite's suite", ["a"], ["tests/tools/test_b.py"], None)
+    layered("a needle from a suite no target runs fails", ["a"], ["tests/tools/test_c.py"],
+            "selftest: x's needle is tests/tools/test_c.py's, which ['a'] do not run")
+    layered("a needle from a prerequisite-only target misses the dependent's suite", ["b"],
+            ["tests/tools/test_a.py"], "which ['b'] do not run")
+    layered("a needle two suites print is not judged", ["b"], ["tests/tools/test_a.py", "tests/tools/test_c.py"], None)
+    ran += 1
+    real = g["layer_problems"]()
+    failures += bool(real)
+    print(f"{'ok  ' if not real else 'FAIL'} layer_problems: the real cases: {real or 'each needle in a suite its targets run'}")
     ran += 1
     real = g["gate_problems"](g["check_gates"]())
     failures += bool(real)

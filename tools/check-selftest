@@ -102,8 +102,9 @@ CASE_TIMEOUT_S = 4 * 3600
 TIMED_OUT = 124
 
 
-def run_make(tree: pathlib.Path, *targets: str) -> subprocess.CompletedProcess:
-    proc = subprocess.Popen(["make", "-C", str(tree), *targets], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+def run_make(tree: pathlib.Path, *targets: str, keep_going: bool = False) -> subprocess.CompletedProcess:
+    proc = subprocess.Popen(["make", "-C", str(tree), *(["-i"] if keep_going else []), *targets],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, env=MAKE_ENV, start_new_session=True)
     try:
         stdout, stderr = proc.communicate(timeout=CASE_TIMEOUT_S)
@@ -383,7 +384,7 @@ CASES_FOR_GATE = {
              "check-pins-p48-known-hosts-none-word", "check-pins-p48-host-key-quoted-yes",
              # M11 review 3, fix group A: the spool's merge, drop-spool's earliest entry, replay's bounds, receive's vanished entry.
              "monitorhost-receive-vanished", "monitorhost-receive-measure", "monitorhost-receive-hook-seam", "monitorhost-ship-timer-conversion",
-             "monitorhost-ship-timer-format", "monitorhost-tick-received-vanished", "safecopy-total", "safecopy-depth",
+             "monitorhost-ship-timer-format", "monitorhost-tick-received-vanished",
              # Self-test worker hosts: the forced command's request, container and run checks; selftest-split's instance list and pack image.
              "worker-commit-hex", "worker-partition", "worker-instance-bound", "worker-noglob",
              "worker-unprivileged", "worker-mount-set", "worker-plain-members", "worker-one-run",
@@ -495,7 +496,7 @@ CASES_FOR_GATE = {
     "ct-shape": {"ct-shape", "ct-identity", "verus-erasure", "tls-identity", "stage-run-init", "stage-callee-boot-stop"},
     # M9 plan C7, I7.2 (deviation D-16): the initiator's residue cases.
     # M10 plan C7: the differential oracle and the test log's own checks.
-    "transparency": {"nodehost-retire-seq", "nodehost-retire-match", "nodehost-retire-match-commit", "nodehost-retire-current", "nodehost-retire-gate", "nodehost-retire-signature", "monitor-rebuild-identity", "monitor-rebuild-acked", "monitor-rebuild-commit", "monitor-rebuild-same-submitter", "monitor-rebuild-domain", "monitor-rebuild-ct-counted", "monitor-rebuild-ct-fail-finding", "monitor-rebuild-ct-unknown", "monitor-rebuild-wire-proof", "monitor-rebuild-go-proof", "monitor-rebuild-leaf-accounted", "monitor-rebuild-unaccounted-removed", "monitor-rebuild-watched", "monitor-unrebuilt-edge", "monitor-unrebuilt-raised", "monitor-rebuild-mismatch-finding", "monitor-rebuild-mismatch-counted", "monitor-rebuilder-fingerprint", "rebuild-domain-python", "submit-rebuild-unchecked", "transparency-r-check", "transparency-sigsum-version", "transparency-test-policy",
+    "transparency": {"safecopy-total", "safecopy-depth", "nodehost-retire-seq", "nodehost-retire-match", "nodehost-retire-match-commit", "nodehost-retire-current", "nodehost-retire-gate", "nodehost-retire-signature", "monitor-rebuild-identity", "monitor-rebuild-acked", "monitor-rebuild-commit", "monitor-rebuild-same-submitter", "monitor-rebuild-domain", "monitor-rebuild-ct-counted", "monitor-rebuild-ct-fail-finding", "monitor-rebuild-ct-unknown", "monitor-rebuild-wire-proof", "monitor-rebuild-go-proof", "monitor-rebuild-leaf-accounted", "monitor-rebuild-unaccounted-removed", "monitor-rebuild-watched", "monitor-unrebuilt-edge", "monitor-unrebuilt-raised", "monitor-rebuild-mismatch-finding", "monitor-rebuild-mismatch-counted", "monitor-rebuilder-fingerprint", "rebuild-domain-python", "submit-rebuild-unchecked", "transparency-r-check", "transparency-sigsum-version", "transparency-test-policy",
                      # Review T1: one per C1 check the oracle reaches.
                      "c1-subgroup-counted", "c1-all-threshold", "submit-release-unchecked", "submit-seams-partial", "submit-release-copy", "c1-unknown-log", "c1-submitter-mismatch", "c1-leaf-signature", "c1-tree-head-signature", "c1-bad-cosignature-counted", "c1-unknown-witness-counted", "c1-quorum", "c1-index-range", "c1-root", "c1-small-order-key", "c1-duplicate-cosignature", "c1-too-many-nodes", "c1-uppercase-hex", "c1-path-length",
                      "transparency-submit-inside-repo",
@@ -680,6 +681,43 @@ def gate_problems(gates: list, extra=EXTRA_GATES, cases_for_gate=None, cases=Non
     expected = set().union(*(cases_for_gate[g] for g in [*gates, *extra] if cases_for_gate.get(g)))
     if unknown or set(cases) != expected:
         problems.append(f"selftest: gates without a case {unknown}; case mismatch {sorted(set(cases) ^ expected)}")
+    return problems
+
+
+def recipe(text: str, target: str) -> str:
+    """The recipe lines of `target`'s rule, as make reads them."""
+    lines, out = text.splitlines(), []
+    heads = [i for i, l in enumerate(lines) if not l.startswith("\t") and re.match(rf"{re.escape(target)}\s*:(?!=)", l)]
+    for line in lines[heads[0] + 1:] if heads else []:
+        if not line.strip() or line.startswith("#"):
+            continue
+        if not line.startswith("\t"):
+            break
+        out.append(line)
+    return "\n".join(out)
+
+
+def layer_problems(cases=None, makefile: str = "", suites=None) -> list:
+    """Cases whose needle no target they run can print: a `FAIL <text>`
+    needle found in exactly one tests/tools suite needs that suite in the
+    recipe of a case target or its prerequisites (two review(3) cases
+    named pins for a test_sigsum_monitor needle, which transparency runs,
+    and passed nothing until the closing self-test)."""
+    cases = CASES if cases is None else cases
+    makefile = makefile or (ROOT / "Makefile").read_text()
+    if suites is None:
+        suites = {str(p.relative_to(ROOT)): p.read_text(errors="replace") for p in (ROOT / "tests/tools").glob("*.py")}
+    deps = rule_prerequisites(makefile)
+    problems = []
+    for name, (targets, _, needle) in cases.items():
+        if not isinstance(needle, str) or not needle.startswith("FAIL "):
+            continue
+        owners = [rel for rel, body in suites.items() if needle[len("FAIL "):] in body]
+        if len(owners) != 1:
+            continue
+        run = "\n".join(recipe(makefile, t) for t in closure(list(targets), deps))
+        if owners[0] not in run:
+            problems.append(f"selftest: {name}'s needle is {owners[0]}'s, which {targets} do not run")
     return problems
 
 
@@ -3370,8 +3408,11 @@ CASES = {
         '        if any(part in ("target", "build", "third_party") for part in p.relative_to(root).parts) or rel in allowed:'),
         "FAIL allow a whole other checkout under .claude/worktrees"),
     # Simplify pass: the one pin reader and the one root-safe copy.
+    # One byte short of the over-limit probe: both size checks pass and the
+    # copy is cut at the limit (review(3)'s whole-tree cap made disabling
+    # the limit check alone an equivalent mutant).
     "safecopy-truncates": (["pins"], lambda t: edit(
-        t, "tools/safecopy.py", "        if len(data) > limit:\n", "        if False:\n"),
+        t, "tools/safecopy.py", "            data = f.read(cap + 1)\n", "            data = f.read(cap)\n"),
         "FAIL deny: a file one byte over the limit, not truncated"),
     # The needle is the first catcher's: test_sigsum_monitor reads pins through pin.py and runs before test_pin.
     "pin-lf-optional": (["transparency"], lambda t: edit(
@@ -6480,11 +6521,11 @@ CASES = {
         t, 'tools/monitorhost', '                    except FileNotFoundError:\n                        # `drop-segment` or `drop-spool --from-entry` took\n',
         '                    except ValueError:\n                        # `drop-segment` or `drop-spool --from-entry` took\n'),
         'FAIL tick: an entry that left the inbox while it was received is done with, the next one received'),
-    "safecopy-total": (["pins"], lambda t: edit(
+    "safecopy-total": (["transparency"], lambda t: edit(
         t, 'tools/safecopy.py', '        if len(data) > cap:\n',
         '        if False:\n'),
         'FAIL replay refuses a record one byte past REPLAY_MAX, its copy gone'),
-    "safecopy-depth": (["pins"], lambda t: edit(
+    "safecopy-depth": (["transparency"], lambda t: edit(
         t, 'tools/safecopy.py', '        if depth is not None and depth < 1:\n',
         '        if False:\n'),
         'FAIL replay refuses a record deeper than a record goes'),
@@ -6883,26 +6924,28 @@ def run_case(name: str) -> bool:
             return False
     inject(tree)
     out = run_make(tree, *targets)
-    text = out.stdout + out.stderr
-    # Gates write their tool output to build/counts/*.log (test-kvm and
-    # test-kzc to their own counts directories, M9 plan C6).
-    for log in sorted((tree / "build").glob("counts*/*.log")):
-        text += log.read_text(errors="replace")
-    if name not in RAW_NEEDLE:
-        text = strip_trailer(text)
-    # A needle is a string, a tuple of alternatives, or a compiled pattern
-    # (for a report whose varying part, an address, sits mid-line).
-    if isinstance(needle, re.Pattern):
-        found = needle.search(text) is not None
-    else:
-        found = any(n in text for n in (needle if isinstance(needle, tuple) else (needle,)))
+    text = gate_text(tree, name, out)
+    found = needle_found(needle, text)
+    preempted = ""
     if out.returncode == TIMED_OUT:
         ok = False
     elif name in EXPECT_SUCCESS:
         ok = out.returncode == 0 and found and ABSENT[name] not in text
+    elif out.returncode != 0 and not found:
+        # An earlier control can stop make before the named one runs (M11:
+        # new pins suites and prerequisites caught older injections first).
+        # make -i runs the rest; some recipe must still fail, and the named
+        # control must still print its needle.
+        preempted = next(iter(re.findall(r"(?m)^FAIL[ \[][^\n]*", text)
+                              + re.findall(r"(?m)^make(?:\[\d+\])?: \*\*\* [^\n]*", text)), "")[:200]
+        out = run_make(tree, *targets, keep_going=True)
+        text = gate_text(tree, name, out)
+        found = needle_found(needle, text)
+        ok = out.returncode != TIMED_OUT and found and IGNORED.search(out.stdout + out.stderr) is not None
     else:
         ok = out.returncode != 0 and found
-    print(f"{'ok  ' if ok else 'FAIL'} {name}: exit={out.returncode} needle={needle!r} found={found}")
+    print(f"{'ok  ' if ok else 'FAIL'} {name}: exit={out.returncode} needle={needle!r} found={found}"
+          + (f" preempted by {preempted!r}" if preempted else ""))
     if not ok:
         # The gate logs follow make's own output in `text`, so its tail can be
         # all unit-test noise (as integration-count's first long-run failure
@@ -6912,6 +6955,28 @@ def run_case(name: str) -> bool:
             print(line[:300])
         print((out.stdout + out.stderr)[-2000:])
     return ok
+
+
+# make -i's report of a failed recipe line it went past (C locale).
+IGNORED = re.compile(r"(?m)^make(?:\[\d+\])?: \[[^\n]*\] Error \d+ \(ignored\)$")
+
+
+def gate_text(tree: pathlib.Path, name: str, out: subprocess.CompletedProcess) -> str:
+    """make's output and the gate logs, as the case's needle reads them."""
+    text = out.stdout + out.stderr
+    # Gates write their tool output to build/counts/*.log (test-kvm and
+    # test-kzc to their own counts directories, M9 plan C6).
+    for log in sorted((tree / "build").glob("counts*/*.log")):
+        text += log.read_text(errors="replace")
+    return text if name in RAW_NEEDLE else strip_trailer(text)
+
+
+def needle_found(needle, text: str) -> bool:
+    # A needle is a string, a tuple of alternatives, or a compiled pattern
+    # (for a report whose varying part, an address, sits mid-line).
+    if isinstance(needle, re.Pattern):
+        return needle.search(text) is not None
+    return any(n in text for n in (needle if isinstance(needle, tuple) else (needle,)))
 
 
 def run_cases(names: list) -> list:
@@ -6957,7 +7022,7 @@ def main() -> int:
     except GateParseError as e:
         print(f"selftest: {e}")
         return 1
-    problems = gate_problems(gates)
+    problems = gate_problems(gates) + layer_problems()
     if problems:
         print("\n".join(problems))
         return 1

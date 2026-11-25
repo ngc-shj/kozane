@@ -7544,7 +7544,10 @@ def https_concurrent_probe(con: Console, deploy: str, backend: Backend, sniffer:
     flights (one hello turn per pass); under the lockstep a pass serving
     two or more ClientHellos sends their flights in one egress,
     milliseconds apart, before either client can answer: a round trip
-    against signs of 0.4 s or more, neither depending on host load. Then,
+    against signs of 0.4 s or more. Not independent of host load: the
+    sniffer stamps frames in userspace, and a loaded host delays both the
+    client's answer and the stamps (M11's closing self-test failed the
+    order beside 16 other self-test instances, and passed alone). Then,
     per port from the sniffer, refused (a server RST with no server payload
     before it, less than HANDSHAKE_TIMEOUT_NS after the SYN) or admitted:
     a refusal before the SYN-ACK fails the client's connect with

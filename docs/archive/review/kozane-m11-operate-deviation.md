@@ -1036,3 +1036,90 @@ Each is fixed in Phase 2 by the slice named; none is deferred.
   itself names its git directory and work tree on every call. The run
   also showed a worker host cannot stop a run: `stop` restarts the
   container and marks the run ended (2 cases, case worker-stop-marks).
+- **Closing self-test result (b515a7e):** the split run passed 1394 of
+  1411 cases. All 17 failures came from the self-test itself; no
+  control had regressed. The four bullets below cover them.
+- **Preempted cases (closing self-test):** 13 cases failed although their
+  own control still worked. A control that runs earlier in the same gate
+  failed first, so make stopped before the named control could print its
+  needle. M11 added most of those earlier controls:
+  - host-launcher, now a pins prerequisite, refuses an argv that
+    tools/vm.py renders (i1-1-drift, swtpm-key);
+  - test_rehearse_deploy's pinned transcripts (ops-doc-monitor-count-source,
+    policy-tool-messages-short);
+  - check-pins P48 (ops-doc-slot-argument);
+  - test_check_pins' keyhost-docker fixture anchor (keyhost-docker-by-id);
+  - test_rebuild (rebuild-sig-unchecked, pins-shipped-after-suites);
+  - test_release (rehearse-real-x-verify);
+  - install-ship's S10 key-file checks (safecopy-truncates, safecopy-fifo);
+  - host clippy's dead-code lint, once the mutant leaves a helper unused
+    (rotate-floor-ignored, rotate-empty-datagram).
+
+  Nothing before the full run looks at which control fails first: `--dry`
+  checks anchors only. Selecting, per change, the cases it could preempt
+  was measured and rejected. A file-name match picked 58 to 981 cases per
+  M11 slice, and matching the changed injected files picked 11 to 771, so
+  neither can gate a slice.
+
+  check-selftest now reruns a case under `make -i` when make fails and the
+  needle is missing. The rerun passes only if all three hold:
+  - some recipe still failed (`Error N (ignored)`);
+  - the named control printed its needle;
+  - the rerun did not time out.
+
+  The case's line names the preempting control. A control that is really
+  silent still fails its case.
+
+  The rerun has one limit. When the preempting step builds something
+  (a prerequisite), what it leaves can make a later `allow:` case fail
+  for its own reason and print the needle. A preempted case therefore
+  passes as weaker evidence, and its line says so. Each of the 13 below
+  was preempted by a check that writes nothing, or has a `deny:` or test
+  needle specific to its mutant. Proved:
+  - four test_check_selftest cases, each red-proven by removing the rerun,
+    the ignored-error check or the timeout check;
+  - the 13 cases rerun as they stand, all ok.
+- **Cases in a gate that cannot print their needle (closing self-test):**
+  safecopy-total and safecopy-depth, added in review(3), named pins. Their
+  needles are test_sigsum_monitor's, and transparency runs that suite, so
+  with either mutant pins passed and the case failed. Both now name
+  transparency. check-selftest now refuses this before any case runs:
+  `layer_problems` finds the one tests/tools suite that prints a
+  `FAIL <text>` needle and requires that suite in the recipe of a case
+  target or its prerequisites. It judges 641 of the 1411 cases; at
+  b515a7e it flagged exactly these two. Proved by five fixture cases
+  (red-proven: no prerequisite closure, no problems, the first of two
+  owners), the real cases' check (red-proven by putting safecopy-total
+  back in pins), and the two cases run in transparency, ok.
+- **safecopy-truncates (closing self-test):** review(3) added the
+  whole-tree cap to tools/safecopy.py. For a single file, that cap equals
+  the per-file limit, so disabling the limit check alone changed nothing:
+  the cap check refuses the same file. The mutant now reads one byte
+  short of the over-limit probe, which truncates the copy. Both checks
+  then pass and test_safecopy's case fails (proved by the real case, ok).
+- **Load-timeout cases (closing self-test):** https-syn-flood and
+  policy-proof-skipped failed in the qemu partition while the same host
+  ran 16 rest instances. Both passed when rerun alone on the idle host.
+  https-syn-flood's concurrent probe orders the client's round trip
+  against a 0.4 s signing step, and the sniffer stamps frames in
+  userspace. Its docstring said "neither depending on host load"; it now
+  says the order does depend on load. The qemu partition is not to run
+  beside rest instances on one host.
+- **SC53, the independent witness (RM10-3):** the owner sent the request
+  (kozane-m10-sc53-witness-request.md, edited) to seasalp's operators on
+  2026-11-18. Glasklar replied:
+  - (1) no witness outside their group is recommended for production
+    today;
+  - (2) a serious third-party witness would be of interest, under their
+    policy-maintenance criteria;
+  - (3) the next sigsum-generic iteration is expected "sometime soon ish",
+    most likely with witnesses from witness-network.org.
+
+  The owner answered on 2026-11-23. Kozane will move to that iteration
+  rather than pin a policy of its own. It will not run a witness: the
+  project has one operator (RM10-P1), and cannot keep a witness to the
+  operators' bar. Glasklar pointed to the sigsum-announce list, where
+  sigsum-go's NEWS will name the new policy.
+
+  RM10-3 stays open until that policy ships and Kozane moves to it. Until
+  then, the monitor remains the after-the-fact check.
