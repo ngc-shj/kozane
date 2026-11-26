@@ -13,6 +13,8 @@ as `client-setup export` composes them. The steps that need the host
 `make policy-tool` puts the tree's pin back however the chain ends."""
 
 import base64
+import importlib.machinery
+import importlib.util
 import json
 import pathlib
 import subprocess
@@ -22,6 +24,14 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 RD = ROOT / "tools/rehearse-deploy"
 POLICY_SEAMS = ROOT / "build/rehearsal/policy-seams/release/policy"
+
+
+def rehearse_module():
+    sys.path.insert(0, str(ROOT / "tools"))
+    loader = importlib.machinery.SourceFileLoader("rehearse_deploy", str(RD))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(mod)
+    return mod
 
 
 def dev(work: pathlib.Path, step: str, **params) -> subprocess.CompletedProcess:
@@ -75,6 +85,14 @@ def chain(base: pathlib.Path) -> list:
     floor = work / "h/v1"
     out.append(("allow: the floor bundle is logged as version 1", not failed and floor.is_dir() and any(floor.iterdir()),
                 str(sorted(p.name for p in floor.iterdir())) if floor.is_dir() else "no h/v1"))
+    # The monitor's enrol-rebuilder refuses a submitter key it watches: any
+    # release's or fleet's sigsum-submitter*.pub (C8's rebuild).
+    rebuilder = rehearse_module().rebuilder_submitter(work)
+    blob = rebuilder.read_text().split()[1] if rebuilder.is_file() else None
+    watched = sorted(str(p.relative_to(work)) for p in work.rglob("sigsum-submitter*.pub")
+                     if p.read_text().split()[1] == blob)
+    out.append(("allow: the rebuilder's submitter key is no release's or fleet's",
+                not failed and blob is not None and watched == [], f"{rebuilder}: {blob}; also in {watched}"))
     return out
 
 

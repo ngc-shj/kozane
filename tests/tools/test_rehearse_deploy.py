@@ -871,6 +871,18 @@ def leg_cases() -> list:
           CONSOLE_OK.replace("ion=0 slot=A", "ion=1 slot=B").replace("release_seq=2", "release_seq=3"), "3", "1", "B")
     deny("console: the floor's version from slot A", "accepted version=1 slot=B", RD.assert_console,
          CONSOLE_OK.replace("ion=0 slot=A", "ion=1 slot=A").replace("release_seq=2", "release_seq=3"), "3", "1", "B")
+    floor = CONSOLE_OK.replace("ion=0 slot=A", "ion=1 slot=B").replace("release_seq=2", "release_seq=3")
+    allow("console: a boot after the advance names slot A's v0 RolledBack (C8's below-floor)", RD.assert_console,
+          floor + "policy: rejected slot=A reason=RolledBack version=0 lost=0 seq=45\r\r\n", "3", "1", "B")
+    for line, why in (("slot=A reason=RolledBack version=1", "a version not the one before"),
+                      ("slot=B reason=RolledBack version=0", "the accepted slot"),
+                      ("slot=A reason=Skipped version=0", "another reason"),
+                      ("slot=A reason=RolledBack version=0 lost=1", "a lost line")):
+        deny(f"console: a rejected line other than the slot left behind: {why}", "the console says",
+             RD.assert_console, floor + f"policy: rejected {line}{'' if 'lost=' in line else ' lost=0'} seq=45\r\r\n",
+             "3", "1", "B")
+    deny("console: v0 accepted leaves no slot behind", "the console says", RD.assert_console,
+         CONSOLE_OK + "policy: rejected slot=B reason=RolledBack version=-1 lost=0 seq=45\r\r\n", "2")
 
     allow("n-verify: v0.3.0's verify accepts N, X's refuses it on its release_seq (F99)", RD.assert_n_verify,
           N_VERIFY_OK)
@@ -2207,20 +2219,32 @@ def evidence_cases(base: pathlib.Path) -> list:
 def testlog_cases(base: pathlib.Path) -> list:
     """The stand-in's proofs and the files the monitor reads are one log:
     each proof is its message's at the log's size when it was logged, under
-    that size's root, and the dev step's get-tree-head is the whole log's."""
+    that size's root, and the dev step's get-tree-head is the whole log's.
+    Each leaf is signed by the submitter key sigsum-submit's -k names: the
+    third is the rebuilder's, which the monitor enrols only apart from the
+    fleet's and the release's (C8's rebuild)."""
     t = RD.load("sigsum-testlog")
     work = base / "testlog-work"
     (work / "testlog").mkdir(parents=True)
     entries = work / "testlog/entries.json"
     entries.write_text("[]")
+    keys = {0: work / "submitter", 1: work / RD.REBUILDER_SUBMITTER}
+    for n, key in keys.items():
+        (key.parent / f"{key.name}.pub").write_text(t.submitter_key(n).ssh())
     messages = [hashlib.sha256(bytes([i])).hexdigest() for i in range(3)]
+    signers = [0, 0, 1]
     proofs = []
     for i, m in enumerate(messages):
-        RD.standin(entries, work / f"proof-{i}", m + "\n")
+        RD.standin(entries, work / f"proof-{i}", keys[signers[i]], m + "\n")
         proofs.append((work / f"proof-{i}").read_text())
-    out = [("allow: the stand-in logs each message once, in order", json.loads(entries.read_text()) == messages,
-            entries.read_text())]
-    leaves = [t.leaf_hash(bytes.fromhex(m)) for m in messages]
+    logged = [[m, n] for m, n in zip(messages, signers)]
+    out = [("allow: the stand-in logs each message once, in order, with its signer", json.loads(entries.read_text())
+            == logged, entries.read_text())]
+    leaves = [t.leaf_hash(bytes.fromhex(m), key=t.submitter_key(n)) for m, n in logged]
+    rebuilder = t.submitter_key(1)
+    out.append(("allow: the rebuilder's leaf is signed under the rebuilder's submitter key",
+                f"leaf={rebuilder.keyhash.hex()} {t.leaf_sig(bytes.fromhex(messages[2]), rebuilder).hex()}\n"
+                in proofs[2], proofs[2]))
     problems = []
     for i, text in enumerate(proofs):
         size = int(re.search(r"^size=(\d+)$", text, re.M)[1])
@@ -2237,9 +2261,13 @@ def testlog_cases(base: pathlib.Path) -> list:
     out.append(("allow: the files the monitor reads hold the same log, every leaf",
                 f"size=3\nroot_hash={t.mth(leaves).hex()}\n" in head
                 and len((work / "testlog/api/get-leaves/0/3").read_text().splitlines()) == 3, head))
-    got = refusal(RD.standin, entries, work / "proof-short", "ab" * 31)
+    got = refusal(RD.standin, entries, work / "proof-short", keys[0], "ab" * 31)
     out.append(("deny: a stand-in message that is no SHA-256", "is 31 bytes, not 32" in got
-                and json.loads(entries.read_text()) == messages, got))
+                and json.loads(entries.read_text()) == logged, got))
+    (work / "other.pub").write_text(t.submitter_key(2).ssh())
+    got = refusal(RD.standin, entries, work / "proof-other", work / "other", messages[0])
+    out.append(("deny: a stand-in key that is no rehearsal submitter key", "is no test submitter key" in got
+                and json.loads(entries.read_text()) == logged, got))
     return out
 
 

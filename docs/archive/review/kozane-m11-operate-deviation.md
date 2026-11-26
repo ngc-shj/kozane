@@ -1177,3 +1177,35 @@ Each is fixed in Phase 2 by the slice named; none is deferred.
   path they miss, while production still runs. REHEARSE-CASES 567 → 575.
   Red-proven by three mutants (N's root back at `n-root`; preflight not
   asking; `*` crossing `/`), each a check-selftest case in pins.
+- **C8, third rehearsal at aeb4c1c (stopped after below-floor's check):**
+  prepare through fence passed; below-floor's N booted on its own root,
+  refused the floor bundle and the monitor raised BelowFloor (`ok
+  below-floor`). N+1's boot after N's then accepted version 1 from slot B
+  under release_seq 3, but the console check failed on `policy: rejected
+  slot=A reason=RolledBack version=0`. That line is the policy PD's
+  design: it reports each slot it did not select that is not a candidate,
+  and once fence's boot has advanced to version 1, slot A's version 0 is
+  below current on every later boot. fence's own boot ran at current 0, so
+  the console check had never met a boot after an advance. It now passes
+  exactly that line (the other slot, RolledBack, the version before the
+  accepted one, lost=0) and still refuses any other rejected line, and
+  none when version 0 is accepted. REHEARSE-CASES 575 → 581. Red-proven by
+  four mutants (no exception; the accepted version; the accepted slot; an
+  exception at version 0), each a check-selftest case in pins.
+- **C8, desk check of the phases not yet run:** after three stops on an
+  expectation that only the stubs had met, the later phases' judgments
+  were traced to the code that produces what they read. One would have
+  stopped the next run: rebuild enrolled the rebuilder under
+  `work/submitter.pub`, which keyhost had copied into the release's and
+  the fleet's keys, so `enrol-rebuilder` refuses it as a watched key, and
+  the stand-in signed every leaf, the attestation's included, under that
+  one key. The rehearsal now gives the rebuilder test-log submitter 1
+  (`work/rebuilder-submitter`); the stand-in signs with the key
+  sigsum-submit's `-k` names, and entries.json and log-api carry each
+  leaf's signer. test_rehearse_dev_chain checks the key the rebuild leg
+  enrols is no published `sigsum-submitter*.pub`; test_rehearse_deploy
+  checks the rebuilder's leaf and the log under mixed signers.
+  REHEARSE-CASES 581 → 583, REHEARSE-DEV-CHAIN-CASES 6 → 7. Red-proven by
+  five mutants on a scratch copy, each a check-selftest case. From here
+  the fixes during C8 run their targeted suites and mutants on a scratch
+  copy; the full gates and self-test run once, after the rehearsal.

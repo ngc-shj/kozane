@@ -278,6 +278,10 @@ LEG_CHECKS = {
     6: ("migrate",),
     7: ("tick-heartbeat", "tick-finding", "tick-waiting", "tick-notifier", "tick-onfailure"),
 }
+# The rebuilder's submitter key in work/, test log submitter 1: the
+# monitor refuses to enrol a rebuilder under a key it already watches (a
+# release's or a fleet's, which are submitter 0's).
+REBUILDER_SUBMITTER = "rebuilder-submitter"
 TEARDOWN_CHECKS = ("worktree-pruned", "accounts-removed")
 REQUIRED_CHECKS = (*GATEWAY_CHECKS, *(c for leg in sorted(LEG_CHECKS) for c in LEG_CHECKS[leg]), *TEARDOWN_CHECKS)
 
@@ -286,8 +290,8 @@ REQUIRED_CHECKS = (*GATEWAY_CHECKS, *(c for leg in sorted(LEG_CHECKS) for c in L
 STANDIN = """#!/usr/bin/env python3
 # rehearse-deploy's KOZANE_SIGSUM_SUBMIT: a proof from the rehearsal's test log.
 import subprocess, sys
-out = sys.argv[sys.argv.index("-o") + 1]
-subprocess.run([sys.executable, "-B", {rd!r}, "_standin", {entries!r}, out], stdin=sys.stdin, check=True)
+out, key = (sys.argv[sys.argv.index(flag) + 1] for flag in ("-o", "-k"))
+subprocess.run([sys.executable, "-B", {rd!r}, "_standin", {entries!r}, out, key], stdin=sys.stdin, check=True)
 """
 
 PROBE = ("import errno, socket, sys\ns = socket.socket(socket.AF_UNIX)\ntry:\n    s.connect(sys.argv[1])\n"
@@ -335,7 +339,8 @@ def console_view(text: str) -> str:
 
 def assert_console(text: str, release_seq: str, version: str = "0", slot: str = "A"):
     """The console accepted `version` from `slot` and reported the release's
-    release_seq; nothing unavailable, rejected or halted."""
+    release_seq; nothing unavailable, rejected or halted, but the slot an
+    advance left behind."""
     view = console_view(text)
     lines = view.splitlines()
     accepted = f"policy: accepted version={version} slot={slot} lost=0"
@@ -344,7 +349,14 @@ def assert_console(text: str, release_seq: str, version: str = "0", slot: str = 
     if f"policy: release_seq={release_seq} lost=0" not in lines:
         seen = [line for line in lines if line.startswith("policy: release_seq=")]
         raise Failed(f"no `policy: release_seq={release_seq} lost=0` line (seen: {seen})")
-    bad = [line for line in lines if re.match(r"policy: (unavailable|rejected)", line) or "Halted reason=" in line]
+    # Once a boot has advanced to `version`, every later boot names the other
+    # slot, still holding the version before it, RolledBack: the policy PD
+    # reports each slot it did not select that is not a candidate (C8's
+    # below-floor: N+1's boot after N's).
+    left = (f"policy: rejected slot={'B' if slot == 'A' else 'A'} reason=RolledBack version={int(version) - 1} lost=0"
+            if int(version) > 0 else None)
+    bad = [line for line in lines
+           if (re.match(r"policy: (unavailable|rejected)", line) and line != left) or "Halted reason=" in line]
     if bad:
         raise Failed(f"the console says {bad[0]!r}")
 
@@ -2595,6 +2607,12 @@ def cmd_below_floor(a):
 # ---------------------------------------------------------------- gx10: rebuild (leg 3)
 
 
+def rebuilder_submitter(work: pathlib.Path) -> pathlib.Path:
+    """The public half of the submitter key the rebuilder is enrolled
+    under; test_rehearse_dev_chain checks it is no key the monitor watches."""
+    return work / f"{REBUILDER_SUBMITTER}.pub"
+
+
 def rebuild_inputs(node: pathlib.Path, dest: pathlib.Path):
     """D15 for the build container: image.toml with the node directory's
     files named beside it, and those files alone; nothing else of the node
@@ -2657,7 +2675,7 @@ def cmd_rebuild(a):
         copy_in(rb / "keys/rebuilder.pub", work / "rebuild/rebuilder.pub")
         dev(run, "attest", {})
         out += (work / "rebuild/submit.txt").read_text().splitlines()
-        pub, submitter = work / "rebuild/rebuilder.pub", work / "submitter.pub"
+        pub, submitter = work / "rebuild/rebuilder.pub", rebuilder_submitter(work)
         e = monitor(run, "enrol-rebuilder", "rehearsal", "--pub", pub, "--pub-fingerprint", key_fingerprint(pub),
                     "--submitter", submitter, "--submitter-fingerprint", key_fingerprint(submitter))
         out += [f"enrol_exit={e.returncode}", f"enrol={flat(e)}"]
@@ -3357,25 +3375,31 @@ def cmd_finish(a):
 # ---------------------------------------------------------------- the test log
 
 
-def standin(entries: pathlib.Path, out: pathlib.Path, message_hex: str):
+def standin(entries: pathlib.Path, out: pathlib.Path, key: pathlib.Path, message_hex: str):
     """KOZANE_SIGSUM_SUBMIT's work: the message appended to the rehearsal's
-    log (entries, in order, under the test submitter key) and its proof in
-    the tree of every message so far, written to `out`."""
+    log (entries, in order, each with the test submitter key whose public
+    half is beside `key`, sigsum-submit's -k) and its proof in the tree of
+    every message so far, written to `out`."""
     t = load("sigsum-testlog")
     message = bytes.fromhex(message_hex.strip())
     if len(message) != 32:
         raise Refused(f"rehearse-deploy: _standin: the message is {len(message)} bytes, not 32")
+    pub = pathlib.Path(f"{key}.pub").read_text()
+    signer = next((n for n in range(2) if t.submitter_key(n).ssh() == pub), None)
+    if signer is None:
+        raise Refused(f"rehearse-deploy: _standin: {key}.pub is no test submitter key")
     logged = json.loads(entries.read_text())
-    logged.append(message.hex())
+    logged.append([message.hex(), signer])
     tmp = entries.with_name(entries.name + ".new")
     tmp.write_text(json.dumps(logged))
     os.replace(tmp, entries)
-    leaves = [t.leaf_hash(bytes.fromhex(m)) for m in logged]
+    leaves = [t.leaf_hash(bytes.fromhex(m), key=t.submitter_key(n)) for m, n in logged]
     size, index = len(leaves), len(leaves) - 1
     root = t.mth(leaves)
     cp = t.checkpoint(t.LOG, size, root)
     out.write_bytes(t.render({
-        "log": t.LOG.keyhash, "leaf_keyhash": t.SUBMITTER.keyhash, "leaf_sig": t.leaf_sig(message),
+        "log": t.LOG.keyhash, "leaf_keyhash": t.submitter_key(signer).keyhash,
+        "leaf_sig": t.leaf_sig(message, t.submitter_key(signer)),
         "size": size, "root": root, "tree_sig": t.LOG.sign(cp), "cosigs": [t.cosign(w, cp) for w in t.WITNESSES],
         "index": index, "path": t.inclusion(index, leaves)}))
 
@@ -3429,6 +3453,9 @@ def dev_main(step: str, p: dict) -> int:
             (work / "submitter").write_text("-----BEGIN OPENSSH PRIVATE KEY-----\n")
             (work / "submitter.pub").write_text(sh([sys.executable, "-B", TESTLOG, "submitter", "--ssh"],
                                                    capture=True).stdout)
+            (work / REBUILDER_SUBMITTER).write_text("-----BEGIN OPENSSH PRIVATE KEY-----\n")
+            (work / f"{REBUILDER_SUBMITTER}.pub").write_text(
+                sh([sys.executable, "-B", TESTLOG, "submitter", "--ssh", "--submitter", "1"], capture=True).stdout)
             (work / "testlog").mkdir(mode=0o700)
             (work / "testlog/entries.json").write_text("[]")
             (work / "sigsum-submit-standin").write_text(STANDIN.format(rd="/work/tools/rehearse-deploy",
@@ -3491,22 +3518,24 @@ def dev_main(step: str, p: dict) -> int:
         elif step == "floor":
             dev_floor(work, kd, h, node, seams, env)
         elif step == "attest":
-            # The attestation on the rehearsal's test log, under the test
-            # submitter key the stand-in signs every leaf with.
+            # The attestation on the rehearsal's test log, under the
+            # rebuilder's own submitter key.
             rb = work / "rebuild"
-            (rb / "submit.toml").write_text(f'key = "{work / "submitter"}"\ndomain = "rehearsal.invalid"\n')
+            (rb / "submit.toml").write_text(f'key = "{work / REBUILDER_SUBMITTER}"\ndomain = "rehearsal.invalid"\n')
             r = tool(SUBMIT, "--rebuild", rb, "--keys-pub", rb / "rebuilder.pub", "--out", rb / "proof",
                      "--config", rb / "submit.toml", *seams, env=env, capture=True, check=False)
             (rb / "submit.txt").write_text(f"submit_exit={r.returncode}\nsubmit={flat(r)}\n")
         elif step == "log-junk":
             # A leaf under the watched submitter key that nothing accounts
             # for: leg 7's new finding.
-            subprocess.run([str(work / "sigsum-submit-standin"), "-o", str(work / "testlog/junk.proof")],
+            subprocess.run([str(work / "sigsum-submit-standin"), "-k", str(work / "submitter"), "-o",
+                            str(work / "testlog/junk.proof")],
                            input=os.urandom(32).hex(), text=True, check=True, env=env)
         elif step == "log-api":
             t = load("sigsum-testlog")
             logged = json.loads((work / "testlog/entries.json").read_text())
-            t.write_log_dir(work / "testlog/api", [(bytes.fromhex(m), t.SUBMITTER) for m in logged], time=p["now"])
+            t.write_log_dir(work / "testlog/api", [(bytes.fromhex(m), t.submitter_key(n)) for m, n in logged],
+                            time=p["now"])
         elif step == "seams0":
             dev_seams0(work, kd, h, node, roster)
         else:
@@ -3643,7 +3672,7 @@ def main(argv=None) -> int:
     if argv[:1] == ["_dev"]:
         return dev_main(argv[1], json.loads(argv[2]))
     if argv[:1] == ["_standin"]:
-        standin(pathlib.Path(argv[1]), pathlib.Path(argv[2]), sys.stdin.read())
+        standin(pathlib.Path(argv[1]), pathlib.Path(argv[2]), pathlib.Path(argv[3]), sys.stdin.read())
         return 0
     ap = argparse.ArgumentParser(prog="rehearse-deploy", description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
