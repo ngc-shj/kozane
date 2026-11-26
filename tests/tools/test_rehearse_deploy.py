@@ -1316,7 +1316,8 @@ def later_piece_cases(base: pathlib.Path) -> list:
 
     # N's boot: the prefix's directories under N's root for the boot only.
     root = base / "nboot"
-    prefix, nroot = "/opt/kozane-rehearsal", "/opt/kozane-rehearsal/n-root"
+    prefix = "/opt/kozane-rehearsal"
+    nroot = prefix + RD.N_ROOT
     for top in (prefix, nroot):
         for fixed in (H.SWTPM_STATE, H.LOG_DIR):
             (root / (top + fixed).lstrip("/")).mkdir(parents=True)
@@ -3272,6 +3273,21 @@ def prerequisite_cases(base: pathlib.Path) -> list:
             ("the registry unreachable", {"net": "static.crates.io"}, "static.crates.io:443 cannot be reached")):
         got = problems(**bad)
         out.append((f"deny: prerequisites: {name}", len(got) == 1 and needle in got[0], repr(got)))
+    # C8's second rehearsal: N's root under the prefix as `n-root`, which
+    # swtpm's AppArmor rules (`/**/kozane-rehearsal*/var/lib/...`) miss.
+    with patched(RD, N_ROOT="/n-root"):
+        got = problems()
+    out.append(("deny: prerequisites: N's root where swtpm's AppArmor rules do not reach (C8's below-floor)",
+                len(got) == 5 and all(g.startswith(f"swtpm's AppArmor rules ({H.SWTPM_APPARMOR_LOCAL}) do not reach "
+                                                   f"{PREFIX_}/n-root/") for g in got)
+                and any(g.endswith("/var/lib/kozane/swtpm/.lock; its swtpm would be denied it") for g in got), repr(got)))
+    out.append(("allow: swtpm's AppArmor rules reach the prefix, N's root and production",
+                [RD.swtpm_unreached(r) for r in (PREFIX_, PREFIX_ + RD.N_ROOT, "")] == [[], [], []],
+                repr([RD.swtpm_unreached(r) for r in (PREFIX_, PREFIX_ + RD.N_ROOT, "")])))
+    for glob, path, want in (("/a/**/b", "/a/x/y/b", True), ("/a/*/b", "/a/x/y/b", False), ("/a/*/b", "/a//b", True),
+                             ("/s{,.ctrl}", "/s.ctrl", True), ("/s{,.ctrl}", "/s.ctl", False), ("/a.b", "/axb", False)):
+        got = bool(RD.apparmor_pattern(glob).fullmatch(path))
+        out.append((f"{'allow' if want else 'deny'}: AppArmor glob {glob} against {path}", got == want, repr(got)))
 
     # The probe's own answers that need no root: the accounts' ids, a port.
     root = base / "prereq-host"

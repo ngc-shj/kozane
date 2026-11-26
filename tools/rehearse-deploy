@@ -84,7 +84,7 @@ ship.conf, `prepare` installs under the prefix (T51), where
 retire-package and write-slot read them past their prefix gate.
 
 The later legs (M11 plan C8 legs 2-5, 7). `below-floor` installs N again
-under a root of its own inside the prefix (n-root: N's media, launcher and
+under a root of its own inside the prefix (N_ROOT: N's media, launcher and
 pin, the prefix's slots) and boots it on the prefix's swtpm state, moved
 there for the boot: once writing the prefix's console log, which the
 monitor then reads BelowFloor from, and once writing its own, a boot the
@@ -191,6 +191,10 @@ N_COMMIT = "42a9db0760fe80b77a16621618deed268e22058d"
 N_SEQ, X_SEQ = "2", "3"
 
 PREFIX = "/opt/kozane-rehearsal"
+# N's own root under the prefix (leg 2). Its last component is the
+# `kozane-rehearsal*` directory swtpm's AppArmor rules name, or N's swtpm
+# is denied its state (C8's second rehearsal: below-floor's N never booted).
+N_ROOT = "/kozane-rehearsal-n"
 PROD_UNIT = H.UNIT
 PROVISION_UNIT = HS.PROVISION_UNIT
 SWTPM_UNIT = "kozane-rehearsal-swtpm.service"
@@ -1661,7 +1665,7 @@ def install_n(run: Run, root: str = None, pkg: str = "pkg") -> str:
     N's seams launcher (F93): release-keys, the media, the envelopes and the
     slots into the prefix's node, v0.3.0's seams launcher installed and
     pin-firmware run from it. Its verification is verify_n's, judged before.
-    Under `root` (leg 2's n-root) the slots are the prefix's as they are
+    Under `root` (leg 2's N_ROOT) the slots are the prefix's as they are
     now, and the envelopes those of N's package set aside (`pkg`).
     Returns pin-firmware's line."""
     work = pathlib.Path(run.state["work"])
@@ -1993,6 +1997,37 @@ class Probe:
         return self.host.unit_value(unit, "ActiveState") in ACTIVE
 
 
+def apparmor_pattern(glob: str) -> re.Pattern:
+    """An AppArmor path glob as a regex: `**` any characters, `*` any but
+    `/`, `{a,b}` either."""
+    out, i = [], 0
+    while i < len(glob):
+        if glob.startswith("**", i):
+            out.append(".*")
+            i += 2
+        elif glob[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif glob[i] == "{":
+            end = glob.index("}", i)
+            out.append("(?:" + "|".join(map(re.escape, glob[i + 1:end].split(","))) + ")")
+            i = end + 1
+        else:
+            out.append(re.escape(glob[i]))
+            i += 1
+    return re.compile("".join(out))
+
+
+def swtpm_unreached(root: str) -> list:
+    """What swtpm opens under `root` (the prefix, or N's) that none of the
+    AppArmor rules host-setup install-system writes reaches."""
+    rules = [apparmor_pattern(t) for line in H.SWTPM_APPARMOR_TEXT.splitlines()
+             for t in line.split()[:2] if t.startswith("/")]
+    paths = [root + H.SWTPM_STATE + "/", root + H.SWTPM_STATE + "/.lock", root + H.SWTPM_KEY,
+             *(root + HS.SOCKETS + "/tpm.sock" + end for end in ("", ".ctrl"))]
+    return [path for path in paths if not any(r.fullmatch(path) for r in rules)]
+
+
 def prerequisite_problems(p: Probe, prefix: str) -> list:
     """What a later phase would stop at, found before anything is made:
     every command, file, account, port, image and network a phase needs
@@ -2031,6 +2066,8 @@ def prerequisite_problems(p: Probe, prefix: str) -> list:
         if rc != 0 or text.strip() != m.SIGSUM_GO_VERSION:
             out.append(f"{IMAGE} holds no {m.SIGSUM_VERIFY} of sigsum-go {m.SIGSUM_GO_VERSION} "
                        f"(exit {rc}: {text.strip()[:100]!r}); receive-attestation runs there")
+    out += [f"swtpm's AppArmor rules ({H.SWTPM_APPARMOR_LOCAL}) do not reach {path}; its swtpm would be denied it"
+            for root in (prefix, prefix + N_ROOT) for path in swtpm_unreached(root)]
     out += [f"127.0.0.1:{port} is taken; the loopback's {what} listens there"
             for port, what in ((LOOP_PORT, "sshd"), (STUB_PORT, "notification stub")) if not p.port_free(port)]
     why = p.accounts(prefix)
@@ -2522,7 +2559,7 @@ def cmd_below_floor(a):
     HS.check_commit(commit)
     # N's own root, inside the prefix: its media, launcher and pin, the
     # prefix's slots as they are now and its swtpm key.
-    nroot = f"{prefix}/n-root"
+    nroot = prefix + N_ROOT
     stop_vm(run)
     tool(HOST_SETUP, "install-node", "--prefix", nroot, "--expect-commit", commit, *run.seam_args())
     run.host.write(HS.prefixed(nroot, H.SWTPM_KEY), run.host.p(pp(run, H.SWTPM_KEY)).read_bytes(), 0o600)

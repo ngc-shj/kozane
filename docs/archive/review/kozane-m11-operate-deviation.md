@@ -1158,3 +1158,22 @@ Each is fixed in Phase 2 by the slice named; none is deferred.
   transparency (the floor file in `h/`) and four in pins (the four
   mutants above). Each was run and printed its needle; `--dry` applies
   1416 of 1416.
+- **C8, second rehearsal at 8aa4468 (stopped at below-floor):** prepare,
+  gateway, upgrade and fence passed (fence's floor fix held). below-floor
+  boots N from a root of its own under the prefix, then `n-root`; N's
+  swtpm died at once (`SWTPM_NVRAM_Lock_Dir: Could not open lockfile:
+  Permission denied`), so N's console stayed empty and the check failed.
+  swtpm's AppArmor rules, which install-system writes, name
+  `/**/kozane-rehearsal*/var/lib/kozane/swtpm/**`; `*` stops at `/`, so a
+  root one directory below the `kozane-rehearsal*` one is denied. N's
+  root is now `<prefix>/kozane-rehearsal-n`, which the rules reach; the
+  rules themselves are unchanged, so production's install-system need not
+  run again. teardown passed and production was started again.
+
+  The tests run no swtpm under AppArmor, so nothing could see this before
+  a real boot. preflight now matches what swtpm opens under the prefix
+  and under N's root (state directory, lock file, key, both sockets)
+  against the rules hostspec holds for install-system, and names each
+  path they miss, while production still runs. REHEARSE-CASES 567 → 575.
+  Red-proven by three mutants (N's root back at `n-root`; preflight not
+  asking; `*` crossing `/`), each a check-selftest case in pins.

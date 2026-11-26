@@ -265,6 +265,8 @@ CASES_FOR_GATE = {
              "rehearse-dev-git-mount", "rehearse-console-floor",
              # C8's first rehearsal: each phase once, in order.
              "rehearse-phase-rerun", "rehearse-phase-order", "rehearse-phase-recorded", "rehearse-phase-run-asks",
+             # C8's second rehearsal: N's swtpm denied by AppArmor under n-root.
+             "rehearse-n-root-apparmor", "rehearse-preflight-apparmor", "rehearse-apparmor-star",
              # M11 plan C8: legs 2-5 and 7, and their prefix modes.
              "rehearse-below-floor-console", "rehearse-below-floor-accepted", "rehearse-below-floor-finding", "rehearse-reanchor-gap",
              "rehearse-reanchor-at", "rehearse-reanchor-after", "rehearse-reanchor-discontinuity", "rehearse-rebuild-result",
@@ -6396,6 +6398,16 @@ CASES = {
     "rehearse-dev-floor-peers": (["transparency"], lambda t: edit(
         t, "tools/rehearse-deploy", '    floor = h / "peers/floor-peers.toml"\n', '    floor = h / "floor-peers.toml"\n'),
         "FAIL allow: dev step floor after the steps before it"),
+    "rehearse-n-root-apparmor": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", 'N_ROOT = "/kozane-rehearsal-n"\n', 'N_ROOT = "/n-root"\n'),
+        "FAIL allow: swtpm's AppArmor rules reach the prefix, N's root and production"),
+    "rehearse-preflight-apparmor": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", "            for root in (prefix, prefix + N_ROOT) for path in swtpm_unreached(root)]",
+        "            for root in () for path in swtpm_unreached(root)]"),
+        "FAIL deny: prerequisites: N's root where swtpm's AppArmor rules do not reach (C8's below-floor)"),
+    "rehearse-apparmor-star": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '            out.append("[^/]*")', '            out.append(".*")'),
+        "FAIL deny: AppArmor glob /a/*/b against /a/x/y/b"),
     "rehearse-phase-rerun": (["pins"], lambda t: edit(
         t, "tools/rehearse-deploy", '    if phase in passed:\n        return f"{phase} has passed already; next: {nxt}"\n', ""),
         "FAIL deny: a phase run again, naming the next (C8's second upgrade)"),
