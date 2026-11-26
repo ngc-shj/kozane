@@ -136,7 +136,8 @@ ED25519_SPKI = bytes.fromhex("302a300506032b6570032100")
 FETCH_SCRIPT = """set -eu
 export RUST_TARGET_PATH={src}/support/targets
 cargo fetch --locked --manifest-path {src}/Cargo.toml
-cargo -Zbuild-std=core,alloc,compiler_builtins fetch --locked --manifest-path {src}/Cargo.toml --target aarch64-sel4-microkit
+RUSTFLAGS=-Zunstable-options cargo -Zbuild-std=core,alloc,compiler_builtins fetch --locked --manifest-path {src}/Cargo.toml \\
+    --target aarch64-sel4-microkit
 cargo fetch --locked --manifest-path {src}/tools/ct-harness/Cargo.toml
 cargo -Zbuild-std=std,panic_abort -Zjson-target-spec fetch --locked --manifest-path {src}/tools/ct-harness/Cargo.toml \\
     --target {src}/support/targets/aarch64-ct-harness.json
@@ -145,11 +146,13 @@ RUSTUP_TOOLCHAIN={host_channel} cargo fetch --locked --manifest-path {src}/host/
 # The launcher as tools/release.py's KOZANE_VM_BIN is built (`make
 # host-launcher`: host/, --release, no --features, BUILD/host/target).
 BUILD_SCRIPT = """set -eu
-make MICROKIT_CONFIG=release KOZANE_CONFIG={build}/inputs/image.toml image {build}/u-boot-shipped/u-boot.bin
+make MICROKIT_CONFIG=release KOZANE_CONFIG={build}/inputs/image.toml image build/u-boot-shipped/u-boot.bin
 RUSTUP_TOOLCHAIN={host_channel} make host-launcher
 status=0
 make MICROKIT_CONFIG=release KOZANE_CONFIG={build}/inputs/image.toml ct || status=$?
 echo "$status" > {build}/ct.status
+# `make package`'s order: laws' ELF check in tools/package reads the timer scan.
+tools/timer-scan --system system/kozane.system --search-path {build} --out {build}/timer-scan.txt
 python3 {x}/tools/package --descriptor-only --out {build}/desc --system system/kozane.system --policy policy/laws.toml \\
     --image {build}/loader.img --search-path {build} --board {board} --config release --microkit "$MICROKIT_SDK/bin/microkit"
 """

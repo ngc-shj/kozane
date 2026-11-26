@@ -272,6 +272,8 @@ CASES_FOR_GATE = {
              "rehearse-console-left-v0",
              # C8's desk check: the rebuilder enrolled under a key of its own.
              "rehearse-standin-signer", "rehearse-standin-leaves", "rehearse-log-api-signer",
+             # C8's rebuild, run for real from the rehearsal's inputs.
+             "rebuild-fetch-unstable", "rebuild-uboot-target", "rebuild-timer-scan", "root-env-home",
              # M11 plan C8: legs 2-5 and 7, and their prefix modes.
              "rehearse-below-floor-console", "rehearse-below-floor-accepted", "rehearse-below-floor-finding", "rehearse-reanchor-gap",
              "rehearse-reanchor-at", "rehearse-reanchor-after", "rehearse-reanchor-discontinuity", "rehearse-rebuild-result",
@@ -6432,6 +6434,18 @@ CASES = {
         t, "tools/rehearse-deploy", "[(bytes.fromhex(m), t.submitter_key(n)) for m, n in logged]",
         "[(bytes.fromhex(m), t.SUBMITTER) for m, n in logged]"),
         "FAIL allow: the files the monitor reads hold the same log, every leaf"),
+    "rebuild-fetch-unstable": (["pins"], lambda t: edit(
+        t, "tools/rebuild", "RUSTFLAGS=-Zunstable-options cargo -Zbuild-std=core", "cargo -Zbuild-std=core"),
+        "FAIL script: the fetch script runs, offline, outside the tree"),
+    "rebuild-uboot-target": (["pins"], lambda t: edit(
+        t, "tools/rebuild", "image build/u-boot-shipped/u-boot.bin", "image {build}/u-boot-shipped/u-boot.bin"),
+        "FAIL script: every target the build script makes is the Makefile's"),
+    "rebuild-timer-scan": (["pins"], lambda t: edit(
+        t, "tools/rebuild", "tools/timer-scan --system system/kozane.system --search-path {build} --out {build}/timer-scan.txt\n", ""),
+        "FAIL script: the timer scan writes laws' input before package --descriptor-only"),
+    "root-env-home": (["pins"], lambda t: edit(
+        t, "tools/hostspec.py", '"--env", "RUSTUP_AUTO_INSTALL=0", "--env", "HOME=/home/dev")', '"--env", "RUSTUP_AUTO_INSTALL=0")'),
+        "FAIL dev step: root builds the PDs in the pd_target a rebuild uses"),
     "rehearse-console-left-behind": (["pins"], lambda t: edit(
         t, "tools/rehearse-deploy", ' line) and line != left) or "Halted', ' line)) or "Halted'),
         "FAIL allow: console: a boot after the advance names slot A's v0 RolledBack (C8's below-floor)"),

@@ -192,6 +192,7 @@ def build_cases(w: World) -> list:
     out.append(("allow: build runs make client as root on the image's toolchain, with the dev seccomp and tun",
                 rc == 0 and docker.startswith("docker run --rm --user 0:0 --network host --env RUSTUP_HOME=/home/dev/.rustup "
                                               "--env CARGO_HOME=/home/dev/.cargo --env RUSTUP_AUTO_INSTALL=0 "
+                                              "--env HOME=/home/dev "
                                               f"--security-opt seccomp={w.tree}/docker/seccomp-userns.json --device /dev/net/tun ")
                 and docker.endswith("kozane-dev:latest make -s -C /work client")
                 and "kzc --build-info" in calls and "kzc-psk --build-info" in calls, text + repr(calls)))

@@ -41,9 +41,11 @@ UNIT = "kozane-vm.service"
 NETPLAN = "/etc/netplan/60-kozane.yaml"
 # `docker run --user 0:0` in the dev image: root's HOME is /root, where
 # rustup has no toolchain, and inside /work it would fetch one. These take
-# the image's own (dev's), and an unknown one refuses.
+# the image's own (dev's), and an unknown one refuses. HOME too: the
+# Makefile's pd_target is under it, and ThinLTO hashes that path into the
+# PDs, so a root build matches a rebuild only from dev's (C8's rebuild).
 DEV_IMAGE_ROOT_ENV = ("--env", "RUSTUP_HOME=/home/dev/.rustup", "--env", "CARGO_HOME=/home/dev/.cargo",
-                      "--env", "RUSTUP_AUTO_INSTALL=0")
+                      "--env", "RUSTUP_AUTO_INSTALL=0", "--env", "HOME=/home/dev")
 # Ubuntu confines /usr/bin/swtpm to libvirt's paths; its site include
 # gets kozane's: the state, the key descriptor, the provisioning sockets,
 # a rehearsal prefix's copies of each, and the socketpairs to the launcher

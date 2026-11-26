@@ -1209,3 +1209,32 @@ Each is fixed in Phase 2 by the slice named; none is deferred.
   five mutants on a scratch copy, each a check-selftest case. From here
   the fixes during C8 run their targeted suites and mutants on a scratch
   copy; the full gates and self-test run once, after the rehearsal.
+- **C8, fifth rehearsal at ac2a1c7 (stopped at rebuild):** prepare
+  through below-floor passed, reanchor included. rebuild's fetch
+  container failed: the PD target is a custom target spec, which this
+  nightly loads only under `-Zunstable-options`, and the Makefile passes
+  that but the fetch script did not. The rehearsal was torn down and the
+  rebuild then run by the session, unprivileged, from a copy of the
+  rehearsal's own inputs, until it went through; it stopped twice more
+  before it did. The build script named the firmware by its absolute path,
+  which the Makefile's `$(BUILD)/u-boot-%` pattern does not match; and it
+  ran package `--descriptor-only` without the timer scan whose output
+  laws' ELF check reads, where `make package` runs the scan first. The
+  completed rebuild attested `mismatch:loader_img_sha256` (firmware,
+  launcher and boot.desc equal): the release was built in the rehearsal's
+  root `docker run`, whose HOME was /root, and the Makefile's pd_target is
+  under HOME; ThinLTO hashes that path into the PDs, and their panic
+  locations carry it. DEV_IMAGE_ROOT_ENV now sets HOME=/home/dev as it
+  sets dev's RUSTUP_HOME and CARGO_HOME, so every root build in the dev
+  image (host-setup build, client-setup build, the rehearsal's dev steps)
+  builds where the image's user and a rebuild do.
+
+  The rebuild's fixtures stub both containers, and one pinned the wrong
+  firmware target as text. test_rebuild now runs the fetch script offline
+  from outside the tree, `make -n` over every target the build script
+  makes (MAKE=true, so U-Boot's recursive make stays a no-op), and checks
+  the scan precedes package; test_rehearse_deploy checks a root build's
+  pd_target is a rebuild's. REBUILD-CASES 108 → 111, REHEARSE-CASES
+  583 → 584. Red-proven by four mutants on a scratch copy (the old fetch
+  line, the absolute firmware target, no scan, no HOME), each a
+  check-selftest case in pins.

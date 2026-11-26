@@ -47,6 +47,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 TOOL = ROOT / "tools/rebuild"
@@ -461,12 +462,12 @@ def rebuild_cases(fx: Fixture) -> list:
     out.append(("allow: the fetch covers the workspace, ct-harness and host manifests and the build-std targets (F82); "
                 "the build runs make image, make host-launcher under X's host channel and make ct, records ct's "
                 "status, and X's package --descriptor-only (F71)",
-                all(s in fetch for s in ("--manifest-path /work/Cargo.toml --target aarch64-sel4-microkit",
+                all(s in fetch for s in ("--manifest-path /work/Cargo.toml \\\n    --target aarch64-sel4-microkit",
                                          "--manifest-path /work/tools/ct-harness/Cargo.toml", "-Zbuild-std=",
                                          f"RUSTUP_TOOLCHAIN={host_channel} cargo fetch --locked --manifest-path "
                                          "/work/host/Cargo.toml"))
                 and host_channel != rb.toolchain(rb.Git(fx.x))
-                and all(s in build for s in (" image /work/build/u-boot-shipped/u-boot.bin",
+                and all(s in build for s in (" image build/u-boot-shipped/u-boot.bin",
                                              f"RUSTUP_TOOLCHAIN={host_channel} make host-launcher",
                                              " ct || status=$?",
                                              "> /work/build/ct.status", "python3 /x/tools/package --descriptor-only",
@@ -943,6 +944,33 @@ def descriptor_case(d: pathlib.Path, variant: str = None) -> list:
         pkg.subprocess.run, sys.argv = real_run, real_argv
 
 
+def script_cases(d: pathlib.Path) -> list:
+    """The containers' scripts against this tree, where the fixtures stub
+    them (C8's rebuild stopped on each of these): the fetch script runs
+    offline from outside the tree, every target the build script makes is
+    one the Makefile has, and the timer scan precedes package's laws check,
+    as in `make package`."""
+    channel = tomllib.loads((ROOT / "host/rust-toolchain.toml").read_text())["toolchain"]["channel"]
+    fetch = rb.FETCH_SCRIPT.format(src=ROOT, host_channel=channel).replace("fetch --locked", "fetch --locked --offline")
+    rc, text = run("sh", "-c", fetch, cwd=d)
+    out = [("script: the fetch script runs, offline, outside the tree", rc == 0, text[-2000:])]
+    build = rb.BUILD_SCRIPT.format(build=ROOT / "build", x=ROOT, board="b", host_channel=channel)
+    makes = []
+    for line in build.splitlines():
+        words = [w for w in line.split() if not w.startswith("RUSTUP_TOOLCHAIN=")]
+        if words[:1] == ["make"]:
+            makes.append([w for w in words[1:] if w not in ("||", "status=$?")])
+    # -n still runs a recipe line naming $(MAKE) (U-Boot's); MAKE=true keeps it a no-op.
+    rc, text = run("make", "-n", "-C", ROOT, "MAKE=true",
+                   *[t for m in makes for t in m if not t.startswith("KOZANE_CONFIG=")])
+    out.append(("script: every target the build script makes is the Makefile's", rc == 0 and len(makes) >= 3,
+                f"{makes}: {text[-2000:]}"))
+    scan, package = build.find("tools/timer-scan "), build.find("/tools/package --descriptor-only")
+    out.append(("script: the timer scan writes laws' input before package --descriptor-only",
+                0 <= scan < package and f"--out {ROOT / 'build'}/timer-scan.txt" in build, build))
+    return out
+
+
 def main() -> int:
     os.umask(0o022)
     if not SEAMS_BIN.is_file():
@@ -971,7 +999,7 @@ def main() -> int:
                   ("failure_cases", lambda: failure_cases(shared["fx"], shared["rel"])),
                   ("input_cases", lambda: input_cases(shared["fx"], shared["rel"])),
                   ("classification_cases", lambda: classification_cases(shared["fx"])),
-                  ("descriptor_cases", lambda: descriptor_cases(d))]
+                  ("descriptor_cases", lambda: descriptor_cases(d)), ("script_cases", lambda: script_cases(d))]
         # A group that raises, or a fixture step that exits, is its own FAIL
         # line: the groups before and after it still report, and the count
         # line is withheld, so the manifest sees the cases that never ran.
@@ -979,7 +1007,7 @@ def main() -> int:
             shared["fx"] = Fixture(d)
         except (Exception, SystemExit) as e:  # noqa: BLE001
             print(f"FAIL Fixture: {type(e).__name__}: {str(e).strip()[:2000]}")
-            groups, broken = groups[-1:], True
+            groups, broken = groups[-2:], True
         for name, fn in groups:
             try:
                 results = fn()

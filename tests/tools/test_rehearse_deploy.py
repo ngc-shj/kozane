@@ -1597,6 +1597,14 @@ def dev_step_cases() -> list:
     out = [("dev step: root on the image's toolchain, none fetched",
             "--user 0:0 --network host --env RUSTUP_HOME=/home/dev/.rustup --env CARGO_HOME=/home/dev/.cargo "
             "--env RUSTUP_AUTO_INSTALL=0 " in argv and "-w /opt/kozane-rehearsal/work " in argv, argv)]
+    # A root build's PDs match a rebuild's (the image's user, CARGO_HOME's
+    # parent) only from the same pd_target: ThinLTO hashes its path (C8).
+    root_env = dict(v.split("=", 1) for v in H.DEV_IMAGE_ROOT_ENV[1::2])
+    pd = {who: subprocess.run(["make", "-s", "-C", ROOT, "--no-print-directory", "print-pd-target", "MICROKIT_CONFIG=release"],
+                              env={**os.environ, **home}, capture_output=True, text=True).stdout
+          for who, home in (("root", {"HOME": "/root", **root_env}),
+                            ("rebuild", {"HOME": str(pathlib.PurePath(RD.load("rebuild").CARGO_HOME).parent)}))}
+    out.append(("dev step: root builds the PDs in the pd_target a rebuild uses", pd["root"] == pd["rebuild"] != "", repr(pd)))
     out.append(("dev step: this tree's .git mounted at its own path, for N's worktree (F101)",
                 f"--mount type=bind,src={RD.ROOT}/.git,dst={RD.ROOT}/.git " in argv, argv))
     src = (ROOT / "tools/rehearse-deploy").read_text()
