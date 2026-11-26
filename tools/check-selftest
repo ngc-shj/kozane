@@ -263,6 +263,8 @@ CASES_FOR_GATE = {
              "rehearse-write-slot-target", "rehearse-migrate-second", "rehearse-worktree-prune", "rehearse-verdict-legs",
              "rehearse-standin-one-log", "rehearse-feed-receive", "rehearse-trust-namespace", "rehearse-prepare-build",
              "rehearse-dev-git-mount", "rehearse-console-floor",
+             # C8's first rehearsal: each phase once, in order.
+             "rehearse-phase-rerun", "rehearse-phase-order", "rehearse-phase-recorded", "rehearse-phase-run-asks",
              # M11 plan C8: legs 2-5 and 7, and their prefix modes.
              "rehearse-below-floor-console", "rehearse-below-floor-accepted", "rehearse-below-floor-finding", "rehearse-reanchor-gap",
              "rehearse-reanchor-at", "rehearse-reanchor-after", "rehearse-reanchor-discontinuity", "rehearse-rebuild-result",
@@ -496,7 +498,7 @@ CASES_FOR_GATE = {
     "ct-shape": {"ct-shape", "ct-identity", "verus-erasure", "tls-identity", "stage-run-init", "stage-callee-boot-stop"},
     # M9 plan C7, I7.2 (deviation D-16): the initiator's residue cases.
     # M10 plan C7: the differential oracle and the test log's own checks.
-    "transparency": {"safecopy-total", "safecopy-depth", "nodehost-retire-seq", "nodehost-retire-match", "nodehost-retire-match-commit", "nodehost-retire-current", "nodehost-retire-gate", "nodehost-retire-signature", "monitor-rebuild-identity", "monitor-rebuild-acked", "monitor-rebuild-commit", "monitor-rebuild-same-submitter", "monitor-rebuild-domain", "monitor-rebuild-ct-counted", "monitor-rebuild-ct-fail-finding", "monitor-rebuild-ct-unknown", "monitor-rebuild-wire-proof", "monitor-rebuild-go-proof", "monitor-rebuild-leaf-accounted", "monitor-rebuild-unaccounted-removed", "monitor-rebuild-watched", "monitor-unrebuilt-edge", "monitor-unrebuilt-raised", "monitor-rebuild-mismatch-finding", "monitor-rebuild-mismatch-counted", "monitor-rebuilder-fingerprint", "rebuild-domain-python", "submit-rebuild-unchecked", "transparency-r-check", "transparency-sigsum-version", "transparency-test-policy",
+    "transparency": {"rehearse-dev-floor-peers", "safecopy-total", "safecopy-depth", "nodehost-retire-seq", "nodehost-retire-match", "nodehost-retire-match-commit", "nodehost-retire-current", "nodehost-retire-gate", "nodehost-retire-signature", "monitor-rebuild-identity", "monitor-rebuild-acked", "monitor-rebuild-commit", "monitor-rebuild-same-submitter", "monitor-rebuild-domain", "monitor-rebuild-ct-counted", "monitor-rebuild-ct-fail-finding", "monitor-rebuild-ct-unknown", "monitor-rebuild-wire-proof", "monitor-rebuild-go-proof", "monitor-rebuild-leaf-accounted", "monitor-rebuild-unaccounted-removed", "monitor-rebuild-watched", "monitor-unrebuilt-edge", "monitor-unrebuilt-raised", "monitor-rebuild-mismatch-finding", "monitor-rebuild-mismatch-counted", "monitor-rebuilder-fingerprint", "rebuild-domain-python", "submit-rebuild-unchecked", "transparency-r-check", "transparency-sigsum-version", "transparency-test-policy",
                      # Review T1: one per C1 check the oracle reaches.
                      "c1-subgroup-counted", "c1-all-threshold", "submit-release-unchecked", "submit-seams-partial", "submit-release-copy", "c1-unknown-log", "c1-submitter-mismatch", "c1-leaf-signature", "c1-tree-head-signature", "c1-bad-cosignature-counted", "c1-unknown-witness-counted", "c1-quorum", "c1-index-range", "c1-root", "c1-small-order-key", "c1-duplicate-cosignature", "c1-too-many-nodes", "c1-uppercase-hex", "c1-path-length",
                      "transparency-submit-inside-repo",
@@ -6390,6 +6392,24 @@ CASES = {
         t, 'tools/release.py', 'says {seq}, the signed manifest says',
         'has {seq}, the signed manifest has'),
         'FAIL allow: the pinned x_verify transcript is what its producer prints now'),
+    # C8's first rehearsal stopped at fence: the floor peers file away from its rp.pub.
+    "rehearse-dev-floor-peers": (["transparency"], lambda t: edit(
+        t, "tools/rehearse-deploy", '    floor = h / "peers/floor-peers.toml"\n', '    floor = h / "floor-peers.toml"\n'),
+        "FAIL allow: dev step floor after the steps before it"),
+    "rehearse-phase-rerun": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '    if phase in passed:\n        return f"{phase} has passed already; next: {nxt}"\n', ""),
+        "FAIL deny: a phase run again, naming the next (C8's second upgrade)"),
+    "rehearse-phase-order": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", "    if phase != nxt:\n", "    if False:\n"),
+        "FAIL deny: a phase before the one it follows has passed"),
+    "rehearse-phase-recorded": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '    run.passed()\n    print(f"rehearse-deploy: N+1 runs. Next',
+        '    print(f"rehearse-deploy: N+1 runs. Next'),
+        "FAIL allow: every phase but finish records itself passed just before naming the next one"),
+    "rehearse-phase-run-asks": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", "            if why:\n                raise Refused",
+        "            if False:\n                raise Refused"),
+        "FAIL deny: a phase whose log records it passed (C8's second upgrade)"),
     "rehearse-real-submit": (["pins"], lambda t: edit(
         t, 'tools/sigsum-submit', 'sigsum-submit: proof for message',
         'sigsum-submit: the proof of message'),

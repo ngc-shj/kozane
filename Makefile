@@ -371,7 +371,11 @@ transparency: release-tool release-seams policy-tool mksecrets-tool host-launche
 	@# M10 deploy plan C4: tools/nodehost in a throwaway repository, make shimmed.
 	python3 -B tests/tools/test_nodehost.py >> $(counts)/transparency.log 2>&1 \
 		|| { cat $(counts)/transparency.log; exit 1; }
-	grep -E '^(DIFF-ACCEPT|DIFF-REFUSE|DIFF-ASYMMETRIC|SIGSUM-TESTLOG-FIXTURES|SUBMIT-CASES|MONITOR-CASES|HANDOFF-CASES|KEYHOST-CASES|PIN-CASES|NODEHOST-CASES) ' $(counts)/transparency.log > $(counts)/transparency
+	@# C8: rehearse-deploy's dev-image steps chained for real (test_rehearse_deploy
+	@# stubs docker); it puts the tree's policy-tool pin back when it ends.
+	python3 -B tests/tools/test_rehearse_dev_chain.py >> $(counts)/transparency.log 2>&1 \
+		|| { cat $(counts)/transparency.log; exit 1; }
+	grep -E '^(DIFF-ACCEPT|DIFF-REFUSE|DIFF-ASYMMETRIC|SIGSUM-TESTLOG-FIXTURES|SUBMIT-CASES|MONITOR-CASES|HANDOFF-CASES|KEYHOST-CASES|PIN-CASES|NODEHOST-CASES|REHEARSE-DEV-CHAIN-CASES) ' $(counts)/transparency.log > $(counts)/transparency
 
 bolero_targets := wire/tests::fuzz_parse_never_panics_and_round_trips \
 	policy-wire/tests::fuzz_render_round_trips_and_parse_never_panics \

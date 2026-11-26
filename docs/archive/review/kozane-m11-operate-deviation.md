@@ -1123,3 +1123,38 @@ Each is fixed in Phase 2 by the slice named; none is deferred.
 
   RM10-3 stays open until that policy ships and Kozane moves to it. Until
   then, the monitor remains the after-the-fact check.
+- **C8, first rehearsal at 1890590 (stopped at fence):** prepare,
+  gateway and upgrade passed; fence's floor step stopped with
+  `policy: …/h/rp.pub: No such file or directory`. `dev_floor` wrote the
+  floor peers file into `h/` while its `rp_pub_path = "rp.pub"` is
+  relative to the file naming it, so the key it named was beside
+  `h/peers/peers.toml`, not beside the copy. The floor file is now
+  written beside peers.toml. teardown passed (host-check clean, the
+  inventory and git status ok) and production was started again; the
+  rehearsal runs again at the commit that carries this fix.
+
+  No test reached it: test_rehearse_deploy stubs docker, so the
+  dev-image steps had never run against each other before the rehearsal.
+  test_rehearse_dev_chain (gate transparency, REHEARSE-DEV-CHAIN-CASES 6)
+  now chains prepare, ledger, floor, log-junk and log-api for real in
+  this tree, unprivileged, then puts the tree's policy-tool pin back.
+  Red-proven: with the floor file in `h/` again, the floor step fails
+  with C8's own message. Left out, each for a reason the chain cannot
+  meet: client-entry (`kzc keygen` runs as root; the test composes its
+  entry as `client-setup export` does), and n-build, record-sign,
+  n-package, package, attest and seams0, which read what the host side
+  provisions or builds. Those still run first in the rehearsal.
+- **C8, a finished phase run again:** the first rehearsal's upgrade had
+  passed when it was run a second time, which died in a traceback on
+  the package the first run had set aside. Each phase now records itself
+  in state.json's `passed` before it names the next one, and a phase
+  refuses before it changes anything when it has passed already, when the
+  phase before it has not, or when the rehearsal is torn down; each
+  refusal names the phase to run next. teardown runs after any phase,
+  once; finish follows teardown and may run again. REHEARSE-CASES
+  551 → 567. Red-proven by four mutants (no rerun check, no order check,
+  Run not asking, upgrade not recording itself), each failing its case.
+  Five check-selftest cases keep both fixes red-provable: one in
+  transparency (the floor file in `h/`) and four in pins (the four
+  mutants above). Each was run and printed its needle; `--dry` applies
+  1416 of 1416.

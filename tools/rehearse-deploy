@@ -249,6 +249,11 @@ PHASES = {"prepare": "gateway", "gateway": "gateway", "upgrade": "gateway", "fen
           "ship": "gateway", "ticks": "gateway", "reprovision": "gateway", "seams0": "gateway",
           "teardown": "gateway", "finish": "gateway"}
 FRESH = ("prepare",)
+# The order the phases pass in, each once: a phase run again, or before the
+# one it follows, would meet what it set aside or miss what it reads.
+# teardown runs whenever a phase failed; finish reads its verdict.
+ORDER = ("prepare", "gateway", "upgrade", "fence", "below-floor", "rebuild", "migrate", "loopback", "ship", "ticks",
+         "reprovision", "seams0", "teardown", "finish")
 # What every later phase reads from the log, each root's alone; results.txt
 # too once a check has run.
 LOG_FILES = {"gateway": ("state.json", "manifest", "inventory-before.json")}
@@ -1107,6 +1112,7 @@ class Run:
         given = pathlib.Path(a.log).absolute()
         self.log = given.parent.resolve() / given.name
         self.role = PHASES[phase]
+        self.phase = phase
         if phase in FRESH:
             if os.path.lexists(self.log):
                 raise Refused(f"rehearse-deploy: --log {self.log} exists; each rehearsal makes its own new log "
@@ -1115,6 +1121,9 @@ class Run:
             self.state = {}
         else:
             self.state = open_log(self.log, self.seam, self.role)
+            why = phase_problem(phase, self.state.get("passed", []))
+            if why:
+                raise Refused(f"rehearse-deploy: {why} (--log {self.log})")
 
     def write(self, name: str, data: str, append: bool = False):
         """A file of the log, root's 0644, never through a link."""
@@ -1123,6 +1132,11 @@ class Run:
         with os.fdopen(fd, "w") as f:
             os.fchmod(f.fileno(), 0o644)
             f.write(data)
+
+    def passed(self):
+        """This phase passed: recorded before its next is named."""
+        self.state["passed"] = [*self.state.get("passed", []), self.phase]
+        self.save()
 
     def save(self):
         self.write("state.json", json.dumps(self.state, indent=1, sort_keys=True) + "\n")
@@ -1264,6 +1278,30 @@ def root_only(st: os.stat_result, shown: str, seam: H.Seam, directory: bool = Fa
         raise Refused(f"rehearse-deploy: {shown} is not a {'directory' if directory else 'plain file'}")
     if stat.S_IMODE(st.st_mode) & 0o022:
         raise Refused(f"rehearse-deploy: {shown} has mode {stat.S_IMODE(st.st_mode):04o}; only root may write the log")
+
+
+def phase_problem(phase: str, passed) -> str:
+    """Why `phase` may not run after the phases `passed` (state.json), or
+    the empty string."""
+    # teardown may follow any prefix of the order.
+    core = passed[:-1] if isinstance(passed, list) and passed[-1:] == ["teardown"] else passed
+    if not isinstance(passed, list) or core != list(ORDER[:len(core)]) or "teardown" in core:
+        return f"state.json's passed phases {passed!r} are not in the phases' order"
+    if "teardown" in passed:
+        if phase == "finish":
+            return ""
+        return (f"{phase}: this rehearsal is torn down; next: finish" if phase == "teardown" else
+                f"{phase}: this rehearsal is torn down; a new one starts with preflight and prepare")
+    if phase == "finish":
+        return "finish: teardown has not passed; next: teardown"
+    if phase == "teardown":
+        return ""
+    nxt = ORDER[len(passed)]
+    if phase in passed:
+        return f"{phase} has passed already; next: {nxt}"
+    if phase != nxt:
+        return f"{phase} follows {ORDER[ORDER.index(phase) - 1]}, which has not passed; next: {nxt}"
+    return ""
 
 
 def open_log(log: pathlib.Path, seam: H.Seam, role: str) -> dict:
@@ -2083,6 +2121,7 @@ def cmd_prepare(a):
     tool(HOST_SETUP, "install-node", "--prefix", a.prefix, "--expect-commit", commit, *run.seam_args())
     tool(HOST_SETUP, "manufacture-tpm", "--prefix", a.prefix, "--expect-commit", commit, *run.seam_args())
     install_trust(run)
+    run.passed()
     print(f"rehearse-deploy: gx10 prepared. Next: sudo tools/rehearse-deploy gateway --log {run.log}")
 
 
@@ -2264,6 +2303,7 @@ def cmd_gateway(a):
     monitor_init(run)
     text = stop_on_failure(run, monitor_status, run, "n")
     run.judge("status-n", assert_status, text, NODE, int(N_SEQ), 0, "A")
+    run.passed()
     print(f"rehearse-deploy: N runs ({VM_UNIT}). Next: sudo tools/rehearse-deploy upgrade --log {run.log}")
 
 
@@ -2361,6 +2401,7 @@ def cmd_upgrade(a):
     retire(run, "retire-at-2", "n", RETIRE_AT_N)
     retire(run, "retire-unmatched", "n1", RETIRE_UNMATCHED)
     run.judge("pin-refuses-n", assert_pin_refuses, run.transcript("pin-refuses-n.txt", pin_refusal(run)))
+    run.passed()
     print(f"rehearse-deploy: N+1 runs. Next: sudo tools/rehearse-deploy fence --log {run.log}")
 
 
@@ -2385,6 +2426,7 @@ def cmd_fence(a):
     stop_on_failure(run, wait_console, run, "console-floor", X_SEQ, "1", "B", since)
     text = stop_on_failure(run, monitor_status, run, "floor")
     run.judge("status-floor", assert_status, text, NODE, int(X_SEQ), 1, "B")
+    run.passed()
     print(f"rehearse-deploy: N+1 accepts the floor bundle. Next: sudo tools/rehearse-deploy below-floor --log {run.log}")
 
 
@@ -2509,6 +2551,7 @@ def cmd_below_floor(a):
             f"gap_after={first_line(after.stdout, 'CAUSE gap ')}\n"
             f"discontinuity={first_line(after.stdout, 'FINDING ', ' discontinuity: ')}\n")
     run.judge("reanchor", assert_reanchor, run.transcript("reanchor.txt", text), NODE)
+    run.passed()
     print(f"rehearse-deploy: N refused below the floor. Next: sudo tools/rehearse-deploy rebuild --log {run.log}")
 
 
@@ -2593,6 +2636,7 @@ def cmd_rebuild(a):
              *run.seam_args(), capture=True, check=False)
     run.judge("retire-at-3", assert_retired, run.transcript("retire-at-3.txt", r.stdout + r.stderr), r.returncode,
               not any(os.path.lexists(p) for p in old))
+    run.passed()
     print(f"rehearse-deploy: N+1 rebuilt, N's package retired. Next: sudo tools/rehearse-deploy migrate --log {run.log}")
 
 
@@ -2622,6 +2666,7 @@ def cmd_migrate(a):
     floor = re.search(rf"^gateway {NODE}: floor=(\d+)$", r.stdout, re.M)
     out.append(f"floor={floor[1] if floor else ''}")
     run.judge("migrate", assert_migrate, run.transcript("migrate.txt", "\n".join(out) + "\n"))
+    run.passed()
     print(f"rehearse-deploy: migrated. Next: sudo tools/rehearse-deploy loopback --log {run.log}")
 
 
@@ -3002,6 +3047,7 @@ def cmd_loopback(a):
     wait_for("the loopback sshd does not listen",
              lambda: subprocess.run(["ssh-keyscan", "-p", str(LOOP_PORT), "127.0.0.1"], capture_output=True).stdout)
     run.judge("loopback-deny", assert_loopback_deny, run.transcript("loopback-probes.txt", probe_loopback(run)))
+    run.passed()
     print(f"rehearse-deploy: the loopback stands. Next: sudo tools/rehearse-deploy ship --log {run.log}")
 
 
@@ -3113,6 +3159,7 @@ def cmd_ship(a):
     text = (f"ship_result={result}\nship={ship_refusal(said)}\nstate_kept={'yes' if kept else 'no'}\n"
             f"inbox_new={new}\nrestored_result={start_unit(run, ship)}\n")
     run.judge("ship-known-hosts", assert_known_hosts, run.transcript("ship-known-hosts.txt", text))
+    run.passed()
     print(f"rehearse-deploy: shipped over the loopback. Next: sudo tools/rehearse-deploy ticks --log {run.log}")
 
 
@@ -3201,6 +3248,7 @@ def cmd_ticks(a):
     text = tick_text(deliveries(run)[n:], result=host.unit_value(failed, "Result"),
                      tick_result=host.unit_value(MH.REHEARSAL_TICK_UNIT, "Result"))
     run.judge("tick-onfailure", assert_onfailure, run.transcript("tick-onfailure.txt", text))
+    run.passed()
     print(f"rehearse-deploy: the ticks notified. Next: sudo tools/rehearse-deploy reprovision --log {run.log}")
 
 
@@ -3213,6 +3261,7 @@ def cmd_reprovision(a):
     run.host.change(["systemctl", "stop", VM_UNIT], ok_codes=(0, 5))
     text = provision(run, 2, delete_keys=True)
     run.judge("reprovision", assert_reprovision, run.transcript("reprovision.txt", text))
+    run.passed()
     print(f"rehearse-deploy: re-provisioned with the delete keys. Next: sudo tools/rehearse-deploy seams0 --log {run.log}")
 
 
@@ -3222,6 +3271,7 @@ def cmd_seams0(a):
     dev(run, "seams0", {})
     text = (pathlib.Path(run.state["work"]) / "h/seams0.txt").read_text()
     run.judge("seams0", assert_seams0, run.transcript("seams0.txt", text), run.state["commit"])
+    run.passed()
     print(f"rehearse-deploy: SEAMS=0 leg done. Next: sudo tools/rehearse-deploy teardown --log {run.log}")
 
 
@@ -3249,6 +3299,7 @@ def cmd_teardown(a):
     run.write("inventory-after.json", json.dumps(after, indent=0, sort_keys=True) + "\n")
     run.judge("inventory", assert_inventory, before, after)
     run.judge("git-clean", assert_git_clean, run.transcript("git-status.txt", HS.git("status", "--porcelain")))
+    run.passed()
     print(f"rehearse-deploy: torn down. Next: sudo tools/rehearse-deploy finish --log {run.log}")
 
 
@@ -3459,8 +3510,10 @@ def dev_floor(work, kd, h, node, seams, env):
     peers = (h / "peers/peers.toml").read_text()
     if peers.count("\nmin_release = 0\n") != 1:
         raise Refused(f"rehearse-deploy: {h / 'peers/peers.toml'} holds no single `min_release = 0` line")
-    (h / "floor-peers.toml").write_text(peers.replace("\nmin_release = 0\n", f"\nmin_release = {X_SEQ}\n"))
-    sh([POLICY_SEAMS, "render", "--input", h / "floor-peers.toml", "--fleet", node / "fleet/fleet.toml",
+    # Beside peers.toml: its rp_pub_path is relative to the file naming it.
+    floor = h / "peers/floor-peers.toml"
+    floor.write_text(peers.replace("\nmin_release = 0\n", f"\nmin_release = {X_SEQ}\n"))
+    sh([POLICY_SEAMS, "render", "--input", floor, "--fleet", node / "fleet/fleet.toml",
         "--ledger", work / "genesis/ledger", "--out", h / "floor.draft"])
     out = tool(KEYHOST, "sign", kd, "--work", work / "genesis", "--draft", h / "floor.draft", *seams, capture=True).stdout
     digest = re.search(r"--diff-sha256 ([0-9a-f]{64})$", out, re.M)

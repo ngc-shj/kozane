@@ -1763,9 +1763,26 @@ def log_cases(base: pathlib.Path) -> list:
     st = {p: os.lstat(log / p) for p in ("", "state.json", "manifest", "inventory-before.json")}
     shape = all(s.st_uid == os.getuid() for s in st.values()) \
         and [st[p].st_mode & 0o7777 for p in st] == [0o755, 0o644, 0o644, 0o644]
-    got = [f"{phase}: {why}" for phase in LATER["gateway"] if (why := load(log, phase))]
-    out.append(("allow: an untouched gateway log passes every later gateway phase's guards", shape and got == [],
-                repr(got)))
+    def passed(log: pathlib.Path, phases: list):
+        state = json.loads((log / "state.json").read_text())
+        (log / "state.json").write_text(json.dumps({**state, "passed": phases}))
+
+    def before(phase: str) -> list:
+        return [*RD.ORDER[:RD.ORDER.index("teardown")], "teardown"] if phase == "finish" \
+            else list(RD.ORDER[:RD.ORDER.index(phase)])
+
+    got = []
+    for phase in LATER["gateway"]:
+        passed(log, before(phase))
+        if why := load(log, phase):
+            got.append(f"{phase}: {why}")
+    passed(log, before("fence"))
+    rerun = load(log, "upgrade")
+    passed(log, [])
+    out.append(("allow: an untouched gateway log, the phases before each passed, passes every later gateway "
+                "phase's guards", shape and got == [], repr(got)))
+    out.append(("deny: a phase whose log records it passed (C8's second upgrade)",
+                rerun == f"rehearse-deploy: upgrade has passed already; next: fence (--log {log})", rerun))
     got = refusal(RD.Run, ns(root, log), "prepare")
     out.append(("deny: prepare over an existing log", "exists; each rehearsal makes its own new log directory" in got,
                 got))
@@ -1806,6 +1823,59 @@ def log_cases(base: pathlib.Path) -> list:
                 got))
     got = edited("work", work=str(seam.p("/opt/other/work")))
     out.append(("deny: state.json with an edited work path", "names the work directory" in got, got))
+    return out
+
+
+def order_cases(base: pathlib.Path) -> list:
+    """Each phase passes once, after the one before it (C8: an upgrade run
+    again met the package its first run had set aside)."""
+    out = []
+    p = RD.phase_problem
+    out.append(("allow: ORDER names every phase once, prepare first, teardown then finish last",
+                sorted(RD.ORDER) == sorted(RD.PHASES) and len(set(RD.ORDER)) == len(RD.ORDER)
+                and RD.ORDER[0] == "prepare" and RD.ORDER[-2:] == ("teardown", "finish"), repr(RD.ORDER)))
+    up = list(RD.ORDER[:RD.ORDER.index("fence")])
+    out.append(("allow: the next phase after those passed", p("fence", up) == "", p("fence", up)))
+    got = p("upgrade", up)
+    out.append(("deny: a phase run again, naming the next (C8's second upgrade)",
+                got == "upgrade has passed already; next: fence", got))
+    got = p("rebuild", up)
+    out.append(("deny: a phase before the one it follows has passed",
+                got == "rebuild follows below-floor, which has not passed; next: fence", got))
+    got = [ph for ph in ("gateway", "fence", "teardown") if p("teardown", list(RD.ORDER[:RD.ORDER.index(ph)]))]
+    out.append(("allow: teardown after any phase", got == [], repr(got)))
+    down = [*up, "teardown"]
+    got = p("fence", down)
+    out.append(("deny: a phase after teardown", "torn down; a new one starts with preflight and prepare" in got, got))
+    got = p("teardown", down)
+    out.append(("deny: teardown run again, naming finish", got == "teardown: this rehearsal is torn down; next: finish",
+                got))
+    out.append(("allow: finish after teardown, and again", p("finish", down) == "", p("finish", down)))
+    got = p("finish", up)
+    out.append(("deny: finish before teardown", got == "finish: teardown has not passed; next: teardown", got))
+    for name, bad in (("out of order", ["prepare", "upgrade"]), ("not a list", "prepare"),
+                      ("teardown twice", ["prepare", "teardown", "teardown"]), ("a phase after teardown",
+                                                                               ["prepare", "teardown", "gateway"])):
+        got = p("gateway", bad)
+        out.append((f"deny: state.json's passed phases {name}", "are not in the phases' order" in got, got))
+
+    class Phase(RD.Run):
+        def __init__(self, log: pathlib.Path, phase: str):
+            self.log, self.phase, self.state = log, phase, {}
+    log = base / "order-log"
+    log.mkdir()
+    run = Phase(log, "prepare")
+    run.passed()
+    run.phase = "gateway"
+    run.passed()
+    got = json.loads((log / "state.json").read_text())
+    out.append(("allow: a phase that passed is recorded in state.json, in order",
+                got.get("passed") == ["prepare", "gateway"], repr(got)))
+    src = (ROOT / "tools/rehearse-deploy").read_text()
+    nexts = re.findall(r"\n    run\.passed\(\)\n    print\(f\"rehearse-deploy: [^\n]*Next: sudo tools/rehearse-deploy "
+                       r"([a-z0-9-]+) ", src)
+    out.append(("allow: every phase but finish records itself passed just before naming the next one",
+                nexts == list(RD.ORDER[1:]) and src.count("run.passed()") == len(RD.ORDER) - 1, repr(nexts)))
     return out
 
 
@@ -3607,7 +3677,7 @@ def main() -> int:
             print("REAL = " + json.dumps(regenerate(pathlib.Path(d) / "real"), indent=1, sort_keys=True))
         return 0
     groups = [assertion_cases, leg_cases, later_leg_cases, later_piece_cases, pin_cases, client_python_cases,
-              dev_step_cases, console_verdict_cases, inventory_cases, manifest_cases, log_cases, testlog_cases,
+              dev_step_cases, console_verdict_cases, inventory_cases, manifest_cases, log_cases, order_cases, testlog_cases,
               feed_cases, trust_cases, verdict_cases, evidence_cases, own_cases, guard_cases, swtpm_cases,
               seam_root_cases, teardown_cases, generation_cases, account_file_cases, monitor_user_cases,
               prerequisite_cases, custodian_cases, notifier_cases, real_cases]
