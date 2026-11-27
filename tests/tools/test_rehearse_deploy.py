@@ -163,6 +163,7 @@ REAL = {'attestation': 'kozane-rebuild-v1\n'
              'last_accepted: none\n'
              'release 440d4ceee69092edbd1725bfe08be5bc0dd7b0923f2fcdc7f4800d8e49b1b28d: '
              'manifest_sha256=de6b20f9f234fb659dfacfece6579efba8e8893ee7ae26d53f79afb0897c2a87 match=no\n'],
+ 'migrate_changed': ['yes', 'no'],
  'payloads': {'finding': 'kozane-monitor v1 kind=alert exit=1 items=1 dropped=0\nfinding 60ec72c5cc4dde7c new -\n',
               'heartbeat': 'kozane-monitor v1 kind=heartbeat exit=0 items=0 dropped=0\n',
               'onfailure': 'kozane-monitor v1 kind=alert exit=other items=1 dropped=0\ncause tick-failed new -\n',
@@ -349,7 +350,8 @@ def migrate_text() -> str:
     before_rc, before, rc1, _, rc2, _, after_rc, after, _, status = REAL["migrate"]
     floor = re.search(rf"^gateway {RD.NODE}: floor=(\d+)$", status, re.M)
     return (f"m10_state=yes\nm10_run_exit=0\nrun_before_exit={before_rc}\nrun_before={RD.flat(said(before))}\n"
-            f"migrate_exit={rc1}\nmigrated_changed=yes\nsecond_migrate_exit={rc2}\nsecond_changed=no\n"
+            f"migrate_exit={rc1}\nmigrated_changed={REAL['migrate_changed'][0]}\nsecond_migrate_exit={rc2}\n"
+            f"second_changed={REAL['migrate_changed'][1]}\n"
             f"run_after_exit={after_rc}\nrun_after={RD.flat(said(after))}\nfloor={floor[1] if floor else ''}\n")
 
 
@@ -471,9 +473,16 @@ def real_monitor(base: pathlib.Path) -> dict:
                   "run1": list(run1), "key": key, "clear": list(clear), "run2": list(run2), "drop": list(drop),
                   "run3": list(c.run())}
     c, g, dev, line = M.m10_case(d("m10"))
-    steps = [c.run(), c.monitor("migrate", "--release", M.W.releases["rel"]),
-             c.monitor("migrate", "--release", M.W.releases["rel"]), c.run(), c.monitor("status", "gw1")]
+    steps, changed = [c.run()], []
+    for _ in range(2):
+        before = RD.tree_digest(c.state, skip=RD.MONITOR_LOCK)
+        steps.append(c.monitor("migrate", "--release", M.W.releases["rel"]))
+        changed.append("yes" if RD.tree_digest(c.state, skip=RD.MONITOR_LOCK) != before else "no")
+    steps += [c.run(), c.monitor("status", "gw1")]
     out["migrate"] = [x for step in steps for x in step]
+    # cmd_migrate's changed=, from the monitor's own state directory, whose
+    # lock every command rewrites with its pid (C8's migrate).
+    out["migrate_changed"] = changed
     out["enrol_rebuilder"] = list(M.enrol_rebuilder(M.Case(d("rebuilder"), M.bundles()), "rehearsal", M.RB_A,
                                                     M.RB_A_SUB))
     # An acceptance pending for good (its boot ended unsigned, F206): the

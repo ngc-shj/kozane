@@ -274,6 +274,8 @@ CASES_FOR_GATE = {
              "rehearse-standin-signer", "rehearse-standin-leaves", "rehearse-log-api-signer",
              # C8's rebuild, run for real from the rehearsal's inputs.
              "rebuild-fetch-unstable", "rebuild-uboot-target", "rebuild-timer-scan", "root-env-home",
+             # C8's sixth rehearsal: the monitor's lock is not its state.
+             "rehearse-migrate-lock",
              # M11 plan C8: legs 2-5 and 7, and their prefix modes.
              "rehearse-below-floor-console", "rehearse-below-floor-accepted", "rehearse-below-floor-finding", "rehearse-reanchor-gap",
              "rehearse-reanchor-at", "rehearse-reanchor-after", "rehearse-reanchor-discontinuity", "rehearse-rebuild-result",
@@ -6446,6 +6448,9 @@ CASES = {
     "root-env-home": (["pins"], lambda t: edit(
         t, "tools/hostspec.py", '"--env", "RUSTUP_AUTO_INSTALL=0", "--env", "HOME=/home/dev")', '"--env", "RUSTUP_AUTO_INSTALL=0")'),
         "FAIL dev step: root builds the PDs in the pd_target a rebuild uses"),
+    "rehearse-migrate-lock": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", 'MONITOR_LOCK = ("lock",)\n', "MONITOR_LOCK = ()\n"),
+        "FAIL allow: the pinned migrate_changed transcript is what its producer prints now"),
     "rehearse-console-left-behind": (["pins"], lambda t: edit(
         t, "tools/rehearse-deploy", ' line) and line != left) or "Halted', ' line)) or "Halted'),
         "FAIL allow: console: a boot after the advance names slot A's v0 RolledBack (C8's below-floor)"),

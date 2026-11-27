@@ -1238,3 +1238,17 @@ Each is fixed in Phase 2 by the slice named; none is deferred.
   583 → 584. Red-proven by four mutants on a scratch copy (the old fetch
   line, the absolute firmware target, no scan, no HOME), each a
   check-selftest case in pins.
+- **C8, sixth rehearsal at aefcade (stopped at migrate), run by the
+  session:** the owner gave the session NOPASSWD sudo for the rehearsal's
+  commands alone, for the rest of M11. prepare through rebuild passed;
+  the rebuild matched (`ok rebuild-attested`, `ok retire-at-3`), so the
+  HOME fix holds. migrate failed on `a second migrate exited '0',
+  changed='yes'` although the monitor said "already migrated; nothing
+  changed": cmd_migrate's digest covered the whole state directory, and
+  every locking command rewrites `lock` with its pid. The digest now
+  leaves the lock out (MONITOR_LOCK). The transcript's changed= values
+  were constants in the test; they now come from the monitor's own state
+  directory around its two real migrates (REAL's `migrate_changed`).
+  REHEARSE-CASES 584 → 585; red-proven by a mutant with the lock counted
+  (check-selftest rehearse-migrate-lock). teardown passed and production
+  was started again.

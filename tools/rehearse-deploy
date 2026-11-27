@@ -278,6 +278,9 @@ LEG_CHECKS = {
     6: ("migrate",),
     7: ("tick-heartbeat", "tick-finding", "tick-waiting", "tick-notifier", "tick-onfailure"),
 }
+# sigsum-monitor's lock in its state directory, rewritten with the holder
+# by every command that takes it.
+MONITOR_LOCK = ("lock",)
 # The rebuilder's submitter key in work/, test log submitter 1: the
 # monitor refuses to enrol a rebuilder under a key it already watches (a
 # release's or a fleet's, which are submitter 0's).
@@ -1604,12 +1607,15 @@ def sha256_of(path: pathlib.Path) -> str | None:
     return h.hexdigest()
 
 
-def tree_digest(*dirs: pathlib.Path) -> str:
-    """One sha256 over every path, type and file's bytes under `dirs`: what
-    a refusal must leave byte-identical."""
+def tree_digest(*dirs: pathlib.Path, skip: tuple = ()) -> str:
+    """One sha256 over every path, type and file's bytes under `dirs`, but
+    the entries directly under them named in `skip`: what a refusal must
+    leave byte-identical."""
     h = hashlib.sha256()
     for d in dirs:
         for p in sorted([d, *d.rglob("*")] if d.exists() else [d]):
+            if p.parent == d and p.name in skip:
+                continue
             h.update(f"{p}\0{'link' if p.is_symlink() else 'dir' if p.is_dir() else 'file'}\0".encode())
             if p.is_file() and not p.is_symlink():
                 h.update(p.read_bytes())
@@ -2711,10 +2717,12 @@ def cmd_migrate(a):
     shutil.copytree(work / "m10-state", copy)
     r = monitor(run, "run", state=copy)
     out += [f"run_before_exit={r.returncode}", f"run_before={flat(r)}"]
+    # The state, not its lock: every command records its holder there (C8).
     for exit_key, changed_key in (("migrate_exit", "migrated_changed"), ("second_migrate_exit", "second_changed")):
-        before = tree_digest(copy)
+        before = tree_digest(copy, skip=MONITOR_LOCK)
         r = monitor(run, "migrate", "--release", h / "n-release/release", state=copy)
-        out += [f"{exit_key}={r.returncode}", f"{changed_key}={'yes' if tree_digest(copy) != before else 'no'}"]
+        out += [f"{exit_key}={r.returncode}",
+                f"{changed_key}={'yes' if tree_digest(copy, skip=MONITOR_LOCK) != before else 'no'}"]
     r = monitor(run, "run", state=copy)
     out += [f"run_after_exit={r.returncode}", f"run_after={flat(r)}"]
     r = monitor(run, "status", NODE, state=copy)
