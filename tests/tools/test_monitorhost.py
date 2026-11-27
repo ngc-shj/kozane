@@ -28,7 +28,9 @@ group, everything under the prefix, the loopback sshd's configuration, the
 units, and the key line's forced command and each unit's ExecStart run as
 install rendered them, against the prefix it made (the accounts' ids there
 replaced by the test's own, as everywhere under the seam; sshd, PAM and
-systemd themselves are the rehearsal's).
+systemd themselves are the rehearsal's). Last, statically: the files the
+monitor's tools and suites load parse as python 3.10 and import nothing
+3.10 lacks at module level (P8, C8 leg 8).
 
 Usage: python3 tests/tools/test_monitorhost.py
 Prints "MONITORHOST-CASES <n>" and exits non-zero on any mismatch.
@@ -69,7 +71,14 @@ INBOX_ENTRIES = 120
 INBOX_BYTES = 32 * CAPTURE_MAX
 INBOX_GATEWAYS = 32
 BLOCK = 4096
-TOKEN = "SYNTHETIC-token-" + secrets.token_hex(16)
+# The monitor host runs Ubuntu 22.04's python3, 3.10 (P8). These stdlib
+# modules came later: imported at module level anywhere the monitor's
+# tools or suites load, the import fails there before anything runs (C8
+# leg 8: test_policy's tomllib).
+PY310_ENTRIES = ("tools/monitorhost", "tools/sigsum-monitor", "tests/tools/test_monitorhost.py",
+                 "tests/tools/test_sigsum_monitor.py")
+AFTER_PY310 = {"tomllib"}
+TOKEN ="SYNTHETIC-token-" + secrets.token_hex(16)
 FID = "0123456789abcdef"
 
 # The stand-in sigsum-monitor: logs its argv; `receive` exits 2 when told
@@ -583,6 +592,17 @@ def case_causes(base) -> list:
 # ---------------------------------------------------------------- the units
 
 
+def verify_said(text: str, ours) -> list:
+    """systemd-analyze verify's lines, less one host's noise: unprivileged,
+    it loads the unit graph, and another unit's file that only root may
+    read is reported against that unit (ul9c's netplan-ovs-cleanup.service
+    under /run, C8 leg 8). A line naming one of ours, or saying anything
+    else, is kept."""
+    return [line for line in text.strip().splitlines()
+            if not ((m := re.fullmatch(r"(\S+): Failed to open (/\S+): Permission denied", line))
+                    and m.group(1) not in ours)]
+
+
 def case_units(base) -> list:
     out = []
     w = World(base, "units")
@@ -599,12 +619,21 @@ def case_units(base) -> list:
         r = subprocess.run([analyze, "verify", "--man=no", *sorted(map(str, udir.iterdir()))], capture_output=True,
                            text=True, timeout=120)
         out.append(("T47: systemd-analyze verify passes on the rendered units, with nothing to say",
-                    r.returncode == 0 and (r.stdout + r.stderr).strip() == "", r.stdout + r.stderr))
+                    r.returncode == 0 and verify_said(r.stdout + r.stderr, units) == [], r.stdout + r.stderr))
         bad = udir / "kozane-monitor.service"
         bad.write_text(units["kozane-monitor.service"].replace("[Service]\n", "[Service]\nBogusDirective=1\n"))
         r = subprocess.run([analyze, "verify", "--man=no", str(bad)], capture_output=True, text=True, timeout=120)
         out.append(("T47 deny: an unknown directive is reported", "Unknown key" in r.stdout + r.stderr,
                     r.stdout + r.stderr))
+
+    noise = "netplan-ovs-cleanup.service: Failed to open /run/systemd/system/netplan-ovs-cleanup.service: Permission denied"
+    out.append(("T47: verify's report of another unit's root-only file is not ours (C8 leg 8)",
+                verify_said(noise + "\n", units) == [], noise))
+    ours = "kozane-monitor.service: Failed to open /run/systemd/system/kozane-monitor.service: Permission denied"
+    out.append(("T47 deny: the same report against one of ours is kept", verify_said(ours, units) == [ours], ours))
+    other = "netplan-ovs-cleanup.service: Unknown key name 'Bogus' in section 'Service', ignoring."
+    out.append(("T47 deny: anything else another unit is reported for is kept", verify_said(other, units) == [other],
+                other))
 
     svc, timer = units["kozane-monitor.service"], units["kozane-monitor.timer"]
     out.append(("units: the tick runs as kozane-mon under python3 -I with D7's hardening, an hourly persistent timer",
@@ -1254,7 +1283,7 @@ def case_loopback(base) -> list:
                                                              if "sshd" not in n)],
                            capture_output=True, text=True, timeout=120)
         out.append(("loopback T47: systemd-analyze verify passes on the rendered tick, OnFailure= and notify units",
-                    r.returncode == 0 and (r.stdout + r.stderr).strip() == "", r.stdout + r.stderr))
+                    r.returncode == 0 and verify_said(r.stdout + r.stderr, LOOP_UNITS) == [], r.stdout + r.stderr))
 
     i.log.unlink(missing_ok=True)
     rc, again = i.install("--tick-monitor", f"{PREFIX}/opt/fake-monitor")
@@ -1904,6 +1933,51 @@ def case_install_guards(base) -> list:
     return out
 
 
+def py310_closure() -> tuple:
+    """Every tree file the monitor's tools and suites load at module level
+    (imports, and tools/<name> scripts named there), each parsed as 3.10,
+    and the module-level imports among them of a module 3.10 lacks."""
+    def module_level(tree):
+        todo = list(tree.body)
+        while todo:
+            n = todo.pop()
+            if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                yield n
+                todo.extend(ast.iter_child_nodes(n))
+
+    def local(name):
+        return next((p for d in ("tools", "tests/tools") for p in (ROOT / d / f"{name}.py", ROOT / d / name)
+                     if p.is_file()), None)
+
+    seen, todo, later = set(), [ROOT / e for e in PY310_ENTRIES], []
+    while todo:
+        p = todo.pop()
+        if p in seen:
+            continue
+        seen.add(p)
+        for n in module_level(ast.parse(p.read_text(), str(p), feature_version=(3, 10))):
+            names = ([a.name for a in n.names] if isinstance(n, ast.Import)
+                     else [n.module] if isinstance(n, ast.ImportFrom) and n.module and n.level == 0 else [])
+            for name in names:
+                later += [f"{p.relative_to(ROOT)}: {name}"] if name.split(".")[0] in AFTER_PY310 else []
+                todo += [q for q in [local(name.split(".")[0])] if q]
+            if isinstance(n, ast.Constant) and isinstance(n.value, str) and re.fullmatch(r"tools/[\w.-]+", n.value):
+                q = ROOT / n.value
+                if q.is_file() and q.read_bytes().startswith(b"#!/usr/bin/env python3"):
+                    todo.append(q)
+    return seen, later
+
+
+def case_py310(base) -> list:
+    try:
+        seen, later = py310_closure()
+    except SyntaxError as e:
+        return [("P8: the monitor's tools and suites parse as python 3.10", False, f"{e.filename}:{e.lineno}: {e.msg}")]
+    return [("P8: the monitor's tools and suites import nothing at module level that python 3.10 lacks",
+             later == [] and ROOT / "tools/safecopy.py" in seen and ROOT / "tests/tools/test_policy.py" in seen,
+             f"{later}; {len(seen)} files")]
+
+
 def main() -> int:
     os.umask(0o022)
     results, broken = [], False
@@ -1914,7 +1988,8 @@ def main() -> int:
         base = pathlib.Path(d)
         for case in (case_matrix, case_real_path, case_causes, case_units, case_receive, case_hygiene, case_install,
                      case_wsl, case_loopback, case_loopback_gate, case_loopback_flags, case_tick_state_durable,
-                     case_tick_custodian, case_evidence, case_ship_key_file, case_guards, case_install_guards):
+                     case_tick_custodian, case_evidence, case_ship_key_file, case_guards, case_install_guards,
+                     case_py310):
             try:
                 got = case(base)
             except (Exception, SystemExit) as e:  # a fixture that breaks, or exits, is that function's failing line

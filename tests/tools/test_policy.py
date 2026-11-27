@@ -17,7 +17,6 @@ import re
 import subprocess
 import sys
 import tempfile
-import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/tools"))
@@ -747,6 +746,7 @@ def case_package_node_in_fleet(d):
     rc, out, digest = node_digest(d, ctx.gw1)
     if rc != 0:
         return False, out
+    import tomllib  # here, not at the top: the monitor suites import this file on 3.10 (P8)
     stored = [n["node_sha256"] for n in tomllib.loads(ctx.fleet.read_text())["node"] if n["name"] == "gw1"]
     same = digest.read_text() in [h + "\n" for h in stored]
     rc1, out1 = run(BIN, "verify", "--fleet", ctx.fleet, "--package-node", digest)

@@ -1283,3 +1283,30 @@ Each is fixed in Phase 2 by the slice named; none is deferred.
   8; red-proven with round 2 on v0 (check-selftest
   rehearse-reprovision-ledger). teardown passed and production was started
   again.
+- **C8 leg 8 (P8) on ul9c at fd7688b, first run:** after REHEARSAL-OK
+  at fd7688b, the session ran the two monitor suites as kozane-session on
+  ul9c's python 3.10.12 and systemd 249. ul9c has no cargo: the four
+  binaries the suites read (release, release-seams, policy, the test-seams
+  policy under the test roster's pin) were built on gx10 for
+  x86_64-unknown-linux-musl, and a cargo shim on PATH answered only the
+  two policy builds the suites ask for (the calls logged on gx10 first) and
+  refused anything else. Three findings:
+  - test_sigsum_monitor failed at import: test_policy imported tomllib
+    (3.11) at module level, for one case the monitor suite never runs.
+    The import moved into that case. The slice 4 check (both files parse
+    with `feature_version=(3,10)`) never followed imports. test_monitorhost
+    now walks what the monitor's tools and suites load at module level,
+    parses each as 3.10 and refuses a module-level import of a module 3.10
+    lacks (21 files; red-proven with tomllib in safecopy.py,
+    monitor-py310-import).
+  - T47 and the loopback's T47: unprivileged, systemd-analyze verify loads
+    the unit graph and reported another unit's root-only file
+    (netplan-ovs-cleanup.service under /run), exit 0. verify_said drops
+    exactly that line shape for a unit not ours; the same line against one
+    of ours, and any other line, still fails (three pinned cases;
+    monitor-verify-noise-ours, monitor-verify-noise-other).
+  - case_loopback_gate needs the KVM host's release launcher. kozane-vm
+    does not build for musl (libc's cmsg field types), and the monitor host
+    never holds one: that function stays gx10's (make check, C8's
+    loopback).
+  MONITORHOST-CASES 201 → 205.
