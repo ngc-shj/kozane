@@ -2224,11 +2224,20 @@ def probe_sockets(run: Run) -> str:
     return "\n".join(lines) + "\n"
 
 
-def provision_args(run: Run) -> dict:
+def provision_hand_on(h: pathlib.Path, round_: int) -> pathlib.Path:
+    """The keyhost hand-on (ledger, keys-pub) provisioning round `round_`
+    records against: prepare's v0 first, then the floor's v1, which fence
+    logged; keyhost record-sign signs only a record naming its ledger's
+    head (C8's reprovision)."""
+    return h / ("v0" if round_ == 1 else "v1")
+
+
+def provision_args(run: Run, round_: int) -> dict:
     work = pathlib.Path(run.state["work"])
     kd, h = work / "keys", work / "h"
+    given = provision_hand_on(h, round_)
     return {"tcti": f"swtpm:path={run.host.p(pp(run, SOCKETS))}/tpm.sock",
-            "common": ["--ledger", h / "v0/ledger", "--keys-pub", h / "v0/keys-pub", "--node", NODE,
+            "common": ["--ledger", given / "ledger", "--keys-pub", given / "keys-pub", "--node", NODE,
                        "--policy-bin", POLICY_SEAMS, "--expect-pin", kd / "public/roster.sha256",
                        "--rehearsal-prefix", run.host.p(run.state["prefix"])],
             "out": run.host.p(pp(run, H.PROVISIONED)), "h": h, "kd": kd}
@@ -2238,7 +2247,7 @@ def provision(run: Run, round_: int, delete_keys: bool) -> str:
     """clear, record, record-sign (keyhost, in the dev image), nv: host-setup
     provision's steps on the rehearsal's own swtpm, with the pinned seams
     policy build the test log's proofs need. Returns nv's transcript."""
-    p = provision_args(run)
+    p = provision_args(run, round_)
     out, h, kd = p["out"], p["h"], p["kd"]
     for f in os.listdir(out):
         (out / f).unlink()

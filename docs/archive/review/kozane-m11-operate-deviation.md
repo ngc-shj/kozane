@@ -1271,3 +1271,15 @@ Each is fixed in Phase 2 by the slice named; none is deferred.
   Red-proven by three mutants (plain tar, a link's mode read, preflight
   not asking), each a check-selftest case. teardown passed and production
   was started again.
+- **C8, eighth rehearsal at 0ec0309 (stopped at reprovision), run by the
+  session:** prepare through ticks passed, loopback, ship and ticks for
+  the first time. reprovision's record named the genesis ledger (h/v0,
+  v0=0), and keyhost record-sign refused it: fence had logged the floor
+  bundle, so its ledger's head was v0=1. The second provisioning round now
+  records against the floor's hand-on (h/v1, whose ledger and keys-pub
+  log-bundle copied), as an operator re-provisioning after a floor would.
+  test_rehearse_dev_chain checks the round-2 hand-on's ledger is keyhost's
+  ledger as it stands after the floor step. REHEARSE-DEV-CHAIN-CASES 7 →
+  8; red-proven with round 2 on v0 (check-selftest
+  rehearse-reprovision-ledger). teardown passed and production was started
+  again.

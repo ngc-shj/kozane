@@ -93,6 +93,15 @@ def chain(base: pathlib.Path) -> list:
                      if p.read_text().split()[1] == blob)
     out.append(("allow: the rebuilder's submitter key is no release's or fleet's",
                 not failed and blob is not None and watched == [], f"{rebuilder}: {blob}; also in {watched}"))
+    # keyhost record-sign signs only a record naming its ledger's head:
+    # reprovision, after fence, records against the hand-on holding it
+    # (C8's reprovision).
+    def files(d: pathlib.Path) -> dict:
+        return {str(p.relative_to(d)): p.read_bytes() for p in d.rglob("*") if p.is_file()} if d.is_dir() else {}
+    head = files(work / "genesis/ledger")
+    given = files(rehearse_module().provision_hand_on(work / "h", 2) / "ledger")
+    out.append(("allow: reprovision records against keyhost's ledger as it stands after the floor",
+                not failed and head != {} and given == head, f"{sorted(given)} vs {sorted(head)}"))
     return out
 
 

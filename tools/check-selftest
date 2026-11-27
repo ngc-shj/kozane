@@ -511,7 +511,7 @@ CASES_FOR_GATE = {
     "ct-shape": {"ct-shape", "ct-identity", "verus-erasure", "tls-identity", "stage-run-init", "stage-callee-boot-stop"},
     # M9 plan C7, I7.2 (deviation D-16): the initiator's residue cases.
     # M10 plan C7: the differential oracle and the test log's own checks.
-    "transparency": {"rehearse-dev-floor-peers", "rehearse-rebuilder-key", "rehearse-rebuilder-enrol", "safecopy-total", "safecopy-depth", "nodehost-retire-seq", "nodehost-retire-match", "nodehost-retire-match-commit", "nodehost-retire-current", "nodehost-retire-gate", "nodehost-retire-signature", "monitor-rebuild-identity", "monitor-rebuild-acked", "monitor-rebuild-commit", "monitor-rebuild-same-submitter", "monitor-rebuild-domain", "monitor-rebuild-ct-counted", "monitor-rebuild-ct-fail-finding", "monitor-rebuild-ct-unknown", "monitor-rebuild-wire-proof", "monitor-rebuild-go-proof", "monitor-rebuild-leaf-accounted", "monitor-rebuild-unaccounted-removed", "monitor-rebuild-watched", "monitor-unrebuilt-edge", "monitor-unrebuilt-raised", "monitor-rebuild-mismatch-finding", "monitor-rebuild-mismatch-counted", "monitor-rebuilder-fingerprint", "rebuild-domain-python", "submit-rebuild-unchecked", "transparency-r-check", "transparency-sigsum-version", "transparency-test-policy",
+    "transparency": {"rehearse-dev-floor-peers", "rehearse-reprovision-ledger", "rehearse-rebuilder-key", "rehearse-rebuilder-enrol", "safecopy-total", "safecopy-depth", "nodehost-retire-seq", "nodehost-retire-match", "nodehost-retire-match-commit", "nodehost-retire-current", "nodehost-retire-gate", "nodehost-retire-signature", "monitor-rebuild-identity", "monitor-rebuild-acked", "monitor-rebuild-commit", "monitor-rebuild-same-submitter", "monitor-rebuild-domain", "monitor-rebuild-ct-counted", "monitor-rebuild-ct-fail-finding", "monitor-rebuild-ct-unknown", "monitor-rebuild-wire-proof", "monitor-rebuild-go-proof", "monitor-rebuild-leaf-accounted", "monitor-rebuild-unaccounted-removed", "monitor-rebuild-watched", "monitor-unrebuilt-edge", "monitor-unrebuilt-raised", "monitor-rebuild-mismatch-finding", "monitor-rebuild-mismatch-counted", "monitor-rebuilder-fingerprint", "rebuild-domain-python", "submit-rebuild-unchecked", "transparency-r-check", "transparency-sigsum-version", "transparency-test-policy",
                      # Review T1: one per C1 check the oracle reaches.
                      "c1-subgroup-counted", "c1-all-threshold", "submit-release-unchecked", "submit-seams-partial", "submit-release-copy", "c1-unknown-log", "c1-submitter-mismatch", "c1-leaf-signature", "c1-tree-head-signature", "c1-bad-cosignature-counted", "c1-unknown-witness-counted", "c1-quorum", "c1-index-range", "c1-root", "c1-small-order-key", "c1-duplicate-cosignature", "c1-too-many-nodes", "c1-uppercase-hex", "c1-path-length",
                      "transparency-submit-inside-repo",
@@ -6462,6 +6462,9 @@ CASES = {
     "rehearse-preflight-tree": (["pins"], lambda t: edit(
         t, "tools/rehearse-deploy", "    why = p.tree()\n    if why:\n", "    why = p.tree()\n    if False:\n"),
         "FAIL deny: prerequisites: a tree a non-root user can write (C8's loopback)"),
+    "rehearse-reprovision-ledger": (["transparency"], lambda t: edit(
+        t, "tools/rehearse-deploy", '    return h / ("v0" if round_ == 1 else "v1")\n', '    return h / "v0"\n'),
+        "FAIL allow: reprovision records against keyhost's ledger as it stands after the floor"),
     "rehearse-console-left-behind": (["pins"], lambda t: edit(
         t, "tools/rehearse-deploy", ' line) and line != left) or "Halted', ' line)) or "Halted'),
         "FAIL allow: console: a boot after the advance names slot A's v0 RolledBack (C8's below-floor)"),
