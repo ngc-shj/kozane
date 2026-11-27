@@ -3258,6 +3258,9 @@ class FakeProbe:
     def port_free(self, port):
         return port != self.bad.get("port")
 
+    def tree(self):
+        return self.bad.get("tree_text", "")
+
     def reachable(self, name, port):
         return name != self.bad.get("net")
 
@@ -3315,7 +3318,11 @@ def prerequisite_cases(base: pathlib.Path) -> list:
             ("a unit left by an earlier rehearsal", {"unit": RD.STUB_UNIT}, f"{RD.STUB_UNIT} is active, left by an "
              "earlier rehearsal"),
             ("the rehearsal's own VM still running", {"unit": RD.VM_UNIT}, f"{RD.VM_UNIT} is active"),
-            ("the registry unreachable", {"net": "static.crates.io"}, "static.crates.io:443 cannot be reached")):
+            ("the registry unreachable", {"net": "static.crates.io"}, "static.crates.io:443 cannot be reached"),
+            ("a tree a non-root user can write (C8's loopback)",
+             {"tree_text": "monitorhost: refusing to run from a tree a non-root user can write:\n  /srv/kozane/build/x has "
+                           "mode 0664"},
+             "/srv/kozane/build/x has mode 0664: the loopback's monitorhost install refuses it")):
         got = problems(**bad)
         out.append((f"deny: prerequisites: {name}", len(got) == 1 and needle in got[0], repr(got)))
     # C8's second rehearsal: N's root under the prefix as `n-root`, which

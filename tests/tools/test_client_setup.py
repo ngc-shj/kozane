@@ -567,6 +567,13 @@ def tree_cases(w: World) -> list:
     w.reset()
     rc, text, calls = w.run("install", "--dry-run")
     out.append(("allow: a tree only root (here, the trusted uid) can write", rc == 0, text))
+    # A link's mode is 0777 and means nothing; U-Boot's source under build/
+    # holds links (C8's loopback).
+    link = w.tree / "build/client/link"
+    link.symlink_to("target-ship")
+    rc, text, calls = w.run("install", "--dry-run")
+    link.unlink()
+    out.append(("allow: a link in the tree, whatever its own mode", rc == 0, text))
     for rel in ("tools/client-setup", "client/dist", "build/client/target-ship/release/kzc"):
         q = w.tree / rel
         mode = q.lstat().st_mode

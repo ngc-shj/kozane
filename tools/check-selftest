@@ -276,6 +276,8 @@ CASES_FOR_GATE = {
              "rebuild-fetch-unstable", "rebuild-uboot-target", "rebuild-timer-scan", "root-env-home",
              # C8's sixth rehearsal: the monitor's lock is not its state.
              "rehearse-migrate-lock",
+             # C8's seventh rehearsal: U-Boot's tree as root unpacked it.
+             "uboot-tar-modes", "tree-link-mode", "rehearse-preflight-tree",
              # M11 plan C8: legs 2-5 and 7, and their prefix modes.
              "rehearse-below-floor-console", "rehearse-below-floor-accepted", "rehearse-below-floor-finding", "rehearse-reanchor-gap",
              "rehearse-reanchor-at", "rehearse-reanchor-after", "rehearse-reanchor-discontinuity", "rehearse-rebuild-result",
@@ -6451,6 +6453,15 @@ CASES = {
     "rehearse-migrate-lock": (["pins"], lambda t: edit(
         t, "tools/rehearse-deploy", 'MONITOR_LOCK = ("lock",)\n', "MONITOR_LOCK = ()\n"),
         "FAIL allow: the pinned migrate_changed transcript is what its producer prints now"),
+    "uboot-tar-modes": (["pins"], lambda t: edit(
+        t, "Makefile", "tar --no-same-owner --no-same-permissions -xjf", "tar -xjf"),
+        "FAIL script: U-Boot's source unpacks with this host's owner and umask, root or not"),
+    "tree-link-mode": (["pins"], lambda t: edit(
+        t, "tools/hostspec.py", "    if stat.S_ISLNK(st.st_mode):\n        return None\n", ""),
+        "FAIL allow: a link in the tree, whatever its own mode"),
+    "rehearse-preflight-tree": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", "    why = p.tree()\n    if why:\n", "    why = p.tree()\n    if False:\n"),
+        "FAIL deny: prerequisites: a tree a non-root user can write (C8's loopback)"),
     "rehearse-console-left-behind": (["pins"], lambda t: edit(
         t, "tools/rehearse-deploy", ' line) and line != left) or "Halted', ' line)) or "Halted'),
         "FAIL allow: console: a boot after the advance names slot A's v0 RolledBack (C8's below-floor)"),

@@ -1956,6 +1956,15 @@ class Probe:
     def __init__(self, seam: H.Seam, host, user: tuple):
         self.seam, self.host, self.user = seam, host, user
 
+    def tree(self) -> str:
+        """What the loopback's `monitorhost install` would refuse of this
+        tree, root running code from it: "" when nothing."""
+        try:
+            MH.check_tree(self.seam)
+        except MH.Refused as e:
+            return str(e)
+        return ""
+
     def which(self, name: str) -> bool:
         return shutil.which(name) is not None
 
@@ -2056,6 +2065,10 @@ def prerequisite_problems(p: Probe, prefix: str) -> list:
             for d in PREREQ_DIRS if not p.exists(d, directory=True)]
     if p.user[0] in (0, 65534):
         return out + ["not run through sudo from an account of its own: tools/rebuild runs as the invoking user"]
+    why = p.tree()
+    if why:
+        out.append(f"{why.splitlines()[0]} {', '.join(why.splitlines()[1:3])}: the loopback's monitorhost install "
+                   "refuses it (C8's loopback)")
     home = next((h for h in PROTECTED_HOMES if ROOT == pathlib.Path(h) or pathlib.Path(h) in ROOT.parents), None)
     if home:
         out.append(f"this tree lies under {home}, which the tick's unit (ProtectHome=yes) cannot see")

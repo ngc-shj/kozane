@@ -1252,3 +1252,22 @@ Each is fixed in Phase 2 by the slice named; none is deferred.
   REHEARSE-CASES 584 → 585; red-proven by a mutant with the lock counted
   (check-selftest rehearse-migrate-lock). teardown passed and production
   was started again.
+- **C8, seventh rehearsal at 326feb8 (stopped at loopback), run by the
+  session:** prepare through migrate passed. loopback's `monitorhost
+  install` refused the tree: /opt/kozane-src/build/u-boot-shipped held
+  38 123 group-writable entries. The Makefile unpacks U-Boot's tarball with
+  plain `tar -x`, which as root keeps the archive's modes (0664, 0775) and
+  owners; root builds there (host-setup build, the rehearsal's dev steps),
+  and the directory had stood since 2026-11-15, so a preflight asking
+  monitorhost's own check would have named it before prepare. Three
+  changes: the Makefile unpacks with `--no-same-owner
+  --no-same-permissions`; hostspec's writability check no longer reads a
+  symbolic link's own mode (always 0777 on Linux, granting nothing; the
+  owner is still checked), since U-Boot's tree holds 57 links that it
+  would refuse even when unpacked right; and preflight asks monitorhost's
+  tree check. The stale directory goes by the owner's hand (the session's
+  sudo covers no `rm`); the next build unpacks it again. REBUILD-CASES
+  111 → 112, REHEARSE-CASES 585 → 586, CLIENT-SETUP-CASES 57 → 58.
+  Red-proven by three mutants (plain tar, a link's mode read, preflight
+  not asking), each a check-selftest case. teardown passed and production
+  was started again.

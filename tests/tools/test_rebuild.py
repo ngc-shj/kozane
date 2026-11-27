@@ -965,6 +965,14 @@ def script_cases(d: pathlib.Path) -> list:
                    *[t for m in makes for t in m if not t.startswith("KOZANE_CONFIG=")])
     out.append(("script: every target the build script makes is the Makefile's", rc == 0 and len(makes) >= 3,
                 f"{makes}: {text[-2000:]}"))
+    # Root builds U-Boot here too (host-setup, the rehearsal): its tar must
+    # not keep the tarball's owners and 0664 modes, which every tool root
+    # runs from the tree refuses (C8's loopback).
+    rc, text = run("make", "-n", "-B", "-C", ROOT, "MAKE=true", "build/u-boot-shipped/u-boot.bin")
+    tars = [line for line in text.splitlines() if line.startswith("tar ")]
+    out.append(("script: U-Boot's source unpacks with this host's owner and umask, root or not",
+                rc == 0 and len(tars) == 1 and "--no-same-owner" in tars[0].split()
+                and "--no-same-permissions" in tars[0].split(), text[-2000:]))
     scan, package = build.find("tools/timer-scan "), build.find("/tools/package --descriptor-only")
     out.append(("script: the timer scan writes laws' input before package --descriptor-only",
                 0 <= scan < package and f"--out {ROOT / 'build'}/timer-scan.txt" in build, build))

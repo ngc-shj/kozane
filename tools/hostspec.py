@@ -471,6 +471,10 @@ def writable_by_others(path: pathlib.Path, seam: Seam, sticky_ok: bool) -> str |
     st = path.lstat()
     if st.st_uid not in (0, seam.trusted_uid):
         return f"{path} is owned by uid {st.st_uid}"
+    # A link's own mode is always 0777 and grants nothing: who may replace
+    # it is its directory's question (U-Boot's tree holds links; C8).
+    if stat.S_ISLNK(st.st_mode):
+        return None
     mode = stat.S_IMODE(st.st_mode)
     if mode & 0o022 and not (sticky_ok and stat.S_ISDIR(st.st_mode) and mode & stat.S_ISVTX and st.st_uid == 0):
         return f"{path} has mode {mode:04o}"

@@ -552,13 +552,15 @@ test-kzc: ct firmware host-launcher mksecrets-tool kzc-seams
 # LOCALVERSION= (set, though empty) keeps setlocalversion from appending
 # "+" for an untagged tree; the fragment turns LOCALVERSION_AUTO off.
 # uboot_tarball, uboot and uboot_measure are set above, before package.
+# Root (host-setup, the rehearsal's dev steps) would keep the tarball's owners
+# and 0664 modes: tools root runs refuse a build/ a non-root user can write.
 .PHONY: uboot
 uboot: $(uboot) $(uboot_measure)
 
 $(BUILD)/u-boot-%/u-boot.bin: support/u-boot/kozane.config support/u-boot/boot.cmd tools/uboot-config $(uboot_tarball)
 	rm -rf $(BUILD)/u-boot-$*
 	mkdir -p $(BUILD)/u-boot-$*
-	tar -xjf $(uboot_tarball) -C $(BUILD)/u-boot-$* --strip-components=1
+	tar --no-same-owner --no-same-permissions -xjf $(uboot_tarball) -C $(BUILD)/u-boot-$* --strip-components=1
 	tools/uboot-config $* $(BUILD)/u-boot-$*/kozane.frag
 	env -u MAKEFLAGS -u MAKELEVEL $(MAKE) -C $(BUILD)/u-boot-$* qemu_arm64_defconfig > $(BUILD)/u-boot-$*.log 2>&1
 	cd $(BUILD)/u-boot-$* && scripts/kconfig/merge_config.sh -m .config kozane.frag >> ../u-boot-$*.log 2>&1
