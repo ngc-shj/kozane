@@ -66,15 +66,29 @@ class Parsed(Exception):
         self.ns = ns
 
 
+# A tool parses with one of these; parse_intermixed_args never calls
+# parse_args, so each is stopped on its own (sigsum-monitor, C8 leg 8).
+PARSE_CALLS = ("parse_args", "parse_intermixed_args")
+
+
+def stopped(stop):
+    """Every PARSE_CALLS method of ArgumentParser replaced by stop(real),
+    and a function putting the real ones back."""
+    real = {m: getattr(argparse.ArgumentParser, m) for m in PARSE_CALLS}
+    for m in PARSE_CALLS:
+        setattr(argparse.ArgumentParser, m, stop(real[m]))
+    return lambda: [setattr(argparse.ArgumentParser, m, f) for m, f in real.items()]
+
+
 def parse(module, argv: list) -> tuple:
     """(namespace, None) when `module.main`'s parser takes argv, else (None, why)."""
-    real = argparse.ArgumentParser.parse_args
-
-    def stop(self, args=None, namespace=None):
-        raise Parsed(real(self, args, namespace))
+    def stop(real):
+        def parsed(self, args=None, namespace=None):
+            raise Parsed(real(self, args, namespace))
+        return parsed
 
     err = io.StringIO()
-    argparse.ArgumentParser.parse_args = stop
+    restore = stopped(stop)
     try:
         with contextlib.redirect_stderr(err):
             module.main(argv)
@@ -83,7 +97,7 @@ def parse(module, argv: list) -> tuple:
     except SystemExit:
         return None, err.getvalue().strip().splitlines()[-1]
     finally:
-        argparse.ArgumentParser.parse_args = real
+        restore()
     return None, "the parser never ran"
 
 
@@ -424,12 +438,12 @@ class Reached(Exception):
 
 def parser_of(module, argv: list):
     """The parser `module.main(argv)` is about to parse with, or None."""
-    real = argparse.ArgumentParser.parse_args
+    def stop(real):
+        def reached(self, args=None, namespace=None):
+            raise Reached(self)
+        return reached
 
-    def stop(self, args=None, namespace=None):
-        raise Reached(self)
-
-    argparse.ArgumentParser.parse_args = stop
+    restore = stopped(stop)
     try:
         with contextlib.redirect_stderr(io.StringIO()):
             module.main(argv)
@@ -438,7 +452,7 @@ def parser_of(module, argv: list):
     except SystemExit:
         return None
     finally:
-        argparse.ArgumentParser.parse_args = real
+        restore()
     return None
 
 

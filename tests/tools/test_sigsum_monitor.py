@@ -2833,7 +2833,9 @@ def case_one_gateways_piece_without_its_file_stops_the_state(d):
 
 def case_one_gateways_hung_verification_leaves_the_other_verified(d):
     """A stub audit-verify that hangs on gw1's key alone: gw1 spends its
-    share of the deadline, gw2 is verified on its own."""
+    share of the deadline, gw2 is verified on its own. gw2's verification
+    is real: its share is 20 s (4 s took longer on the monitor host, C8
+    leg 8)."""
     c, g1, g2 = two_gateways(d)
     stub = d / "audit-verify-stub"
     stub.write_text("#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in */audit.pub) grep -q " + g1.key.pub.strip()
@@ -2841,11 +2843,11 @@ def case_one_gateways_hung_verification_leaves_the_other_verified(d):
                     + str(ROOT / "tools/audit-verify") + " \"$@\"\n")
     stub.chmod(0o755)
     t = time.monotonic()
-    rc, out = c.monitor("run", "--audit-verify", stub, "--spool-deadline", "8", timeout=60)
+    rc, out = c.monitor("run", "--audit-verify", stub, "--spool-deadline", "40", timeout=120)
     t = time.monotonic() - t
-    return (rc == 2 and "CAUSE spool-timeout - gateway gw1: spool verification: past its share of SPOOL_DEADLINE (4 of "
-            "8 s)" in out and out.count("CAUSE") == 1 and c.gateway("gw2")["anchor"] is not None
-            and c.gateway("gw1")["anchor"] is None and t < 30, f"{out}\n{t:.1f} s")
+    return (rc == 2 and "CAUSE spool-timeout - gateway gw1: spool verification: past its share of SPOOL_DEADLINE (20 of "
+            "40 s)" in out and out.count("CAUSE") == 1 and c.gateway("gw2")["anchor"] is not None
+            and c.gateway("gw1")["anchor"] is None and t < 60, f"{out}\n{t:.1f} s")
 
 
 # --- review 1: a rebuilder's keys are its own (S7); audit-verify isolated (S11) ---

@@ -573,7 +573,9 @@ def main(argv=None) -> int:
     ap.add_argument("--prefix", default="")
     ap.add_argument("--root", default="/", help=argparse.SUPPRESS)
     ap.add_argument("--trusted-uid", type=int, default=0, help=argparse.SUPPRESS)
-    a = ap.parse_args(argv)
+    # Intermixed: python 3.10 (the monitor host runs this in its suite, P8)
+    # binds `generation` empty when an option follows the command.
+    a = ap.parse_intermixed_args(argv)
     seam = H.Seam(a.root, a.trusted_uid)
     try:
         if os.geteuid() == 0 and seam.seamed:

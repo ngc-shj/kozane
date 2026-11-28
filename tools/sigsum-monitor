@@ -3088,7 +3088,9 @@ def main(argv=None) -> int:
     ap.add_argument("--audit-verify")
     ap.add_argument("--sigsum-verify")
     ap.add_argument("--test-hook", choices=HOOKS)
-    a = ap.parse_args(argv)
+    # Intermixed: python 3.10 (the monitor host's, P8) binds `args` empty
+    # to the command when an option follows it, then refuses the rest.
+    a = ap.parse_intermixed_args(argv)
     d = pathlib.Path(a.state)
     want = {"init": 0, "enrol": 1, "receive": 2, "run": 0, "status": 1, "ack": 2, "clear": 1, "drop-spool": 1,
             "reanchor": 1, "migrate": 0, "drop-capture": 2, "spool-child": 0, "enrol-rebuilder": 1,

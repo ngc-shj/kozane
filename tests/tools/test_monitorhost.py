@@ -1936,7 +1936,9 @@ def case_install_guards(base) -> list:
 def py310_closure() -> tuple:
     """Every tree file the monitor's tools and suites load at module level
     (imports, and tools/<name> scripts named there), each parsed as 3.10,
-    and the module-level imports among them of a module 3.10 lacks."""
+    the module-level imports among them of a module 3.10 lacks, and those
+    whose argparse positional may be empty (nargs * or ?) under parse_args:
+    3.10 binds it empty when an option follows the positional before it."""
     def module_level(tree):
         todo = list(tree.body)
         while todo:
@@ -1949,13 +1951,22 @@ def py310_closure() -> tuple:
         return next((p for d in ("tools", "tests/tools") for p in (ROOT / d / f"{name}.py", ROOT / d / name)
                      if p.is_file()), None)
 
-    seen, todo, later = set(), [ROOT / e for e in PY310_ENTRIES], []
+    def may_be_empty(c):
+        return c.func.attr == "add_argument" and c.args and isinstance(c.args[0], ast.Constant) and \
+            not str(c.args[0].value).startswith("-") and \
+            any(k.arg == "nargs" and isinstance(k.value, ast.Constant) and k.value.value in ("*", "?") for k in c.keywords)
+
+    seen, todo, later, unmixed = set(), [ROOT / e for e in PY310_ENTRIES], [], []
     while todo:
         p = todo.pop()
         if p in seen:
             continue
         seen.add(p)
-        for n in module_level(ast.parse(p.read_text(), str(p), feature_version=(3, 10))):
+        tree = ast.parse(p.read_text(), str(p), feature_version=(3, 10))
+        calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)]
+        if any(may_be_empty(c) for c in calls) and any(c.func.attr == "parse_args" for c in calls):
+            unmixed.append(str(p.relative_to(ROOT)))
+        for n in module_level(tree):
             names = ([a.name for a in n.names] if isinstance(n, ast.Import)
                      else [n.module] if isinstance(n, ast.ImportFrom) and n.module and n.level == 0 else [])
             for name in names:
@@ -1965,17 +1976,19 @@ def py310_closure() -> tuple:
                 q = ROOT / n.value
                 if q.is_file() and q.read_bytes().startswith(b"#!/usr/bin/env python3"):
                     todo.append(q)
-    return seen, later
+    return seen, later, unmixed
 
 
 def case_py310(base) -> list:
     try:
-        seen, later = py310_closure()
+        seen, later, unmixed = py310_closure()
     except SyntaxError as e:
         return [("P8: the monitor's tools and suites parse as python 3.10", False, f"{e.filename}:{e.lineno}: {e.msg}")]
     return [("P8: the monitor's tools and suites import nothing at module level that python 3.10 lacks",
              later == [] and ROOT / "tools/safecopy.py" in seen and ROOT / "tests/tools/test_policy.py" in seen,
-             f"{later}; {len(seen)} files")]
+             f"{later}; {len(seen)} files"),
+            ("P8: an argparse positional that may be empty is parsed intermixed in the monitor's tools and suites",
+             unmixed == [] and ROOT / "tools/sigsum-monitor" in seen, f"{unmixed}")]
 
 
 def main() -> int:

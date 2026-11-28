@@ -1305,8 +1305,45 @@ Each is fixed in Phase 2 by the slice named; none is deferred.
     exactly that line shape for a unit not ours; the same line against one
     of ours, and any other line, still fails (three pinned cases;
     monitor-verify-noise-ours, monitor-verify-noise-other).
-  - case_loopback_gate needs the KVM host's release launcher. kozane-vm
-    does not build for musl (libc's cmsg field types), and the monitor host
-    never holds one: that function stays gx10's (make check, C8's
-    loopback).
+  - case_loopback_gate needs the KVM host's release launcher, and kozane-vm
+    does not build for musl (libc's cmsg field types).
   MONITORHOST-CASES 201 → 205.
+- **C8 leg 8 (P8) on ul9c at 9fd88a1, the runs after:** the shim could not
+  serve the pinned policy build: the test roster, and so its pin, is made
+  per run. The session installed rustup 1.29.1 (Dockerfile.monitor's pin
+  and sha256) in kozane-session's home and built everything natively on
+  ul9c, kozane-vm included, so case_loopback_gate runs there too.
+  test_monitorhost passed. test_sigsum_monitor needs sigsum-go at
+  `/opt/sigsum` (deploy.md's monitor host layout), which ul9c lacked; with
+  it given through the seams environment first, one finding:
+  - sigsum-monitor's `args` (nargs `*`) after `command`: python 3.10's
+    parse_args binds it empty when an option follows the command, then
+    refuses the rest as unrecognized, so every operator command written
+    `ack --state S REL ACK.SIG` failed on the monitor host (3.12 parses it).
+    sigsum-monitor and capture-ship (`generation`, nargs `?`; the
+    monitorhost suite runs it on ul9c) now use parse_intermixed_args. The
+    P8 walk also refuses, in the files it reaches, a positional that may be
+    empty under parse_args, and caught capture-ship before the second run
+    (monitor-py310-intermixed). MONITORHOST-CASES 205 → 206.
+  The owner then installed sigsum-go v1.0.0 at `/opt/sigsum` on ul9c, built
+  from Dockerfile.monitor's pinned stage, and the next run used that path
+  without the seams environment. test_monitorhost passed; one
+  test_sigsum_monitor case failed:
+  - "one gateway's hung verification spends its share": gw2's verification
+    is the real audit-verify, and a 4 s share (an 8 s deadline over two
+    gateways) was too short on ul9c, so gw2 timed out too. The share is
+    now 20 s (40 s deadline). No other case runs an honest verification
+    under a short deadline: the others hang every verification or keep the
+    default SPOOL_DEADLINE. monitor-gateway-share still goes red on it.
+  The run after that passed on ul9c with sigsum-go at `/opt/sigsum`:
+  MONITOR-CASES 326 and MONITORHOST-CASES 206, both rc 0, on a tree whose
+  code diff from 9fd88a1 matches the commit's (sha256 of
+  `git diff 9fd88a1 -- . ':!docs'` on both hosts). P8 holds.
+  - make check over the fix then failed in test_deploy_doc: its parser
+    stop replaced `ArgumentParser.parse_args` only, and
+    parse_intermixed_args never calls it, so every documented
+    sigsum-monitor and capture-ship command read as "the parser never
+    ran". Both stops now replace each of PARSE_CALLS (parse_args,
+    parse_intermixed_args); nothing else in the tree hooks argparse
+    (deploy-doc-intermixed). The targeted suites had left out the one suite
+    that runs these tools' parsers from the docs.

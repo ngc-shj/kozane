@@ -279,7 +279,7 @@ CASES_FOR_GATE = {
              # C8's seventh rehearsal: U-Boot's tree as root unpacked it.
              "uboot-tar-modes", "tree-link-mode", "rehearse-preflight-tree",
              # C8 leg 8: the monitor suites on ul9c's python 3.10.
-             "monitor-py310-import", "monitor-verify-noise-ours", "monitor-verify-noise-other",
+             "monitor-py310-import", "monitor-py310-intermixed", "deploy-doc-intermixed", "monitor-verify-noise-ours", "monitor-verify-noise-other",
              # M11 plan C8: legs 2-5 and 7, and their prefix modes.
              "rehearse-below-floor-console", "rehearse-below-floor-accepted", "rehearse-below-floor-finding", "rehearse-reanchor-gap",
              "rehearse-reanchor-at", "rehearse-reanchor-after", "rehearse-reanchor-discontinuity", "rehearse-rebuild-result",
@@ -6470,6 +6470,13 @@ CASES = {
     "monitor-py310-import": (["pins"], lambda t: edit(
         t, "tools/safecopy.py", "import os\nimport pathlib\nimport stat\n", "import os\nimport pathlib\nimport stat\nimport tomllib\n"),
         "FAIL P8: the monitor's tools and suites import nothing at module level that python 3.10 lacks"),
+    "deploy-doc-intermixed": (["pins"], lambda t: edit(
+        t, "tests/tools/test_deploy_doc.py", 'PARSE_CALLS = ("parse_args", "parse_intermixed_args")',
+        'PARSE_CALLS = ("parse_args",)'),
+        "FAIL deny: clear with two keys: the parser never ran"),
+    "monitor-py310-intermixed": (["pins"], lambda t: edit(
+        t, "tools/sigsum-monitor", "    a = ap.parse_intermixed_args(argv)\n", "    a = ap.parse_args(argv)\n"),
+        "FAIL P8: an argparse positional that may be empty is parsed intermixed in the monitor's tools and suites"),
     "rehearse-preflight-tree": (["pins"], lambda t: edit(
         t, "tools/rehearse-deploy", "    why = p.tree()\n    if why:\n", "    why = p.tree()\n    if False:\n"),
         "FAIL deny: prerequisites: a tree a non-root user can write (C8's loopback)"),
