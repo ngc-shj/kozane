@@ -954,3 +954,43 @@ generation boundary.
 No Critical or Major finding is open: the review ends here. What stays
 unproven until the real rehearsal and production is listed under rounds
 1–3.
+
+# Round 5
+
+Base: bca4036..47924ca (13 commits after round 4: the self-test worker,
+check-selftest's closing-run fixes, the C8 rehearsal's fixes, and leg 8),
+three experts. One Critical (two experts converged on it), six Majors.
+Fixed in three slices; the deviation log has one bullet each under
+"Review round 5".
+
+| ID | Sev | Finding | Disposition |
+|---|---|---|---|
+| S1 | Critical | selftest-worker's host side followed links the container can leave under the clone's gitignored build/: `cp` of inputs.tar, `: >`/`>>` of run outputs and `cat` in status/log wrote and read host files (authorized_keys, keys), breaking D18's container exception | every build/ read and write runs inside the container through `docker exec` (stdin carries inputs.tar), the container is restarted before the checkout; one deny case per former host operation, each with a planted link, and a mutant per clause. Owner removed the session key on both workers on the report; no link was found under either clone |
+| F1 / T5-4 | Major | check-selftest's `make -i` fallback applied to every preempted case, now and later, though only 13 were reviewed | PREEMPTIBLE lists the 13 with the line that stops each; any other preemption fails and asks for review; unknown names stop the run |
+| T5-1 | Major | the P8 walk skipped tools/rebuild_attestation.py (no shebang), which sigsum-monitor loads by path | `.py` modules followed; monitor-py310-module |
+| T5-2 | Major | `feature_version=(3, 10)` accepts PEP 701 f-strings; the parse clause had no red-proof | tokenize check (quote, backslash, comment, t-strings); monitor-py310-fstring, -syntax and per-clause cases |
+| T5-3 | Major | four rehearse-deploy phase/stand-in controls had no check-selftest case | four cases |
+| T5-5 | Major | qemu's load-sensitive cases could run beside rest instances | a per-host load lock: rest shared, qemu exclusive and refusing |
+| F2 | Minor | a phase that failed partway could be rerun into what it set aside | `started` recorded before the body; a rerun refused, teardown named |
+| F3 | Minor | worker start not atomic; a failed launch blocked later starts | mkdir lock outside the mounts; a failed launch writes its end marker |
+| F4 | Minor | the AppArmor preflight read the tree's rules, not the installed include | the installed include read and compared |
+| F5 / T5-9 | Minor | `recipe()` read one rule head; composed needles skipped silently; main's call unproven | every head read; LAYER_UNJUDGED_MAX (391, reviewed); main fixture |
+| S2 | Minor | hostspec's link exemption never looked where a link leads | a link must lead inside the checked tree, through directories that pass; the tree's parents judged against / (fixed at merge) |
+| S3 | Minor | the worker checked only Privileged and the mounts | capabilities, pid/net/ipc modes, user, devices and unconfined options checked |
+| S4 | Minor | unbounded stdin; a directory member stopped the next start silently | 256 MiB cap; `rm -rf` of the payload names |
+| T5-6, T5-7 | Minor | a decorative anchor; parse_known_args and argparse constants unseen | capture-ship anchor; both seen, proven on fixture sources |
+| T5-8 | Minor | worker-noglob red only through the suite's cwd | the worker runs where the glob matches a commit |
+| T5-10 | Minor | IGNORED pinned against a hand-written line | pinned against real `make -i` |
+| T5-11 | Minor | dev-chain suite without timeouts; a killed run left the pin | every child under a timeout; the pin restored and checked before and after |
+| T5-12 | Minor | verify_said dropped another unit's report of our file | kept; the "ours" fixture now names another unit's file, so its case proves the unit clause alone |
+
+Gates at the fix: `make check` green; `check-selftest --dry` 1479 of
+1479 after re-anchoring monitor-verify-noise-ours (its fixture named our
+unit as both unit and file, so the case could not tell the clauses
+apart); the round's 50 new and changed cases run for real, all ok, 9
+instances, and verify_said's three cases (monitor-verify-noise-other's
+mutant regex now keeps two groups).
+
+Not red-proved: the worker's unconfined-option clause on its own (the
+suite's docker stub answers inspect from fixed text; such a container is
+refused through the mount comparison).

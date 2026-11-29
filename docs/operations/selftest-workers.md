@@ -10,9 +10,13 @@ unreviewed code of the commit under test, so M11 plan D18's rule (no owner
 host runs repo code before a signed-tag check) has one exception here: that
 code runs only inside the container `kozane-st`, which is unprivileged and
 sees nothing of the host but the work tree, the git directory read-only and
-the cargo registry volume. The worker refuses any other container and
-checks the commit out itself, with host git's hooks, attributes and global
-configuration off.
+the cargo registry volume. The worker refuses a container set up other
+than step 4 makes it, and checks the commit out itself, with host git's
+hooks, attributes and global configuration off. On the host it opens no
+path under the work tree's `build/`, which the container writes and
+`git clean` keeps: a link left there would point the host at a host file.
+It copies the inputs in, and reads each run's output and logs, with
+`docker exec`, inside the container.
 
 ## Setup, once per worker host (owner)
 
@@ -57,6 +61,13 @@ configuration off.
            kozane-dev:latest sleep inf
        docker exec kozane-st git config --global --add safe.directory /work
 
+   `start` checks this setup with `docker inspect`: not privileged, no
+   `--cap-add`, no `--pid`, `--network` or `--ipc` of `host` or of another
+   container, the image's user `dev` (no `--user`), `/dev/net/tun` as the
+   only device, no `seccomp=unconfined`, `apparmor=unconfined`,
+   `label=disable` or `systempaths=unconfined`, and only these three
+   mounts. Any other flag in that list refuses every start.
+
 5. The session's public key, in `~/.ssh/authorized_keys`, on one line:
 
        command="/usr/local/libexec/kozane-selftest-worker",restrict ssh-ed25519 AAAA... kozane-selftest
@@ -75,7 +86,10 @@ On the `make check` host, after `make check` at commit C:
     ssh -i ~/.ssh/id_kozane_selftest <worker> "start C rest 12 9,10,11,12" < build/st-C/payload.tar
 
 The other instances run on the `make check` host itself
-(`selftest-split run <partition> --instances 12 --instance 1,...,8`). Then:
+(`selftest-split run <partition> --instances 12 --instance 1,...,8`). On
+one host, qemu refuses to start beside a running rest instance and rest
+waits for qemu (their load lock): run qemu there first, or once rest has
+ended. Then:
 
     ssh -i ~/.ssh/id_kozane_selftest <worker> "status C"
     ssh -i ~/.ssh/id_kozane_selftest <worker> "log C rest 9 12" > build/st-C/rest-9-of-12.log
@@ -84,4 +98,9 @@ The other instances run on the `make check` host itself
 `start` refuses while a run on that host has not ended; a run's own output
 ends with `SELFTEST-WORKER-END <exit>`, or `SELFTEST-WORKER-END stopped`
 after `ssh ... <worker> stop`, which restarts the container and so kills
-the run.
+the run. A launch that fails ends with `SELFTEST-WORKER-END exec-failed`.
+`start` itself restarts the container before the checkout, ending
+anything an ended run left behind, and holds `~/kozane-selftest/lock`
+while it runs, so two starts cannot interleave; only a start killed
+outright (SIGKILL) leaves the lock, which the owner removes with `rmdir`.
+stdin is refused over 256 MiB (the payload is about 16 MB at M11).

@@ -1140,9 +1140,13 @@ class Run:
             self.state = {}
         else:
             self.state = open_log(self.log, self.seam, self.role)
-            why = phase_problem(phase, self.state.get("passed", []))
+            why = phase_problem(phase, self.state.get("passed", []), self.state.get("started"))
             if why:
                 raise Refused(f"rehearse-deploy: {why} (--log {self.log})")
+            # Before the phase changes anything: a phase that fails partway
+            # is not run again over what it set aside (round 5 F2).
+            self.state["started"] = phase
+            self.save()
 
     def write(self, name: str, data: str, append: bool = False):
         """A file of the log, root's 0644, never through a link."""
@@ -1299,9 +1303,9 @@ def root_only(st: os.stat_result, shown: str, seam: H.Seam, directory: bool = Fa
         raise Refused(f"rehearse-deploy: {shown} has mode {stat.S_IMODE(st.st_mode):04o}; only root may write the log")
 
 
-def phase_problem(phase: str, passed) -> str:
-    """Why `phase` may not run after the phases `passed` (state.json), or
-    the empty string."""
+def phase_problem(phase: str, passed, started=None) -> str:
+    """Why `phase` may not run after the phases `passed` and the phase last
+    `started` (state.json), or the empty string."""
     # teardown may follow any prefix of the order.
     core = passed[:-1] if isinstance(passed, list) and passed[-1:] == ["teardown"] else passed
     if not isinstance(passed, list) or core != list(ORDER[:len(core)]) or "teardown" in core:
@@ -1315,6 +1319,10 @@ def phase_problem(phase: str, passed) -> str:
         return "finish: teardown has not passed; next: teardown"
     if phase == "teardown":
         return ""
+    if started is not None and started not in ORDER:
+        return f"state.json's started phase {started!r} is not a phase"
+    if started is not None and started not in passed:
+        return f"{started} failed partway; next: teardown"
     nxt = ORDER[len(passed)]
     if phase in passed:
         return f"{phase} has passed already; next: {nxt}"
@@ -1968,6 +1976,13 @@ class Probe:
     def which(self, name: str) -> bool:
         return shutil.which(name) is not None
 
+    def apparmor(self):
+        """swtpm's installed AppArmor include, or None when there is none."""
+        try:
+            return self.seam.p(H.SWTPM_APPARMOR_LOCAL).read_text()
+        except FileNotFoundError:
+            return None
+
     def exists(self, fixed: str, directory: bool = False) -> bool:
         path = self.seam.p(fixed)
         return path.is_dir() if directory else path.is_file()
@@ -2045,10 +2060,11 @@ def apparmor_pattern(glob: str) -> re.Pattern:
     return re.compile("".join(out))
 
 
-def swtpm_unreached(root: str) -> list:
+def swtpm_unreached(root: str, text: str = H.SWTPM_APPARMOR_TEXT) -> list:
     """What swtpm opens under `root` (the prefix, or N's) that none of the
-    AppArmor rules host-setup install-system writes reaches."""
-    rules = [apparmor_pattern(t) for line in H.SWTPM_APPARMOR_TEXT.splitlines()
+    AppArmor rules in `text` (by default those host-setup install-system
+    writes) reaches."""
+    rules = [apparmor_pattern(t) for line in text.splitlines()
              for t in line.split()[:2] if t.startswith("/")]
     paths = [root + H.SWTPM_STATE + "/", root + H.SWTPM_STATE + "/.lock", root + H.SWTPM_KEY,
              *(root + HS.SOCKETS + "/tpm.sock" + end for end in ("", ".ctrl"))]
@@ -2097,8 +2113,17 @@ def prerequisite_problems(p: Probe, prefix: str) -> list:
         if rc != 0 or text.strip() != m.SIGSUM_GO_VERSION:
             out.append(f"{IMAGE} holds no {m.SIGSUM_VERIFY} of sigsum-go {m.SIGSUM_GO_VERSION} "
                        f"(exit {rc}: {text.strip()[:100]!r}); receive-attestation runs there")
-    out += [f"swtpm's AppArmor rules ({H.SWTPM_APPARMOR_LOCAL}) do not reach {path}; its swtpm would be denied it"
-            for root in (prefix, prefix + N_ROOT) for path in swtpm_unreached(root)]
+    # The installed include, not the tree's text: install-system may last
+    # have run at another commit (round 5 F4).
+    rules = p.apparmor()
+    if rules is None:
+        out.append(f"{H.SWTPM_APPARMOR_LOCAL} is missing; host-setup install-system writes swtpm's AppArmor rules there")
+    else:
+        if rules != H.SWTPM_APPARMOR_TEXT:
+            out.append(f"{H.SWTPM_APPARMOR_LOCAL} is not this tree's swtpm rules; run this tree's host-setup "
+                       "install-system")
+        out += [f"swtpm's AppArmor rules ({H.SWTPM_APPARMOR_LOCAL}) do not reach {path}; its swtpm would be denied "
+                "it" for root in (prefix, prefix + N_ROOT) for path in swtpm_unreached(root, rules)]
     out += [f"127.0.0.1:{port} is taken; the loopback's {what} listens there"
             for port, what in ((LOOP_PORT, "sshd"), (STUB_PORT, "notification stub")) if not p.port_free(port)]
     why = p.accounts(prefix)

@@ -574,6 +574,46 @@ def tree_cases(w: World) -> list:
     rc, text, calls = w.run("install", "--dry-run")
     link.unlink()
     out.append(("allow: a link in the tree, whatever its own mode", rc == 0, text))
+    # Root follows a link: where it leads is checked too (round 5 S2).
+    outside = w.base / "link-target-outside"
+    outside.write_text("planted\n")
+    outside.chmod(0o666)
+    loose = w.tree / "loose"
+    loose.mkdir()
+    (loose / "f").write_text("planted\n")
+    (loose / "f").chmod(0o666)
+    for name, target, needle in (
+            ("a link to a file outside the tree", outside, f"{link} is a link to {outside}, outside {w.tree}"),
+            ("a link to the tree's parent", w.base, f"{link} is a link to {w.base}, outside {w.tree}"),
+            ("a link to a group-writable file in the tree, outside the checked tops", loose / "f",
+             f"{link} leads to {loose / 'f'} has mode 0666")):
+        link.symlink_to(target)
+        rc, text, calls = w.run("install", "--dry-run")
+        link.unlink()
+        out.append((f"deny: {name}", rc == 1 and needle in text and calls == [], text))
+    (loose / "f").chmod(0o644)
+    for name, target in (("a link to the tree itself", w.tree),
+                         ("a link to a file in the tree, outside the checked tops", loose / "f")):
+        link.symlink_to(target)
+        rc, text, calls = w.run("install", "--dry-run")
+        link.unlink()
+        out.append((f"allow: {name}", rc == 0, text))
+    shutil.rmtree(loose)
+    outside.unlink()
+    # A link above the tree is judged against /, not the tree (round 5).
+    sys.path.insert(0, str(ROOT / "tools"))
+    import hostspec as H
+    real = w.base / "above-real"
+    (real / "t").mkdir(parents=True)
+    (w.base / "above").symlink_to(real)
+    try:
+        H.check_tree(w.base / "above/t", [], [], H.Seam("/", trusted_uid=os.getuid()), "fixture")
+        why = None
+    except H.TreeError as e:
+        why = str(e)
+    out.append(("allow: a tree reached through a link above it", why is None, str(why)))
+    (w.base / "above").unlink()
+    shutil.rmtree(real)
     for rel in ("tools/client-setup", "client/dist", "build/client/target-ship/release/kzc"):
         q = w.tree / rel
         mode = q.lstat().st_mode

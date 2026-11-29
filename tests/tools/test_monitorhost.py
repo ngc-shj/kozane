@@ -42,6 +42,7 @@ import hashlib
 import http.server
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -55,6 +56,7 @@ import sys
 import tempfile
 import threading
 import time
+import tokenize
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/tools"))
@@ -596,11 +598,11 @@ def verify_said(text: str, ours) -> list:
     """systemd-analyze verify's lines, less one host's noise: unprivileged,
     it loads the unit graph, and another unit's file that only root may
     read is reported against that unit (ul9c's netplan-ovs-cleanup.service
-    under /run, C8 leg 8). A line naming one of ours, or saying anything
-    else, is kept."""
+    under /run, C8 leg 8). A line naming one of ours, as the unit or as
+    the file, or saying anything else, is kept."""
     return [line for line in text.strip().splitlines()
             if not ((m := re.fullmatch(r"(\S+): Failed to open (/\S+): Permission denied", line))
-                    and m.group(1) not in ours)]
+                    and m.group(1) not in ours and pathlib.PurePath(m.group(2)).name not in ours)]
 
 
 def case_units(base) -> list:
@@ -629,8 +631,11 @@ def case_units(base) -> list:
     noise = "netplan-ovs-cleanup.service: Failed to open /run/systemd/system/netplan-ovs-cleanup.service: Permission denied"
     out.append(("T47: verify's report of another unit's root-only file is not ours (C8 leg 8)",
                 verify_said(noise + "\n", units) == [], noise))
-    ours = "kozane-monitor.service: Failed to open /run/systemd/system/kozane-monitor.service: Permission denied"
+    ours = "kozane-monitor.service: Failed to open /run/systemd/system/netplan-ovs-cleanup.service: Permission denied"
     out.append(("T47 deny: the same report against one of ours is kept", verify_said(ours, units) == [ours], ours))
+    of_ours = "x.service: Failed to open /run/systemd/system/kozane-monitor.service: Permission denied"
+    out.append(("T47 deny: another unit's report of our file is kept", verify_said(of_ours, units) == [of_ours],
+                of_ours))
     other = "netplan-ovs-cleanup.service: Unknown key name 'Bogus' in section 'Service', ignoring."
     out.append(("T47 deny: anything else another unit is reported for is kept", verify_said(other, units) == [other],
                 other))
@@ -1933,12 +1938,58 @@ def case_install_guards(base) -> list:
     return out
 
 
+def delimiter(token: str) -> str:
+    """A string token's quote: its first three characters when tripled."""
+    body = token.lstrip("rRbBfFtTuU")
+    return body[:3] if body[:3] in ('"""', "'''") else body[:1]
+
+
+def newer_fstrings(text: str) -> list:
+    """Lines of 3.12's f-strings (PEP 701) that ast's feature_version still
+    accepts and 3.10 cannot parse: a replacement field holding an enclosing
+    f-string's quote, a backslash or a comment; and 3.14's t-strings.
+    Before 3.12, f-strings tokenize as plain strings and ast refuses these."""
+    if not hasattr(tokenize, "FSTRING_START"):
+        return []
+    found, open_ = [], []
+    for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+        kind, s, line = tok.type, tok.string, tok.start[0]
+        enclosing = open_[:-1] if kind in (tokenize.FSTRING_MIDDLE, tokenize.FSTRING_END) else open_
+        if kind == getattr(tokenize, "TSTRING_START", None):
+            found.append(line)
+        elif enclosing and (any(q in s for q in enclosing) or kind == tokenize.COMMENT
+                            or (kind != tokenize.OP and "\\" in s)):
+            found.append(line)
+        if kind == tokenize.FSTRING_START:
+            open_.append(delimiter(s))
+        elif kind == tokenize.FSTRING_END:
+            open_.pop()
+    return found
+
+
+def unmixed_parser(tree) -> bool:
+    """An argparse positional that may be empty (nargs * or ?) under
+    parse_args or parse_known_args: 3.10 binds it empty when an option
+    follows the positional before it."""
+    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)]
+
+    def optional(v):
+        return (isinstance(v, ast.Constant) and v.value in ("*", "?")) or \
+            (isinstance(v, ast.Attribute) and v.attr in ("OPTIONAL", "ZERO_OR_MORE"))
+
+    def may_be_empty(c):
+        return c.func.attr == "add_argument" and c.args and isinstance(c.args[0], ast.Constant) and \
+            not str(c.args[0].value).startswith("-") and any(k.arg == "nargs" and optional(k.value) for k in c.keywords)
+
+    return any(may_be_empty(c) for c in calls) and any(c.func.attr in ("parse_args", "parse_known_args") for c in calls)
+
+
 def py310_closure() -> tuple:
     """Every tree file the monitor's tools and suites load at module level
-    (imports, and tools/<name> scripts named there), each parsed as 3.10,
-    the module-level imports among them of a module 3.10 lacks, and those
-    whose argparse positional may be empty (nargs * or ?) under parse_args:
-    3.10 binds it empty when an option follows the positional before it."""
+    (imports, and tools/<name> scripts or modules named there), each parsed
+    as 3.10, the module-level imports among them of a module 3.10 lacks,
+    those with an argparse positional 3.10 binds empty (unmixed_parser),
+    and the f-strings only 3.12 parses (newer_fstrings)."""
     def module_level(tree):
         todo = list(tree.body)
         while todo:
@@ -1951,20 +2002,16 @@ def py310_closure() -> tuple:
         return next((p for d in ("tools", "tests/tools") for p in (ROOT / d / f"{name}.py", ROOT / d / name)
                      if p.is_file()), None)
 
-    def may_be_empty(c):
-        return c.func.attr == "add_argument" and c.args and isinstance(c.args[0], ast.Constant) and \
-            not str(c.args[0].value).startswith("-") and \
-            any(k.arg == "nargs" and isinstance(k.value, ast.Constant) and k.value.value in ("*", "?") for k in c.keywords)
-
-    seen, todo, later, unmixed = set(), [ROOT / e for e in PY310_ENTRIES], [], []
+    seen, todo, later, unmixed, newer = set(), [ROOT / e for e in PY310_ENTRIES], [], [], []
     while todo:
         p = todo.pop()
         if p in seen:
             continue
         seen.add(p)
-        tree = ast.parse(p.read_text(), str(p), feature_version=(3, 10))
-        calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)]
-        if any(may_be_empty(c) for c in calls) and any(c.func.attr == "parse_args" for c in calls):
+        text = p.read_text()
+        tree = ast.parse(text, str(p), feature_version=(3, 10))
+        newer += [f"{p.relative_to(ROOT)}:{n}" for n in newer_fstrings(text)]
+        if unmixed_parser(tree):
             unmixed.append(str(p.relative_to(ROOT)))
         for n in module_level(tree):
             names = ([a.name for a in n.names] if isinstance(n, ast.Import)
@@ -1974,21 +2021,40 @@ def py310_closure() -> tuple:
                 todo += [q for q in [local(name.split(".")[0])] if q]
             if isinstance(n, ast.Constant) and isinstance(n.value, str) and re.fullmatch(r"tools/[\w.-]+", n.value):
                 q = ROOT / n.value
-                if q.is_file() and q.read_bytes().startswith(b"#!/usr/bin/env python3"):
+                if q.is_file() and (q.suffix == ".py" or q.read_bytes().startswith(b"#!/usr/bin/env python3")):
                     todo.append(q)
-    return seen, later, unmixed
+    return seen, later, unmixed, newer
 
 
 def case_py310(base) -> list:
+    parse = "P8: the monitor's tools and suites parse as python 3.10"
     try:
-        seen, later, unmixed = py310_closure()
-    except SyntaxError as e:
-        return [("P8: the monitor's tools and suites parse as python 3.10", False, f"{e.filename}:{e.lineno}: {e.msg}")]
-    return [("P8: the monitor's tools and suites import nothing at module level that python 3.10 lacks",
-             later == [] and ROOT / "tools/safecopy.py" in seen and ROOT / "tests/tools/test_policy.py" in seen,
-             f"{later}; {len(seen)} files"),
-            ("P8: an argparse positional that may be empty is parsed intermixed in the monitor's tools and suites",
-             unmixed == [] and ROOT / "tools/sigsum-monitor" in seen, f"{unmixed}")]
+        seen, later, unmixed, newer = py310_closure()
+    except (SyntaxError, tokenize.TokenError) as e:
+        return [(parse, False, f"{getattr(e, 'filename', '')}:{getattr(e, 'lineno', '')}: {e}")]
+    out = [(parse, newer == [], f"f-strings only 3.12 parses: {newer}"),
+           ("P8: the monitor's tools and suites import nothing at module level that python 3.10 lacks",
+            later == [] and ROOT / "tools/safecopy.py" in seen and ROOT / "tests/tools/test_policy.py" in seen
+            and ROOT / "tools/rebuild_attestation.py" in seen, f"{later}; {len(seen)} files"),
+           ("P8: an argparse positional that may be empty is parsed intermixed in the monitor's tools and suites",
+            unmixed == [] and ROOT / "tools/capture-ship" in seen, f"{unmixed}")]
+    # The two checks' clauses on sources of their own, so no tool is mutated.
+    head = "import argparse\nap = argparse.ArgumentParser()\nap.add_argument('cmd')\n"
+    for name, src, want in (
+            ("parse_known_args binds the same way", "ap.add_argument('a', nargs='*')\nap.parse_known_args()\n", True),
+            ("argparse.OPTIONAL is a nargs ?", "ap.add_argument('a', nargs=argparse.OPTIONAL)\nap.parse_args()\n", True),
+            ("allow: parse_intermixed_args is not flagged",
+             "ap.add_argument('a', nargs=argparse.ZERO_OR_MORE)\nap.parse_intermixed_args()\n", False)):
+        out.append((f"P8 intermixed: {name}", unmixed_parser(ast.parse(head + src)) is want, src))
+    for name, src, want in (
+            ("deny: a replacement field reusing the f-string's quote", 'x = f"{"a"}"\n', [1]),
+            ("deny: a backslash in a replacement field", "x = f\"{chr(10) + '\\n'}\"\n", [1]),
+            ("deny: a comment in a replacement field", 'x = f"""{1  # one\n}"""\n', [1]),
+            ("allow: the other quote, a triple-quoted f-string, a nested one",
+             "x = f\"{'a'}\" + f\"\"\"{\"b\"}\"\"\" + f\"{f'{1}'}\"\n", [])):
+        got = newer_fstrings(src)
+        out.append((f"P8 f-strings: {name}", got == want or not hasattr(tokenize, "FSTRING_START"), f"{src} {got}"))
+    return out
 
 
 def main() -> int:

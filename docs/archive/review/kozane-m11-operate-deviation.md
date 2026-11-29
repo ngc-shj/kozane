@@ -1347,3 +1347,155 @@ Each is fixed in Phase 2 by the slice named; none is deferred.
     parse_intermixed_args); nothing else in the tree hooks argparse
     (deploy-doc-intermixed). The targeted suites had left out the one suite
     that runs these tools' parsers from the docs.
+
+## Review round 5
+
+- T5-3: the phase guard's torn-down block, finish-before-teardown, the
+  state.json order check and the stand-in's submitter-key refusal had suite
+  lines but no check-selftest case. Added rehearse-phase-torn-down,
+  rehearse-phase-finish-first, rehearse-phase-state-order and
+  rehearse-standin-key.
+- F2: only passed phases were recorded, so a phase that failed partway
+  (a judge FAIL, or an exception after its first change) could run again
+  over what it had set aside. Run records `started: <phase>` in state.json
+  after the guard and before the phase changes anything; any phase but
+  teardown after a started phase that has not passed is refused with
+  "<phase> failed partway; next: teardown". teardown stays runnable after
+  any started phase, its own included. REHEARSE-CASES +5
+  (rehearse-phase-started, rehearse-phase-started-recorded).
+- F4: preflight matched swtpm's paths against the tree's rule text while
+  naming the installed include. It now reads the installed
+  /etc/apparmor.d/local/usr.bin.swtpm (under the seam's root), reports it
+  missing, or not this tree's text (host-check's predicate), and matches
+  the paths against what is installed. REHEARSE-CASES +4
+  (rehearse-preflight-apparmor-installed).
+- S2: hostspec's link exemption passed a root-owned link wherever it
+  pointed, and rglob does not descend linked directories. A link now
+  passes only when its resolved target lies inside the checked root (the
+  root itself counts as inside: it is checked with its parents) and the
+  target and its directories down to the root pass the same check.
+  parent_problems' callers use `/` as the root, so a linked parent's
+  target is checked too; component_problems refuses links before this.
+  CLIENT-SETUP-CASES +5 (tree-link-inside, tree-link-target-mode;
+  tree-link-mode's anchor moved).
+- T5-5: the qemu partition could run beside rest instances on one host,
+  where https-syn-flood and policy-proof-skipped fail under load. A host
+  load lock: rest instances share it (waiting), qemu takes it exclusive
+  without waiting and refuses naming its holder. Each host has its own.
+  SELFTEST-SPLIT-FIXTURES +4 (split-qemu-load).
+- T5-11: test_rehearse_dev_chain's steps had no timeout and the tree's
+  policy pin was restored only in a `finally`, which a killed run skips.
+  Each step now runs in a session of its own, killed after 1800 s into a
+  failing line; the pin is put back and checked (`--genesis-pin` against
+  the tracked file) before the chain as well as after it, so a killed
+  run's pin is repaired before the next chain reads the tree.
+  REHEARSE-DEV-CHAIN-CASES 8 → 9 (rehearse-dev-chain-pin).
+
+- **S1, the worker followed links the container left in build/
+  (Critical):** `git clean` keeps the ignored build/, which the container
+  writes, and the worker cp'd inputs.tar, truncated the run output, made
+  the log directory, cat'd status and log, read the run outputs for
+  `running` and appended stop's marker there on the host. A link planted
+  by the last run turned each into a write or read of any host file the
+  owner can reach (authorized_keys, the key directories). The host now
+  opens no path under build/: every one of those runs through
+  `docker exec` in the container, where host paths do not resolve, with
+  the values as positional arguments. start also restarts the container
+  before the checkout, ending what an ended run left behind. One deny case
+  per site, a link to a host file left untouched and unread
+  (worker-inputs-in-container, worker-out-in-container,
+  worker-log-in-container, worker-status-in-container,
+  worker-stop-in-container, worker-running-in-container). The suite's
+  docker stub runs each exec in the clone with the case's host directory
+  moved away, as the container would see it.
+- **F3, start's one-run check was not atomic (Minor):** two starts could
+  both pass `running` and check out over each other, and a failed
+  `docker exec -d` left an empty run output that blocked every start until
+  `stop`. start now holds a mkdir lock outside the clone, removed on exit
+  (worker-start-lock, worker-lock-released), and a failed launch appends
+  `SELFTEST-WORKER-END exec-failed` (worker-exec-failed-marker).
+- **S3, the container check covered privileged and mounts only (Minor):**
+  it now also requires what step 4's `docker run` makes: no added
+  capability, no host or shared pid/network/ipc namespace, user dev,
+  /dev/net/tun only, nothing unconfined (worker-cap-add, worker-pid-host,
+  worker-ns-host, worker-ns-container, worker-user-dev, worker-devices).
+  The unconfined clause lives in the inspect template the stub cannot
+  see; its fixture case is refused through the mount comparison
+  (worker-mount-set).
+- **S4, stdin had no bound, and a directory member wedged the next start
+  (Minor):** stdin is refused over 256 MiB (about 16 MB at M11), and the
+  extracted names are removed with `rm -rf` (worker-stdin-bound,
+  worker-stdin-rm-dir).
+- **T5-8, worker-noglob went red only through the suite's cwd (Minor):**
+  the suite runs the worker from a directory holding one file named like
+  the commit, so a globbed `*` becomes a valid commit and start succeeds.
+  SELFTEST-WORKER-CASES 29 → 49.
+- **The preemption fallback had no bound (F1, T5-4, Major):** any case
+  make stopped early, now or later, was rerun under `make -i` and passed
+  on its needle, although only the closing self-test's 13 had been
+  reviewed. The `(ignored)` clause proved little: the named suite's own
+  `|| exit 1` is an ignored error too. The fallback now applies only to a
+  case PREEMPTIBLE lists, and only when the line that stopped make starts
+  as the one it was reviewed with (six "make's error" cases: a `make: ***`
+  line, no FAIL line before it). Any other preempted case fails, naming
+  the line and asking for review; a PREEMPTIBLE name that is no case stops
+  the run before any case. The SELFTEST-CASE marker is unchanged: only
+  reviewed cases can pass preempted, and their line still says by what.
+  Red-proven on fixture copies, one mutant per clause (listing, line,
+  table names); the IGNORED pattern is now pinned against real
+  `make -i` output (T5-10).
+- **layer_problems (F5, T5-9, Minor):** `recipe()` read only the first
+  rule head naming a target; it now reads every head that names it,
+  multi-target heads included. Needles no single suite holds literally
+  were skipped silently (375 at 47924ca, checked by hand by the round 5
+  reviewer); they are now counted against LAYER_UNJUDGED_MAX, so a new one
+  stops the run until its layer is reviewed. The sixteen composed needles
+  this round added (test_monitorhost's P8 fixtures; the phase, link,
+  load-lock and worker container cases), all in pins, which runs each
+  suite that prints them, were reviewed and counted: 391. main()'s use of layer_problems now has a fixture.
+  Each clause red-proven by its own mutant (recipe heads, the cap, main's
+  wiring). CHECK-SELFTEST-FIXTURES 43 → 51.
+- **The P8 walk (T5-1, T5-2, T5-6, T5-7, Major/Minor):**
+  - it followed a `tools/<name>` constant only to a python3-shebang
+    script, so tools/rebuild_attestation.py, which sigsum-monitor loads by
+    path for receive-attestation, was never checked (`import tomllib`
+    there passed). It now follows `.py` modules too: 22 files
+    (monitor-py310-module);
+  - `ast.parse(feature_version=(3, 10))` accepts 3.12's f-strings
+    (PEP 701). A tokenize pass refuses a replacement field holding an
+    enclosing f-string's quote, a backslash or a comment, and 3.14's
+    t-strings; the "parse as python 3.10" line is now always printed
+    (monitor-py310-fstring, monitor-py310-syntax; each clause on fixture
+    sources: monitor-fstring-quote, -backslash, -comment);
+  - the intermixed check also takes parse_known_args and
+    `argparse.OPTIONAL`/`ZERO_OR_MORE` (monitor-intermixed-known,
+    -optional), proven on fixture sources, not tools; its reachability
+    anchor is capture-ship, the file it caught, instead of an entry point.
+- **verify_said (T5-12, Minor):** another unit's Permission-denied line
+  naming one of our unit files was dropped. Kept now
+  (monitor-verify-noise-file). MONITORHOST-CASES 206 → 215.
+- **S2's fix, at merge:** check_tree judged the tree's own parents against
+  the tree, so a link above it (a distribution's /home → /var/home) read
+  as "outside" and refused a sound tree. The parents are judged against /
+  again; the tops and files keep the tree as their root. Pinned by
+  test_client_setup's "allow: a tree reached through a link above it"
+  (red with the tree as the parents' root). CLIENT-SETUP-CASES 63 → 64.
+- **The worker's "unconfined" clause (S3, at merge):** a container with
+  `seccomp=unconfined`, `apparmor=unconfined`, `label=disable` or
+  `systempaths=unconfined` puts that option among the words the mount
+  comparison reads, so it is refused, with the mounts' message. The
+  worker suite's docker stub answers inspect from fixed text, so this
+  clause has no red-proof of its own.
+- **S1's exposure:** on the report the owner removed the session key's
+  line from both workers' authorized_keys, then found no link under either
+  clone's build/ (`find ~/kozane-selftest/clone/build -type l`, empty).
+  The key goes back only with the fixed worker installed.
+- **T5-12's fix and its siblings' cases:** dry over every case found
+  monitor-verify-noise-ours's anchor gone; its fixture named our unit as
+  both unit and file, so the case could not have shown the unit clause
+  alone, and now names another unit's file. The real run of
+  monitor-verify-noise-other then failed: its wider regex had one group,
+  and the file clause's `group(2)` raised before the needle. PREEMPTIBLE
+  refused that preemption as unreviewed, as it should; the mutant keeps
+  two groups. The sweep is the lesson: after changing a function, run for
+  real every case whose injection edits it, not only the new ones.

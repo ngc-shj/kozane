@@ -1795,6 +1795,7 @@ def log_cases(base: pathlib.Path) -> list:
         and [st[p].st_mode & 0o7777 for p in st] == [0o755, 0o644, 0o644, 0o644]
     def passed(log: pathlib.Path, phases: list):
         state = json.loads((log / "state.json").read_text())
+        state.pop("started", None)
         (log / "state.json").write_text(json.dumps({**state, "passed": phases}))
 
     def before(phase: str) -> list:
@@ -1808,7 +1809,16 @@ def log_cases(base: pathlib.Path) -> list:
             got.append(f"{phase}: {why}")
     passed(log, before("fence"))
     rerun = load(log, "upgrade")
+    passed(log, before("upgrade"))
+    load(log, "upgrade")
+    started = json.loads((log / "state.json").read_text()).get("started")
+    partway = load(log, "upgrade")
+    down = load(log, "teardown")
     passed(log, [])
+    out.append(("deny: a phase run again after it failed partway, naming teardown (F2)",
+                started == "upgrade" and partway == f"rehearse-deploy: upgrade failed partway; next: teardown (--log {log})",
+                f"{started!r} {partway}"))
+    out.append(("allow: teardown after a phase that failed partway", down == "", down))
     out.append(("allow: an untouched gateway log, the phases before each passed, passes every later gateway "
                 "phase's guards", shape and got == [], repr(got)))
     out.append(("deny: a phase whose log records it passed (C8's second upgrade)",
@@ -1883,6 +1893,15 @@ def order_cases(base: pathlib.Path) -> list:
     out.append(("allow: finish after teardown, and again", p("finish", down) == "", p("finish", down)))
     got = p("finish", up)
     out.append(("deny: finish before teardown", got == "finish: teardown has not passed; next: teardown", got))
+    got = [p(ph, up, "fence") for ph in ("fence", "below-floor")]
+    out.append(("deny: any phase but teardown after one that started and has not passed (F2)",
+                got == ["fence failed partway; next: teardown"] * 2, repr(got)))
+    got = [p("teardown", up, "fence"), p("teardown", up, "teardown"), p("fence", up, "upgrade"),
+           p("finish", down, "teardown")]
+    out.append(("allow: teardown after a phase that failed partway, or a teardown that did; the next phase after "
+                "the one started passed; finish once teardown passed", got == [""] * 4, repr(got)))
+    got = p("fence", up, "nonsense")
+    out.append(("deny: state.json's started phase not a phase", "is not a phase" in got, got))
     for name, bad in (("out of order", ["prepare", "upgrade"]), ("not a list", "prepare"),
                       ("teardown twice", ["prepare", "teardown", "teardown"]), ("a phase after teardown",
                                                                                ["prepare", "teardown", "gateway"])):
@@ -3261,6 +3280,9 @@ class FakeProbe:
     def tree(self):
         return self.bad.get("tree_text", "")
 
+    def apparmor(self):
+        return self.bad.get("apparmor", H.SWTPM_APPARMOR_TEXT)
+
     def reachable(self, name, port):
         return name != self.bad.get("net")
 
@@ -3319,6 +3341,11 @@ def prerequisite_cases(base: pathlib.Path) -> list:
              "earlier rehearsal"),
             ("the rehearsal's own VM still running", {"unit": RD.VM_UNIT}, f"{RD.VM_UNIT} is active"),
             ("the registry unreachable", {"net": "static.crates.io"}, "static.crates.io:443 cannot be reached"),
+            ("no swtpm AppArmor include installed (F4)", {"apparmor": None},
+             f"{H.SWTPM_APPARMOR_LOCAL} is missing; host-setup install-system writes"),
+            ("an installed swtpm AppArmor include from another commit (F4)",
+             {"apparmor": H.SWTPM_APPARMOR_TEXT + "/srv/extra r,\n"},
+             f"{H.SWTPM_APPARMOR_LOCAL} is not this tree's swtpm rules"),
             ("a tree a non-root user can write (C8's loopback)",
              {"tree_text": "monitorhost: refusing to run from a tree a non-root user can write:\n  /srv/kozane/build/x has "
                            "mode 0664"},
@@ -3336,6 +3363,12 @@ def prerequisite_cases(base: pathlib.Path) -> list:
     out.append(("allow: swtpm's AppArmor rules reach the prefix, N's root and production",
                 [RD.swtpm_unreached(r) for r in (PREFIX_, PREFIX_ + RD.N_ROOT, "")] == [[], [], []],
                 repr([RD.swtpm_unreached(r) for r in (PREFIX_, PREFIX_ + RD.N_ROOT, "")])))
+    stale = "".join(line + "\n" for line in H.SWTPM_APPARMOR_TEXT.splitlines() if "kozane-rehearsal" not in line)
+    got = problems(apparmor=stale)
+    out.append(("deny: prerequisites: an installed include that does not reach the prefix, though the tree's does (F4)",
+                len(got) == 11 and f"{H.SWTPM_APPARMOR_LOCAL} is not this tree's swtpm rules" in got[0]
+                and all(g.startswith(f"swtpm's AppArmor rules ({H.SWTPM_APPARMOR_LOCAL}) do not reach {PREFIX_}/")
+                        for g in got[1:]), repr(got)))
     for glob, path, want in (("/a/**/b", "/a/x/y/b", True), ("/a/*/b", "/a/x/y/b", False), ("/a/*/b", "/a//b", True),
                              ("/s{,.ctrl}", "/s.ctrl", True), ("/s{,.ctrl}", "/s.ctl", False), ("/a.b", "/axb", False)):
         got = bool(RD.apparmor_pattern(glob).fullmatch(path))
@@ -3347,6 +3380,12 @@ def prerequisite_cases(base: pathlib.Path) -> list:
     (root / "etc/passwd").write_text("root:x:0:0::/root:/bin/sh\n")
     (root / "etc/group").write_text("root:x:0:\n")
     real = RD.Probe(H.Seam(str(root), os.getuid()), None, (os.getuid(), os.getgid()))
+    missing = real.apparmor()
+    include = root / H.SWTPM_APPARMOR_LOCAL.lstrip("/")
+    include.parent.mkdir(parents=True)
+    include.write_text("# Ubuntu's empty include\n")
+    out.append(("allow: the probe reads swtpm's installed include under the root, None when it is missing (F4)",
+                missing is None and real.apparmor() == "# Ubuntu's empty include\n", f"{missing!r} {real.apparmor()!r}"))
     out.append(("allow: the loopback's account ids are free", real.accounts(PREFIX_) == "", real.accounts(PREFIX_)))
     for table, line, needle in (
             ("passwd", f"games:x:{RD.LOOP_UID_BASE + 2}:60::/:/bin/sh\n", f"/etc/passwd gives id "

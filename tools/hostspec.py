@@ -467,13 +467,24 @@ class TreeError(ValueError):
     pass
 
 
-def writable_by_others(path: pathlib.Path, seam: Seam, sticky_ok: bool) -> str | None:
+def writable_by_others(path: pathlib.Path, seam: Seam, sticky_ok: bool,
+                       root: pathlib.Path = pathlib.Path("/")) -> str | None:
     st = path.lstat()
     if st.st_uid not in (0, seam.trusted_uid):
         return f"{path} is owned by uid {st.st_uid}"
     # A link's own mode is always 0777 and grants nothing: who may replace
-    # it is its directory's question (U-Boot's tree holds links; C8).
+    # it is its directory's question (U-Boot's tree holds links; C8). What
+    # it leads to is checked: inside `root` (root itself included, checked
+    # with its parents), and down to there (round 5 S2).
     if stat.S_ISLNK(st.st_mode):
+        target = path.resolve()
+        if target != root and root not in target.parents:
+            return f"{path} is a link to {target}, outside {root}"
+        for q in [target, *target.parents]:
+            if q == root:
+                break
+            if os.path.lexists(q) and (why := writable_by_others(q, seam, sticky_ok, root)):
+                return f"{path} leads to {why}"
         return None
     mode = stat.S_IMODE(st.st_mode)
     if mode & 0o022 and not (sticky_ok and stat.S_ISDIR(st.st_mode) and mode & stat.S_ISVTX and st.st_uid == 0):
@@ -489,6 +500,7 @@ def check_tree(root: pathlib.Path, tops: list, files: list, seam: Seam, tool: st
     (its /tmp), where only an entry's owner or root can replace it."""
     problems = []
     for d in [*reversed(root.parents), root]:
+        # Judged against /: a link above the tree may lead outside it.
         why = writable_by_others(d, seam, sticky_ok=seam.seamed)
         if why:
             problems.append(why)
@@ -496,14 +508,14 @@ def check_tree(root: pathlib.Path, tops: list, files: list, seam: Seam, tool: st
         if not os.path.lexists(top):
             continue
         for p in [top, *top.rglob("*")]:
-            why = writable_by_others(p, seam, sticky_ok=False)
+            why = writable_by_others(p, seam, sticky_ok=False, root=root)
             if why:
                 problems.append(why)
     for b in files:
         for p in [b, *b.parents]:
             if p == root or root not in p.parents:
                 break
-            if os.path.lexists(p) and (why := writable_by_others(p, seam, sticky_ok=False)):
+            if os.path.lexists(p) and (why := writable_by_others(p, seam, sticky_ok=False, root=root)):
                 problems.append(why)
     if problems:
         raise TreeError(f"{tool}: refusing to run from a tree a non-root user can write:\n  "

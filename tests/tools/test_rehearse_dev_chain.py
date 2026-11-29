@@ -10,13 +10,17 @@ out: `kzc keygen` runs as root, so its entry and rp.pub are composed here
 as `client-setup export` composes them. The steps that need the host
 (provisioning, N's worktree, the rebuild) are not dev-chain steps.
 `prepare` pins the shipped policy build to the throwaway roster;
-`make policy-tool` puts the tree's pin back however the chain ends."""
+`make policy-tool` puts the tree's pin back however the chain ends, and
+before it starts, over what a killed run left (T5-11). Every step is
+bounded: a hung one is a failing line, not a hung layer."""
 
 import base64
 import importlib.machinery
 import importlib.util
 import json
+import os
 import pathlib
+import signal
 import subprocess
 import sys
 import tempfile
@@ -24,6 +28,35 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 RD = ROOT / "tools/rehearse-deploy"
 POLICY_SEAMS = ROOT / "build/rehearsal/policy-seams/release/policy"
+POLICY_BIN = ROOT / "build/policy/target/release/policy"
+TRACKED_PIN = ROOT / "tools/policy/genesis-roster.sha256"
+STEP_TIMEOUT_S = 1800
+
+
+def run(cmd: list, cwd=None) -> subprocess.CompletedProcess:
+    """`cmd` in a session of its own, killed with everything it started
+    after STEP_TIMEOUT_S (exit 124)."""
+    proc = subprocess.Popen([str(c) for c in cmd], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            cwd=cwd, start_new_session=True)
+    try:
+        stdout, stderr = proc.communicate(timeout=STEP_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        stdout, stderr = proc.communicate()
+        return subprocess.CompletedProcess(proc.args, 124, stdout, stderr + f"\ntimed out after {STEP_TIMEOUT_S} s\n")
+    return subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
+
+
+def restore_pin() -> str:
+    """The tree's shipped policy build put back on the tracked pin and
+    asked for it: "" when it carries it, else why not."""
+    r = run(["make", "-s", "-C", ROOT, "policy-tool"])
+    if r.returncode != 0:
+        return f"make policy-tool exited {r.returncode}: {(r.stdout + r.stderr).strip()[-2000:]}"
+    r = run([POLICY_BIN, "--genesis-pin"])
+    if r.returncode != 0 or r.stdout.strip() != TRACKED_PIN.read_text().strip():
+        return f"{POLICY_BIN} --genesis-pin: exit {r.returncode}, {r.stdout.strip()!r}, not the tracked pin"
+    return ""
 
 
 def rehearse_module():
@@ -35,8 +68,7 @@ def rehearse_module():
 
 
 def dev(work: pathlib.Path, step: str, **params) -> subprocess.CompletedProcess:
-    return subprocess.run([sys.executable, "-B", str(RD), "_dev", step, json.dumps({**params, "work": str(work)})],
-                          capture_output=True, text=True, cwd=work)
+    return run([sys.executable, "-B", RD, "_dev", step, json.dumps({**params, "work": str(work)})], cwd=work)
 
 
 def client_entry(work: pathlib.Path):
@@ -44,8 +76,10 @@ def client_entry(work: pathlib.Path):
     entry = work / "h/client-entry"
     entry.mkdir(mode=0o755, parents=True)
     (entry / "rp.pub").write_bytes(bytes([7]) * 524_160)
-    digest = subprocess.run([str(POLICY_SEAMS), "rp-digest", str(entry / "rp.pub")], capture_output=True, text=True,
-                            check=True).stdout.strip()
+    r = run([POLICY_SEAMS, "rp-digest", entry / "rp.pub"])
+    if r.returncode != 0:
+        raise RuntimeError(f"policy rp-digest exited {r.returncode}: {r.stderr.strip()[-2000:]}")
+    digest = r.stdout.strip()
     wg = base64.b64encode(bytes([9]) * 32).decode()
     (entry / "entry.txt").write_text(f"# client-setup export: this client's peers.toml entry (kzc keygen's)\n"
                                      f"# rp_digest = {digest}\n"
@@ -55,10 +89,10 @@ def client_entry(work: pathlib.Path):
 def chain(base: pathlib.Path) -> list:
     work = base / "work"
     (work / "node").mkdir(mode=0o700, parents=True)
-    r = subprocess.run([sys.executable, "-B", str(ROOT / "tools/nodehost"), "template", str(work / "node"),
-                        "--outside-ip", "192.0.2.20", "--router-mac", "02:00:00:00:20:13", "--inside-prefix",
-                        "10.98.0.0/24", "--inside-ip", "10.98.0.1", "--backend", "10.98.0.2:8080", "--backend-mac",
-                        "02:00:00:00:98:02"], capture_output=True, text=True)
+    r = run([sys.executable, "-B", ROOT / "tools/nodehost", "template", work / "node",
+             "--outside-ip", "192.0.2.20", "--router-mac", "02:00:00:00:20:13", "--inside-prefix",
+             "10.98.0.0/24", "--inside-ip", "10.98.0.1", "--backend", "10.98.0.2:8080", "--backend-mac",
+             "02:00:00:00:98:02"])
     if r.returncode != 0:
         return [("allow: nodehost template for the chain's node", False, r.stdout + r.stderr)]
     steps = [
@@ -108,15 +142,23 @@ def chain(base: pathlib.Path) -> list:
 def main() -> int:
     bad, count = 0, 0
     try:
+        # A run killed mid-chain (check-selftest's timeout) left the pin
+        # behind; it is put back here, before the chain reads the tree.
+        why = restore_pin()
+        print(f"{'FAIL' if why else 'ok  '} allow: the tree's shipped policy build carries the tracked pin before the "
+              "chain" + (f"\n  {why}" if why else ""))
+        if why:
+            return 1
+        count += 1
         with tempfile.TemporaryDirectory(prefix="rehearse-dev-") as d:
             for name, ok, text in chain(pathlib.Path(d)):
                 bad += not ok
                 count += 1
                 print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f"\n  {text.strip()[-2000:]}"))
     finally:
-        r = subprocess.run(["make", "-s", "-C", str(ROOT), "policy-tool"], capture_output=True, text=True)
-        if r.returncode != 0:
-            print(f"FAIL make policy-tool after the chain\n  {(r.stdout + r.stderr).strip()[-2000:]}")
+        why = restore_pin()
+        if why:
+            print(f"FAIL the tree's shipped policy build after the chain\n  {why}")
             return 1
     print(f"REHEARSE-DEV-CHAIN-CASES {count}")
     return 1 if bad else 0

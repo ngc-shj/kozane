@@ -265,6 +265,11 @@ CASES_FOR_GATE = {
              "rehearse-dev-git-mount", "rehearse-console-floor",
              # C8's first rehearsal: each phase once, in order.
              "rehearse-phase-rerun", "rehearse-phase-order", "rehearse-phase-recorded", "rehearse-phase-run-asks",
+             # Review round 5: the phase guard's other refusals, a phase that
+             # failed partway, the installed AppArmor include, a link's target.
+             "rehearse-phase-torn-down", "rehearse-phase-finish-first", "rehearse-phase-state-order",
+             "rehearse-standin-key", "rehearse-phase-started", "rehearse-phase-started-recorded",
+             "rehearse-preflight-apparmor-installed", "tree-link-inside", "tree-link-target-mode",
              # C8's second rehearsal: N's swtpm denied by AppArmor under n-root.
              "rehearse-n-root-apparmor", "rehearse-preflight-apparmor", "rehearse-apparmor-star",
              # C8's third rehearsal: N+1's boot after N's names slot A RolledBack.
@@ -279,7 +284,9 @@ CASES_FOR_GATE = {
              # C8's seventh rehearsal: U-Boot's tree as root unpacked it.
              "uboot-tar-modes", "tree-link-mode", "rehearse-preflight-tree",
              # C8 leg 8: the monitor suites on ul9c's python 3.10.
-             "monitor-py310-import", "monitor-py310-intermixed", "deploy-doc-intermixed", "monitor-verify-noise-ours", "monitor-verify-noise-other",
+             "monitor-py310-import", "monitor-py310-intermixed", "deploy-doc-intermixed",
+             # Review 5: the P8 walk's and verify_said's clauses.
+             "monitor-py310-fstring", "monitor-py310-syntax", "monitor-py310-module", "monitor-fstring-quote", "monitor-fstring-backslash", "monitor-fstring-comment", "monitor-intermixed-known", "monitor-intermixed-optional", "monitor-verify-noise-file", "monitor-verify-noise-ours", "monitor-verify-noise-other",
              # M11 plan C8: legs 2-5 and 7, and their prefix modes.
              "rehearse-below-floor-console", "rehearse-below-floor-accepted", "rehearse-below-floor-finding", "rehearse-reanchor-gap",
              "rehearse-reanchor-at", "rehearse-reanchor-after", "rehearse-reanchor-discontinuity", "rehearse-rebuild-result",
@@ -406,6 +413,12 @@ CASES_FOR_GATE = {
              "worker-commit-hex", "worker-partition", "worker-instance-bound", "worker-noglob",
              "worker-unprivileged", "worker-mount-set", "worker-plain-members", "worker-one-run",
              "worker-clean", "worker-checkout-force", "worker-stop-marks", "split-choose-exact", "split-pack-image",
+             "split-qemu-load",
+             # M11 review 5: build/ only inside the container, the container's whole setup, one start, stdin.
+             "worker-cap-add", "worker-pid-host", "worker-ns-host", "worker-ns-container", "worker-user-dev", "worker-devices",
+             "worker-inputs-in-container", "worker-out-in-container", "worker-log-in-container", "worker-status-in-container",
+             "worker-stop-in-container", "worker-running-in-container", "worker-start-lock", "worker-lock-released",
+             "worker-exec-failed-marker", "worker-stdin-bound", "worker-stdin-rm-dir",
              # M11 plan D5: audit-verify --fresh-boot, reanchor's mode.
              "audit-verify-fresh-srk", "audit-verify-fresh-reset", "audit-verify-fresh-seq0",
              "pins-shipped-after-suites", "release-file-truncated", "policy-tool-key-only-with-proofs", "policy-tool-proof-replaced", "audit-verify-logged-interleave",
@@ -513,7 +526,7 @@ CASES_FOR_GATE = {
     "ct-shape": {"ct-shape", "ct-identity", "verus-erasure", "tls-identity", "stage-run-init", "stage-callee-boot-stop"},
     # M9 plan C7, I7.2 (deviation D-16): the initiator's residue cases.
     # M10 plan C7: the differential oracle and the test log's own checks.
-    "transparency": {"rehearse-dev-floor-peers", "rehearse-reprovision-ledger", "rehearse-rebuilder-key", "rehearse-rebuilder-enrol", "safecopy-total", "safecopy-depth", "nodehost-retire-seq", "nodehost-retire-match", "nodehost-retire-match-commit", "nodehost-retire-current", "nodehost-retire-gate", "nodehost-retire-signature", "monitor-rebuild-identity", "monitor-rebuild-acked", "monitor-rebuild-commit", "monitor-rebuild-same-submitter", "monitor-rebuild-domain", "monitor-rebuild-ct-counted", "monitor-rebuild-ct-fail-finding", "monitor-rebuild-ct-unknown", "monitor-rebuild-wire-proof", "monitor-rebuild-go-proof", "monitor-rebuild-leaf-accounted", "monitor-rebuild-unaccounted-removed", "monitor-rebuild-watched", "monitor-unrebuilt-edge", "monitor-unrebuilt-raised", "monitor-rebuild-mismatch-finding", "monitor-rebuild-mismatch-counted", "monitor-rebuilder-fingerprint", "rebuild-domain-python", "submit-rebuild-unchecked", "transparency-r-check", "transparency-sigsum-version", "transparency-test-policy",
+    "transparency": {"rehearse-dev-floor-peers", "rehearse-reprovision-ledger", "rehearse-dev-chain-pin", "rehearse-rebuilder-key", "rehearse-rebuilder-enrol", "safecopy-total", "safecopy-depth", "nodehost-retire-seq", "nodehost-retire-match", "nodehost-retire-match-commit", "nodehost-retire-current", "nodehost-retire-gate", "nodehost-retire-signature", "monitor-rebuild-identity", "monitor-rebuild-acked", "monitor-rebuild-commit", "monitor-rebuild-same-submitter", "monitor-rebuild-domain", "monitor-rebuild-ct-counted", "monitor-rebuild-ct-fail-finding", "monitor-rebuild-ct-unknown", "monitor-rebuild-wire-proof", "monitor-rebuild-go-proof", "monitor-rebuild-leaf-accounted", "monitor-rebuild-unaccounted-removed", "monitor-rebuild-watched", "monitor-unrebuilt-edge", "monitor-unrebuilt-raised", "monitor-rebuild-mismatch-finding", "monitor-rebuild-mismatch-counted", "monitor-rebuilder-fingerprint", "rebuild-domain-python", "submit-rebuild-unchecked", "transparency-r-check", "transparency-sigsum-version", "transparency-test-policy",
                      # Review T1: one per C1 check the oracle reaches.
                      "c1-subgroup-counted", "c1-all-threshold", "submit-release-unchecked", "submit-seams-partial", "submit-release-copy", "c1-unknown-log", "c1-submitter-mismatch", "c1-leaf-signature", "c1-tree-head-signature", "c1-bad-cosignature-counted", "c1-unknown-witness-counted", "c1-quorum", "c1-index-range", "c1-root", "c1-small-order-key", "c1-duplicate-cosignature", "c1-too-many-nodes", "c1-uppercase-hex", "c1-path-length",
                      "transparency-submit-inside-repo",
@@ -702,40 +715,62 @@ def gate_problems(gates: list, extra=EXTRA_GATES, cases_for_gate=None, cases=Non
 
 
 def recipe(text: str, target: str) -> str:
-    """The recipe lines of `target`'s rule, as make reads them."""
+    """The recipe lines of every rule naming `target`, as make reads them:
+    a head may name several targets, and a target's prerequisites-only
+    line may come before its recipe's (review 5, F5)."""
     lines, out = text.splitlines(), []
-    heads = [i for i, l in enumerate(lines) if not l.startswith("\t") and re.match(rf"{re.escape(target)}\s*:(?!=)", l)]
-    for line in lines[heads[0] + 1:] if heads else []:
-        if not line.strip() or line.startswith("#"):
+    for i, head in enumerate(lines):
+        m = re.match(r"([^\s:#=][^:=]*):(?!=)", head)
+        if not m or target not in m.group(1).split():
             continue
-        if not line.startswith("\t"):
-            break
-        out.append(line)
+        for line in lines[i + 1:]:
+            if not line.strip() or line.startswith("#"):
+                continue
+            if not line.startswith("\t"):
+                break
+            out.append(line)
     return "\n".join(out)
 
 
-def layer_problems(cases=None, makefile: str = "", suites=None) -> list:
+# `FAIL <text>` needles no single suite holds literally (composed at run
+# time), reviewed by hand at review 5: a new one is reviewed, then counted.
+LAYER_UNJUDGED_MAX = 391
+
+
+def layer_problems(cases=None, makefile: str = "", suites=None, unjudged_max=None) -> list:
     """Cases whose needle no target they run can print: a `FAIL <text>`
     needle found in exactly one tests/tools suite needs that suite in the
     recipe of a case target or its prerequisites (two review(3) cases
     named pins for a test_sigsum_monitor needle, which transparency runs,
-    and passed nothing until the closing self-test)."""
+    and passed nothing until the closing self-test). Needles with no
+    single owner are counted against LAYER_UNJUDGED_MAX."""
+    unjudged_max = LAYER_UNJUDGED_MAX if unjudged_max is None else unjudged_max
     cases = CASES if cases is None else cases
     makefile = makefile or (ROOT / "Makefile").read_text()
     if suites is None:
         suites = {str(p.relative_to(ROOT)): p.read_text(errors="replace") for p in (ROOT / "tests/tools").glob("*.py")}
     deps = rule_prerequisites(makefile)
-    problems = []
+    problems, unjudged = [], []
     for name, (targets, _, needle) in cases.items():
         if not isinstance(needle, str) or not needle.startswith("FAIL "):
             continue
         owners = [rel for rel, body in suites.items() if needle[len("FAIL "):] in body]
         if len(owners) != 1:
+            unjudged.append(name)
             continue
         run = "\n".join(recipe(makefile, t) for t in closure(list(targets), deps))
         if owners[0] not in run:
             problems.append(f"selftest: {name}'s needle is {owners[0]}'s, which {targets} do not run")
+    if len(unjudged) > unjudged_max:
+        problems.append(f"selftest: {len(unjudged)} FAIL needles have no single suite owner, more than the "
+                        f"{unjudged_max} reviewed (LAYER_UNJUDGED_MAX): review the new ones' layers, then raise it")
     return problems
+
+
+def preemptible_problems(cases=None) -> list:
+    """PREEMPTIBLE names that are no case."""
+    cases = CASES if cases is None else cases
+    return [f"selftest: PREEMPTIBLE names {n}, no case" for n in sorted(set(PREEMPTIBLE) - set(cases))]
 
 
 def check_gates(text: str = "") -> list:
@@ -6415,8 +6450,8 @@ CASES = {
         t, "tools/rehearse-deploy", 'N_ROOT = "/kozane-rehearsal-n"\n', 'N_ROOT = "/n-root"\n'),
         "FAIL allow: swtpm's AppArmor rules reach the prefix, N's root and production"),
     "rehearse-preflight-apparmor": (["pins"], lambda t: edit(
-        t, "tools/rehearse-deploy", "            for root in (prefix, prefix + N_ROOT) for path in swtpm_unreached(root)]",
-        "            for root in () for path in swtpm_unreached(root)]"),
+        t, "tools/rehearse-deploy", '"it" for root in (prefix, prefix + N_ROOT) for path in swtpm_unreached(root, rules)]',
+        '"it" for root in () for path in swtpm_unreached(root, rules)]'),
         "FAIL deny: prerequisites: N's root where swtpm's AppArmor rules do not reach (C8's below-floor)"),
     "rehearse-apparmor-star": (["pins"], lambda t: edit(
         t, "tools/rehearse-deploy", '            out.append("[^/]*")', '            out.append(".*")'),
@@ -6459,17 +6494,45 @@ CASES = {
         t, "Makefile", "tar --no-same-owner --no-same-permissions -xjf", "tar -xjf"),
         "FAIL script: U-Boot's source unpacks with this host's owner and umask, root or not"),
     "tree-link-mode": (["pins"], lambda t: edit(
-        t, "tools/hostspec.py", "    if stat.S_ISLNK(st.st_mode):\n        return None\n", ""),
+        t, "tools/hostspec.py", "    if stat.S_ISLNK(st.st_mode):\n        target = path.resolve()\n",
+        "    if False:\n        target = path.resolve()\n"),
         "FAIL allow: a link in the tree, whatever its own mode"),
     "monitor-verify-noise-ours": (["pins"], lambda t: edit(
-        t, "tests/tools/test_monitorhost.py", "\n                    and m.group(1) not in ours)]\n", ")]\n"),
+        t, "tests/tools/test_monitorhost.py", " and m.group(1) not in ours and pathlib", " and pathlib"),
         "FAIL T47 deny: the same report against one of ours is kept"),
     "monitor-verify-noise-other": (["pins"], lambda t: edit(
-        t, "tests/tools/test_monitorhost.py", r'r"(\S+): Failed to open (/\S+): Permission denied"', r'r"(\S+): .*"'),
+        t, "tests/tools/test_monitorhost.py", r'r"(\S+): Failed to open (/\S+): Permission denied"', r'r"(\S+): (.*)"'),
         "FAIL T47 deny: anything else another unit is reported for is kept"),
     "monitor-py310-import": (["pins"], lambda t: edit(
         t, "tools/safecopy.py", "import os\nimport pathlib\nimport stat\n", "import os\nimport pathlib\nimport stat\nimport tomllib\n"),
         "FAIL P8: the monitor's tools and suites import nothing at module level that python 3.10 lacks"),
+    "monitor-py310-fstring": (["pins"], lambda t: edit(
+        t, "tools/safecopy.py", "import os\nimport pathlib\nimport stat\n", 'import os\nimport pathlib\nimport stat\n_X = f"{"a"}"\n'),
+        "FAIL P8: the monitor's tools and suites parse as python 3.10"),
+    "monitor-py310-syntax": (["pins"], lambda t: edit(
+        t, "tools/safecopy.py", "import os\nimport pathlib\nimport stat\n", "import os\nimport pathlib\nimport stat\ntype _X = int\n"),
+        "FAIL P8: the monitor's tools and suites parse as python 3.10"),
+    "monitor-py310-module": (["pins"], lambda t: edit(
+        t, "tools/rebuild_attestation.py", "\nimport re\n", "\nimport re\nimport tomllib\n"),
+        "FAIL P8: the monitor's tools and suites import nothing at module level that python 3.10 lacks"),
+    "monitor-fstring-quote": (["pins"], lambda t: edit(
+        t, "tests/tools/test_monitorhost.py", "(any(q in s for q in enclosing) or kind", "(False or kind"),
+        "FAIL P8 f-strings: deny: a replacement field reusing the f-string's quote"),
+    "monitor-fstring-backslash": (["pins"], lambda t: edit(
+        t, "tests/tools/test_monitorhost.py", '\n                            or (kind != tokenize.OP and "\\\\" in s)):', "):"),
+        "FAIL P8 f-strings: deny: a backslash in a replacement field"),
+    "monitor-fstring-comment": (["pins"], lambda t: edit(
+        t, "tests/tools/test_monitorhost.py", " or kind == tokenize.COMMENT\n", "\n"),
+        "FAIL P8 f-strings: deny: a comment in a replacement field"),
+    "monitor-intermixed-known": (["pins"], lambda t: edit(
+        t, "tests/tools/test_monitorhost.py", 'c.func.attr in ("parse_args", "parse_known_args")', 'c.func.attr in ("parse_args",)'),
+        "FAIL P8 intermixed: parse_known_args binds the same way"),
+    "monitor-intermixed-optional": (["pins"], lambda t: edit(
+        t, "tests/tools/test_monitorhost.py", 'v.attr in ("OPTIONAL", "ZERO_OR_MORE"))', 'v.attr in ())'),
+        "FAIL P8 intermixed: argparse.OPTIONAL is a nargs ?"),
+    "monitor-verify-noise-file": (["pins"], lambda t: edit(
+        t, "tests/tools/test_monitorhost.py", " and pathlib.PurePath(m.group(2)).name not in ours)]", ")]"),
+        "FAIL T47 deny: another unit's report of our file is kept"),
     "deploy-doc-intermixed": (["pins"], lambda t: edit(
         t, "tests/tools/test_deploy_doc.py", 'PARSE_CALLS = ("parse_args", "parse_intermixed_args")',
         'PARSE_CALLS = ("parse_args",)'),
@@ -6509,6 +6572,47 @@ CASES = {
         t, "tools/rehearse-deploy", "            if why:\n                raise Refused",
         "            if False:\n                raise Refused"),
         "FAIL deny: a phase whose log records it passed (C8's second upgrade)"),
+    "rehearse-phase-torn-down": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '    if "teardown" in passed:\n        if phase == "finish":',
+        '    if False:\n        if phase == "finish":'),
+        "FAIL deny: a phase after teardown"),
+    "rehearse-phase-finish-first": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '    if phase == "finish":\n        return "finish: teardown has not passed',
+        '    if False:\n        return "finish: teardown has not passed'),
+        "FAIL deny: finish before teardown"),
+    "rehearse-phase-state-order": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", "core != list(ORDER[:len(core)]) or ", ""),
+        "FAIL deny: state.json's passed phases out of order"),
+    "rehearse-standin-key": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", "    if signer is None:\n", "    if False:\n"),
+        "FAIL deny: a stand-in key that is no rehearsal submitter key"),
+    "rehearse-phase-started": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy",
+        '    if started is not None and started not in passed:\n        return f"{started} failed partway; next: teardown"\n',
+        ""),
+        "FAIL deny: a phase run again after it failed partway, naming teardown (F2)"),
+    "rehearse-phase-started-recorded": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '            self.state["started"] = phase\n            self.save()\n', ""),
+        "FAIL deny: a phase run again after it failed partway, naming teardown (F2)"),
+    "rehearse-preflight-apparmor-installed": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", "    rules = p.apparmor()\n", "    rules = H.SWTPM_APPARMOR_TEXT\n"),
+        "FAIL deny: prerequisites: an installed swtpm AppArmor include from another commit (F4)"),
+    "tree-link-inside": (["pins"], lambda t: edit(
+        t, "tools/hostspec.py", "        if target != root and root not in target.parents:\n", "        if False:\n"),
+        "FAIL deny: a link to a file outside the tree"),
+    "tree-link-target-mode": (["pins"], lambda t: edit(
+        t, "tools/hostspec.py",
+        '            if os.path.lexists(q) and (why := writable_by_others(q, seam, sticky_ok, root)):\n'
+        '                return f"{path} leads to {why}"\n', ""),
+        "FAIL deny: a link to a group-writable file in the tree, outside the checked tops"),
+    "split-qemu-load": (["pins"], lambda t: edit(
+        t, "tools/selftest-split", '    "qemu": (("host", True, False), ("load", False, False)),\n',
+        '    "qemu": (("host", True, False),),\n'),
+        "FAIL locks: qemu beside a running rest refuses, naming rest"),
+    "rehearse-dev-chain-pin": (["transparency"], lambda t: edit(
+        t, "tests/tools/test_rehearse_dev_chain.py", 'r = run(["make", "-s", "-C", ROOT, "policy-tool"])',
+        'r = run(["make", "-s", "-C", ROOT, "release-tool"])'),
+        "FAIL the tree's shipped policy build after the chain"),
     "rehearse-real-submit": (["pins"], lambda t: edit(
         t, 'tools/sigsum-submit', 'sigsum-submit: proof for message',
         'sigsum-submit: the proof of message'),
@@ -6671,19 +6775,102 @@ CASES = {
         'set -eu\n'),
         'FAIL deny: a glob as the commit'),
     "worker-unprivileged": (["pins"], lambda t: edit(
-        t, 'tools/selftest-worker', '\t[ "$privileged" = false ] && [ "$got" = "$want " ] \\\n',
-        '\t[ "$got" = "$want " ] \\\n'),
+        t, 'tools/selftest-worker', '\t[ "$1" = false ] && ',
+        '\t'),
         'FAIL deny: a privileged container'),
     "worker-mount-set": (["pins"], lambda t: edit(
-        t, 'tools/selftest-worker', '\t[ "$privileged" = false ] && [ "$got" = "$want " ] \\\n',
-        '\t[ "$privileged" = false ] \\\n'),
+        t, 'tools/selftest-worker', '\t[ "$got" = "$want " ] \\\n',
+        '\ttrue \\\n'),
         'FAIL deny: a container with the docker socket mounted'),
+    # M11 review 5 (S3): the rest of the setup's `docker run`.
+    "worker-cap-add": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', ' [ "$2" = caps:0 ] &&',
+        ''),
+        'FAIL deny: a container with an added capability'),
+    "worker-pid-host": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', ' [ "$3" = pid: ] &&',
+        ''),
+        "FAIL deny: a container in the host's pid namespace"),
+    "worker-ns-host": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', 'case "$ns" in *:host|*:container:*) die',
+        'case "$ns" in *:container:*) die'),
+        "FAIL deny: a container on the host's network"),
+    "worker-ns-container": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', 'case "$ns" in *:host|*:container:*) die',
+        'case "$ns" in *:host) die'),
+        "FAIL deny: a container on another container's network"),
+    "worker-user-dev": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', ' && [ "$6" = user:dev ]',
+        ''),
+        'FAIL deny: a container running as root'),
+    "worker-devices": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', '\t\t&& [ "$7" = devices:/dev/net/tun:/dev/net/tun:rwm, ] \\\n',
+        '\t\t&& true \\\n'),
+        'FAIL deny: a container with another device'),
+    # M11 review 5 (S1): each build/ operation back on the host, where a
+    # link the container left there reaches a host file.
+    "worker-inputs-in-container": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker',
+        '\tin_container \'mkdir -p "$1" && rm -f build/selftest-inputs.tar "$2" && cat > build/selftest-inputs.tar && : > "$2"\' \\\n'
+        '\t\t"$logs" "$out" < "$in/inputs.tar" || die "cannot copy inputs.tar into $container"\n',
+        '\tmkdir -p "$clone/$logs"\n\tcp "$in/inputs.tar" "$clone/build/selftest-inputs.tar"\n'
+        '\tin_container \': > "$1"\' "$out" </dev/null\n'),
+        'FAIL deny: start writes no host file through a link at build/selftest-inputs.tar'),
+    "worker-out-in-container": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', '\tin_container \'mkdir -p "$1" && rm -f',
+        '\thost() { s=$1; shift; (cd "$clone" && sh -c "$s" sh "$@"); }\n\thost \'mkdir -p "$1" && rm -f'),
+        'FAIL deny: start creates nothing through a link at build/st-<commit>'),
+    "worker-log-in-container": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', '\tin_container \'[ -f "$1" ] || exit 3; cat "$1"\'',
+        '\thost() { s=$1; shift; (cd "$clone" && sh -c "$s" sh "$@"); }\n\thost \'[ -f "$1" ] || exit 3; cat "$1"\''),
+        "FAIL deny: log reads no host file through a link at an instance's log"),
+    "worker-status-in-container": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', '\tin_container \'\n\t\tfor out in build/st-"$1"/*-run.out; do\n',
+        '\thost() { s=$1; shift; (cd "$clone" && sh -c "$s" sh "$@"); }\n\thost \'\n\t\tfor out in build/st-"$1"/*-run.out; do\n'),
+        'FAIL deny: status reads no host file through a link at a run output'),
+    "worker-stop-in-container": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker',
+        '\tin_container \'\n\t\tfor out in build/st-*/*-run.out; do\n\t\t\t[ -f "$out" ] || continue\n'
+        '\t\t\ttail -n 1 "$out" | grep -q "^SELFTEST-WORKER-END " || echo',
+        '\thost() { s=$1; shift; (cd "$clone" && sh -c "$s" sh "$@"); }\n'
+        '\thost \'\n\t\tfor out in build/st-*/*-run.out; do\n\t\t\t[ -f "$out" ] || continue\n'
+        '\t\t\ttail -n 1 "$out" | grep -q "^SELFTEST-WORKER-END " || echo'),
+        'FAIL deny: stop appends to no host file through a link at a run output'),
+    "worker-running-in-container": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker',
+        '\tin_container \'\n\t\tfor out in build/st-*/*-run.out; do\n\t\t\t[ -f "$out" ] || continue\n'
+        '\t\t\ttail -n 1 "$out" | grep -q "^SELFTEST-WORKER-END " || {',
+        '\thost() { s=$1; shift; (cd "$clone" && sh -c "$s" sh "$@"); }\n'
+        '\thost \'\n\t\tfor out in build/st-*/*-run.out; do\n\t\t\t[ -f "$out" ] || continue\n'
+        '\t\t\ttail -n 1 "$out" | grep -q "^SELFTEST-WORKER-END " || {'),
+        'FAIL deny: a link at a run output is no run; start reads no host file'),
+    # M11 review 5 (F3, S4): one start at a time, a failed launch, stdin.
+    "worker-start-lock": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', '\tmkdir "$dir/lock" 2>/dev/null || die "another start is under way ($dir/lock)"\n',
+        ''),
+        'FAIL deny: a start while another holds the lock'),
+    "worker-lock-released": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', '\ttrap \'rmdir "$dir/lock"\' EXIT\n',
+        ''),
+        'FAIL allow: a start after one that died, its lock gone'),
+    "worker-exec-failed-marker": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', '|| { in_container \'echo "SELFTEST-WORKER-END exec-failed" >> "$1"\' "$out" </dev/null; die',
+        '|| { die'),
+        'FAIL allow: a start after one whose launch failed'),
+    "worker-stdin-bound": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', '\t[ $(wc -c < "$in/payload.tar") -le $cap ] || die "stdin is over $cap bytes"\n',
+        ''),
+        'FAIL deny: stdin over 256 MiB'),
+    "worker-stdin-rm-dir": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', 'rm -rf "$in/payload.tar"',
+        'rm -f "$in/payload.tar"'),
+        'FAIL allow: a start after a stdin whose bundle was a directory'),
     "worker-plain-members": (["pins"], lambda t: edit(
         t, 'tools/selftest-worker', '\t\t[ -n "$(find "$in/$f" -prune -type f -links 1)" ] || die "$f in stdin is no plain file"\n',
         '\t\t:\n'),
         'FAIL deny: a link member in stdin'),
     "worker-one-run": (["pins"], lambda t: edit(
-        t, 'tools/selftest-worker', 'tail -n 1 "$out" | grep -q \'^SELFTEST-WORKER-END \' || { set -f; echo "$out"; return 0; }',
+        t, 'tools/selftest-worker', 'tail -n 1 "$out" | grep -q "^SELFTEST-WORKER-END " || { echo "$out"; exit 0; }',
         'true'),
         'FAIL deny: a start while a run has not ended'),
     "worker-clean": (["pins"], lambda t: edit(
@@ -7045,7 +7232,7 @@ def run_case(name: str) -> bool:
     out = run_make(tree, *targets)
     text = gate_text(tree, name, out)
     found = needle_found(needle, text)
-    preempted = ""
+    preempted = unreviewed = ""
     if out.returncode == TIMED_OUT:
         ok = False
     elif name in EXPECT_SUCCESS:
@@ -7057,14 +7244,19 @@ def run_case(name: str) -> bool:
         # control must still print its needle.
         preempted = next(iter(re.findall(r"(?m)^FAIL[ \[][^\n]*", text)
                               + re.findall(r"(?m)^make(?:\[\d+\])?: \*\*\* [^\n]*", text)), "")[:200]
-        out = run_make(tree, *targets, keep_going=True)
-        text = gate_text(tree, name, out)
-        found = needle_found(needle, text)
-        ok = out.returncode != TIMED_OUT and found and IGNORED.search(out.stdout + out.stderr) is not None
+        # Only a reviewed case, stopped by the line it was reviewed with.
+        if name in PREEMPTIBLE and re.match(PREEMPTIBLE[name], preempted):
+            out = run_make(tree, *targets, keep_going=True)
+            text = gate_text(tree, name, out)
+            found = needle_found(needle, text)
+            ok = out.returncode != TIMED_OUT and found and IGNORED.search(out.stdout + out.stderr) is not None
+        else:
+            ok = False
+            unreviewed = "; PREEMPTIBLE does not list this case with that line: review the case, then list it"
     else:
         ok = out.returncode != 0 and found
     print(f"{'ok  ' if ok else 'FAIL'} {name}: exit={out.returncode} needle={needle!r} found={found}"
-          + (f" preempted by {preempted!r}" if preempted else ""))
+          + (f" preempted by {preempted!r}" if preempted else "") + unreviewed)
     if not ok:
         # The gate logs follow make's own output in `text`, so its tail can be
         # all unit-test noise (as integration-count's first long-run failure
@@ -7078,6 +7270,24 @@ def run_case(name: str) -> bool:
 
 # make -i's report of a failed recipe line it went past (C locale).
 IGNORED = re.compile(r"(?m)^make(?:\[\d+\])?: \[[^\n]*\] Error \d+ \(ignored\)$")
+
+# The cases a control earlier in their gate stops before their own (the
+# closing self-test, M11), each with the start of the line that stops it:
+# each was reviewed for a needle its preemptor cannot print. Any other
+# preempted case, or one of these stopped by another line, fails until
+# reviewed (review 5, F1/T5-4).
+MAKE_STOP = r"make(?:\[\d+\])?: \*\*\* "
+PREEMPTIBLE = {
+    "i1-1-drift": MAKE_STOP, "swtpm-key": MAKE_STOP, "ops-doc-slot-argument": MAKE_STOP,
+    "keyhost-docker-by-id": MAKE_STOP, "rotate-floor-ignored": MAKE_STOP, "rotate-empty-datagram": MAKE_STOP,
+    "ops-doc-monitor-count-source": re.escape("FAIL allow: the pinned cut transcript is what its producer prints now"),
+    "policy-tool-messages-short": re.escape("FAIL real_cases: AssertionError: CAUSE accounting - accounting: "),
+    "pins-shipped-after-suites": re.escape("FAIL deny: --x and --docker with the shipped release build"),
+    "rebuild-sig-unchecked": re.escape("FAIL verify deny: a signature with one byte changed"),
+    "rehearse-real-x-verify": re.escape("FAIL verify refuses a release_seq other than the source's"),
+    "safecopy-truncates": re.escape("FAIL install-ship deny S10: --island-host-key naming a key file past 4096 bytes"),
+    "safecopy-fifo": re.escape("FAIL install-ship deny S10: --island-host-key naming a FIFO that yields the key"),
+}
 
 
 def gate_text(tree: pathlib.Path, name: str, out: subprocess.CompletedProcess) -> str:
@@ -7141,7 +7351,7 @@ def main() -> int:
     except GateParseError as e:
         print(f"selftest: {e}")
         return 1
-    problems = gate_problems(gates) + layer_problems()
+    problems = gate_problems(gates) + layer_problems() + preemptible_problems()
     if problems:
         print("\n".join(problems))
         return 1

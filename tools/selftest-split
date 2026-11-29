@@ -23,6 +23,10 @@ and refuse to start instead of waiting when another partition holds it
 ("kzc beside qemu"). kvm also needs /dev/kvm, and holds the solver
 partition's lock and the proof lock (tools/proof-lock), so no KVM guest
 runs beside Kani or Verus on that host (VE23); solver waits for kvm.
+qemu also holds the load lock alone, which rest instances share: qemu
+refuses to start beside a running rest instance on that host, and rest
+waits for qemu (https-syn-flood and policy-proof-skipped time a guest that
+host load slows). On one host run qemu first, or after rest has ended.
 
 On another host: check out the same commit, `pack` on the `make check` host,
 copy the tar over and `run <partition> --inputs <tar>` (build/counts and the
@@ -63,22 +67,25 @@ INPUTS = ("counts", "kani-cache", "verus-cache")
 WORK = pathlib.Path(tempfile.gettempdir()) / "kozane-selftest-split"
 PD_LOCK = pathlib.Path.home() / ".cache/kozane/selftest-split-pd.lock"
 SOLVER_LOCK = pathlib.Path.home() / ".cache/kozane/selftest-split-solver.lock"
+LOAD_LOCK = pathlib.Path.home() / ".cache/kozane/selftest-split-load.lock"
 # tools/proof-lock's lock: one Kani or Verus run at a time in the container.
 PROOF_LOCK = pathlib.Path(os.environ.get("KOZANE_PROOF_LOCK", "/tmp/kozane-proof.lock"))
-# The locks each partition holds while it runs: (lock, wait). A partition
-# that may not wait refuses when the lock is held, naming its holder.
+# The locks each partition holds while it runs: (lock, wait, shared). A
+# partition that may not wait refuses when the lock is held, naming its
+# holder; a shared lock is held beside its other sharers, never beside its
+# exclusive holder.
 PARTITION_LOCKS = {
-    "kvm": (("host", False), ("solver", False), ("proof", False)),
-    "kzc": (("host", False),),
-    "qemu": (("host", True),),
-    "pds": (("host", True),),
-    "solver": (("solver", True),),
-    "rest": (),
+    "kvm": (("host", False, False), ("solver", False, False), ("proof", False, False)),
+    "kzc": (("host", False, False),),
+    "qemu": (("host", True, False), ("load", False, False)),
+    "pds": (("host", True, False),),
+    "solver": (("solver", True, False),),
+    "rest": (("load", True, True),),
 }
 
 
 def lock_paths() -> dict:
-    return {"host": PD_LOCK, "solver": SOLVER_LOCK, "proof": PROOF_LOCK}
+    return {"host": PD_LOCK, "solver": SOLVER_LOCK, "proof": PROOF_LOCK, "load": LOAD_LOCK}
 
 
 def take_locks(part: str, paths: dict) -> list:
@@ -86,12 +93,13 @@ def take_locks(part: str, paths: dict) -> list:
     partition's name into each so a refused one can name its holder. The
     files stay open (locked) for the run."""
     held = []
-    for name, wait in PARTITION_LOCKS[part]:
+    for name, wait, shared in PARTITION_LOCKS[part]:
         path = paths[name]
         path.parent.mkdir(parents=True, exist_ok=True)
         f = open(path, "a+")
+        mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
         try:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(f, mode | fcntl.LOCK_NB)
         except BlockingIOError:
             if not wait:
                 f.seek(0)
@@ -101,7 +109,7 @@ def take_locks(part: str, paths: dict) -> list:
                     h.close()
                 raise SystemExit(f"selftest-split: {part} beside {holder}")
             print(f"selftest-split: waiting for {path}", flush=True)
-            fcntl.flock(f, fcntl.LOCK_EX)
+            fcntl.flock(f, mode)
         f.seek(0)
         f.truncate()
         f.write(f"{part}\n")

@@ -132,15 +132,15 @@ def main() -> int:
     # The partition locks: kvm never beside solver (or a proof run), kzc
     # never beside qemu; each refusal names the holder. The allow side: with
     # nothing held, both take their locks.
-    def locked(name, part, holder, held_lock, needle):
+    def locked(name, part, holder, held_lock, needle, shared=False):
         nonlocal failures, ran
         ran += 1
         with tempfile.TemporaryDirectory() as d:
-            paths = {k: pathlib.Path(d) / f"{k}.lock" for k in ("host", "solver", "proof")}
+            paths = {k: pathlib.Path(d) / f"{k}.lock" for k in ("host", "solver", "proof", "load")}
             other = None
             if holder:
                 other = open(paths[held_lock], "w")
-                fcntl.flock(other, fcntl.LOCK_EX)
+                fcntl.flock(other, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
                 other.write(f"{holder}\n")
                 other.flush()
             try:
@@ -163,6 +163,13 @@ def main() -> int:
     locked("kvm beside a proof run", "kvm", "kani-gate", "proof", "selftest-split: kvm beside kani-gate")
     locked("kvm beside qemu", "kvm", "qemu", "host", "selftest-split: kvm beside qemu")
     locked("kzc beside qemu", "kzc", "qemu", "host", "selftest-split: kzc beside qemu")
+    # qemu never beside rest on one host (T5-5: https-syn-flood and
+    # policy-proof-skipped failed under rest's load); rest beside rest.
+    locked("qemu with nothing held", "qemu", None, None, None)
+    locked("qemu beside a running rest refuses, naming rest", "qemu", "rest", "load",
+           "selftest-split: qemu beside rest", shared=True)
+    locked("qemu beside another qemu's load lock", "qemu", "qemu", "load", "selftest-split: qemu beside qemu")
+    locked("rest beside a running rest", "rest", "rest", "load", None, shared=True)
 
     # ... and every case lands in exactly one instance at any N.
     ran += 1

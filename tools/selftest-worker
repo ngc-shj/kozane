@@ -21,8 +21,12 @@
 # write its config could name a filter that host git would run. On the
 # host only git touches the commit, with hooks, attributes and global
 # configuration off, and puts the tree back to the commit (checkout -f,
-# clean) over whatever the last run left. One run at a time: a start
-# refuses while any run has not ended.
+# clean) over whatever the last run left. clean keeps the ignored build/,
+# which the container writes: a link it leaves there would lead a host
+# tool to a host file. So the host never opens a path under build/;
+# docker exec does, inside the container, where host paths do not resolve.
+# One run at a time: a start holds $dir/lock and refuses while any run has
+# not ended.
 set -euf
 umask 077
 # sshd's PATH for a forced command lacks where macOS keeps docker.
@@ -47,16 +51,23 @@ g() {
 		-c core.autocrlf=false -c core.attributesFile=/dev/null -c core.fsmonitor=false "$@"
 }
 
+# Runs a shell script in the container at /work. Its arguments reach the
+# script as positional parameters, never as script text.
+in_container() {
+	script=$1
+	shift
+	docker exec -i -w /work "$container" sh -c "$script" sh "$@"
+}
+
 # A run has ended when its output carries the marker the container's
-# shell appends after selftest-split returns.
+# shell appends after selftest-split returns. Prints the first run that
+# has not ended, nothing if none.
 running() {
-	set +f
-	for out in "$clone"/build/st-*/*-run.out; do
-		[ -f "$out" ] || continue
-		tail -n 1 "$out" | grep -q '^SELFTEST-WORKER-END ' || { set -f; echo "$out"; return 0; }
-	done
-	set -f
-	return 1
+	in_container '
+		for out in build/st-*/*-run.out; do
+			[ -f "$out" ] || continue
+			tail -n 1 "$out" | grep -q "^SELFTEST-WORKER-END " || { echo "$out"; exit 0; }
+		done' </dev/null || die "cannot read the runs in $container"
 }
 
 # The mounts other than the cargo registry, sorted on one line. A function
@@ -78,20 +89,44 @@ start)
 	number "$count" || die "count must be 1-999"
 	instances "$insts" "$count" || die "instances must be numbers 1-$count, comma separated"
 	[ -f "$gitdir/HEAD" ] && [ -d "$clone" ] || die "no $gitdir and $clone; the owner's setup makes them"
-	seen=$(docker inspect -f '{{.HostConfig.Privileged}}{{range .Mounts}} {{.Type}}:{{.Destination}}:{{.RW}}:{{.Source}}{{end}}' "$container") \
+	# The container the setup's `docker run` makes: no added capability, no
+	# host namespace, /dev/net/tun only, the image's user dev, nothing
+	# unconfined.
+	seen=$(docker inspect -f '{{.HostConfig.Privileged}} caps:{{len .HostConfig.CapAdd}} pid:{{.HostConfig.PidMode}} net:{{.HostConfig.NetworkMode}} ipc:{{.HostConfig.IpcMode}} user:{{.Config.User}} devices:{{range .HostConfig.Devices}}{{.PathOnHost}}:{{.PathInContainer}}:{{.CgroupPermissions}},{{end}}{{range .HostConfig.SecurityOpt}}{{if eq . "seccomp=unconfined" "apparmor=unconfined" "label=disable" "label:disable" "systempaths=unconfined"}} {{.}}{{end}}{{end}}{{range .Mounts}} {{.Type}}:{{.Destination}}:{{.RW}}:{{.Source}}{{end}}' "$container") \
 		|| die "no container $container"
-	want="bind:/work/.git:false:$(cd "$gitdir" && pwd -P) bind:/work:true:$(cd "$clone" && pwd -P)"
 	set -- $seen
-	privileged=$1
-	shift
+	[ $# -ge 7 ] || die "$container: cannot read its configuration: $seen"
+	[ "$1" = false ] && [ "$2" = caps:0 ] && [ "$3" = pid: ] && [ "$6" = user:dev ] \
+		&& [ "$7" = devices:/dev/net/tun:/dev/net/tun:rwm, ] \
+		|| die "$container must be unprivileged, add no capability, share no host pid namespace, run as dev and have /dev/net/tun only: $seen"
+	for ns in "$4" "$5"; do
+		case "$ns" in *:host|*:container:*) die "$container must share no host namespace: $seen" ;; esac
+	done
+	shift 7
 	got=$(mounts "$@")
-	[ "$privileged" = false ] && [ "$got" = "$want " ] \
-		|| die "$container must be unprivileged and mount only $clone at /work, $gitdir read-only at /work/.git and the cargo registry: $seen"
-	busy=$(running) && die "a run has not ended: $busy"
+	want="bind:/work/.git:false:$(cd "$gitdir" && pwd -P) bind:/work:true:$(cd "$clone" && pwd -P)"
+	[ "$got" = "$want " ] \
+		|| die "$container must mount only $clone at /work, $gitdir read-only at /work/.git and the cargo registry: $seen"
+	# mkdir is atomic on macOS too, which has no flock(1); the lock lives
+	# outside what the container mounts.
+	mkdir "$dir/lock" 2>/dev/null || die "another start is under way ($dir/lock)"
+	trap 'rmdir "$dir/lock"' EXIT
+	trap 'exit 1' HUP INT TERM
+	busy=$(running)
+	[ -z "$busy" ] || die "a run has not ended: $busy"
+	# Ends whatever an ended run left in the background, so nothing in the
+	# container races the checkout below.
+	docker restart -t 5 "$container" >/dev/null || die "cannot restart $container"
 	in=$dir/in/$commit
 	mkdir -p "$in"
-	rm -f "$in/bundle" "$in/inputs.tar"
-	tar -x -f - -C "$in" bundle inputs.tar || die "stdin is no tar of bundle and inputs.tar"
+	# rm -r: a directory a bad stdin left must not stop the next start.
+	rm -rf "$in/payload.tar" "$in/bundle" "$in/inputs.tar"
+	# About 16 MB at M11 (bundle and pack); the bound keeps a session from
+	# filling the host's disk.
+	cap=268435456
+	head -c $((cap + 1)) > "$in/payload.tar"
+	[ $(wc -c < "$in/payload.tar") -le $cap ] || die "stdin is over $cap bytes"
+	tar -x -f "$in/payload.tar" -C "$in" bundle inputs.tar || die "stdin is no tar of bundle and inputs.tar"
 	# Plain files only: a link member would copy a host file into the clone,
 	# where the container reads it.
 	for f in bundle inputs.tar; do
@@ -104,36 +139,39 @@ start)
 	[ "$(g rev-parse HEAD)" = "$commit" ] || die "HEAD is not $commit"
 	[ -z "$(g status --porcelain)" ] || die "$clone is not clean at $commit"
 	logs=build/st-$commit
-	mkdir -p "$clone/$logs"
-	cp "$in/inputs.tar" "$clone/build/selftest-inputs.tar"
 	out=$logs/$part-run.out
-	: > "$clone/$out"
+	in_container 'mkdir -p "$1" && rm -f build/selftest-inputs.tar "$2" && cat > build/selftest-inputs.tar && : > "$2"' \
+		"$logs" "$out" < "$in/inputs.tar" || die "cannot copy inputs.tar into $container"
 	docker exec -d -w /work "$container" sh -c \
 		'python3 -B tools/selftest-split run "$1" --instances "$2" --instance "$3" --inputs build/selftest-inputs.tar --log-dir "$4" > "$5" 2>&1; echo "SELFTEST-WORKER-END $?" >> "$5"' \
-		sh "$part" "$count" "$insts" "$logs" "$out"
+		sh "$part" "$count" "$insts" "$logs" "$out" \
+		|| { in_container 'echo "SELFTEST-WORKER-END exec-failed" >> "$1"' "$out" </dev/null; die "cannot start the run in $container"; }
 	echo "selftest-worker: started $part $insts of $count at $commit"
 	;;
 status)
 	[ $# -eq 2 ] && hex40 "$2" || die "usage: status COMMIT"
-	set +f
-	for out in "$clone/build/st-$2"/*-run.out; do
-		[ -f "$out" ] || die "no run at $2"
-		echo "== ${out##*/}"
-		cat "$out"
-	done
+	rc=0
+	in_container '
+		for out in build/st-"$1"/*-run.out; do
+			[ -f "$out" ] || exit 3
+			echo "== ${out##*/}"
+			cat "$out"
+		done' "$2" </dev/null || rc=$?
+	[ $rc -ne 3 ] || die "no run at $2"
+	[ $rc -eq 0 ] || die "cannot read the runs in $container"
 	;;
 stop)
 	# A restart kills every process of the run; its shell never appends the
 	# marker, so the worker does.
 	[ $# -eq 1 ] || die "usage: stop"
-	running >/dev/null || die "no run to stop"
+	busy=$(running)
+	[ -n "$busy" ] || die "no run to stop"
 	docker restart -t 5 "$container" >/dev/null || die "cannot restart $container"
-	set +f
-	for out in "$clone"/build/st-*/*-run.out; do
-		[ -f "$out" ] || continue
-		tail -n 1 "$out" | grep -q '^SELFTEST-WORKER-END ' || echo "SELFTEST-WORKER-END stopped" >> "$out"
-	done
-	set -f
+	in_container '
+		for out in build/st-*/*-run.out; do
+			[ -f "$out" ] || continue
+			tail -n 1 "$out" | grep -q "^SELFTEST-WORKER-END " || echo "SELFTEST-WORKER-END stopped" >> "$out"
+		done' </dev/null || die "cannot mark the runs in $container"
 	echo "selftest-worker: stopped"
 	;;
 log)
@@ -141,9 +179,10 @@ log)
 	hex40 "$2" || die "commit must be 40 hex"
 	partition "$3" || die "unknown partition $3"
 	number "$4" && number "$5" || die "instance and count must be 1-999"
-	f=$clone/build/st-$2/$3-$4-of-$5.log
-	[ -f "$f" ] || die "no log $3-$4-of-$5 at $2"
-	cat "$f"
+	rc=0
+	in_container '[ -f "$1" ] || exit 3; cat "$1"' "build/st-$2/$3-$4-of-$5.log" </dev/null || rc=$?
+	[ $rc -ne 3 ] || die "no log $3-$4-of-$5 at $2"
+	[ $rc -eq 0 ] || die "cannot read the log in $container"
 	;;
 *)
 	die "unknown request; one of start, status, log, stop"

@@ -129,9 +129,10 @@ def main() -> int:
     timed("a timed-out case fails though its needle printed", g["TIMED_OUT"], False)
     timed("an ordinary failure with the needle passes", 2, True)
 
-    # An earlier control that stops make first: the case reruns under make -i
-    # and passes only if a recipe still failed and the named control printed.
-    def preempted(name, rerun, want):
+    # An earlier control that stops make first: a case PREEMPTIBLE lists with
+    # that control's line reruns under make -i and passes only if a recipe
+    # still failed and the named control printed.
+    def preempted(name, rerun, want, listed=r"FAIL an earlier control"):
         nonlocal failures, ran
         ran += 1
         with tempfile.TemporaryDirectory() as d:
@@ -140,12 +141,15 @@ def main() -> int:
             g["run_make"] = lambda tree, *targets, keep_going=False: subprocess.CompletedProcess(
                 ["make"], *(rerun if keep_going else (2, "FAIL an earlier control\n")), "")
             g["CASES"]["selftest-fixture"] = (["pins"], lambda t: None, "selftest-needle")
+            if listed is not None:
+                g["PREEMPTIBLE"]["selftest-fixture"] = listed
             try:
                 with contextlib.redirect_stdout(io.StringIO()):
                     got = g["run_case"]("selftest-fixture")
             finally:
                 g["warm_tree"], g["run_make"] = saved
                 del g["CASES"]["selftest-fixture"]
+                g["PREEMPTIBLE"].pop("selftest-fixture", None)
         ok = got == want
         failures += not ok
         print(f"{'ok  ' if ok else 'FAIL'} run_case: {name}: got {got} want {want}")
@@ -155,6 +159,28 @@ def main() -> int:
     preempted("a preempted control silent under make -i fails", (0, ignored + "FAIL an earlier control\n"), False)
     preempted("a needle with no failed recipe under make -i fails", (0, "selftest-needle\n"), False)
     preempted("a make -i rerun that times out fails", (g["TIMED_OUT"], ignored + "selftest-needle\n"), False)
+    preempted("deny: a preempted case PREEMPTIBLE does not list fails", (0, ignored + "selftest-needle\n"), False,
+              listed=None)
+    preempted("deny: a listed case stopped by another line fails", (0, ignored + "selftest-needle\n"), False,
+              listed=r"FAIL another control")
+    ran += 1
+    got = g["preemptible_problems"]({})
+    ok = got != [] and all("PREEMPTIBLE names" in p for p in got)
+    failures += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} preemptible_problems: a name that is no case is refused: {got[:1]}")
+    ran += 1
+    got = g["preemptible_problems"]()
+    failures += bool(got)
+    print(f"{'ok  ' if not got else 'FAIL'} preemptible_problems: the real table: {got or 'every name a case'}")
+    # The IGNORED line as GNU make -i prints it, not as this file believes.
+    ran += 1
+    with tempfile.TemporaryDirectory() as d:
+        (pathlib.Path(d) / "Makefile").write_text("a:\n\tfalse\n")
+        r = subprocess.run(["make", "-i", "-C", d, "a"], capture_output=True, text=True,
+                           env={**os.environ, "LC_ALL": "C"})
+    ok = g["IGNORED"].search(r.stdout + r.stderr) is not None
+    failures += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} IGNORED: matches real make -i output: {(r.stdout + r.stderr).strip()!r}")
 
     # M8 plan C10: needles see the console's ` seq=` trailers stripped at the
     # line end (run.py's view), except a RAW_NEEDLE case's.
@@ -287,6 +313,23 @@ def main() -> int:
     ok = code == 1 and not started and "selftest: build/counts missing; run `make check` first" in out.getvalue()
     failures += not ok
     print(f"{'ok  ' if ok else 'FAIL'} main: build/counts missing stops the run: code {code}, started {started}")
+    # A layer problem stops the run, by its text, before any case runs.
+    ran += 1
+    saved = (g["check_gates"], g["run_case"], g["layer_problems"], sys.argv)
+    started = []
+    g["check_gates"] = lambda: real_gates
+    g["layer_problems"] = lambda: ["selftest: a planted layer problem"]
+    g["run_case"] = lambda name: started.append(name) or True
+    sys.argv = ["check-selftest", "unit"]
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out):
+            code = g["main"]()
+    finally:
+        g["check_gates"], g["run_case"], g["layer_problems"], sys.argv = saved
+    ok = code == 1 and not started and "selftest: a planted layer problem" in out.getvalue()
+    failures += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} main: a layer problem stops the run: code {code}, started {started}")
     # --dry (T16): each injection on a fresh copy, nothing run; a missed
     # anchor fails its case by name, an applying one passes.
     ran += 1
@@ -346,6 +389,18 @@ def main() -> int:
     layered("a needle from a prerequisite-only target misses the dependent's suite", ["b"],
             ["tests/tools/test_a.py"], "which ['b'] do not run")
     layered("a needle two suites print is not judged", ["b"], ["tests/tools/test_a.py", "tests/tools/test_c.py"], None)
+    ran += 1
+    got = g["layer_problems"]({"x": (["b"], None, "FAIL deny: the planted needle")},
+                              "b:\n\tpython3 tests/tools/test_b.py\n", {"tests/tools/test_b.py": ""}, unjudged_max=0)
+    ok = any("1 FAIL needles have no single suite owner, more than the 0 reviewed" in p for p in got)
+    failures += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} layer_problems: deny: unjudged needles past the reviewed count: {got}")
+    # A target's recipe from every rule naming it (review 5, F5).
+    ran += 1
+    got = g["recipe"]("a: b\nx a c:\n\tpython3 tests/tools/test_a.py\nb:\n\ttrue\n", "a")
+    ok = got == "\tpython3 tests/tools/test_a.py"
+    failures += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} recipe: a split rule and a multi-target head: {got!r}")
     ran += 1
     real = g["layer_problems"]()
     failures += bool(real)
