@@ -9,14 +9,18 @@ Usage: python3 tests/tools/test_selftest_split.py
 Prints "SELFTEST-SPLIT-FIXTURES <n>" and exits non-zero on any mismatch.
 """
 
+import argparse
+import contextlib
 import fcntl
 import importlib.machinery
 import importlib.util
 import io
+import os
 import pathlib
 import sys
 import tarfile
 import tempfile
+import threading
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SRC = ROOT / "tools/selftest-split"
@@ -143,19 +147,57 @@ def main() -> int:
                 fcntl.flock(other, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
                 other.write(f"{holder}\n")
                 other.flush()
-            try:
-                got = split.take_locks(part, paths)
-                for f in got:
-                    f.close()
-                result = "taken"
-            except SystemExit as e:
-                result = str(e)
-            finally:
-                if other:
-                    other.close()
+            # In a thread, bounded: a lock that waits where it should not
+            # is a failing line, not a hung suite (TQ6-11).
+            got = {}
+            t = threading.Thread(target=take, args=(part, paths, got), daemon=True)
+            t.start()
+            t.join(30)
+            result = "still waiting after 30 s" if t.is_alive() else got["result"]
+            if other:
+                other.close()
+            t.join(30)
+            for f in got.get("held", ()):
+                f.close()
         ok = (needle in result) if needle else result == "taken"
         failures += not ok
         print(f"{'ok  ' if ok else 'FAIL'} locks: {name}: {result}")
+
+    def take(part, paths, got):
+        try:
+            got["held"] = split.take_locks(part, paths)
+            got["result"] = "taken"
+        except SystemExit as e:
+            got["result"] = str(e)
+
+    def waited(name, part, holder, held_lock):
+        """`part` waits while `holder` holds `held_lock`, and takes its
+        locks once it is released."""
+        nonlocal failures, ran
+        ran += 1
+        with tempfile.TemporaryDirectory() as d:
+            paths = {k: pathlib.Path(d) / f"{k}.lock" for k in ("host", "solver", "proof", "load")}
+            other = open(paths[held_lock], "w")
+            fcntl.flock(other, fcntl.LOCK_EX)
+            other.write(f"{holder}\n")
+            other.flush()
+            got, said = {}, io.StringIO()
+            with contextlib.redirect_stdout(said):
+                t = threading.Thread(target=take, args=(part, paths, got), daemon=True)
+                t.start()
+                for _ in range(3000):
+                    if "waiting for" in said.getvalue() or not t.is_alive():
+                        break
+                    t.join(0.01)
+                waiting = t.is_alive() and "result" not in got
+                other.close()
+                t.join(30)
+            result = got.get("result", "still waiting after the release")
+            for f in got.get("held", ()):
+                f.close()
+        ok = waiting and result == "taken"
+        failures += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} locks: {name}: waiting={waiting} {result} {said.getvalue().strip()!r}")
 
     locked("kvm with nothing held", "kvm", None, None, None)
     locked("kzc with nothing held", "kzc", None, None, None)
@@ -170,6 +212,136 @@ def main() -> int:
            "selftest-split: qemu beside rest", shared=True)
     locked("qemu beside another qemu's load lock", "qemu", "qemu", "load", "selftest-split: qemu beside qemu")
     locked("rest beside a running rest", "rest", "rest", "load", None, shared=True)
+    waited("rest beside a running qemu waits, then takes the lock", "rest", "qemu", "load")
+
+    # A run on a filesystem without room for its instances refuses before
+    # any case runs (round 5 filled the disk); one with room passes.
+    def disk(name, free, want):
+        nonlocal failures, ran
+        ran += 1
+        saved = split.statvfs
+        split.statvfs = lambda path: argparse.Namespace(f_bavail=free // 4096, f_frsize=4096)
+        try:
+            got = split.disk_problem(2)
+        finally:
+            split.statvfs = saved
+        each = split.INSTANCE_BYTES >> 20
+        ok = (want in got and f"below the {2 * each} MiB 2 instance(s) need beside 0 running on this host "
+              f"({each} MiB each" in got) if want else got == ""
+        failures += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} disk: {name}: {got!r}")
+
+    disk("room for two instances", 2 * split.INSTANCE_BYTES, None)
+    disk("one byte short of two instances", 2 * split.INSTANCE_BYTES - 4096,
+         f"{(2 * split.INSTANCE_BYTES >> 20) - 1} MiB free under /")
+
+    def disk_run(free: int, running: bool) -> tuple:
+        """cmd_run for one rest instance with `free` bytes, beside an
+        instance another run holds when `running`: (rc, what it printed,
+        the launches with the instances running at each). Nothing past the
+        disk check touches this host: its locks, commit, image and launch
+        are the fixture's (TQ7-5)."""
+        saved = split.statvfs, split.launch, split.lock_paths, split.commit_id, split.image_record, split.WORK
+        said, started = io.StringIO(), []
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            split.WORK = d / "work"
+            split.WORK.mkdir()
+            split.statvfs = lambda path: argparse.Namespace(f_bavail=free // 4096, f_frsize=4096)
+            split.lock_paths = lambda: {k: d / f"{k}.lock" for k in ("host", "solver", "proof", "load")}
+            split.commit_id = lambda root: "0" * 40
+            split.image_record = lambda: "image qemu"
+            split.launch = lambda *a: (started.append((a[:2], split.running_instances())),
+                                       argparse.Namespace(wait=lambda: 0), io.StringIO(), "log")[1:]
+            other = open(split.WORK / "rest-2-of-4.lock", "a+")
+            if running:
+                fcntl.flock(other, fcntl.LOCK_SH)
+            try:
+                with contextlib.redirect_stdout(said):
+                    rc = split.cmd_run(argparse.Namespace(partition="rest", instances=4, instance={1}, inputs=None,
+                                                          log_dir=d / "logs"))
+            except (Exception, SystemExit) as e:  # noqa: BLE001  (past a dropped check: this line's FAIL, not a crash)
+                rc = f"{type(e).__name__}: {e}"
+            finally:
+                other.close()
+                (split.statvfs, split.launch, split.lock_paths, split.commit_id, split.image_record,
+                 split.WORK) = saved
+        return rc, said.getvalue().strip(), started
+
+    ran += 1
+    rc, said, started = disk_run(0, False)
+    ok = rc == 1 and "0 MiB free under" in said and started == []
+    failures += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} disk: run refuses a full filesystem before any instance starts: {rc} {said!r}")
+    # kvm, qemu and rest run as separate runs on one host: each counts the
+    # others' running instances (F7-5).
+    ran += 1
+    rc, said, started = disk_run(split.INSTANCE_BYTES, True)
+    ok = rc == 1 and "1 instance(s) need beside 1 running on this host" in said and started == []
+    failures += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} disk: run refuses room for one instance beside one running on this host: "
+          f"{rc} {said!r}")
+    ran += 1
+    rc, said, started = disk_run(split.INSTANCE_BYTES, False)
+    ok = rc == 0 and started == [(("rest", 1), 1)]
+    failures += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} disk: run holds its instance's lock while it runs, beside a finished one: "
+          f"{rc} {said!r} {started}")
+
+    # The bound the disk cases above derive from: its value is reviewed
+    # (the measured 2-4 GB warm tree and a GiB), not only its use (TQ8-3).
+    ran += 1
+    ok = split.INSTANCE_BYTES == 5 << 30
+    failures += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} pin: an instance's disk bound is 5 GiB: {split.INSTANCE_BYTES}")
+    # A lock path a run left as a FIFO or a link is refused by name, not
+    # opened: a FIFO's read-only open hung every later run (S8-2). In a
+    # thread, bounded, so a regression is a failing line.
+    def odd_lock(name, make, call):
+        nonlocal failures, ran
+        ran += 1
+        saved = split.WORK
+        with tempfile.TemporaryDirectory() as d:
+            split.WORK = pathlib.Path(d) / "work"
+            split.WORK.mkdir()
+            (pathlib.Path(d) / "target").write_text("")
+            make(split.WORK / "rest-2-of-4.lock", pathlib.Path(d) / "target")
+            got = {}
+
+            def attempt():
+                try:
+                    f = call()
+                    got["result"] = f"accepted: {f}"
+                except SystemExit as e:
+                    got["result"] = str(e)
+            t = threading.Thread(target=attempt, daemon=True)
+            t.start()
+            t.join(30)
+            result = got.get("result", "still opening after 30 s")
+            if t.is_alive():
+                # Unblock the hung open so the directory can go.
+                os.close(os.open(split.WORK / "rest-2-of-4.lock", os.O_WRONLY | os.O_NONBLOCK))
+                t.join(30)
+            unchanged = (pathlib.Path(d) / "target").read_text() == ""
+            split.WORK = saved
+        ok = "rest-2-of-4.lock" in result and "remove it" in result and unchanged
+        failures += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} locks: {name}: {result}")
+
+    odd_lock("deny: an instance lock left as a FIFO", lambda p, t: os.mkfifo(p), split.running_instances)
+    odd_lock("deny: an instance lock that is a link", lambda p, t: p.symlink_to(t),
+             lambda: split.instance_lock("rest", 2, 4))
+    ran += 1
+    with tempfile.TemporaryDirectory() as d:
+        (pathlib.Path(d) / "load.lock").symlink_to(pathlib.Path(d) / "elsewhere")
+        got = {}
+        take("rest", {"load": pathlib.Path(d) / "load.lock"}, got)
+        for f in got.get("held", ()):
+            f.close()
+        made = (pathlib.Path(d) / "elsewhere").exists()
+    ok = "load.lock" in got["result"] and not made
+    failures += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} locks: deny: a partition lock that is a link: {got['result']} made={made}")
 
     # ... and every case lands in exactly one instance at any N.
     ran += 1

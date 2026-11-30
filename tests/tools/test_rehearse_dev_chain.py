@@ -12,18 +12,24 @@ as `client-setup export` composes them. The steps that need the host
 `prepare` pins the shipped policy build to the throwaway roster;
 `make policy-tool` puts the tree's pin back however the chain ends, and
 before it starts, over what a killed run left (T5-11). Every step is
-bounded: a hung one is a failing line, not a hung layer."""
+bounded, and the chain as a whole, the pin's restores aside (a step of
+their own, F7-2): a hung one is a failing line, not a hung layer. The steps stay in the suite's process group, so
+check-selftest's kill of make's group takes them too (TQ6-2)."""
 
 import base64
+import ctypes
 import importlib.machinery
 import importlib.util
 import json
+import re
 import os
 import pathlib
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 RD = ROOT / "tools/rehearse-deploy"
@@ -31,29 +37,80 @@ POLICY_SEAMS = ROOT / "build/rehearsal/policy-seams/release/policy"
 POLICY_BIN = ROOT / "build/policy/target/release/policy"
 TRACKED_PIN = ROOT / "tools/policy/genesis-roster.sha256"
 STEP_TIMEOUT_S = 1800
+# The whole chain: half of check-selftest's bound on a case, whose
+# transparency layer runs other suites beside this one; the pin's restores
+# take a step's bound past it.
+CASE_TIMEOUT = re.search(r"^CASE_TIMEOUT_S = (\d+) \* (\d+)$", (ROOT / "tools/check-selftest").read_text(), re.M)
+CHAIN_TIMEOUT_S = int(CASE_TIMEOUT.group(1)) * int(CASE_TIMEOUT.group(2)) // 2
+DEADLINE = time.monotonic() + CHAIN_TIMEOUT_S
+PR_SET_CHILD_SUBREAPER = 36
 
 
-def run(cmd: list, cwd=None) -> subprocess.CompletedProcess:
-    """`cmd` in a session of its own, killed with everything it started
-    after STEP_TIMEOUT_S (exit 124)."""
-    proc = subprocess.Popen([str(c) for c in cmd], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                            cwd=cwd, start_new_session=True)
+def descendants(pid: int) -> list:
+    """Every process below `pid`, from /proc's children files (main
+    refuses a kernel without them)."""
+    out, todo = [], [pid]
+    while todo:
+        for task in pathlib.Path(f"/proc/{todo.pop()}/task").glob("*/children"):
+            try:
+                kids = [int(c) for c in task.read_text().split()]
+            except FileNotFoundError:
+                kids = []
+            out += kids
+            todo += kids
+    return out
+
+
+def run(cmd: list, cwd=None, chain: bool = True) -> subprocess.CompletedProcess:
+    """`cmd`, bounded by STEP_TIMEOUT_S and, for a step of the chain, what
+    is left of its CHAIN_TIMEOUT_S; past that it is killed with everything
+    it started, which this process (a subreaper) inherits if their parent
+    went first (exit 124)."""
+    bound = min(STEP_TIMEOUT_S, DEADLINE - time.monotonic()) if chain else STEP_TIMEOUT_S
+    if bound <= 0:
+        return subprocess.CompletedProcess(cmd, 124, "", f"not run: the chain's {CHAIN_TIMEOUT_S} s are spent\n")
+    proc = subprocess.Popen([str(c) for c in cmd], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=cwd)
     try:
-        stdout, stderr = proc.communicate(timeout=STEP_TIMEOUT_S)
+        stdout, stderr = proc.communicate(timeout=bound)
     except subprocess.TimeoutExpired:
-        os.killpg(proc.pid, signal.SIGKILL)
-        stdout, stderr = proc.communicate()
-        return subprocess.CompletedProcess(proc.args, 124, stdout, stderr + f"\ntimed out after {STEP_TIMEOUT_S} s\n")
+        # The steps run one at a time: everything below this process is
+        # the step's. Killed and reaped until none is left (a reaped step
+        # leaves Popen its exit unknown, never a hang).
+        proc.kill()
+        until = time.monotonic() + 60
+        while (pids := descendants(os.getpid())) and time.monotonic() < until:
+            for pid in pids:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            try:
+                while os.waitpid(-1, os.WNOHANG)[0]:
+                    pass
+            except ChildProcessError:
+                pass
+        try:
+            stdout, stderr = proc.communicate(timeout=60)
+        except subprocess.TimeoutExpired:
+            # Something it started holds its output open from elsewhere.
+            stdout, stderr = "", "its output is still held open after the kill\n"
+        if pids:
+            stderr += f"\nstill running after the kill: {pids}\n"
+        return subprocess.CompletedProcess(proc.args, 124, stdout, stderr + f"\ntimed out after {bound:.0f} s\n")
     return subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
 
 
 def restore_pin() -> str:
     """The tree's shipped policy build put back on the tracked pin and
     asked for it: "" when it carries it, else why not."""
-    r = run(["make", "-s", "-C", ROOT, "policy-tool"])
+    r = run(["make", "-s", "-C", ROOT, "policy-tool"], chain=False)
     if r.returncode != 0:
         return f"make policy-tool exited {r.returncode}: {(r.stdout + r.stderr).strip()[-2000:]}"
-    r = run([POLICY_BIN, "--genesis-pin"])
+    return pin_problem()
+
+
+def pin_problem() -> str:
+    r = run([POLICY_BIN, "--genesis-pin"], chain=False)
     if r.returncode != 0 or r.stdout.strip() != TRACKED_PIN.read_text().strip():
         return f"{POLICY_BIN} --genesis-pin: exit {r.returncode}, {r.stdout.strip()!r}, not the tracked pin"
     return ""
@@ -139,8 +196,72 @@ def chain(base: pathlib.Path) -> list:
     return out
 
 
+def bound_cases() -> list:
+    """run()'s bounds on a step that starts a process and orphans another."""
+    global STEP_TIMEOUT_S, DEADLINE, POLICY_BIN
+    out = []
+    saved = STEP_TIMEOUT_S, DEADLINE, POLICY_BIN, os.environ["PATH"]
+    fake = pathlib.Path(tempfile.mkdtemp(prefix="rehearse-dev-bound-"))
+    try:
+        STEP_TIMEOUT_S = 5
+        # A duration no other process uses, found again by its cmdline. The
+        # orphan exists before the step waits: its pid is written first
+        # (TQ7-6).
+        tag = f"600.{os.getpid()}"
+        orphan = fake / "orphan.pid"
+        r = run(["sh", "-c", f"(sleep {tag} & echo $! > {orphan}); sleep {tag} & wait"])
+        left = []
+        for cmdline in pathlib.Path("/proc").glob("[0-9]*/cmdline"):
+            try:
+                if cmdline.read_bytes() == f"sleep\0{tag}\0".encode():
+                    left.append(cmdline.parent.name)
+            except OSError:
+                pass
+        pid = orphan.read_text().strip() if orphan.exists() else ""
+        out.append(("deny: a step past its bound is killed with all it started, an orphan included (TQ6-2)",
+                    r.returncode == 124 and pid.isdigit() and not pathlib.Path(f"/proc/{pid}").exists() and left == [],
+                    f"{r.returncode} {r.stderr.strip()[-500:]} orphan {pid!r} left {left}"))
+        STEP_TIMEOUT_S, DEADLINE = saved[0], time.monotonic()
+        r = run(["true"])
+        out.append(("deny: a step once the chain's bound is spent fails at once (TQ6-2)",
+                    r.returncode == 124 and "are spent" in r.stderr, r.stderr))
+        # The pin is put back however the chain ended, its bound spent
+        # included (F7-2): here by a make and a policy that only say so.
+        (fake / "make").write_text(f"#!/bin/sh\necho \"$@\" > {fake / 'made'}\n")
+        POLICY_BIN = fake / "policy"
+        POLICY_BIN.write_text(f"#!/bin/sh\ncat {TRACKED_PIN}\n")
+        for f in (fake / "make", POLICY_BIN):
+            f.chmod(0o755)
+        os.environ["PATH"] = f"{fake}:{saved[3]}"
+        why = restore_pin()
+        made = (fake / "made").read_text().split() if (fake / "made").exists() else []
+        out.append(("allow: the pin is put back once the chain's bound is spent (F7-2)",
+                    why == "" and made[-1:] == ["policy-tool"], f"{why} made {made}"))
+    finally:
+        STEP_TIMEOUT_S, DEADLINE, POLICY_BIN, os.environ["PATH"] = saved
+        shutil.rmtree(fake)
+    r = run([sys.executable, "-c", "import os; print(os.getpgrp())"])
+    out.append(("allow: a step runs in the suite's process group, which check-selftest's timeout kills (TQ6-2)",
+                r.returncode == 0 and r.stdout.strip() == str(os.getpgrp()), r.stdout + r.stderr))
+    return out
+
+
 def main() -> int:
     bad, count = 0, 0
+    if not pathlib.Path("/proc/self/task").is_dir():
+        print("FAIL the steps' bound: no /proc, so a timed-out step's processes cannot be found")
+        return 1
+    if not pathlib.Path(f"/proc/self/task/{os.getpid()}/children").is_file():
+        print("FAIL the steps' bound: no /proc/<pid>/task/<tid>/children (CONFIG_PROC_CHILDREN), so a timed-out "
+              "step's processes cannot be found")
+        return 1
+    if ctypes.CDLL(None, use_errno=True).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+        print(f"FAIL the steps' bound: prctl(PR_SET_CHILD_SUBREAPER): {os.strerror(ctypes.get_errno())}")
+        return 1
+    for name, ok, text in bound_cases():
+        bad += not ok
+        count += 1
+        print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f"\n  {text.strip()}"))
     try:
         # A run killed mid-chain (check-selftest's timeout) left the pin
         # behind; it is put back here, before the chain reads the tree.
@@ -156,10 +277,12 @@ def main() -> int:
                 count += 1
                 print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f"\n  {text.strip()[-2000:]}"))
     finally:
-        why = restore_pin()
-        if why:
-            print(f"FAIL the tree's shipped policy build after the chain\n  {why}")
-            return 1
+        # No return here: it would swallow an exception the chain raised.
+        after = restore_pin()
+        if after:
+            print(f"FAIL the tree's shipped policy build after the chain\n  {after}")
+    if after:
+        return 1
     print(f"REHEARSE-DEV-CHAIN-CASES {count}")
     return 1 if bad else 0
 

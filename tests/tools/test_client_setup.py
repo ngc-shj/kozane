@@ -36,6 +36,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 UNITS = ("kozane-psk.service", "kozane-net.service")
@@ -574,46 +575,163 @@ def tree_cases(w: World) -> list:
     rc, text, calls = w.run("install", "--dry-run")
     link.unlink()
     out.append(("allow: a link in the tree, whatever its own mode", rc == 0, text))
-    # Root follows a link: where it leads is checked too (round 5 S2).
+    # Root follows a link: where it leads is checked too (round 5 S2), hop
+    # by hop, and a linked directory only inside a checked top (round 6 N2).
+    # Modes are set, not left to the caller's umask (TQ6-6).
     outside = w.base / "link-target-outside"
     outside.write_text("planted\n")
     outside.chmod(0o666)
     loose = w.tree / "loose"
-    loose.mkdir()
+    loose.mkdir(mode=0o755)
+    loose.chmod(0o755)
     (loose / "f").write_text("planted\n")
-    (loose / "f").chmod(0o666)
+    (loose / "f").chmod(0o664)
+    hop = w.base / "hop"
+    hop.symlink_to(loose / "f")
+    inner = w.tree / "build/client/inner"
+    inner.mkdir(mode=0o755)
+    inner.chmod(0o755)
+    (w.tree / "build/client/hop").symlink_to(loose / "f")
     for name, target, needle in (
             ("a link to a file outside the tree", outside, f"{link} is a link to {outside}, outside {w.tree}"),
             ("a link to the tree's parent", w.base, f"{link} is a link to {w.base}, outside {w.tree}"),
             ("a link to a group-writable file in the tree, outside the checked tops", loose / "f",
-             f"{link} leads to {loose / 'f'} has mode 0666")):
+             f"{link} leads to {loose / 'f'} has mode 0664"),
+            ("a link through a link outside the tree back into it", hop, f"{link} is a link to {hop}, outside {w.tree}"),
+            ("a link to a directory in the tree, outside the checked tops", loose,
+             f"{link} is a link to the directory {loose}, outside every checked top"),
+            ("a link to the tree itself", w.tree, f"{link} is a link to the directory {w.tree}, outside every checked top")):
         link.symlink_to(target)
         rc, text, calls = w.run("install", "--dry-run")
         link.unlink()
         out.append((f"deny: {name}", rc == 1 and needle in text and calls == [], text))
+    # The walk's other clauses (TQ7-1): a relative `..` out of the tree, a
+    # hop in a directory others can write, and a `..` back out of one (S4).
+    wide = w.tree / "wide"
+    (wide / "x").mkdir(parents=True)
+    wide.chmod(0o777)
+    (wide / "x").chmod(0o755)
+    (wide / "hop").symlink_to(w.tree / "build/client/target-ship/release/kzc")
+    for name, target, needle in (
+            ("a relative link out of the tree", "../../../link-target-outside",
+             f"{link} is a link to {outside}, outside {w.tree}"),
+            ("a link through a hop in a directory others can write", wide / "hop", f"{link} leads to {wide} has mode 0777"),
+            ("a link whose .. leaves a directory others can write", "../../wide/x/../../build/client/target-ship/release/kzc",
+             f"{link} leads to {wide} has mode 0777")):
+        link.symlink_to(target)
+        rc, text, calls = w.run("install", "--dry-run")
+        link.unlink()
+        out.append((f"deny: {name}", rc == 1 and needle in text and calls == [], text))
+    shutil.rmtree(wide)
     (loose / "f").chmod(0o644)
-    for name, target in (("a link to the tree itself", w.tree),
-                         ("a link to a file in the tree, outside the checked tops", loose / "f")):
+    for name, target in (("a link to a file in the tree, outside the checked tops", loose / "f"),
+                         ("a link through a link in a checked top", w.tree / "build/client/hop"),
+                         ("a link to a directory in a checked top", inner),
+                         ("a link to a checked top itself", w.tree / "build/client")):
         link.symlink_to(target)
         rc, text, calls = w.run("install", "--dry-run")
         link.unlink()
         out.append((f"allow: {name}", rc == 0, text))
+    (w.tree / "build/client/hop").unlink()
+    inner.rmdir()
+    hop.unlink()
     shutil.rmtree(loose)
     outside.unlink()
-    # A link above the tree is judged against /, not the tree (round 5).
+    # A link above the tree is judged against /, not the tree (round 5),
+    # with where it leads (TQ6-5). The seam's root is not /, so its sticky
+    # /tmp is admitted as root too.
     sys.path.insert(0, str(ROOT / "tools"))
     import hostspec as H
     real = w.base / "above-real"
     (real / "t").mkdir(parents=True)
+    real.chmod(0o755)
+    (real / "t").chmod(0o755)
     (w.base / "above").symlink_to(real)
-    try:
-        H.check_tree(w.base / "above/t", [], [], H.Seam("/", trusted_uid=os.getuid()), "fixture")
-        why = None
-    except H.TreeError as e:
-        why = str(e)
-    out.append(("allow: a tree reached through a link above it", why is None, str(why)))
+    seam = H.Seam(str(w.base), trusted_uid=os.getuid())
+
+    def above() -> str:
+        try:
+            H.check_tree(w.base / "above/t", [], [], seam, "fixture")
+        except H.TreeError as e:
+            return str(e)
+        return ""
+    why = above()
+    out.append(("allow: a tree reached through a link above it", why == "", why))
+    real.chmod(0o777)
+    why = above()
+    real.chmod(0o755)
+    out.append(("deny: a tree reached through a link above it to a directory others can write",
+                f"{w.base}/above leads to {real} has mode 0777" in why, why))
     (w.base / "above").unlink()
     shutil.rmtree(real)
+
+    def bounded(walk) -> str:
+        """walk's answer; one that never ends (a cycle without the hop cap)
+        is a line, not a hang."""
+        box = []
+        t = threading.Thread(target=lambda: box.append(walk() or ""), daemon=True)
+        t.start()
+        t.join(30)
+        return box[0] if box else "still walking after 30 s"
+
+    # The hop cap, its tie and the owner of a hop (TQ7-1), asked of the walk
+    # itself.
+    chain = w.tree / "build/client/chain"
+    chain.mkdir(mode=0o755)
+    chain.chmod(0o755)
+    (chain / "f").write_text("x\n")
+    (chain / "f").chmod(0o644)
+    (chain / "c1").symlink_to("c2")
+    (chain / "c2").symlink_to("c1")
+    for n in (40, 41):
+        for i in range(n):
+            (chain / f"{n}-{i}").symlink_to(f"{n}-{i + 1}")
+        (chain / f"{n}-{n}").symlink_to("f")
+    (chain / "own").symlink_to("f")
+    (chain / "via").symlink_to("own")
+    if os.getuid() == 0:
+        os.lchown(chain / "own", 4242, -1)
+        other = seam
+    else:
+        other = H.Seam(str(w.base), trusted_uid=os.getuid() + 1)
+    uid = (chain / "own").lstat().st_uid
+
+    def walk(start: pathlib.Path, s=seam) -> str:
+        return bounded(lambda: H.link_problem(start, s, False, w.tree, [w.tree / "build/client"]))
+    why = walk(chain / "c1")
+    out.append(("deny: a cycle of links", why == f"{chain / 'c1'} leads through more than 40 links", why))
+    why = walk(chain / "40-0")
+    out.append(("allow: a chain of exactly 40 links", why == "", why))
+    why = walk(chain / "41-0")
+    out.append(("deny: a chain of 41 links", why == f"{chain / '41-0'} leads through more than 40 links", why))
+    why = walk(chain / "via", other)
+    out.append(("deny: a link through a hop another uid owns",
+                why == f"{chain / 'via'} leads through {chain / 'own'}, owned by uid {uid}", why))
+    shutil.rmtree(chain)
+    # A top's directories inside the tree are checked as `files`' are
+    # (round 7 S3), and a link among them leads only into a checked top.
+    r = w.base / "tops"
+    for d in (r, r / "a", r / "a/top", r / "b", r / "b/top"):
+        d.mkdir()
+        d.chmod(0o755)
+    (r / "c").symlink_to(r / "b")
+
+    def tops_problem(top: pathlib.Path) -> str:
+        try:
+            H.check_tree(r, [top], [], seam, "fixture")
+        except H.TreeError as e:
+            return str(e)
+        return ""
+    why = tops_problem(r / "a/top")
+    out.append(("allow: a checked top under directories only root can write", why == "", why))
+    (r / "a").chmod(0o777)
+    why = tops_problem(r / "a/top")
+    (r / "a").chmod(0o755)
+    out.append(("deny: a checked top under a directory others can write", f"{r / 'a'} has mode 0777" in why, why))
+    why = tops_problem(r / "c/top")
+    out.append(("deny: a checked top reached through a link to a directory outside every top",
+                f"{r / 'c'} is a link to the directory {r / 'b'}, outside every checked top" in why, why))
+    shutil.rmtree(r)
     for rel in ("tools/client-setup", "client/dist", "build/client/target-ship/release/kzc"):
         q = w.tree / rel
         mode = q.lstat().st_mode
@@ -627,6 +745,10 @@ def tree_cases(w: World) -> list:
 
 def main() -> int:
     results = []
+    # client-setup refuses files others could write, so the fixtures' files
+    # are made under a root shell's umask, not the caller's (under 002 the
+    # teardown cases failed on their own manifests; review 8).
+    os.umask(0o022)
     with tempfile.TemporaryDirectory(prefix="client-setup-") as d:
         w = World(pathlib.Path(d))
         for cases in (tree_cases, build_cases, install_cases, dry_run_cases, export_cases, export_dir_cases, seam_root_cases,

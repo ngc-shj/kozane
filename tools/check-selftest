@@ -20,6 +20,7 @@ import pathlib
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -270,6 +271,17 @@ CASES_FOR_GATE = {
              "rehearse-phase-torn-down", "rehearse-phase-finish-first", "rehearse-phase-state-order",
              "rehearse-standin-key", "rehearse-phase-started", "rehearse-phase-started-recorded",
              "rehearse-preflight-apparmor-installed", "tree-link-inside", "tree-link-target-mode",
+             # Review round 6: a phase its guards refused, prepare's partial log, a
+             # foreign AppArmor include, the link chain, monitorhost's build trees.
+             "rehearse-phase-begin-early", "rehearse-phase-begin-dropped", "rehearse-prepare-started",
+             "rehearse-apparmor-unreadable", "rehearse-apparmor-brace", "tree-link-hop-outside",
+             "tree-link-dir-outside-tops", "tree-link-above-target", "monitorhost-build-tops",
+             "monitorhost-build-tops-cover",
+             # Review round 7: the directories above a checked top, each clause of the link walk, a
+             # problem line for each AppArmor include this check cannot read, the split's disk bound per host.
+             "tree-top-parents", "tree-files-within", "tree-link-dotdot", "tree-link-dotdot-dirs", "tree-link-hops-cap",
+             "tree-link-hops-tie", "tree-link-hop-owner", "tree-link-hop-dirs", "tree-link-top-itself",
+             "rehearse-apparmor-unreadable-line", "rehearse-apparmor-brace-line", "split-disk-running", "split-disk-held",
              # C8's second rehearsal: N's swtpm denied by AppArmor under n-root.
              "rehearse-n-root-apparmor", "rehearse-preflight-apparmor", "rehearse-apparmor-star",
              # C8's third rehearsal: N+1's boot after N's names slot A RolledBack.
@@ -286,7 +298,7 @@ CASES_FOR_GATE = {
              # C8 leg 8: the monitor suites on ul9c's python 3.10.
              "monitor-py310-import", "monitor-py310-intermixed", "deploy-doc-intermixed",
              # Review 5: the P8 walk's and verify_said's clauses.
-             "monitor-py310-fstring", "monitor-py310-syntax", "monitor-py310-module", "monitor-fstring-quote", "monitor-fstring-backslash", "monitor-fstring-comment", "monitor-intermixed-known", "monitor-intermixed-optional", "monitor-verify-noise-file", "monitor-verify-noise-ours", "monitor-verify-noise-other",
+             "monitor-py310-fstring", "monitor-py310-syntax", "monitor-py310-module", "monitor-fstring-quote", "monitor-fstring-backslash", "monitor-fstring-comment", "monitor-intermixed-known", "monitor-intermixed-optional", "monitor-intermixed-zero-or-more", "monitor-verify-noise-file", "monitor-verify-noise-ours", "monitor-verify-noise-other",
              # M11 plan C8: legs 2-5 and 7, and their prefix modes.
              "rehearse-below-floor-console", "rehearse-below-floor-accepted", "rehearse-below-floor-finding", "rehearse-reanchor-gap",
              "rehearse-reanchor-at", "rehearse-reanchor-after", "rehearse-reanchor-discontinuity", "rehearse-rebuild-result",
@@ -414,11 +426,26 @@ CASES_FOR_GATE = {
              "worker-unprivileged", "worker-mount-set", "worker-plain-members", "worker-one-run",
              "worker-clean", "worker-checkout-force", "worker-stop-marks", "split-choose-exact", "split-pack-image",
              "split-qemu-load",
+             # Review round 6: the split's load lock waits and is shared; its disk bound.
+             "split-rest-shared", "split-rest-waits", "split-disk-run", "split-disk-bound",
              # M11 review 5: build/ only inside the container, the container's whole setup, one start, stdin.
              "worker-cap-add", "worker-pid-host", "worker-ns-host", "worker-ns-container", "worker-user-dev", "worker-devices",
              "worker-inputs-in-container", "worker-out-in-container", "worker-log-in-container", "worker-status-in-container",
              "worker-stop-in-container", "worker-running-in-container", "worker-start-lock", "worker-lock-released",
              "worker-exec-failed-marker", "worker-stdin-bound", "worker-stdin-rm-dir",
+             # M11 review 6: host git on a stopped container, every request locked, the rest of the setup, stdin's cap.
+             "worker-stdin-tie", "worker-stdin-cap-value",
+             "worker-status-lock", "worker-log-lock", "worker-stop-lock", "worker-exec-failed-says", "worker-uts", "worker-userns",
+             "worker-cgroupns", "worker-device-rules", "worker-group-add", "worker-security-opts", "worker-seccomp-profile",
+             "worker-seccomp-digest",
+             # M11 review 7 (N4): host git on the git directory only, no submodule, the checkout and its check in the container.
+             "worker-gitlink", "worker-gitmodules", "worker-host-work-tree", "worker-host-implicit-tree", "worker-tree-check",
+             "worker-restart-before", "worker-restart-fails", "worker-clean-nested",
+             # M11 review 8: the image's git for the tree check, clean past a run's .gitignore, .gitmodules in any
+             # case; the split's and proof-lock's lock files never a link or a FIFO; the split's bound's value.
+             "worker-container-path", "worker-clean-ignored", "worker-clean-keeps-build", "worker-gitmodules-case",
+             "split-lock-regular", "split-lock-nofollow", "split-lock-take", "split-lock-running", "split-instance-bytes",
+             "proof-lock-link", "proof-lock-fifo",
              # M11 plan D5: audit-verify --fresh-boot, reanchor's mode.
              "audit-verify-fresh-srk", "audit-verify-fresh-reset", "audit-verify-fresh-seq0",
              "pins-shipped-after-suites", "release-file-truncated", "policy-tool-key-only-with-proofs", "policy-tool-proof-replaced", "audit-verify-logged-interleave",
@@ -526,7 +553,7 @@ CASES_FOR_GATE = {
     "ct-shape": {"ct-shape", "ct-identity", "verus-erasure", "tls-identity", "stage-run-init", "stage-callee-boot-stop"},
     # M9 plan C7, I7.2 (deviation D-16): the initiator's residue cases.
     # M10 plan C7: the differential oracle and the test log's own checks.
-    "transparency": {"rehearse-dev-floor-peers", "rehearse-reprovision-ledger", "rehearse-dev-chain-pin", "rehearse-rebuilder-key", "rehearse-rebuilder-enrol", "safecopy-total", "safecopy-depth", "nodehost-retire-seq", "nodehost-retire-match", "nodehost-retire-match-commit", "nodehost-retire-current", "nodehost-retire-gate", "nodehost-retire-signature", "monitor-rebuild-identity", "monitor-rebuild-acked", "monitor-rebuild-commit", "monitor-rebuild-same-submitter", "monitor-rebuild-domain", "monitor-rebuild-ct-counted", "monitor-rebuild-ct-fail-finding", "monitor-rebuild-ct-unknown", "monitor-rebuild-wire-proof", "monitor-rebuild-go-proof", "monitor-rebuild-leaf-accounted", "monitor-rebuild-unaccounted-removed", "monitor-rebuild-watched", "monitor-unrebuilt-edge", "monitor-unrebuilt-raised", "monitor-rebuild-mismatch-finding", "monitor-rebuild-mismatch-counted", "monitor-rebuilder-fingerprint", "rebuild-domain-python", "submit-rebuild-unchecked", "transparency-r-check", "transparency-sigsum-version", "transparency-test-policy",
+    "transparency": {"rehearse-dev-floor-peers", "rehearse-reprovision-ledger", "rehearse-dev-chain-pin", "rehearse-dev-chain-reaper", "rehearse-dev-chain-group", "rehearse-dev-chain-deadline", "rehearse-dev-chain-pin-before", "rehearse-dev-chain-restore", "rehearse-dev-chain-restore-check", "rehearse-rebuilder-key", "rehearse-rebuilder-enrol", "safecopy-total", "safecopy-depth", "nodehost-retire-seq", "nodehost-retire-match", "nodehost-retire-match-commit", "nodehost-retire-current", "nodehost-retire-gate", "nodehost-retire-signature", "monitor-rebuild-identity", "monitor-rebuild-acked", "monitor-rebuild-commit", "monitor-rebuild-same-submitter", "monitor-rebuild-domain", "monitor-rebuild-ct-counted", "monitor-rebuild-ct-fail-finding", "monitor-rebuild-ct-unknown", "monitor-rebuild-wire-proof", "monitor-rebuild-go-proof", "monitor-rebuild-leaf-accounted", "monitor-rebuild-unaccounted-removed", "monitor-rebuild-watched", "monitor-unrebuilt-edge", "monitor-unrebuilt-raised", "monitor-rebuild-mismatch-finding", "monitor-rebuild-mismatch-counted", "monitor-rebuilder-fingerprint", "rebuild-domain-python", "submit-rebuild-unchecked", "transparency-r-check", "transparency-sigsum-version", "transparency-test-policy",
                      # Review T1: one per C1 check the oracle reaches.
                      "c1-subgroup-counted", "c1-all-threshold", "submit-release-unchecked", "submit-seams-partial", "submit-release-copy", "c1-unknown-log", "c1-submitter-mismatch", "c1-leaf-signature", "c1-tree-head-signature", "c1-bad-cosignature-counted", "c1-unknown-witness-counted", "c1-quorum", "c1-index-range", "c1-root", "c1-small-order-key", "c1-duplicate-cosignature", "c1-too-many-nodes", "c1-uppercase-hex", "c1-path-length",
                      "transparency-submit-inside-repo",
@@ -732,19 +759,25 @@ def recipe(text: str, target: str) -> str:
     return "\n".join(out)
 
 
-# `FAIL <text>` needles no single suite holds literally (composed at run
-# time), reviewed by hand at review 5: a new one is reviewed, then counted.
-LAYER_UNJUDGED_MAX = 391
+# The cases whose `FAIL <text>` needle no single suite holds literally
+# (composed at run time), each reviewed by hand for its layer (review 5).
+UNJUDGED = ROOT / "tests/selftest-unjudged.txt"
 
 
-def layer_problems(cases=None, makefile: str = "", suites=None, unjudged_max=None) -> list:
+def layer_problems(cases=None, makefile: str = "", suites=None, reviewed=None) -> list:
     """Cases whose needle no target they run can print: a `FAIL <text>`
     needle found in exactly one tests/tools suite needs that suite in the
     recipe of a case target or its prerequisites (two review(3) cases
     named pins for a test_sigsum_monitor needle, which transparency runs,
-    and passed nothing until the closing self-test). Needles with no
-    single owner are counted against LAYER_UNJUDGED_MAX."""
-    unjudged_max = LAYER_UNJUDGED_MAX if unjudged_max is None else unjudged_max
+    and passed nothing until the closing self-test). A needle with no
+    single owner must be one UNJUDGED names, and UNJUDGED names nothing
+    else (review 6: a count let a new one replace a removed one)."""
+    if reviewed is None:
+        try:
+            reviewed = set(UNJUDGED.read_text().split())
+        except OSError as e:
+            # A commit that leaves the list out (review 7, F7-7).
+            return [f"selftest: {UNJUDGED.relative_to(ROOT)} cannot be read: {e}"]
     cases = CASES if cases is None else cases
     makefile = makefile or (ROOT / "Makefile").read_text()
     if suites is None:
@@ -761,10 +794,28 @@ def layer_problems(cases=None, makefile: str = "", suites=None, unjudged_max=Non
         run = "\n".join(recipe(makefile, t) for t in closure(list(targets), deps))
         if owners[0] not in run:
             problems.append(f"selftest: {name}'s needle is {owners[0]}'s, which {targets} do not run")
-    if len(unjudged) > unjudged_max:
-        problems.append(f"selftest: {len(unjudged)} FAIL needles have no single suite owner, more than the "
-                        f"{unjudged_max} reviewed (LAYER_UNJUDGED_MAX): review the new ones' layers, then raise it")
+    new, stale = sorted(set(unjudged) - reviewed), sorted(reviewed - set(unjudged))
+    if new:
+        problems.append(f"selftest: FAIL needles no single suite holds, not reviewed: {new}: review each one's "
+                        f"layer, then list it in {UNJUDGED.relative_to(ROOT)}")
+    if stale:
+        problems.append(f"selftest: {UNJUDGED.relative_to(ROOT)} lists cases whose needle is judged or gone: {stale}")
     return problems
+
+
+# Free space a run needs under WORK's filesystem: the warm tree and one
+# case's build (a few GB) with margin; round 5's sweep filled the disk and
+# turned cases into make errors.
+SPACE_MIN = 16 << 30
+
+
+def space_problems(path: pathlib.Path = None) -> list:
+    """Why WORK's filesystem is too full to run on."""
+    path = WORK.parent if path is None else path
+    st = os.statvfs(path)
+    free = st.f_bavail * st.f_frsize
+    return [] if free >= SPACE_MIN else [
+        f"selftest: {free >> 20} MiB free under {path}, below the {SPACE_MIN >> 30} GiB a run needs"]
 
 
 def preemptible_problems(cases=None) -> list:
@@ -6450,8 +6501,8 @@ CASES = {
         t, "tools/rehearse-deploy", 'N_ROOT = "/kozane-rehearsal-n"\n', 'N_ROOT = "/n-root"\n'),
         "FAIL allow: swtpm's AppArmor rules reach the prefix, N's root and production"),
     "rehearse-preflight-apparmor": (["pins"], lambda t: edit(
-        t, "tools/rehearse-deploy", '"it" for root in (prefix, prefix + N_ROOT) for path in swtpm_unreached(root, rules)]',
-        '"it" for root in () for path in swtpm_unreached(root, rules)]'),
+        t, "tools/rehearse-deploy", 'denied it" for root in (prefix, prefix + N_ROOT) for path in swtpm_unreached(root, rules)]',
+        'denied it" for root in () for path in swtpm_unreached(root, rules)]'),
         "FAIL deny: prerequisites: N's root where swtpm's AppArmor rules do not reach (C8's below-floor)"),
     "rehearse-apparmor-star": (["pins"], lambda t: edit(
         t, "tools/rehearse-deploy", '            out.append("[^/]*")', '            out.append(".*")'),
@@ -6494,8 +6545,8 @@ CASES = {
         t, "Makefile", "tar --no-same-owner --no-same-permissions -xjf", "tar -xjf"),
         "FAIL script: U-Boot's source unpacks with this host's owner and umask, root or not"),
     "tree-link-mode": (["pins"], lambda t: edit(
-        t, "tools/hostspec.py", "    if stat.S_ISLNK(st.st_mode):\n        target = path.resolve()\n",
-        "    if False:\n        target = path.resolve()\n"),
+        t, "tools/hostspec.py", "    if stat.S_ISLNK(st.st_mode):\n        return link_problem(path, seam, sticky_ok, root, within)\n",
+        "    if False:\n        return link_problem(path, seam, sticky_ok, root, within)\n"),
         "FAIL allow: a link in the tree, whatever its own mode"),
     "monitor-verify-noise-ours": (["pins"], lambda t: edit(
         t, "tests/tools/test_monitorhost.py", " and m.group(1) not in ours and pathlib", " and pathlib"),
@@ -6530,6 +6581,9 @@ CASES = {
     "monitor-intermixed-optional": (["pins"], lambda t: edit(
         t, "tests/tools/test_monitorhost.py", 'v.attr in ("OPTIONAL", "ZERO_OR_MORE"))', 'v.attr in ())'),
         "FAIL P8 intermixed: argparse.OPTIONAL is a nargs ?"),
+    "monitor-intermixed-zero-or-more": (["pins"], lambda t: edit(
+        t, "tests/tools/test_monitorhost.py", 'v.attr in ("OPTIONAL", "ZERO_OR_MORE"))', 'v.attr in ("OPTIONAL",))'),
+        "FAIL P8 intermixed: argparse.ZERO_OR_MORE is a nargs *"),
     "monitor-verify-noise-file": (["pins"], lambda t: edit(
         t, "tests/tools/test_monitorhost.py", " and pathlib.PurePath(m.group(2)).name not in ours)]", ")]"),
         "FAIL T47 deny: another unit's report of our file is kept"),
@@ -6592,26 +6646,184 @@ CASES = {
         ""),
         "FAIL deny: a phase run again after it failed partway, naming teardown (F2)"),
     "rehearse-phase-started-recorded": (["pins"], lambda t: edit(
-        t, "tools/rehearse-deploy", '            self.state["started"] = phase\n            self.save()\n', ""),
+        t, "tools/rehearse-deploy", '        self.state["started"] = self.phase\n        self.save()\n', ""),
         "FAIL deny: a phase run again after it failed partway, naming teardown (F2)"),
     "rehearse-preflight-apparmor-installed": (["pins"], lambda t: edit(
         t, "tools/rehearse-deploy", "    rules = p.apparmor()\n", "    rules = H.SWTPM_APPARMOR_TEXT\n"),
         "FAIL deny: prerequisites: an installed swtpm AppArmor include from another commit (F4)"),
     "tree-link-inside": (["pins"], lambda t: edit(
-        t, "tools/hostspec.py", "        if target != root and root not in target.parents:\n", "        if False:\n"),
+        t, "tools/hostspec.py", "        return q == real_root or real_root in q.parents\n", "        return True\n"),
         "FAIL deny: a link to a file outside the tree"),
     "tree-link-target-mode": (["pins"], lambda t: edit(
         t, "tools/hostspec.py",
-        '            if os.path.lexists(q) and (why := writable_by_others(q, seam, sticky_ok, root)):\n'
+        '            if os.path.lexists(d) and (why := writable_by_others(d, seam, sticky_ok, root)):\n'
         '                return f"{path} leads to {why}"\n', ""),
         "FAIL deny: a link to a group-writable file in the tree, outside the checked tops"),
     "split-qemu-load": (["pins"], lambda t: edit(
         t, "tools/selftest-split", '    "qemu": (("host", True, False), ("load", False, False)),\n',
         '    "qemu": (("host", True, False),),\n'),
         "FAIL locks: qemu beside a running rest refuses, naming rest"),
+    # Review round 6: a phase its guards refused, prepare's partial log, a
+    # foreign AppArmor include, the link chain, monitorhost's build trees,
+    # the split's locks and disk, the dev chain's bounds.
+    "rehearse-phase-begin-early": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy",
+        '                raise Refused(f"rehearse-deploy: {why} (--log {self.log})")\n\n    def begin(self):',
+        '                raise Refused(f"rehearse-deploy: {why} (--log {self.log})")\n            self.begin()\n\n'
+        '    def begin(self):'),
+        "FAIL allow: a phase its read-only guards refused runs again (F6-1)"),
+    "rehearse-phase-begin-dropped": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy",
+        '    HS.check_commit(commit)\n    run.begin()\n    work = pathlib.Path(run.state["work"])\n'
+        '    h, node = work / "h", work / "node"\n    # D11: N',
+        '    HS.check_commit(commit)\n    work = pathlib.Path(run.state["work"])\n'
+        '    h, node = work / "h", work / "node"\n    # D11: N'),
+        "FAIL deny: a phase that failed after its guards, run again, names teardown (F6-1)"),
+    "rehearse-prepare-started": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '        self.state = {**state, "started": self.phase}\n', '        self.state = state\n'),
+        "FAIL deny: gateway after a prepare that failed partway, naming teardown (F6-2)"),
+    "rehearse-apparmor-unreadable": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy",
+        '    try:\n        rules = p.apparmor()\n    except OSError as e:\n'
+        '        out.append(f"{H.SWTPM_APPARMOR_LOCAL} cannot be read: {e.strerror}")\n    else:\n',
+        '    if True:\n        rules = p.apparmor()\n'),
+        "FAIL prerequisite_cases: PermissionError"),
+    "rehearse-apparmor-brace": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy",
+        '            except ValueError as e:\n'
+        '                out.append(f"{H.SWTPM_APPARMOR_LOCAL} holds a rule this check cannot read: {e}")\n',
+        '            except KeyError:\n                pass\n'),
+        "FAIL prerequisite_cases: ValueError"),
+    "tree-link-hop-outside": (["pins"], lambda t: edit(
+        t, "tools/hostspec.py",
+        '        if not (inside(cur) or cur in real_root.parents):\n'
+        '            return f"{path} is a link to {cur}, outside {root}"\n', ""),
+        "FAIL deny: a link through a link outside the tree back into it"),
+    "tree-link-dir-outside-tops": (["pins"], lambda t: edit(
+        t, "tools/hostspec.py", "    if within is not None and cur.is_dir():\n", "    if False:\n"),
+        "FAIL deny: a link to a directory in the tree, outside the checked tops"),
+    "tree-link-above-target": (["pins"], lambda t: edit(
+        t, "tools/hostspec.py", "    if why := dirs_problem(cur):\n        return why\n    if within",
+        "    if within is not None and (why := dirs_problem(cur)):\n        return why\n    if within"),
+        "FAIL deny: a tree reached through a link above it to a directory others can write"),
+    "monitorhost-build-tops": (["pins"], lambda t: edit(
+        t, "tools/monitorhost", '*(ROOT / b for b in BUILD_TOPS)]', 'ROOT / "build"]'),
+        "FAIL install allow: a tree whose build/ holds a container's /work link outside the checked tops (F6-3)"),
+    "monitorhost-build-tops-cover": (["pins"], lambda t: edit(
+        t, "tools/monitorhost", ', "build/host-seams/target", "build/rehearsal")', ', "build/host-seams/target")'),
+        "FAIL allow: monitorhost's checked build trees hold every binary the monitor runs (F6-3)"),
+    "split-rest-shared": (["pins"], lambda t: edit(
+        t, "tools/selftest-split", '    "rest": (("load", True, True),),\n', '    "rest": (("load", True, False),),\n'),
+        "FAIL locks: rest beside a running rest"),
+    "split-rest-waits": (["pins"], lambda t: edit(
+        t, "tools/selftest-split", '    "rest": (("load", True, True),),\n', '    "rest": (("load", False, True),),\n'),
+        "FAIL locks: rest beside a running qemu waits, then takes the lock"),
+    "split-disk-run": (["pins"], lambda t: edit(
+        t, "tools/selftest-split", "    why = disk_problem(len(chosen), running_instances())\n", '    why = ""\n'),
+        "FAIL disk: run refuses a full filesystem before any instance starts"),
+    "split-disk-bound": (["pins"], lambda t: edit(
+        t, "tools/selftest-split", "    if free < bound:\n", "    if False:\n"),
+        "FAIL disk: one byte short of two instances"),
+    "rehearse-dev-chain-reaper": (["transparency"], lambda t: edit(
+        t, "tests/tools/test_rehearse_dev_chain.py",
+        "    if ctypes.CDLL(None, use_errno=True).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:\n", "    if False:\n"),
+        "FAIL deny: a step past its bound is killed with all it started, an orphan included (TQ6-2)"),
+    "rehearse-dev-chain-group": (["transparency"], lambda t: edit(
+        t, "tests/tools/test_rehearse_dev_chain.py", "text=True, cwd=cwd)\n", "text=True, cwd=cwd, start_new_session=True)\n"),
+        "FAIL allow: a step runs in the suite's process group, which check-selftest's timeout kills (TQ6-2)"),
+    "rehearse-dev-chain-deadline": (["transparency"], lambda t: edit(
+        t, "tests/tools/test_rehearse_dev_chain.py", "    if bound <= 0:\n", "    if False:\n"),
+        "FAIL deny: a step once the chain's bound is spent fails at once (TQ6-2)"),
+    "rehearse-dev-chain-pin-before": (["transparency"], lambda t: edit(
+        t, "tests/tools/test_rehearse_dev_chain.py",
+        "        why = restore_pin()\n        print(f\"{'FAIL' if why else 'ok  '} allow: the tree's shipped policy build",
+        '        roster = pathlib.Path(tempfile.mkdtemp()) / "roster.sha256"\n'
+        '        roster.write_text("ab" * 32 + "\\n")\n'
+        '        run(["make", "-s", "-C", ROOT, "policy-tool", f"GENESIS_PIN_FILE={roster}"])\n'
+        "        why = pin_problem()\n        print(f\"{'FAIL' if why else 'ok  '} allow: the tree's shipped policy build"),
+        "FAIL allow: the tree's shipped policy build carries the tracked pin before the chain"),
+    # Review round 7: the directories above a checked top, each clause of
+    # the link walk, a problem line for each AppArmor include this check
+    # cannot read, the split's disk bound per host, the pin's restore past
+    # the chain's bound.
+    "tree-top-parents": (["pins"], lambda t: edit(
+        t, "tools/hostspec.py", "    for b in [*files, *tops]:\n", "    for b in files:\n"),
+        "FAIL install deny: a tree whose build/ others can write (F7-1)"),
+    "tree-files-within": (["pins"], lambda t: edit(
+        t, "tools/hostspec.py",
+        "            if os.path.lexists(p) and (why := writable_by_others(p, seam, sticky_ok=False, root=root, within=tops)):\n",
+        "            if os.path.lexists(p) and (why := writable_by_others(p, seam, sticky_ok=False, root=root)):\n"),
+        "FAIL deny: a checked top reached through a link to a directory outside every top"),
+    "tree-link-dotdot": (["pins"], lambda t: edit(
+        t, "tools/hostspec.py", ' else cur.parent if part == ".." else cur / part\n', " else cur / part\n"),
+        "FAIL deny: a relative link out of the tree"),
+    "tree-link-dotdot-dirs": (["pins"], lambda t: edit(
+        t, "tools/hostspec.py", '        if part == ".." and inside(cur) and (why := dirs_problem(cur)):\n            return why\n', ""),
+        "FAIL deny: a link whose .. leaves a directory others can write"),
+    "tree-link-hops-cap": (["pins"], lambda t: edit(
+        t, "tools/hostspec.py", "        if hops > LINK_HOPS:\n", "        if False:\n"),
+        "FAIL deny: a cycle of links"),
+    "tree-link-hops-tie": (["pins"], lambda t: edit(
+        t, "tools/hostspec.py", "        if hops > LINK_HOPS:\n", "        if hops >= LINK_HOPS:\n"),
+        "FAIL allow: a chain of exactly 40 links"),
+    "tree-link-hop-owner": (["pins"], lambda t: edit(
+        t, "tools/hostspec.py", "        if uid not in (0, seam.trusted_uid):\n", "        if False:\n"),
+        "FAIL deny: a link through a hop another uid owns"),
+    "tree-link-hop-dirs": (["pins"], lambda t: edit(
+        t, "tools/hostspec.py", "        if why := dirs_problem(cur.parent):\n            return why\n", ""),
+        "FAIL deny: a link through a hop in a directory others can write"),
+    "tree-link-top-itself": (["pins"], lambda t: edit(
+        t, "tools/hostspec.py", "if not any(cur == t or t in cur.parents for t in tops):", "if not any(t in cur.parents for t in tops):"),
+        "FAIL allow: a link to a checked top itself"),
+    "rehearse-apparmor-unreadable-line": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy",
+        '    except OSError as e:\n        out.append(f"{H.SWTPM_APPARMOR_LOCAL} cannot be read: {e.strerror}")\n',
+        "    except OSError:\n        pass\n"),
+        "FAIL deny: prerequisites: an installed swtpm AppArmor include root cannot read (F6-4)"),
+    "rehearse-apparmor-brace-line": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy",
+        '            except ValueError as e:\n'
+        '                out.append(f"{H.SWTPM_APPARMOR_LOCAL} holds a rule this check cannot read: {e}")\n',
+        "            except ValueError:\n                pass\n"),
+        "FAIL deny: prerequisites: an installed include with a { and no } (F6-4)"),
+    "split-disk-running": (["pins"], lambda t: edit(
+        t, "tools/selftest-split", "    why = disk_problem(len(chosen), running_instances())\n",
+        "    why = disk_problem(len(chosen))\n"),
+        "FAIL disk: run refuses room for one instance beside one running on this host"),
+    "split-disk-held": (["pins"], lambda t: edit(
+        t, "tools/selftest-split", "    instances_held = [instance_lock(*x[:3]) for x in chosen]", "    instances_held = []"),
+        "FAIL disk: run holds its instance's lock while it runs"),
+    "split-lock-regular": (["pins"], lambda t: edit(
+        t, "tools/selftest-split", "    if not stat.S_ISREG(os.fstat(fd).st_mode):\n", "    if False:\n"),
+        "FAIL locks: deny: an instance lock left as a FIFO"),
+    "split-lock-nofollow": (["pins"], lambda t: edit(
+        t, "tools/selftest-split", "os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC", "os.O_CREAT | os.O_CLOEXEC"),
+        "FAIL locks: deny: an instance lock that is a link"),
+    "split-lock-take": (["pins"], lambda t: edit(
+        t, "tools/selftest-split", "        f = open_lock(path)\n", '        f = open(path, "a+")\n'),
+        "FAIL locks: deny: a partition lock that is a link"),
+    "split-lock-running": (["pins"], lambda t: edit(
+        t, "tools/selftest-split", "        with open_lock(p) as f:\n", "        with open(p) as f:\n"),
+        "FAIL locks: deny: an instance lock left as a FIFO"),
+    "split-instance-bytes": (["pins"], lambda t: edit(
+        t, "tools/selftest-split", "INSTANCE_BYTES = 5 << 30\n", "INSTANCE_BYTES = 4 << 30\n"),
+        "FAIL pin: an instance's disk bound is 5 GiB"),
+    "proof-lock-link": (["pins"], lambda t: edit(
+        t, "tools/proof-lock", 'if [ -L "$lock" ] || { [ -e', 'if { [ -e'),
+        "FAIL deny: a lock path that is a link"),
+    "proof-lock-fifo": (["pins"], lambda t: edit(
+        t, "tools/proof-lock", ' || { [ -e "$lock" ] && [ ! -f "$lock" ]; }; then', '; then'),
+        "FAIL deny: a lock path that is a FIFO"),
+    "rehearse-dev-chain-restore-check": (["transparency"], lambda t: edit(
+        t, "tests/tools/test_rehearse_dev_chain.py", 'run([POLICY_BIN, "--genesis-pin"], chain=False)',
+        'run([POLICY_BIN, "--genesis-pin"])'),
+        "FAIL allow: the pin is put back once the chain's bound is spent (F7-2)"),
+    "rehearse-dev-chain-restore": (["transparency"], lambda t: edit(
+        t, "tests/tools/test_rehearse_dev_chain.py", '"-C", ROOT, "policy-tool"], chain=False)', '"-C", ROOT, "policy-tool"])'),
+        "FAIL allow: the pin is put back once the chain's bound is spent (F7-2)"),
     "rehearse-dev-chain-pin": (["transparency"], lambda t: edit(
-        t, "tests/tools/test_rehearse_dev_chain.py", 'r = run(["make", "-s", "-C", ROOT, "policy-tool"])',
-        'r = run(["make", "-s", "-C", ROOT, "release-tool"])'),
+        t, "tests/tools/test_rehearse_dev_chain.py", 'r = run(["make", "-s", "-C", ROOT, "policy-tool"], chain=False)',
+        'r = run(["make", "-s", "-C", ROOT, "release-tool"], chain=False)'),
         "FAIL the tree's shipped policy build after the chain"),
     "rehearse-real-submit": (["pins"], lambda t: edit(
         t, 'tools/sigsum-submit', 'sigsum-submit: proof for message',
@@ -6846,21 +7058,85 @@ CASES = {
         'FAIL deny: a link at a run output is no run; start reads no host file'),
     # M11 review 5 (F3, S4): one start at a time, a failed launch, stdin.
     "worker-start-lock": (["pins"], lambda t: edit(
-        t, 'tools/selftest-worker', '\tmkdir "$dir/lock" 2>/dev/null || die "another start is under way ($dir/lock)"\n',
-        ''),
+        t, 'tools/selftest-worker', 'cargo registry: $seen"\n\tlock\n',
+        'cargo registry: $seen"\n'),
         'FAIL deny: a start while another holds the lock'),
     "worker-lock-released": (["pins"], lambda t: edit(
-        t, 'tools/selftest-worker', '\ttrap \'rmdir "$dir/lock"\' EXIT\n',
+        t, 'tools/selftest-worker',
+        '\ttrap \'rmdir "$dir/lock"\' EXIT\n',
         ''),
         'FAIL allow: a start after one that died, its lock gone'),
     "worker-exec-failed-marker": (["pins"], lambda t: edit(
-        t, 'tools/selftest-worker', '|| { in_container \'echo "SELFTEST-WORKER-END exec-failed" >> "$1"\' "$out" </dev/null; die',
+        t, 'tools/selftest-worker',
+        '|| { in_container \'echo "SELFTEST-WORKER-END exec-failed" >> "$1"\' "$out" </dev/null || true; die',
         '|| { die'),
         'FAIL allow: a start after one whose launch failed'),
     "worker-stdin-bound": (["pins"], lambda t: edit(
         t, 'tools/selftest-worker', '\t[ $(wc -c < "$in/payload.tar") -le $cap ] || die "stdin is over $cap bytes"\n',
         ''),
-        'FAIL deny: stdin over 256 MiB'),
+        'FAIL deny: stdin one byte over the cap'),
+    # M11 review 6 (TQ6-1): the bound's tie, and the shipped value the
+    # suite's small-cap copy no longer runs.
+    "worker-stdin-tie": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', '-le $cap ] || die "stdin is over',
+        '-lt $cap ] || die "stdin is over'),
+        'FAIL allow: stdin of exactly the cap'),
+    "worker-stdin-cap-value": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', '\tcap=268435456\n',
+        '\tcap=536870912\n'),
+        'FAIL pin: the shipped worker bounds stdin at 256 MiB'),
+    # M11 review 6 (N1): every request under the lock.
+    "worker-status-lock": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', 'die "usage: status COMMIT"\n\tlock\n',
+        'die "usage: status COMMIT"\n'),
+        'FAIL deny: status while another request holds the lock'),
+    "worker-log-lock": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', 'must be 1-999"\n\tlock\n',
+        'must be 1-999"\n'),
+        'FAIL deny: log while another request holds the lock'),
+    "worker-stop-lock": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', 'die "usage: stop"\n\tlock\n',
+        'die "usage: stop"\n'),
+        'FAIL deny: stop while another request holds the lock'),
+    # M11 review 6 (F6-5): a failed marker write under set -e.
+    "worker-exec-failed-says": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', '"$out" </dev/null || true; die "cannot start the run',
+        '"$out" </dev/null; die "cannot start the run'),
+        'FAIL deny: a launch that fails with the container gone still says why'),
+    # M11 review 6 (N3): the rest of the container's setup.
+    "worker-uts": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', '\t\t&& [ "$8" = uts: ] &&',
+        '\t\t&&'),
+        "FAIL deny: a container in the host's uts namespace"),
+    "worker-userns": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', ' && [ "$9" = userns: ]',
+        ''),
+        "FAIL deny: a container in the host's user namespace"),
+    "worker-cgroupns": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', ' && [ "${10}" = cgroupns:private ]',
+        ''),
+        "FAIL deny: a container in the host's cgroup namespace"),
+    "worker-device-rules": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', '\t\t&& [ "${11}" = rules:0 ] &&',
+        '\t\t&&'),
+        'FAIL deny: a container with a device cgroup rule'),
+    "worker-group-add": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', ' && [ "${12}" = groups:0 ]',
+        ''),
+        'FAIL deny: a container with an added group'),
+    "worker-security-opts": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', ' && [ "${13}" = opts:1 ]',
+        ''),
+        'FAIL deny: a container with another security option'),
+    "worker-seccomp-profile": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker',
+        '\t[ "$sec" = "$seccomp_sha256  -" ] \\\n',
+        '\ttrue \\\n'),
+        'FAIL deny: a container with a permissive seccomp profile'),
+    "worker-seccomp-digest": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', 'seccomp_sha256=35c9a3c8',
+        'seccomp_sha256=45c9a3c8'),
+        "FAIL pin: the worker's seccomp digest is docker/seccomp-userns.json's as docker inspect prints it"),
     "worker-stdin-rm-dir": (["pins"], lambda t: edit(
         t, 'tools/selftest-worker', 'rm -rf "$in/payload.tar"',
         'rm -f "$in/payload.tar"'),
@@ -6874,13 +7150,58 @@ CASES = {
         'true'),
         'FAIL deny: a start while a run has not ended'),
     "worker-clean": (["pins"], lambda t: edit(
-        t, 'tools/selftest-worker', '\tg clean -q -f -d\n',
-        ''),
+        t, 'tools/selftest-worker', ' && g clean -q -f -f -d -x -e /build/ -e /target/ -e "/tools/*/target/" \\\n'
+        '\t\t\t-e /host/target/ -e /client/target/', ''),
         'FAIL allow: a tree the last run changed is put back'),
     "worker-checkout-force": (["pins"], lambda t: edit(
-        t, 'tools/selftest-worker', 'g checkout -q -f --detach',
-        'g checkout -q --detach'),
+        t, 'tools/selftest-worker', 'g read-tree --reset -u "$1"',
+        'g read-tree -m -u "$1"'),
         'FAIL allow: a tree the last run changed is put back'),
+    # M11 review 7 (N4): host git reads and writes the git directory only;
+    # the commit holds no submodule; the container checks its checkout out
+    # and checks it, after a restart.
+    "worker-gitlink": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', '; then die "$commit holds a gitlink"; fi', '; then :; fi'),
+        'FAIL deny: a commit with a gitlink'),
+    "worker-gitmodules": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', '; then die "$commit holds a .gitmodules"; fi',
+        '; then :; fi'),
+        'FAIL deny: a commit with a .gitmodules'),
+    "worker-host-work-tree": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', 'git --git-dir="$gitdir" \\\n',
+        'git --git-dir="$gitdir" --work-tree="$clone" \\\n'),
+        'FAIL allow: host git names no work tree, only the git directory'),
+    "worker-host-implicit-tree": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', ' GIT_IMPLICIT_WORK_TREE=0 git --git-dir=',
+        ' git --git-dir='),
+        'FAIL allow: host git names no work tree, only the git directory'),
+    "worker-tree-check": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', ' && s=$(g status --porcelain) \\\n\t\t\t&& { [ -z "$s" ] || { printf "%s\\n" "$s" >&2; false; }; }\n',
+        '\n'),
+        "FAIL deny: a tree that is not the commit's after the checkout, no run"),
+    "worker-restart-before": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', '\tdocker restart -t 5 "$container" >/dev/null || die "cannot restart $container"\n\tin_container \'\n\t\texport',
+        '\tin_container \'\n\t\texport'),
+        'FAIL allow: the container restarts before the checkout in it'),
+    "worker-restart-fails": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', '|| die "cannot restart $container"\n\tin_container \'\n\t\texport',
+        '|| :\n\tin_container \'\n\t\texport'),
+        'FAIL deny: a restart that fails, nothing checked out'),
+    "worker-container-path": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', 'export PATH="$2" GIT_CONFIG_NOSYSTEM=1', 'export GIT_CONFIG_NOSYSTEM=1'),
+        "FAIL deny: the tree check runs the image's git, not one a run left first on the container's PATH"),
+    "worker-clean-ignored": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', 'g clean -q -f -f -d -x -e', 'g clean -q -f -f -d -e'),
+        'FAIL deny: a file a run hid behind its own .gitignore is removed by the checkout, build/ kept'),
+    "worker-clean-keeps-build": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', ' -x -e /build/ -e /target/', ' -x -e /target/'),
+        'FAIL deny: a file a run hid behind its own .gitignore is removed by the checkout, build/ kept'),
+    "worker-gitmodules-case": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', 'grep -qiE "($tab|/)\\.gitmodules', 'grep -qE "($tab|/)\\.gitmodules'),
+        'FAIL deny: a commit with a .GITMODULES'),
+    "worker-clean-nested": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', 'g clean -q -f -f -d', 'g clean -q -f -d'),
+        'FAIL allow: a nested repository the last run left is removed'),
     "worker-stop-marks": (["pins"], lambda t: edit(
         t, 'tools/selftest-worker', '|| echo "SELFTEST-WORKER-END stopped" >> "$out"',
         '|| true'),
@@ -7235,6 +7556,10 @@ def run_case(name: str) -> bool:
     preempted = unreviewed = ""
     if out.returncode == TIMED_OUT:
         ok = False
+    elif no_space(tree, out):
+        # The host, not the case: no verdict either way.
+        ok = False
+        unreviewed = SPACE_NOTE
     elif name in EXPECT_SUCCESS:
         ok = out.returncode == 0 and found and ABSENT[name] not in text
     elif out.returncode != 0 and not found:
@@ -7250,6 +7575,9 @@ def run_case(name: str) -> bool:
             text = gate_text(tree, name, out)
             found = needle_found(needle, text)
             ok = out.returncode != TIMED_OUT and found and IGNORED.search(out.stdout + out.stderr) is not None
+            if no_space(tree, out):
+                ok = False
+                unreviewed = SPACE_NOTE
         else:
             ok = False
             unreviewed = "; PREEMPTIBLE does not list this case with that line: review the case, then list it"
@@ -7267,6 +7595,23 @@ def run_case(name: str) -> bool:
         print((out.stdout + out.stderr)[-2000:])
     return ok
 
+
+# strerror(ENOSPC): a run that hit it says nothing about its case.
+NO_SPACE = "No space left on device"
+SPACE_NOTE = f"; the run hit {NO_SPACE!r}: free space, then run the case again"
+
+
+def no_space(tree: pathlib.Path, out: subprocess.CompletedProcess) -> bool:
+    """ENOSPC in what this run wrote: make's output and the gate logs it
+    wrote, not the ones a manifest case copied in unchanged from the real
+    tree (copytree keeps their mtime; review 7, F7-4)."""
+    text = out.stdout + out.stderr
+    for log in sorted((tree / "build").glob("counts*/*.log")):
+        src = ROOT / log.relative_to(tree)
+        if src.is_file() and src.stat().st_mtime_ns == log.stat().st_mtime_ns:
+            continue
+        text += log.read_text(errors="replace")
+    return NO_SPACE in text
 
 # make -i's report of a failed recipe line it went past (C locale).
 IGNORED = re.compile(r"(?m)^make(?:\[\d+\])?: \[[^\n]*\] Error \d+ \(ignored\)$")
@@ -7287,6 +7632,11 @@ PREEMPTIBLE = {
     "rehearse-real-x-verify": re.escape("FAIL verify refuses a release_seq other than the source's"),
     "safecopy-truncates": re.escape("FAIL install-ship deny S10: --island-host-key naming a key file past 4096 bytes"),
     "safecopy-fifo": re.escape("FAIL install-ship deny S10: --island-host-key naming a FIFO that yields the key"),
+    # Review 7's run: each weakens the link walk, which monitorhost's
+    # install check (earlier in pins) also judges on its /work link; that
+    # line names monitorhost's tree, never client-setup's needle.
+    **dict.fromkeys(("tree-link-inside", "tree-link-mode", "tree-link-hop-outside"),
+                    re.escape("FAIL install deny: a container's /work link in a build tree the monitor runs (F6-3)")),
 }
 
 
@@ -7351,7 +7701,7 @@ def main() -> int:
     except GateParseError as e:
         print(f"selftest: {e}")
         return 1
-    problems = gate_problems(gates) + layer_problems() + preemptible_problems()
+    problems = gate_problems(gates) + layer_problems() + preemptible_problems() + space_problems()
     if problems:
         print("\n".join(problems))
         return 1
@@ -7368,9 +7718,21 @@ def main() -> int:
         print("selftest: build/counts missing; run `make check` first, or unpack the make check host's "
               "(tools/selftest-split pack / run --inputs)")
         return 1
-    # One selftest at a time: the cases share the warm tree.
+    # One selftest at a time: the cases share the warm tree. The lock is
+    # never opened through a link or as a FIFO a run left under /tmp
+    # (review 8, S8-2's sibling): a link's target would be written, a FIFO's
+    # open would hang.
     WORK.mkdir(parents=True, exist_ok=True)
-    lock = open(WORK / ".lock", "w")
+    try:
+        fd = os.open(WORK / ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+    except OSError as e:
+        print(f"selftest: cannot open {WORK}/.lock: {e.strerror}; remove it")
+        return 1
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        print(f"selftest: {WORK}/.lock is no regular file; remove it")
+        return 1
+    lock = os.fdopen(fd, "r+")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:

@@ -1143,10 +1143,13 @@ class Run:
             why = phase_problem(phase, self.state.get("passed", []), self.state.get("started"))
             if why:
                 raise Refused(f"rehearse-deploy: {why} (--log {self.log})")
-            # Before the phase changes anything: a phase that fails partway
-            # is not run again over what it set aside (round 5 F2).
-            self.state["started"] = phase
-            self.save()
+
+    def begin(self):
+        """After the phase's read-only guards, before its first change: a
+        phase that fails partway is not run again over what it set aside
+        (round 5 F2); one its guards refused changed nothing and is (F6-1)."""
+        self.state["started"] = self.phase
+        self.save()
 
     def write(self, name: str, data: str, append: bool = False):
         """A file of the log, root's 0644, never through a link."""
@@ -1175,7 +1178,8 @@ class Run:
         os.chmod(self.log, 0o755)
         self.write("inventory-before.json", json.dumps(before, indent=0, sort_keys=True) + "\n")
         manifest = Manifest.create(self.log / "manifest", prefix)
-        self.state = state
+        # A prepare that fails from here on has made the log (F6-2).
+        self.state = {**state, "started": self.phase}
         self.save()
         return manifest
 
@@ -2051,7 +2055,9 @@ def apparmor_pattern(glob: str) -> re.Pattern:
             out.append("[^/]*")
             i += 1
         elif glob[i] == "{":
-            end = glob.index("}", i)
+            end = glob.find("}", i)
+            if end < 0:
+                raise ValueError(f"{glob}: a {{ without its }}")
             out.append("(?:" + "|".join(map(re.escape, glob[i + 1:end].split(","))) + ")")
             i = end + 1
         else:
@@ -2114,16 +2120,25 @@ def prerequisite_problems(p: Probe, prefix: str) -> list:
             out.append(f"{IMAGE} holds no {m.SIGSUM_VERIFY} of sigsum-go {m.SIGSUM_GO_VERSION} "
                        f"(exit {rc}: {text.strip()[:100]!r}); receive-attestation runs there")
     # The installed include, not the tree's text: install-system may last
-    # have run at another commit (round 5 F4).
-    rules = p.apparmor()
-    if rules is None:
-        out.append(f"{H.SWTPM_APPARMOR_LOCAL} is missing; host-setup install-system writes swtpm's AppArmor rules there")
+    # have run at another commit (round 5 F4). One this check cannot read
+    # is a problem of its own, not a traceback (F6-4).
+    try:
+        rules = p.apparmor()
+    except OSError as e:
+        out.append(f"{H.SWTPM_APPARMOR_LOCAL} cannot be read: {e.strerror}")
     else:
-        if rules != H.SWTPM_APPARMOR_TEXT:
-            out.append(f"{H.SWTPM_APPARMOR_LOCAL} is not this tree's swtpm rules; run this tree's host-setup "
-                       "install-system")
-        out += [f"swtpm's AppArmor rules ({H.SWTPM_APPARMOR_LOCAL}) do not reach {path}; its swtpm would be denied "
-                "it" for root in (prefix, prefix + N_ROOT) for path in swtpm_unreached(root, rules)]
+        if rules is None:
+            out.append(f"{H.SWTPM_APPARMOR_LOCAL} is missing; host-setup install-system writes swtpm's AppArmor rules "
+                       "there")
+        else:
+            if rules != H.SWTPM_APPARMOR_TEXT:
+                out.append(f"{H.SWTPM_APPARMOR_LOCAL} is not this tree's swtpm rules; run this tree's host-setup "
+                           "install-system")
+            try:
+                out += [f"swtpm's AppArmor rules ({H.SWTPM_APPARMOR_LOCAL}) do not reach {path}; its swtpm would be "
+                        "denied it" for root in (prefix, prefix + N_ROOT) for path in swtpm_unreached(root, rules)]
+            except ValueError as e:
+                out.append(f"{H.SWTPM_APPARMOR_LOCAL} holds a rule this check cannot read: {e}")
     out += [f"127.0.0.1:{port} is taken; the loopback's {what} listens there"
             for port, what in ((LOOP_PORT, "sshd"), (STUB_PORT, "notification stub")) if not p.port_free(port)]
     why = p.accounts(prefix)
@@ -2388,6 +2403,7 @@ def cmd_gateway(a):
     run = Run(a, a.cmd)
     refuse_production_active(run)
     HS.check_commit(run.state["commit"])
+    run.begin()
     work = pathlib.Path(run.state["work"])
     s = run.state
     dev(run, "ledger", {"client_ip": s["client_ip"], "rule": f"tcp:{s['backend_ip']}/32:{s['backend_port']}",
@@ -2482,6 +2498,7 @@ def cmd_upgrade(a):
     refuse_production_active(run)
     commit, prefix = run.state["commit"], run.state["prefix"]
     HS.check_commit(commit)
+    run.begin()
     work = pathlib.Path(run.state["work"])
     h, node = work / "h", work / "node"
     # D11: N's package set aside, then N+1's made from the same provisioning.
@@ -2515,6 +2532,7 @@ def cmd_fence(a):
     refuse_production_active(run)
     commit, prefix = run.state["commit"], run.state["prefix"]
     HS.check_commit(commit)
+    run.begin()
     work = pathlib.Path(run.state["work"])
     h, node = work / "h", work / "node"
     dev(run, "floor", {})
@@ -2622,6 +2640,7 @@ def cmd_below_floor(a):
     refuse_production_active(run)
     commit, prefix = run.state["commit"], run.state["prefix"]
     HS.check_commit(commit)
+    run.begin()
     # N's own root, inside the prefix: its media, launcher and pin, the
     # prefix's slots as they are now and its swtpm key.
     nroot = prefix + N_ROOT
@@ -2697,6 +2716,7 @@ def cmd_rebuild(a):
     run = Run(a, a.cmd)
     commit, prefix = run.state["commit"], run.state["prefix"]
     HS.check_commit(commit)
+    run.begin()
     work = pathlib.Path(run.state["work"])
     h, node = work / "h", work / "node"
     # tools/rebuild's containers write its --work as the dev image's user:
@@ -2753,6 +2773,7 @@ def cmd_rebuild(a):
 
 def cmd_migrate(a):
     run = Run(a, a.cmd)
+    run.begin()
     work = pathlib.Path(run.state["work"])
     h = work / "h"
     # The M10-shaped state: v0.3.0's own monitor over the same fleet and log.
@@ -3103,6 +3124,7 @@ def cmd_loopback(a):
     refuse_production_active(run)
     commit, prefix = run.state["commit"], run.state["prefix"]
     HS.check_commit(commit)
+    run.begin()
     work = pathlib.Path(run.state["work"])
     host = run.host
     manifest = Manifest(run.log / "manifest")
@@ -3197,6 +3219,7 @@ def cmd_ship(a):
     run = Run(a, a.cmd)
     refuse_production_active(run)
     HS.check_commit(run.state["commit"])
+    run.begin()
     work = pathlib.Path(run.state["work"])
     host = run.host
     ship = HS.REHEARSAL_SHIP_SERVICE
@@ -3313,6 +3336,7 @@ def cmd_ticks(a):
     run = Run(a, a.cmd)
     refuse_production_active(run)
     HS.check_commit(run.state["commit"])
+    run.begin()
     host = run.host
     failed = MH.REHEARSAL_FAILED_UNIT
     fail = host.p(run.state["prefix"] + STUB_DIR) / "fail"
@@ -3368,6 +3392,7 @@ def cmd_ticks(a):
 def cmd_reprovision(a):
     run = Run(a, a.cmd)
     refuse_production_active(run)
+    run.begin()
     run.host.change(["systemctl", "stop", VM_UNIT], ok_codes=(0, 5))
     text = provision(run, 2, delete_keys=True)
     run.judge("reprovision", assert_reprovision, run.transcript("reprovision.txt", text))
@@ -3378,6 +3403,7 @@ def cmd_reprovision(a):
 def cmd_seams0(a):
     run = Run(a, a.cmd)
     HS.check_commit(run.state["commit"])
+    run.begin()
     dev(run, "seams0", {})
     text = (pathlib.Path(run.state["work"]) / "h/seams0.txt").read_text()
     run.judge("seams0", assert_seams0, run.transcript("seams0.txt", text), run.state["commit"])
@@ -3390,6 +3416,7 @@ def cmd_seams0(a):
 
 def cmd_teardown(a):
     run = Run(a, a.cmd)
+    run.begin()
     commit, prefix = run.state["commit"], run.state["prefix"]
     m = Manifest(run.log / "manifest").parsed()
     for unit in dict.fromkeys((VM_UNIT, SWTPM_UNIT, *m["units"])):
@@ -3418,6 +3445,7 @@ def cmd_finish(a):
     commit = run.state["commit"]
     if head_commit() != commit:
         raise Refused(f"rehearse-deploy: the rehearsal ran at {commit}, this tree is at {head_commit()}")
+    run.begin()
     gateway = (run.log / "results.txt").read_text() if (run.log / "results.txt").exists() else ""
     problems = verdict(gateway)
     if problems:

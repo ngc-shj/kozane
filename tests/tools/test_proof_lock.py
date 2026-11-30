@@ -82,6 +82,24 @@ def main() -> int:
         ok = free and started
         failures += not ok
         print(f"{'ok  ' if ok else 'FAIL'} without flock B overlaps A: lock free={free}, B started={started}")
+        # A lock path a run left as a link or a FIFO is refused at once,
+        # by name, and nothing runs (review 8).
+        for name, make in (("deny: a lock path that is a link", lambda p: p.symlink_to(tmp / "elsewhere")),
+                           ("deny: a lock path that is a FIFO", os.mkfifo)):
+            cases += 1
+            lock = tmp / f"odd-{name.split()[-1]}.lock"
+            make(lock)
+            try:
+                r = subprocess.run([str(SCRIPT), "touch", str(tmp / "ran")], capture_output=True, text=True,
+                                   env=dict(os.environ, KOZANE_PROOF_LOCK=str(lock)), timeout=UNBLOCKED_BOUND_S)
+                said = r.stderr.strip()
+                ok = r.returncode == 1 and said == f"proof-lock: {lock} is no regular file; remove it"
+            except subprocess.TimeoutExpired:
+                said, ok = f"still opening after {UNBLOCKED_BOUND_S} s", False
+                os.close(os.open(lock, os.O_RDONLY | os.O_NONBLOCK))
+            ok = ok and not (tmp / "ran").exists() and not (tmp / "elsewhere").exists()
+            failures += not ok
+            print(f"{'ok  ' if ok else 'FAIL'} {name}: {said}")
     print(f"PROOF-LOCK-FIXTURES {cases}")
     return 1 if failures else 0
 

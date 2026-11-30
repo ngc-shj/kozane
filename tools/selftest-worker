@@ -18,15 +18,18 @@
 # host it sees the work tree at /work, the git directory read-only at
 # /work/.git and the cargo registry volume, nothing else, unprivileged.
 # The git directory lives outside the work tree: a container that could
-# write its config could name a filter that host git would run. On the
-# host only git touches the commit, with hooks, attributes and global
-# configuration off, and puts the tree back to the commit (checkout -f,
-# clean) over whatever the last run left. clean keeps the ignored build/,
-# which the container writes: a link it leaves there would lead a host
-# tool to a host file. So the host never opens a path under build/;
-# docker exec does, inside the container, where host paths do not resolve.
-# One run at a time: a start holds $dir/lock and refuses while any run has
-# not ended.
+# write its config could name a filter that host git would run. Host git
+# touches the git directory only, never a work tree: whatever the
+# container wrote there (a submodule's repository and config, attributes,
+# links) host git would read and run. It fetches the bundle, refuses a
+# commit with a gitlink or a .gitmodules, and sets HEAD and the index; git
+# inside the container then puts the tree back to the commit over
+# whatever the last run left and checks it, under a restart that ended
+# what that run left running. Nor does the host open any other path under
+# the work tree, which the container writes: a link it leaves there would
+# lead a host tool to a host file. docker exec does, inside the container,
+# where host paths do not resolve. One request at a time: each holds
+# $dir/lock; a start refuses while any run has not ended.
 set -euf
 umask 077
 # sshd's PATH for a forced command lacks where macOS keeps docker.
@@ -35,6 +38,9 @@ dir=${KOZANE_SELFTEST_DIR:-$HOME/kozane-selftest}
 container=${KOZANE_ST_CONTAINER:-kozane-st}
 clone=$dir/clone
 gitdir=$dir/git
+# sha256 of what docker inspect prints for the setup's only security
+# option: `seccomp=` and docker/seccomp-userns.json as compact JSON.
+seccomp_sha256=35c9a3c8b000b0cd3e01eb2110ab1b470a952aff05348b58733fec98c368a37d
 die() { echo "selftest-worker: $*" >&2; exit 1; }
 
 hex40() { case "$1" in *[!0-9a-f]*|'') return 1 ;; esac; [ ${#1} -eq 40 ]; }
@@ -46,9 +52,12 @@ instances() {
 	(IFS=,; for i in $1; do number "$i" || exit 1; [ "$i" -le "$2" ] || exit 1; done)
 }
 
+# No --work-tree, and GIT_IMPLICIT_WORK_TREE=0 keeps the cwd from being
+# one; no submodule and no transport but a file (the bundle).
 g() {
-	GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git --git-dir="$gitdir" --work-tree="$clone" -c core.hooksPath=/dev/null \
-		-c core.autocrlf=false -c core.attributesFile=/dev/null -c core.fsmonitor=false "$@"
+	GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_IMPLICIT_WORK_TREE=0 git --git-dir="$gitdir" \
+		-c core.hooksPath=/dev/null -c core.attributesFile=/dev/null -c core.fsmonitor=false \
+		-c submodule.recurse=false -c fetch.recurseSubmodules=false -c protocol.allow=never -c protocol.file.allow=always "$@"
 }
 
 # Runs a shell script in the container at /work. Its arguments reach the
@@ -78,6 +87,14 @@ mounts() {
 	done | LC_ALL=C sort | tr '\n' ' '
 }
 
+# mkdir is atomic on macOS too, which has no flock(1); the lock lives
+# outside what the container mounts.
+lock() {
+	mkdir "$dir/lock" 2>/dev/null || die "another request is under way ($dir/lock)"
+	trap 'rmdir "$dir/lock"' EXIT
+	trap 'exit 1' HUP INT TERM
+}
+
 set -- ${SSH_ORIGINAL_COMMAND:-}
 verb=${1:-}
 case "$verb" in
@@ -89,34 +106,32 @@ start)
 	number "$count" || die "count must be 1-999"
 	instances "$insts" "$count" || die "instances must be numbers 1-$count, comma separated"
 	[ -f "$gitdir/HEAD" ] && [ -d "$clone" ] || die "no $gitdir and $clone; the owner's setup makes them"
-	# The container the setup's `docker run` makes: no added capability, no
-	# host namespace, /dev/net/tun only, the image's user dev, nothing
-	# unconfined.
-	seen=$(docker inspect -f '{{.HostConfig.Privileged}} caps:{{len .HostConfig.CapAdd}} pid:{{.HostConfig.PidMode}} net:{{.HostConfig.NetworkMode}} ipc:{{.HostConfig.IpcMode}} user:{{.Config.User}} devices:{{range .HostConfig.Devices}}{{.PathOnHost}}:{{.PathInContainer}}:{{.CgroupPermissions}},{{end}}{{range .HostConfig.SecurityOpt}}{{if eq . "seccomp=unconfined" "apparmor=unconfined" "label=disable" "label:disable" "systempaths=unconfined"}} {{.}}{{end}}{{end}}{{range .Mounts}} {{.Type}}:{{.Destination}}:{{.RW}}:{{.Source}}{{end}}' "$container") \
+	# The container the setup's `docker run` makes: no added capability or
+	# group, no host namespace, /dev/net/tun only and no device rule, the
+	# image's user dev, the setup's seccomp profile and no other option.
+	seen=$(docker inspect -f '{{.HostConfig.Privileged}} caps:{{len .HostConfig.CapAdd}} pid:{{.HostConfig.PidMode}} net:{{.HostConfig.NetworkMode}} ipc:{{.HostConfig.IpcMode}} user:{{.Config.User}} devices:{{range .HostConfig.Devices}}{{.PathOnHost}}:{{.PathInContainer}}:{{.CgroupPermissions}},{{end}} uts:{{.HostConfig.UTSMode}} userns:{{.HostConfig.UsernsMode}} cgroupns:{{.HostConfig.CgroupnsMode}} rules:{{len .HostConfig.DeviceCgroupRules}} groups:{{len .HostConfig.GroupAdd}} opts:{{len .HostConfig.SecurityOpt}}{{range .Mounts}} {{.Type}}:{{.Destination}}:{{.RW}}:{{.Source}}{{end}}' "$container") \
 		|| die "no container $container"
 	set -- $seen
-	[ $# -ge 7 ] || die "$container: cannot read its configuration: $seen"
+	[ $# -ge 13 ] || die "$container: cannot read its configuration: $seen"
 	[ "$1" = false ] && [ "$2" = caps:0 ] && [ "$3" = pid: ] && [ "$6" = user:dev ] \
 		&& [ "$7" = devices:/dev/net/tun:/dev/net/tun:rwm, ] \
-		|| die "$container must be unprivileged, add no capability, share no host pid namespace, run as dev and have /dev/net/tun only: $seen"
+		&& [ "$8" = uts: ] && [ "$9" = userns: ] && [ "${10}" = cgroupns:private ] \
+		&& [ "${11}" = rules:0 ] && [ "${12}" = groups:0 ] && [ "${13}" = opts:1 ] \
+		|| die "$container must be unprivileged, add no capability or group, share no host pid, uts, user or cgroup namespace, run as dev, have /dev/net/tun only and one security option: $seen"
 	for ns in "$4" "$5"; do
 		case "$ns" in *:host|*:container:*) die "$container must share no host namespace: $seen" ;; esac
 	done
-	shift 7
+	sec=$(docker inspect -f '{{index .HostConfig.SecurityOpt 0}}' "$container" | shasum -a 256)
+	[ "$sec" = "$seccomp_sha256  -" ] \
+		|| die "$container must have the seccomp profile docker/seccomp-userns.json: its option's sha256 is ${sec%% *}, not $seccomp_sha256"
+	shift 13
 	got=$(mounts "$@")
 	want="bind:/work/.git:false:$(cd "$gitdir" && pwd -P) bind:/work:true:$(cd "$clone" && pwd -P)"
 	[ "$got" = "$want " ] \
 		|| die "$container must mount only $clone at /work, $gitdir read-only at /work/.git and the cargo registry: $seen"
-	# mkdir is atomic on macOS too, which has no flock(1); the lock lives
-	# outside what the container mounts.
-	mkdir "$dir/lock" 2>/dev/null || die "another start is under way ($dir/lock)"
-	trap 'rmdir "$dir/lock"' EXIT
-	trap 'exit 1' HUP INT TERM
+	lock
 	busy=$(running)
 	[ -z "$busy" ] || die "a run has not ended: $busy"
-	# Ends whatever an ended run left in the background, so nothing in the
-	# container races the checkout below.
-	docker restart -t 5 "$container" >/dev/null || die "cannot restart $container"
 	in=$dir/in/$commit
 	mkdir -p "$in"
 	# rm -r: a directory a bad stdin left must not stop the next start.
@@ -132,12 +147,43 @@ start)
 	for f in bundle inputs.tar; do
 		[ -n "$(find "$in/$f" -prune -type f -links 1)" ] || die "$f in stdin is no plain file"
 	done
-	g bundle verify -q "$in/bundle" >/dev/null 2>&1 || die "bundle does not verify against $clone"
+	g bundle verify -q "$in/bundle" >/dev/null 2>&1 || die "bundle does not verify against $gitdir"
 	g fetch -q "$in/bundle" "+refs/heads/selftest:refs/selftest/head" || die "bundle has no refs/heads/selftest"
-	g checkout -q -f --detach "$commit" || die "$commit is not in the bundle"
-	g clean -q -f -d
+	# git in the container would run a submodule's own git in a repository
+	# a run planted. No submodule, so no gitlink and no .gitmodules.
+	tree=$(g ls-tree -r -t --full-tree "$commit^{commit}") || die "$commit is not in the bundle"
+	tab=$(printf '\t')
+	if printf '%s\n' "$tree" | grep -q '^160000 '; then die "$commit holds a gitlink"; fi
+	if printf '%s\n' "$tree" | grep -qiE "($tab|/)\.gitmodules\"?\$"; then die "$commit holds a .gitmodules"; fi
+	# HEAD and the index of the git directory the container reads.
+	g update-ref --no-deref HEAD "$commit" && g read-tree "$commit" || die "cannot set $gitdir to $commit"
 	[ "$(g rev-parse HEAD)" = "$commit" ] || die "HEAD is not $commit"
-	[ -z "$(g status --porcelain)" ] || die "$clone is not clean at $commit"
+	# The restart ends whatever the last run left running, so nothing
+	# changes the tree once it is checked. In the container, git is the
+	# image's (/usr/bin), not one a run left in dev's ~/.cargo/bin, which
+	# comes first on the container's PATH and outlives the restart; its
+	# config is the read-only git directory's and its index a file of its
+	# own. clean ignores every .gitignore (a run could leave one that hides
+	# its files) and keeps only build/ and the cargo targets, whose contents
+	# the run's own steps replace as they use them; it also removes a
+	# nested repository a run left. What a run leaves outside /work (dev's
+	# home, /tmp) the restart keeps: the check covers the tree, not the
+	# container, which the owner recreates to reset it.
+	docker restart -t 5 "$container" >/dev/null || die "cannot restart $container"
+	in_container '
+		export PATH="$2" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+		t=$(mktemp -d) || exit 1
+		export GIT_INDEX_FILE="$t/index"
+		g() {
+			git --git-dir=.git --work-tree=. -c core.hooksPath=/dev/null -c core.autocrlf=false \
+				-c core.attributesFile=/dev/null -c core.fsmonitor=false -c submodule.recurse=false "$@"
+		}
+		g read-tree --reset -u "$1" && g clean -q -f -f -d -x -e /build/ -e /target/ -e "/tools/*/target/" \
+			-e /host/target/ -e /client/target/ && s=$(g status --porcelain) \
+			&& { [ -z "$s" ] || { printf "%s\n" "$s" >&2; false; }; }
+		rc=$?
+		rm -rf "$t"
+		exit $rc' "$commit" /usr/bin:/bin </dev/null || die "$clone is not $commit after the checkout in $container"
 	logs=build/st-$commit
 	out=$logs/$part-run.out
 	in_container 'mkdir -p "$1" && rm -f build/selftest-inputs.tar "$2" && cat > build/selftest-inputs.tar && : > "$2"' \
@@ -145,11 +191,12 @@ start)
 	docker exec -d -w /work "$container" sh -c \
 		'python3 -B tools/selftest-split run "$1" --instances "$2" --instance "$3" --inputs build/selftest-inputs.tar --log-dir "$4" > "$5" 2>&1; echo "SELFTEST-WORKER-END $?" >> "$5"' \
 		sh "$part" "$count" "$insts" "$logs" "$out" \
-		|| { in_container 'echo "SELFTEST-WORKER-END exec-failed" >> "$1"' "$out" </dev/null; die "cannot start the run in $container"; }
+		|| { in_container 'echo "SELFTEST-WORKER-END exec-failed" >> "$1"' "$out" </dev/null || true; die "cannot start the run in $container"; }
 	echo "selftest-worker: started $part $insts of $count at $commit"
 	;;
 status)
 	[ $# -eq 2 ] && hex40 "$2" || die "usage: status COMMIT"
+	lock
 	rc=0
 	in_container '
 		for out in build/st-"$1"/*-run.out; do
@@ -164,6 +211,7 @@ stop)
 	# A restart kills every process of the run; its shell never appends the
 	# marker, so the worker does.
 	[ $# -eq 1 ] || die "usage: stop"
+	lock
 	busy=$(running)
 	[ -n "$busy" ] || die "no run to stop"
 	docker restart -t 5 "$container" >/dev/null || die "cannot restart $container"
@@ -179,6 +227,7 @@ log)
 	hex40 "$2" || die "commit must be 40 hex"
 	partition "$3" || die "unknown partition $3"
 	number "$4" && number "$5" || die "instance and count must be 1-999"
+	lock
 	rc=0
 	in_container '[ -f "$1" ] || exit 3; cat "$1"' "build/st-$2/$3-$4-of-$5.log" </dev/null || rc=$?
 	[ $rc -ne 3 ] || die "no log $3-$4-of-$5 at $2"

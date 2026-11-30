@@ -994,3 +994,75 @@ mutant regex now keeps two groups).
 Not red-proved: the worker's unconfined-option clause on its own (the
 suite's docker stub answers inspect from fixed text; such a container is
 refused through the mount comparison).
+
+# Round 6
+
+Base: 47924ca..371051f (review(5)'s fixes), three experts. One Critical,
+six Majors. Fixed in three slices, not committed alone: round 7 reviewed
+the merged fix, and both rounds land in one commit. The deviation log
+has one bullet each under "Review round 6".
+
+| ID | Sev | Finding | Disposition |
+|---|---|---|---|
+| N1 | Critical | the worker's host git checkout/clean ran while a process the session planted was live in the container (the start's own restart launched it), so a racing link swap redirected host git | the container stopped for the checkout and clean (superseded in round 7 by N4's redesign: host git no longer touches the work tree) |
+| F6-1 | Major | a phase refused by its own read-only guards was recorded `started` and could never be rerun | `Run.begin()` records `started` after the guards |
+| F6-3 | Major | the link-target check refused the real tree: monitorhost checked all of build/, where containers leave absolute links | monitorhost checks only the cargo target trees the monitor runs from (BUILD_TOPS); the link rule unchanged |
+| TQ6-1 | Major | the worker suite's stdin case needed 256 MiB of disk and memory on every pins run | the suite runs the bound on a copy whose cap is 64 KiB (cap+1 refused, cap accepted) and pins the shipped cap |
+| TQ6-2 | Major | dev-chain steps escaped check-selftest's timeout kill (own sessions) | steps stay in the caller's process group under a subreaper; one chain deadline |
+| TQ6-4 | Major | preemptible_problems' wiring into main() unproven | main() fixtures for it and for space_problems |
+| TQ6-5 | Major | "a link above the tree" had only an allow side | deny fixtures for a parent link leading to a writable directory |
+| F6-2 | Minor | prepare never recorded `started` | recorded in start() |
+| F6-4 | Minor | a foreign installed AppArmor include could crash the preflight | unreadable and unbalanced includes reported as problems |
+| F6-5 | Minor | a failed exec-failed marker write lost die's message | the message is printed first |
+| F6-6 / TQ6-10 | Minor | LAYER_UNJUDGED_MAX bounded a count, not the reviewed set | tests/selftest-unjudged.txt names the reviewed set; new and stale names both refused |
+| N2 | Minor | writable_by_others did not check a link's intermediate hops | the hop-by-hop walk (link_problem), capped at 40 |
+| N3 | Minor | the container check left residual flags and a SecurityOpt denylist | UTS, user and cgroup namespaces, device rules and groups checked; SecurityOpt must be exactly the seccomp profile, compared by sha256 with a pinned digest (an allowlist, not a denylist) |
+| TQ6-3, TQ6-6, TQ6-7, TQ6-8, TQ6-9, TQ6-11, TQ6-12 | Minor | the pre-chain restore unproven; umask-dependent fixtures; the st-<commit> deny not pinned; no ZERO_OR_MORE deny fixture; f-string lines vacuous before 3.12; the load lock's wait side untested; a misnamed fixture | each fixed as the deviation log says |
+
+Also fixed: a self-test split of 66 GB filled gx10's disk during round
+5's sweep; check-selftest now refuses to start below 16 GiB free, a run
+that hit ENOSPC gets no verdict, and the split bounds its instances.
+
+Gates at the fix: `make check` green; `check-selftest --dry` 1515 of
+1515. The round's cases ran for real with round 7's (below).
+
+# Round 7
+
+Base: the round 6 fix (371051f plus the uncommitted round 6 diff), three
+experts. One Critical, five Majors. Fixed in two slices (worker; tree,
+split and dev chain) and by the main session (check-selftest); bullets
+under "Review round 7".
+
+| ID | Sev | Finding | Disposition |
+|---|---|---|---|
+| N4 | Critical | host git ran container-planted config through a gitlink: `status` spawned a submodule's filter, `fetch` recursed into a planted repository, as the owner | third Critical at this boundary, so a redesign: host git touches the git directory only; a commit with a gitlink or .gitmodules refused; checkout and clean run in the container after a restart, and a tree unlike the commit is refused |
+| S3 / F7-1 | Major | narrowing the tops left build/ and the directories between the tree and each top unchecked | check_tree walks each top's parents inside the tree |
+| TQ7-1 | Major | link_problem's clauses and its hop cap had no red-proof; a relative `..` escape survived a mutant | fixtures and cases per clause, the cap at 40 and 41 |
+| F7-2 | Major | after a chain timeout the pin was never restored | the restore bounded by the step timeout alone |
+| TQ7-2 | Major | main() fixtures read the host's free space | each stubs space_problems |
+| S4 | Minor | directories a link leaves with `..` were not checked | checked |
+| F7-3 | Minor | the step kill needed /proc's children files | the step killed first; a kernel without them refused |
+| F7-4 | Minor | ENOSPC not judged on the `make -i` rerun; copied counts logs read | judged on both runs, from what the run wrote |
+| F7-5 | Minor | the split's disk bound counted one invocation | held instance locks counted; 5 GiB each |
+| F7-6 | Minor | no remedy for a seccomp digest mismatch | the doc gives the command and the report; the refusal prints the digest |
+| F7-7 / TQ7-9 | Minor | the unjudged list untracked; its absence a traceback | a problem line; committed |
+| TQ7-3, TQ7-4, TQ7-5, TQ7-6, TQ7-7, TQ7-8, TQ7-10 | Minor | a fixture counted twice; a stale count; a fixture red only where an import works; a vacuous reaper fixture; a factor ignored; pre-3.12 lines mislabelled; crash needles | each fixed as the deviation log says |
+
+# Round 8
+
+Base: round 7's fixes (round 6's fix state to round 7's), three experts.
+No Critical, no Major: every round 7 finding resolved, no widening
+against round 6's state (hostspec only adds refusals; the worker's host
+side is narrower). The review rounds stop here. The Minors were fixed in
+the same commit; bullets under "Review round 8".
+
+| ID | Sev | Finding | Disposition |
+|---|---|---|---|
+| S8-1 / F8-1 | Minor | the in-container tree check ran `git` from PATH, where dev's writable ~/.cargo/bin comes first, and a run's own .gitignore hid its files from clean and status | PATH /usr/bin:/bin for the checkout; clean `-x` keeping build/ and the cargo targets; the doc and comment say the check covers the tree, not the container |
+| S8-2 | Minor | the split's lock files opened through links, and a FIFO hung every later run | open_lock (no link, a regular file) for the split's three opens; swept to check-selftest's WORK/.lock and proof-lock |
+| F8-2 | Minor | the split's disk bound over-reserves | by design, commented |
+| TQ8-1 | Minor | the tree-check fixture fired on an empty index | the index alone set; " M README" asserted |
+| TQ8-2 | Minor | fixtures crashed past a dropped control | reads guarded |
+| TQ8-3 | Minor | INSTANCE_BYTES unpinned | pin and case |
+| TQ8-4 | Minor | .gitmodules' case-insensitive match unproven | deny row and case |
+| TQ8-5 | Minor | pin_problem's chain=False had no case | case added |

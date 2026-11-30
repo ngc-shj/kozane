@@ -136,6 +136,11 @@ import hostspec as H  # noqa: E402
 import safecopy  # noqa: E402
 
 MONITOR = ROOT / "tools/sigsum-monitor"
+# The cargo target trees of what the monitor runs from build/: its own
+# --release-bin and --policy-bin, and the rehearsal's seams builds of them
+# (rehearse-deploy's tick). Not all of build/, where the firmware builds
+# leave links to the container's /work (round 6 F6-3).
+BUILD_TOPS = ("build/release/target", "build/policy/target", "build/host-seams/target", "build/rehearsal")
 MON_USER, NOTIFY_USER, INBOX_USER = "kozane-mon", "kozane-notify", "kozane-inbox"
 CLIENTS_GROUP = "kozane-notify-clients"
 MON_DIR = "/var/lib/kozane-mon"
@@ -780,7 +785,7 @@ def check_tree(seam: H.Seam):
     if not re.fullmatch(r"[A-Za-z0-9/._-]+", str(ROOT)):
         raise Refused(f"monitorhost: {ROOT} has a character a forced command or ExecStart= would need quoted")
     try:
-        H.check_tree(ROOT, [ROOT / "tools", ROOT / "crates", ROOT / "build"], [], seam, "monitorhost")
+        H.check_tree(ROOT, [ROOT / "tools", ROOT / "crates", *(ROOT / b for b in BUILD_TOPS)], [], seam, "monitorhost")
     except H.TreeError as e:
         raise Refused(str(e))
 

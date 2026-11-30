@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -159,10 +160,56 @@ def main() -> int:
     preempted("a preempted control silent under make -i fails", (0, ignored + "FAIL an earlier control\n"), False)
     preempted("a needle with no failed recipe under make -i fails", (0, "selftest-needle\n"), False)
     preempted("a make -i rerun that times out fails", (g["TIMED_OUT"], ignored + "selftest-needle\n"), False)
+    preempted("deny: a make -i rerun out of disk fails though its needle printed",
+              (0, ignored + "error: No space left on device (os error 28)\nselftest-needle\n"), False)
     preempted("deny: a preempted case PREEMPTIBLE does not list fails", (0, ignored + "selftest-needle\n"), False,
               listed=None)
     preempted("deny: a listed case stopped by another line fails", (0, ignored + "selftest-needle\n"), False,
               listed=r"FAIL another control")
+    # A run that ran out of disk is no verdict, even with its needle printed.
+    ran += 1
+    with tempfile.TemporaryDirectory() as d:
+        saved = (g["warm_tree"], g["run_make"])
+        g["warm_tree"] = lambda: pathlib.Path(d)
+        g["run_make"] = lambda tree, *targets, keep_going=False: subprocess.CompletedProcess(
+            ["make"], 2, "error: No space left on device (os error 28)\nselftest-needle\n", "")
+        g["CASES"]["selftest-fixture"] = (["pins"], lambda t: None, "selftest-needle")
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                got = g["run_case"]("selftest-fixture")
+        finally:
+            g["warm_tree"], g["run_make"] = saved
+            del g["CASES"]["selftest-fixture"]
+    ok = got is False and "the run hit 'No space left on device'" in out.getvalue()
+    failures += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} run_case: deny: a run out of disk fails though its needle printed: got {got}")
+    for name, copied, want in (("allow: ENOSPC only in a counts log copied in unchanged", True, True),
+                               ("deny: ENOSPC in a counts log the run wrote", False, False)):
+        ran += 1
+        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as d:
+            src = pathlib.Path(root) / "build/counts/unit.log"
+            src.parent.mkdir(parents=True)
+            src.write_text("No space left on device\n")
+            dst = pathlib.Path(d) / "build/counts/unit.log"
+            dst.parent.mkdir(parents=True)
+            shutil.copy2(src, dst)
+            if not copied:
+                os.utime(dst, ns=(0, src.stat().st_mtime_ns + 1))
+            saved = (g["ROOT"], g["warm_tree"], g["run_make"])
+            g["ROOT"], g["warm_tree"] = pathlib.Path(root), lambda: pathlib.Path(d)
+            g["run_make"] = lambda tree, *targets, keep_going=False: subprocess.CompletedProcess(
+                ["make"], 2, "selftest-needle\n", "")
+            g["CASES"]["selftest-fixture"] = (["unit"], lambda t: None, "selftest-needle")
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    got = g["run_case"]("selftest-fixture")
+            finally:
+                g["ROOT"], g["warm_tree"], g["run_make"] = saved
+                del g["CASES"]["selftest-fixture"]
+        ok = got is want
+        failures += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} run_case: {name}: got {got} want {want}")
     ran += 1
     got = g["preemptible_problems"]({})
     ok = got != [] and all("PREEMPTIBLE names" in p for p in got)
@@ -297,11 +344,13 @@ def main() -> int:
     ran += 1
     with tempfile.TemporaryDirectory() as d:
         real_gates = g["check_gates"]()
-        saved = (g["ROOT"], g["WORK"], g["check_gates"], g["run_case"], g["layer_problems"], sys.argv)
+        saved = (g["ROOT"], g["WORK"], g["check_gates"], g["run_case"], g["layer_problems"], g["space_problems"],
+                 sys.argv)
         started = []
         g["ROOT"], g["WORK"] = pathlib.Path(d), pathlib.Path(d) / "work"
         g["check_gates"] = lambda: real_gates
         g["layer_problems"] = lambda: []
+        g["space_problems"] = lambda: []
         g["run_case"] = lambda name: started.append(name) or True
         sys.argv = ["check-selftest", "unit", "manifest"]
         out = io.StringIO()
@@ -309,16 +358,18 @@ def main() -> int:
             with contextlib.redirect_stdout(out):
                 code = g["main"]()
         finally:
-            g["ROOT"], g["WORK"], g["check_gates"], g["run_case"], g["layer_problems"], sys.argv = saved
+            g["ROOT"], g["WORK"], g["check_gates"], g["run_case"], g["layer_problems"], g["space_problems"], \
+                sys.argv = saved
     ok = code == 1 and not started and "selftest: build/counts missing; run `make check` first" in out.getvalue()
     failures += not ok
     print(f"{'ok  ' if ok else 'FAIL'} main: build/counts missing stops the run: code {code}, started {started}")
     # A layer problem stops the run, by its text, before any case runs.
     ran += 1
-    saved = (g["check_gates"], g["run_case"], g["layer_problems"], sys.argv)
+    saved = (g["check_gates"], g["run_case"], g["layer_problems"], g["space_problems"], sys.argv)
     started = []
     g["check_gates"] = lambda: real_gates
     g["layer_problems"] = lambda: ["selftest: a planted layer problem"]
+    g["space_problems"] = lambda: []
     g["run_case"] = lambda name: started.append(name) or True
     sys.argv = ["check-selftest", "unit"]
     out = io.StringIO()
@@ -326,10 +377,65 @@ def main() -> int:
         with contextlib.redirect_stdout(out):
             code = g["main"]()
     finally:
-        g["check_gates"], g["run_case"], g["layer_problems"], sys.argv = saved
+        g["check_gates"], g["run_case"], g["layer_problems"], g["space_problems"], sys.argv = saved
     ok = code == 1 and not started and "selftest: a planted layer problem" in out.getvalue()
     failures += not ok
     print(f"{'ok  ' if ok else 'FAIL'} main: a layer problem stops the run: code {code}, started {started}")
+    for fn in ("preemptible_problems", "space_problems"):
+        ran += 1
+        saved = (g["check_gates"], g["run_case"], g["layer_problems"], g["space_problems"], g[fn], sys.argv)
+        started = []
+        g["check_gates"] = lambda: real_gates
+        g["layer_problems"] = lambda: []
+        g["space_problems"] = lambda: []
+        g[fn] = lambda: [f"selftest: a planted {fn} problem"]
+        g["run_case"] = lambda name: started.append(name) or True
+        sys.argv = ["check-selftest", "unit"]
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                code = g["main"]()
+        finally:
+            g["check_gates"], g["run_case"], g["layer_problems"], g["space_problems"], g[fn], sys.argv = saved
+        ok = code == 1 and not started and f"selftest: a planted {fn} problem" in out.getvalue()
+        failures += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} main: a {fn} problem stops the run: code {code}, started {started}")
+    # The run lock is never opened through a link or as a FIFO a run left
+    # under /tmp (review 8): refused by name, no case started. In a thread,
+    # bounded, so a FIFO's hung open is a failing line.
+    for kind in ("link", "FIFO"):
+        ran += 1
+        with tempfile.TemporaryDirectory() as d:
+            work = pathlib.Path(d) / "work"
+            work.mkdir()
+            if kind == "link":
+                (work / ".lock").symlink_to(pathlib.Path(d) / "elsewhere")
+            else:
+                os.mkfifo(work / ".lock")
+            saved = (g["WORK"], g["check_gates"], g["run_case"], g["layer_problems"], g["space_problems"], sys.argv)
+            started, got = [], {}
+            g["WORK"], g["check_gates"] = work, lambda: real_gates
+            g["layer_problems"] = g["space_problems"] = lambda: []
+            g["run_case"] = lambda name: started.append(name) or True
+            sys.argv = ["check-selftest", "unit"]
+            out = io.StringIO()
+
+            def locked_main():
+                with contextlib.redirect_stdout(out):
+                    got["code"] = g["main"]()
+            t = threading.Thread(target=locked_main, daemon=True)
+            t.start()
+            t.join(30)
+            if t.is_alive():
+                os.close(os.open(work / ".lock", os.O_RDONLY | os.O_NONBLOCK))
+                t.join(30)
+            g["WORK"], g["check_gates"], g["run_case"], g["layer_problems"], g["space_problems"], sys.argv = saved
+            made = (pathlib.Path(d) / "elsewhere").exists()
+        ok = got.get("code") == 1 and not started and not made and f"{work}/.lock" in out.getvalue() \
+            and "remove it" in out.getvalue()
+        failures += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} main: deny: a run lock that is a {kind}: code {got.get('code')}, "
+              f"started {started}, {out.getvalue().strip()!r}")
     # --dry (T16): each injection on a fresh copy, nothing run; a missed
     # anchor fails its case by name, an applying one passes.
     ran += 1
@@ -377,7 +483,8 @@ def main() -> int:
         suites = {f"tests/tools/test_{s}.py": "" for s in "abc"}
         for rel in owner:
             suites[rel] = '("deny: the planted needle", case)'
-        got = g["layer_problems"]({"x": (targets, None, "FAIL deny: the planted needle")}, makefile, suites)
+        got = g["layer_problems"]({"x": (targets, None, "FAIL deny: the planted needle")}, makefile, suites,
+                                  {"x"} if len(owner) != 1 else set())
         ok = got == [] if want is None else any(want in p for p in got)
         failures += not ok
         print(f"{'ok  ' if ok else 'FAIL'} layer_problems: {name}: {got}")
@@ -389,12 +496,40 @@ def main() -> int:
     layered("a needle from a prerequisite-only target misses the dependent's suite", ["b"],
             ["tests/tools/test_a.py"], "which ['b'] do not run")
     layered("a needle two suites print is not judged", ["b"], ["tests/tools/test_a.py", "tests/tools/test_c.py"], None)
+    for name, reviewed, want in (("deny: an unjudged needle not listed", set(), "not reviewed: ['x']"),
+                                 ("deny: a listed case whose needle is judged or gone", {"x", "y"},
+                                  "lists cases whose needle is judged or gone: ['y']")):
+        ran += 1
+        got = g["layer_problems"]({"x": (["b"], None, "FAIL deny: the planted needle")},
+                                  "b:\n\tpython3 tests/tools/test_b.py\n", {"tests/tools/test_b.py": ""}, reviewed)
+        ok = any(want in p for p in got)
+        failures += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} layer_problems: {name}: {got}")
     ran += 1
-    got = g["layer_problems"]({"x": (["b"], None, "FAIL deny: the planted needle")},
-                              "b:\n\tpython3 tests/tools/test_b.py\n", {"tests/tools/test_b.py": ""}, unjudged_max=0)
-    ok = any("1 FAIL needles have no single suite owner, more than the 0 reviewed" in p for p in got)
+    saved = g["UNJUDGED"]
+    g["UNJUDGED"] = g["ROOT"] / "tests/selftest-no-such-list.txt"
+    try:
+        got = g["layer_problems"]()
+    except OSError as e:
+        got = [f"raised {e!r}"]
+    finally:
+        g["UNJUDGED"] = saved
+    ok = len(got) == 1 and got[0].startswith("selftest: tests/selftest-no-such-list.txt cannot be read: ")
     failures += not ok
-    print(f"{'ok  ' if ok else 'FAIL'} layer_problems: deny: unjudged needles past the reviewed count: {got}")
+    print(f"{'ok  ' if ok else 'FAIL'} layer_problems: deny: a missing unjudged list is a problem line: {got}")
+    # Free space under WORK (round 6): below SPACE_MIN refuses, at it runs.
+    for name, free, want in (("deny: one byte below SPACE_MIN", g["SPACE_MIN"] - 1, True),
+                             ("allow: exactly SPACE_MIN", g["SPACE_MIN"], False)):
+        ran += 1
+        saved = g["os"].statvfs
+        g["os"].statvfs = lambda p, free=free: os.statvfs_result((4096, 1, 0, 0, free, 0, 0, 0, 0, 255))
+        try:
+            got = g["space_problems"](pathlib.Path("/"))
+        finally:
+            g["os"].statvfs = saved
+        ok = bool(got) is want and (not want or "below the 16 GiB a run needs" in got[0])
+        failures += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} space_problems: {name}: {got}")
     # A target's recipe from every rule naming it (review 5, F5).
     ran += 1
     got = g["recipe"]("a: b\nx a c:\n\tpython3 tests/tools/test_a.py\nb:\n\ttrue\n", "a")

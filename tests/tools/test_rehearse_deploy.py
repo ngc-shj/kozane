@@ -1810,7 +1810,7 @@ def log_cases(base: pathlib.Path) -> list:
     passed(log, before("fence"))
     rerun = load(log, "upgrade")
     passed(log, before("upgrade"))
-    load(log, "upgrade")
+    RD.Run(ns(root, log), "upgrade").begin()
     started = json.loads((log / "state.json").read_text()).get("started")
     partway = load(log, "upgrade")
     down = load(log, "teardown")
@@ -1819,6 +1819,42 @@ def log_cases(base: pathlib.Path) -> list:
                 started == "upgrade" and partway == f"rehearse-deploy: upgrade failed partway; next: teardown (--log {log})",
                 f"{started!r} {partway}"))
     out.append(("allow: teardown after a phase that failed partway", down == "", down))
+
+    # F6-1: a phase its read-only guards refuse changed nothing; one that
+    # failed after them (upgrade's first rename, of a package this log's
+    # work directory lacks) did.
+    def refuse(*args):
+        raise RD.Refused("rehearse-deploy: a guard refuses")
+
+    def run_phase(phase: str) -> str:
+        try:
+            getattr(RD, "cmd_" + phase.replace("-", "_"))(argparse.Namespace(**vars(ns(root, log)), cmd=phase))
+        except (RD.Refused, OSError) as e:
+            return str(e)
+        return ""
+
+    guarded = [ph for ph in RD.ORDER if ph not in ("prepare", "migrate", "teardown", "finish")]
+    reran = []
+    with patched(RD, refuse_production_active=refuse), patched(RD.HS, check_commit=refuse):
+        for phase in guarded:
+            passed(log, before(phase))
+            why = run_phase(phase)
+            state = json.loads((log / "state.json").read_text())
+            if why != "rehearse-deploy: a guard refuses" or "started" in state or load(log, phase):
+                reran.append(f"{phase}: {why!r} {state.get('started')!r} {load(log, phase)!r}")
+    out.append(("allow: a phase its read-only guards refused runs again (F6-1)", reran == [], repr(reran)))
+    passed(log, before("upgrade"))
+    with patched(RD, refuse_production_active=lambda run: None), patched(RD.HS, check_commit=lambda c: c):
+        why = run_phase("upgrade")
+    partway = load(log, "upgrade")
+    out.append(("deny: a phase that failed after its guards, run again, names teardown (F6-1)",
+                "No such file" in why and partway.startswith("rehearse-deploy: upgrade failed partway; next: teardown"),
+                f"{why} {partway}"))
+    passed(log, [])
+    # F6-2: a prepare that failed after it made the log.
+    partial = load(gateway_log("prepare-partway"), "gateway")
+    out.append(("deny: gateway after a prepare that failed partway, naming teardown (F6-2)",
+                partial.startswith("rehearse-deploy: prepare failed partway; next: teardown"), partial))
     out.append(("allow: an untouched gateway log, the phases before each passed, passes every later gateway "
                 "phase's guards", shape and got == [], repr(got)))
     out.append(("deny: a phase whose log records it passed (C8's second upgrade)",
@@ -3281,7 +3317,10 @@ class FakeProbe:
         return self.bad.get("tree_text", "")
 
     def apparmor(self):
-        return self.bad.get("apparmor", H.SWTPM_APPARMOR_TEXT)
+        got = self.bad.get("apparmor", H.SWTPM_APPARMOR_TEXT)
+        if isinstance(got, OSError):
+            raise got
+        return got
 
     def reachable(self, name, port):
         return name != self.bad.get("net")
@@ -3346,6 +3385,9 @@ def prerequisite_cases(base: pathlib.Path) -> list:
             ("an installed swtpm AppArmor include from another commit (F4)",
              {"apparmor": H.SWTPM_APPARMOR_TEXT + "/srv/extra r,\n"},
              f"{H.SWTPM_APPARMOR_LOCAL} is not this tree's swtpm rules"),
+            ("an installed swtpm AppArmor include root cannot read (F6-4)",
+             {"apparmor": PermissionError(13, "Permission denied")},
+             f"{H.SWTPM_APPARMOR_LOCAL} cannot be read: Permission denied"),
             ("a tree a non-root user can write (C8's loopback)",
              {"tree_text": "monitorhost: refusing to run from a tree a non-root user can write:\n  /srv/kozane/build/x has "
                            "mode 0664"},
@@ -3369,6 +3411,20 @@ def prerequisite_cases(base: pathlib.Path) -> list:
                 len(got) == 11 and f"{H.SWTPM_APPARMOR_LOCAL} is not this tree's swtpm rules" in got[0]
                 and all(g.startswith(f"swtpm's AppArmor rules ({H.SWTPM_APPARMOR_LOCAL}) do not reach {PREFIX_}/")
                         for g in got[1:]), repr(got)))
+    got = problems(apparmor=H.SWTPM_APPARMOR_TEXT + "/srv/{x r,\n")
+    out.append(("deny: prerequisites: an installed include with a { and no } (F6-4)",
+                len(got) == 2 and "is not this tree's swtpm rules" in got[0]
+                and got[1] == f"{H.SWTPM_APPARMOR_LOCAL} holds a rule this check cannot read: /srv/{{x: a {{ without its }}",
+                repr(got)))
+    # F6-3: monitorhost checks build/'s trees the monitor runs, not all of
+    # build/; each binary its units and the rehearsal's tick run is in one.
+    monitor_src = (ROOT / "tools/sigsum-monitor").read_text()
+    bins = [*(ROOT / m for m in re.findall(r'^(?:RELEASE|POLICY)_BIN = ROOT / "([^"]+)"$', monitor_src, re.M)),
+            RD.HS.SEAMS_RELEASE_BIN, RD.POLICY_SEAMS]
+    tops = [RD.ROOT / b for b in RD.MH.BUILD_TOPS]
+    got = [str(b) for b in bins if not any(t in b.parents for t in tops)]
+    out.append(("allow: monitorhost's checked build trees hold every binary the monitor runs (F6-3)",
+                len(bins) == 4 and got == [], repr(got)))
     for glob, path, want in (("/a/**/b", "/a/x/y/b", True), ("/a/*/b", "/a/x/y/b", False), ("/a/*/b", "/a//b", True),
                              ("/s{,.ctrl}", "/s.ctrl", True), ("/s{,.ctrl}", "/s.ctl", False), ("/a.b", "/axb", False)):
         got = bool(RD.apparmor_pattern(glob).fullmatch(path))

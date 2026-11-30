@@ -468,36 +468,90 @@ class TreeError(ValueError):
 
 
 def writable_by_others(path: pathlib.Path, seam: Seam, sticky_ok: bool,
-                       root: pathlib.Path = pathlib.Path("/")) -> str | None:
+                       root: pathlib.Path = pathlib.Path("/"), within=None) -> str | None:
     st = path.lstat()
     if st.st_uid not in (0, seam.trusted_uid):
         return f"{path} is owned by uid {st.st_uid}"
     # A link's own mode is always 0777 and grants nothing: who may replace
     # it is its directory's question (U-Boot's tree holds links; C8). What
-    # it leads to is checked: inside `root` (root itself included, checked
-    # with its parents), and down to there (round 5 S2).
+    # it leads to is checked (round 5 S2), hop by hop (round 6 N2).
     if stat.S_ISLNK(st.st_mode):
-        target = path.resolve()
-        if target != root and root not in target.parents:
-            return f"{path} is a link to {target}, outside {root}"
-        for q in [target, *target.parents]:
-            if q == root:
-                break
-            if os.path.lexists(q) and (why := writable_by_others(q, seam, sticky_ok, root)):
-                return f"{path} leads to {why}"
-        return None
+        return link_problem(path, seam, sticky_ok, root, within)
     mode = stat.S_IMODE(st.st_mode)
     if mode & 0o022 and not (sticky_ok and stat.S_ISDIR(st.st_mode) and mode & stat.S_ISVTX and st.st_uid == 0):
         return f"{path} has mode {mode:04o}"
     return None
 
 
+LINK_HOPS = 40
+
+
+def link_problem(path: pathlib.Path, seam: Seam, sticky_ok: bool, root: pathlib.Path, within) -> str | None:
+    """Why the link `path` may lead root elsewhere than it reads, or None.
+    Each name of its text, and of every link it passes through, is taken in
+    turn: none may leave `root` (passing down through root's own parents
+    is allowed), every link passed through is root's (the trusted uid)
+    with its directories up to `root` writable by nobody else, and so is
+    the target and its directories, and every directory a `..` leaves
+    (round 7 S4: whoever can write it can swap what the `..` comes back
+    through). A link to a directory must lead into
+    one of `within` (the checked tops), whose contents are checked; None
+    (the directories above the tree) asks no such thing."""
+    real_root = pathlib.Path(os.path.realpath(root))
+
+    def inside(q: pathlib.Path) -> bool:
+        return q == real_root or real_root in q.parents
+
+    def dirs_problem(q: pathlib.Path) -> str | None:
+        for d in [q, *q.parents]:
+            if d == real_root:
+                return None
+            if os.path.lexists(d) and (why := writable_by_others(d, seam, sticky_ok, root)):
+                return f"{path} leads to {why}"
+        return None
+
+    cur = pathlib.Path(os.path.realpath(path.parent))
+    parts = list(pathlib.PurePosixPath(os.readlink(path)).parts)
+    hops = 0
+    while parts:
+        part = parts.pop(0)
+        if part == ".." and inside(cur) and (why := dirs_problem(cur)):
+            return why
+        cur = pathlib.Path("/") if part == "/" else cur.parent if part == ".." else cur / part
+        if not (inside(cur) or cur in real_root.parents):
+            return f"{path} is a link to {cur}, outside {root}"
+        if not os.path.islink(cur):
+            continue
+        hops += 1
+        if hops > LINK_HOPS:
+            return f"{path} leads through more than {LINK_HOPS} links"
+        uid = cur.lstat().st_uid
+        if uid not in (0, seam.trusted_uid):
+            return f"{path} leads through {cur}, owned by uid {uid}"
+        if why := dirs_problem(cur.parent):
+            return why
+        parts = [*pathlib.PurePosixPath(os.readlink(cur)).parts, *parts]
+        cur = cur.parent
+    if not inside(cur):
+        return f"{path} is a link to {cur}, outside {root}"
+    if why := dirs_problem(cur):
+        return why
+    if within is not None and cur.is_dir():
+        tops = [pathlib.Path(os.path.realpath(t)) for t in within]
+        if not any(cur == t or t in cur.parents for t in tops):
+            return f"{path} is a link to the directory {cur}, outside every checked top"
+    return None
+
+
 def check_tree(root: pathlib.Path, tops: list, files: list, seam: Seam, tool: str):
     """Refuses, for a tool root runs from a checkout (deploy plan D11), a tree
     a non-root user could change under root's feet: the directories down to
-    `root`, everything under `tops`, and each of `files` with its directories
-    inside `root`. The test seam alone admits a root-owned sticky directory
-    (its /tmp), where only an entry's owner or root can replace it."""
+    `root`, everything under `tops`, and each of `files` and `tops` with its
+    directories inside `root` (round 7 S3: whoever can write build/ can
+    swap a top under it); a link among them leads, hop by hop, inside `root`, and to
+    a directory only inside one of `tops` (link_problem). The test seam
+    alone admits a root-owned sticky directory (its /tmp), where only an
+    entry's owner or root can replace it."""
     problems = []
     for d in [*reversed(root.parents), root]:
         # Judged against /: a link above the tree may lead outside it.
@@ -508,14 +562,14 @@ def check_tree(root: pathlib.Path, tops: list, files: list, seam: Seam, tool: st
         if not os.path.lexists(top):
             continue
         for p in [top, *top.rglob("*")]:
-            why = writable_by_others(p, seam, sticky_ok=False, root=root)
+            why = writable_by_others(p, seam, sticky_ok=False, root=root, within=tops)
             if why:
                 problems.append(why)
-    for b in files:
+    for b in [*files, *tops]:
         for p in [b, *b.parents]:
             if p == root or root not in p.parents:
                 break
-            if os.path.lexists(p) and (why := writable_by_others(p, seam, sticky_ok=False, root=root)):
+            if os.path.lexists(p) and (why := writable_by_others(p, seam, sticky_ok=False, root=root, within=tops)):
                 problems.append(why)
     if problems:
         raise TreeError(f"{tool}: refusing to run from a tree a non-root user can write:\n  "

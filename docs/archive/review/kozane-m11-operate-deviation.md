@@ -1499,3 +1499,310 @@ Each is fixed in Phase 2 by the slice named; none is deferred.
   refused that preemption as unreviewed, as it should; the mutant keeps
   two groups. The sweep is the lesson: after changing a function, run for
   real every case whose injection edits it, not only the new ones.
+
+## Review round 6
+- **A phase its guards refused (F6-1, Major):** `started` was saved in
+  Run.__init__, before each phase's read-only guards
+  (refuse_production_active, check_commit), so a phase that changed
+  nothing could only be torn down. Run.begin() saves it after the guards,
+  just before the first change; every phase calls it. Red-proofs:
+  rehearse-phase-begin-early (begin back in __init__) and
+  rehearse-phase-begin-dropped (upgrade without it).
+- **A partial prepare (F6-2, Minor):** prepare never recorded `started`,
+  so after it failed past making the log the next phase said "next:
+  prepare", which refuses. Run.start records it; the refusal names
+  teardown (rehearse-prepare-started).
+- **The tree check over all of build/ (F6-3, Major):** the firmware
+  builds, run in the container, leave absolute links to /work under
+  build/firmware-shipped, -measure and probe-m7, which the link rule
+  refuses, so monitorhost (and rehearse-deploy's preflight) refused the
+  gx10 tree. monitorhost now checks only the cargo target trees the
+  monitor runs from (build/release/target, build/policy/target,
+  build/host-seams/target, build/rehearsal); the link rule is unchanged.
+  Swept against the main checkout: no link problem in monitorhost's,
+  host-setup's or client-setup's tops; the old all-of-build/ set shows the
+  three /work links. Red-proofs: monitorhost-build-tops (all of build/
+  again) and monitorhost-build-tops-cover (a binary the tick runs left
+  outside the tops).
+- **The link chain (N2, Minor):** writable_by_others judged only a link's
+  resolved target. link_problem now walks its text name by name: no name
+  may leave the tree (down through its parents excepted), every link
+  passed through is root's with its directories, and a link to a
+  directory must lead into a checked top (a link to the tree itself is
+  now refused). Red-proofs: tree-link-hop-outside,
+  tree-link-dir-outside-tops; tree-link-mode, -inside and -target-mode
+  re-anchored on the new code.
+- **A link above the tree, deny side (TQ6-5, Major):** a link above the
+  tree to a directory others can write is now refused by a fixture of its
+  own; the fixture's seam root is not /, so it holds as root too
+  (tree-link-above-target).
+- **A foreign AppArmor include (F6-4, Minor):** an unreadable include and
+  a `{` without `}` raised. Each is now a problem line
+  (rehearse-apparmor-unreadable, rehearse-apparmor-brace).
+- **The dev chain's bounds (TQ6-2, Major):** steps ran in sessions of
+  their own, so check-selftest's kill of make's group left them running,
+  and nine 1800 s bounds could outlast the 4 h case. Steps stay in the
+  suite's group; the suite is a subreaper and a timed-out step is killed
+  with everything below it, orphans included; the whole chain has half of
+  CASE_TIMEOUT_S (read from tools/check-selftest). Red-proofs:
+  rehearse-dev-chain-reaper, -group, -deadline. REHEARSE-DEV-CHAIN-CASES
+  9 → 12.
+- **The pin restore before the chain (TQ6-3, Minor):**
+  rehearse-dev-chain-pin-before poisons the shipped policy build's pin and
+  drops the pre-chain restore; the pre-chain line must fail. Its real run
+  needs the cargo deps (main session).
+- **Umask-independent fixtures (TQ6-6, Minor) and the group-writable
+  fixture (TQ6-12, Minor):** client_setup's new directories get explicit
+  modes; the group-writable fixture is 0664. CLIENT-SETUP-CASES 64 → 69.
+- **The split's load lock (TQ6-11, Minor):** each lock fixture runs in a
+  thread with a bounded join, so a lock that waits where it should not is
+  a FAIL line, not a hang; rest beside a running qemu waits, then takes
+  it (split-rest-shared, split-rest-waits).
+- **The split's disk bound (round 6 addition):** `run` refuses before any
+  instance starts when the filesystem under its WORK has less than 4 GiB
+  (a warm tree copy measured 2-4 GB, so its top) per instance it starts,
+  naming the free space and the bound (split-disk-run, split-disk-bound).
+  SELFTEST-SPLIT-FIXTURES 28 → 32.
+- **Host git beside a live container (N1, Critical):** start restarted the
+  container before its host checkout, and status, log and stop took no
+  lock. A binary a run planted in the container's own layer (a dev-owned
+  directory ahead of /bin in PATH) survives a restart and runs as PID 1
+  or as an exec's `sh`, and host git's checkout follows a directory a
+  racer swaps for a link, writing the commit's file outside the clone.
+  Now start fetches into the git directory, then `docker stop`, refuses
+  unless inspect reports `Running` false, checks out, cleans and checks
+  the tree, and only then `docker start`; any exit in between starts the
+  container again. Every request takes `$dir/lock`, so none can exec or
+  restart during that window. Red-proofs: worker-git-stopped,
+  worker-stopped-check, worker-restart-on-exit, worker-status-lock,
+  worker-log-lock, worker-stop-lock. The worker's docker stub now keeps
+  whether the container runs (an exec into a stopped one fails) and a git
+  wrapper records each subcommand with that state.
+- **Container check (N3, A6-1, Minor):** UTSMode and UsernsMode must be
+  empty, CgroupnsMode `private`, no device cgroup rule or added group,
+  and SecurityOpt exactly one entry: the seccomp profile. docker inspect
+  prints `seccomp=` and the file as compact JSON (checked on docker
+  29.2), so the worker compares that line's sha256 with a digest it holds
+  for docker/seccomp-userns.json; the suite pins that digest against the
+  repository's profile. This replaces the denylist of unconfined values.
+  Red-proofs: worker-uts, worker-userns, worker-cgroupns,
+  worker-device-rules, worker-group-add, worker-security-opts,
+  worker-seccomp-profile, worker-seccomp-digest.
+- **Lost die message (F6-5, Minor):** a failed exec-failed marker write
+  exited under `set -e` before die. The marker write is now `|| true`.
+  Red-proof: worker-exec-failed-says (the container gone with the
+  launch).
+- **256 MiB stdin case (TQ6-1, Major):** the suite now runs the bound on
+  a copy of the worker whose one `cap=` line is 65536, with cap+1
+  refused and exactly cap accepted, and pins the shipped cap at
+  268435456. Red-proofs: worker-stdin-bound, worker-stdin-tie,
+  worker-stdin-cap-value.
+- **st-<commit> link deny (TQ6-7, Minor):** it now asserts rc 1 and
+  "cannot copy inputs.tar into"; worker-out-in-container stays red.
+  SELFTEST-WORKER-CASES 49 → 66.
+- **The disk filled under round 5's sweep:** a 66 GB self-test split
+  directory from an earlier run and nine instances' trees left 95 MB on
+  gx10's root; cases then failed in cargo and vm.py with "No space left on
+  device" and read as unreviewed preemptions. Production stayed active;
+  the sweep was stopped and the stale directories removed. check-selftest
+  now refuses to start below SPACE_MIN (16 GiB) free under WORK, and a
+  case whose run hit ENOSPC fails as no verdict, naming it, even when its
+  needle printed (so no PREEMPTIBLE `make: ***` entry can accept a full
+  disk). Fixtures, each clause red-proven (refusal, the boundary at exactly
+  SPACE_MIN, main's wiring, the ENOSPC branch).
+- **LAYER_UNJUDGED_MAX was a count (F6-6, TQ6-10):** removing one
+  reviewed needle and adding an unreviewed one kept it. The reviewed cases
+  are now named in tests/selftest-unjudged.txt (400 with this round's
+  nine, each layer reviewed); an unlisted one, or
+  a listed one whose needle is judged or gone, stops the run (both
+  red-proven).
+- **main()'s new checks unproven (TQ6-4):** preemptible_problems and
+  space_problems each have a fixture showing a problem stops the run
+  before any case (each red-proven by dropping the call).
+  CHECK-SELFTEST-FIXTURES 51 → 58.
+- **P8 fixtures (TQ6-8, TQ6-9):** ZERO_OR_MORE has its deny fixture
+  (monitor-intermixed-zero-or-more). Before 3.12 the f-string fixtures
+  now check that the parser refuses each deny source and takes the allow
+  one, instead of passing unchecked; run under ul9c's 3.10.12, all four
+  as expected. MONITORHOST-CASES 215 → 216.
+- **A `return` inside `finally` (pre-existing, test_rehearse_dev_chain):**
+  python 3.14 warns of it, and it swallowed any exception the chain raised.
+  The restore's result is kept and returned after the block.
+
+## Review round 7
+
+- **A checked top's parents unchecked (S3 = F7-1, Major):** round 6
+  narrowed monitorhost's tops to build/release/target and its siblings,
+  and check_tree checked a top and everything under it but nothing
+  between the tree and the top, so a non-root build/ or build/release
+  could swap the top after the check. check_tree now walks each top's
+  directories inside the tree as it does `files`', for every caller. The
+  main checkout's problems are the same set before and after the fix for
+  monitorhost, client-setup and host-setup. Red-proofs: tree-top-parents
+  (0777 build/ and build/release through monitorhost install),
+  tree-files-within (a top reached through a link to a directory outside
+  every top).
+- **`..` through an unchecked directory (S4, Minor):** a link text that
+  enters a directory and leaves it with `..` never had that directory
+  checked; whoever could write it could swap what the `..` comes back
+  through. Every directory a `..` leaves inside the tree is now checked.
+  Red-proof: tree-link-dotdot-dirs.
+- **The link walk's clauses unproven (TQ7-1, Major):** fixtures for a
+  relative `..` out of the tree, a cycle (bounded by a thread, so the
+  mutant is a FAIL line, not a hang), chains of exactly 40 and of 41 hops,
+  a hop another uid owns, a hop in a 0777 directory, and a link to a
+  checked top itself. Red-proofs: tree-link-dotdot, tree-link-hops-cap,
+  tree-link-hops-tie, tree-link-hop-owner, tree-link-hop-dirs,
+  tree-link-top-itself. CLIENT-SETUP-CASES 69 → 80; MONITORHOST-CASES
+  218 → 221.
+- **The pin's restore refused after a chain timeout (F7-2, Major):**
+  run() refused every command once the chain's deadline was spent,
+  restore_pin's `make policy-tool` included. The restore and its pin
+  check are bounded by STEP_TIMEOUT_S alone. Red-proof:
+  rehearse-dev-chain-restore (a stub make and policy, the deadline spent).
+- **The step kill needed /proc's children files (F7-3, Minor):** without
+  CONFIG_PROC_CHILDREN nothing was killed, not even the step. The step is
+  killed first, and the suite refuses a kernel without the files next to
+  its /proc check.
+- **The reaper fixture could pass vacuously (TQ7-6, Minor):** the step now
+  writes the orphan's pid before it waits, under a 5 s bound, and the
+  fixture requires that pid to be gone. CHAIN_TIMEOUT_S now multiplies
+  both parsed factors of CASE_TIMEOUT_S (TQ7-7). REHEARSE-DEV-CHAIN-CASES
+  12 → 13.
+- **split-disk-run red only where check-manifest imports (TQ7-5, Minor):**
+  the fixture now catches SystemExit and stubs the commit, the image, the
+  locks and WORK, so the mutant touches nothing of the host's.
+- **The split's disk bound per invocation (F7-5, Minor):** kvm, qemu and
+  rest run as separate invocations on one host and each counted only its
+  own instances. Each instance's run now holds WORK/<instance>.lock shared,
+  and a run counts the held ones into its bound; INSTANCE_BYTES is 5 GiB
+  (1 GiB over the measured top). Two runs starting at the same moment
+  still miss each other; check-selftest's ENOSPC verdict is the backstop.
+  Red-proofs: split-disk-running, split-disk-held; split-disk-run
+  re-anchored. SELFTEST-SPLIT-FIXTURES 32 → 34.
+- **F6-4's cases proved the catch, not the line (TQ7-10, Minor):**
+  rehearse-apparmor-unreadable-line and rehearse-apparmor-brace-line
+  swallow each error without a problem line, with the fixtures' own deny
+  lines as needles; the crash cases stay.
+- **Correction to round 6 (TQ7-4):** round 6's P8 bullet says
+  MONITORHOST-CASES 215 → 216; the merged round 6 count is 218 (215, one
+  line from the main session, two F6-3 install lines).
+- **Host git ran container-planted config through a gitlink (N4,
+  Critical):** with a gitlink in the session's commit, the host's
+  `status` spawned a child git in a submodule repository a run had
+  planted in the work tree, and its filter ran as the owner; `fetch`,
+  still given the work tree, recursed into that repository while the
+  container ran (its uploadpack ran as the owner). Stopping the container
+  did not help: the planted state is static. Third Critical at the same
+  boundary, so the design changed instead of the instance: host git now
+  touches the git directory only (no `--work-tree`,
+  `GIT_IMPLICIT_WORK_TREE=0`, submodule recursion off, only the file
+  transport) — bundle verify, fetch, a refusal of any commit whose tree
+  holds a gitlink or a `.gitmodules`, then HEAD and the index. The
+  checkout (`read-tree --reset -u`, `clean -f -f -d`, which also removes a
+  nested repository) runs in the container with its own index and
+  isolated config, after a `docker restart` that ends what the last run
+  left running, and the container refuses a tree `status --porcelain`
+  finds unlike the commit. clean keeps ignored files (build/ and the cargo
+  targets; the run replaces what it uses). The stop/start window and the
+  trap's restart are gone; the one lock stays. The suite's git wrapper
+  asks real git whether each call has a work tree. Red-proofs:
+  worker-gitlink, worker-gitmodules, worker-host-work-tree,
+  worker-host-implicit-tree, worker-tree-check, worker-restart-before,
+  worker-restart-fails, worker-clean-nested (worker-git-stopped,
+  worker-stopped-check and worker-restart-on-exit removed with the
+  window). SELFTEST-WORKER-CASES 66 → 72.
+- **No check or remedy for a seccomp digest mismatch (F7-6):** the doc
+  now gives the owner the command that computes what the worker compares,
+  and what to report when it differs; the refusal prints the digest it
+  got (asserted in the seccomp deny cases).
+- **main()'s fixtures read the host's free space (TQ7-2, Major):** round
+  6 put space_problems before every other check in main(), and the three
+  main() fixtures not about disk left it real, so on a /tmp with less
+  than 16 GiB free `make check` failed on the build/counts fixture (and a
+  low-disk self-test instance preempted the later pins cases). Each stubs
+  it now; the space fixtures keep their own statvfs. Red-proven by a
+  SPACE_MIN of 2^60 in a copy: only the space fixture fails.
+- **ENOSPC judged on the first run only, and on copied logs (F7-4,
+  Minor):** a PREEMPTIBLE case's `make -i` rerun that hit "No space left
+  on device" passed on its needle; it now gets the same no-verdict note.
+  The check reads make's output and the gate logs the run wrote; a counts
+  log a manifest case copied in unchanged (same mtime as the real tree's)
+  is not the run's. One mutant per clause: the rerun check, the first
+  check, the copied-log skip, the logs read.
+- **A missing unjudged list was a traceback (F7-7, TQ7-9, Minor):**
+  layer_problems now reports `tests/selftest-unjudged.txt cannot be
+  read: ...` as a problem line, and the file is committed with the round.
+- **CHECK-SELFTEST-FIXTURES counted a line twice (TQ7-3, Minor):** a
+  `ran += 1` stayed before the unjudged loop that counts itself; round 6's
+  58 was 57 printed lines. With the four fixtures above: 61.
+- **The pre-3.12 f-string lines (TQ7-8, Minor):** on python 3.10 and 3.11
+  they test the interpreter's parser, not newer_fstrings, and now say so
+  in their label. The needles (3.12's lines) are unchanged.
+
+## Review round 8
+
+No Critical or Major finding; every round 7 finding resolved. The
+Minors, fixed:
+
+- **The tree check could be faked by an earlier run (S8-1, F8-1):** the
+  container's PATH starts with dev's ~/.cargo/bin, which a run can write
+  and the restart keeps, so a planted `git` there could report any tree
+  clean; and a run's own untracked `.gitignore` hid its files from both
+  clean and status. The checkout now runs with PATH /usr/bin:/bin (the
+  image's git), and clean ignores every .gitignore (`-x`), keeping only
+  build/ and the cargo targets by `-e`. What a run leaves outside /work
+  (dev's home, /tmp) still outlives the restart; the comment and the doc
+  now say the check covers the tree, not the container, and how to reset
+  it. Red-proofs: worker-container-path (the suite's docker stub puts a
+  planted git first on the container's PATH), worker-clean-ignored,
+  worker-clean-keeps-build; worker-clean re-anchored to drop the whole
+  command (its old anchor left the new flags behind: dry passed, the
+  mutant was a git usage error).
+- **Lock files opened through links, or as FIFOs (S8-2):** a FIFO a run
+  left among the split's instance locks hung every later run; a link
+  there, or at a partition lock, was followed. One open_lock (O_NOFOLLOW,
+  a regular file, read-write so nothing blocks) for all three of the
+  split's lock opens. Swept: check-selftest's own WORK/.lock (opened "w":
+  a link's target was truncated, a FIFO hung) and tools/proof-lock
+  (`exec 9>`, the same) get the same refusal. Red-proofs: split-lock-regular,
+  split-lock-nofollow, split-lock-take, split-lock-running, proof-lock-link,
+  proof-lock-fifo; check-selftest's two clauses by hand mutants (no case
+  edits check-selftest). A first fixture name, "deny: a FIFO among ...",
+  made safecopy-fifo's needle ("FAIL deny: a FIFO") ambiguous, and
+  layer_problems refused the run until it was renamed.
+- **The tree-check fixture fired on an empty index (TQ8-1):** its stub now
+  sets the index alone (read-tree without -u), and the line asserts
+  " M README", the changed file.
+- **Fixtures that crashed past a dropped control (TQ8-2):** the stop and
+  status fixtures, and the allow and .gitignore fixtures under the new
+  mutants, check that a file exists before reading it.
+- **INSTANCE_BYTES unpinned (TQ8-3):** a pin line; split-instance-bytes.
+- **.GITMODULES (TQ8-4):** a deny row (a macOS host's tree is
+  case-insensitive) and worker-gitmodules-case.
+- **pin_problem's chain=False (TQ8-5):** rehearse-dev-chain-restore-check.
+  The children-file refusal keeps no fixture: a kernel without the files
+  is refused before any step.
+- **The split's bound over-reserves (F8-2):** by design; the comment now
+  says so.
+- **client_setup under umask 002 (pre-existing):** twelve teardown cases
+  failed on their own group-writable manifests; the suite sets umask 022.
+  Shown by running it under 002; no case, since the gates run under 022.
+- **Three link cases preempted (round 7's run):** tree-link-inside,
+  tree-link-mode and tree-link-hop-outside weaken the link walk, which
+  monitorhost's install deny line (round 6's F6-3, earlier in pins) also
+  judges on its /work link, so make stopped there before client-setup's
+  needle. That line names monitorhost's tree and cannot print the needle:
+  PREEMPTIBLE lists the three with it (16 entries).
+- **The lock sweep's two leftovers (simplify pass):** monitorhost's
+  inbox lock and sigsum-monitor's state lock already open with
+  O_NOFOLLOW, without the regular-file check: both live in directories
+  only the owner writes, not under a shared /tmp, and their read-write
+  open does not block on a FIFO. Left as they are. tools/proof-lock
+  checks the path and then opens it, so a process that swaps the lock
+  for a link or FIFO between the two still wins the race; bash 3.2 has
+  no O_NOFOLLOW, and the swap needs a hostile process in the dev
+  container, which already runs the proof. Accepted residual.
+
+CHECK-SELFTEST-FIXTURES 61 → 63, SELFTEST-WORKER-CASES 72 → 75,
+SELFTEST-SPLIT-FIXTURES 34 → 38, PROOF-LOCK-FIXTURES 2 → 4.

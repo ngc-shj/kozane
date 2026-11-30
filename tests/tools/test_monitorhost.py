@@ -1835,6 +1835,44 @@ def case_install_guards(base) -> list:
         rc, text = i.run("--dry-run", uid_base=n)
         out.append((f"install: --uid-base {n} (paired) is taken", rc == 0, text))
 
+    # F6-3: the firmware builds, run in the container, leave links to its
+    # /work under build/; the monitor runs nothing from there.
+    def work_link(rel: str):
+        def prepare(i):
+            link = i.w.tree / rel
+            link.parent.mkdir(parents=True, exist_ok=True)
+            for d in (i.w.tree / "build", *(p for p in link.parents if i.w.tree / "build" in p.parents)):
+                d.chmod(0o755)
+            link.symlink_to("/work/" + rel)
+        return prepare
+    i = Install(base, "tree-work-link")
+    work_link("build/firmware-shipped/src/tools/fiptool/fiptool")(i)
+    rc, text = i.run("--dry-run")
+    out.append(("install allow: a tree whose build/ holds a container's /work link outside the checked tops (F6-3)",
+                rc == 0, text))
+    out.append(("install deny: a container's /work link in a build tree the monitor runs (F6-3)",
+                *refused("tree-work-link-top", "release/target/x is a link to /work, outside",
+                         work_link("build/release/target/x"))))
+
+    # F7-1: the directories between the tree and a checked top are checked
+    # too; whoever can write build/ can swap build/release/target under it.
+    def top_parent(mode: int, rel: str = "build"):
+        def prepare(i):
+            top = i.w.tree / "build/release/target"
+            top.mkdir(parents=True)
+            for d in (top, *(p for p in top.parents if i.w.tree in p.parents)):
+                d.chmod(0o755)
+            (i.w.tree / rel).chmod(mode)
+        return prepare
+    i = Install(base, "tree-top-parent")
+    top_parent(0o755)(i)
+    rc, text = i.run("--dry-run")
+    out.append(("install allow: a checked top under directories only root can write (F7-1)", rc == 0, text))
+    for rel in ("build", "build/release"):
+        out.append((f"install deny: a tree whose {rel}/ others can write (F7-1)",
+                    *refused(f"tree-top-parent-{rel.replace('/', '-')}", f"/{rel} has mode 0777",
+                             top_parent(0o777, rel))))
+
     def slow_spool(i):
         # sigsum-monitor's own deadline, as install reads it from the tree it runs.
         p = i.w.tree / "tools/sigsum-monitor"
@@ -2043,6 +2081,8 @@ def case_py310(base) -> list:
     for name, src, want in (
             ("parse_known_args binds the same way", "ap.add_argument('a', nargs='*')\nap.parse_known_args()\n", True),
             ("argparse.OPTIONAL is a nargs ?", "ap.add_argument('a', nargs=argparse.OPTIONAL)\nap.parse_args()\n", True),
+            ("argparse.ZERO_OR_MORE is a nargs *",
+             "ap.add_argument('a', nargs=argparse.ZERO_OR_MORE)\nap.parse_args()\n", True),
             ("allow: parse_intermixed_args is not flagged",
              "ap.add_argument('a', nargs=argparse.ZERO_OR_MORE)\nap.parse_intermixed_args()\n", False)):
         out.append((f"P8 intermixed: {name}", unmixed_parser(ast.parse(head + src)) is want, src))
@@ -2052,8 +2092,19 @@ def case_py310(base) -> list:
             ("deny: a comment in a replacement field", 'x = f"""{1  # one\n}"""\n', [1]),
             ("allow: the other quote, a triple-quoted f-string, a nested one",
              "x = f\"{'a'}\" + f\"\"\"{\"b\"}\"\"\" + f\"{f'{1}'}\"\n", [])):
-        got = newer_fstrings(src)
-        out.append((f"P8 f-strings: {name}", got == want or not hasattr(tokenize, "FSTRING_START"), f"{src} {got}"))
+        if hasattr(tokenize, "FSTRING_START"):
+            got = newer_fstrings(src)
+            out.append((f"P8 f-strings: {name}", got == want, f"{src} {got}"))
+        else:
+            # Before 3.12 the parser itself is the check: it refuses each
+            # deny source and takes the allow one (ul9c's 3.10, P8).
+            try:
+                ast.parse(src)
+                refused = False
+            except SyntaxError:
+                refused = True
+            out.append((f"P8 f-strings (this python's parser, not newer_fstrings): {name}", refused is bool(want),
+                        f"{src} refused={refused}"))
     return out
 
 

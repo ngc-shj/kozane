@@ -49,6 +49,7 @@ import os
 import pathlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -65,6 +66,19 @@ INPUTS = ("counts", "kani-cache", "verus-cache")
 # merge the checkout's .cargo/config.toml into the copy's), and kept, so
 # each instance's warm tree stays warm across runs.
 WORK = pathlib.Path(tempfile.gettempdir()) / "kozane-selftest-split"
+# What one instance may take under WORK: its warm tree copy measured 2-4 GB
+# (build/ included), and a GiB over that. A run that cannot have it for each
+# instance it starts and each one another run on this host has running
+# (kvm, qemu and rest are separate runs) refuses before any case runs,
+# instead of failing cases on ENOSPC (round 5 filled the disk: every
+# verdict was void). Two runs starting at once still each count only the
+# other's instances already launched; check-selftest's ENOSPC verdict
+# (void, not wrong) is the backstop. The bound over-reserves, never under:
+# it counts a chosen instance's whole share though its warm tree may be
+# there from the last run, and a running one's though it used some already
+# (review 8, F8-2); a small disk refuses a run that might have fit.
+INSTANCE_BYTES = 5 << 30
+statvfs = os.statvfs
 PD_LOCK = pathlib.Path.home() / ".cache/kozane/selftest-split-pd.lock"
 SOLVER_LOCK = pathlib.Path.home() / ".cache/kozane/selftest-split-solver.lock"
 LOAD_LOCK = pathlib.Path.home() / ".cache/kozane/selftest-split-load.lock"
@@ -88,6 +102,21 @@ def lock_paths() -> dict:
     return {"host": PD_LOCK, "solver": SOLVER_LOCK, "proof": PROOF_LOCK, "load": LOAD_LOCK}
 
 
+def open_lock(path: pathlib.Path):
+    """A lock file for update, created if missing: never through a link,
+    and never a FIFO or other non-file a run left under /tmp, which outlives
+    the container's restart (a read-only open of a FIFO hangs every later
+    run; review 8, S8-2). O_RDWR does not block on a FIFO."""
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+    except OSError as e:
+        raise SystemExit(f"selftest-split: cannot open {path}: {e.strerror}; remove it") from e
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise SystemExit(f"selftest-split: {path} is no regular file; remove it")
+    return os.fdopen(fd, "r+")
+
+
 def take_locks(part: str, paths: dict) -> list:
     """Opens and locks `part`'s locks in PARTITION_LOCKS order, writing the
     partition's name into each so a refused one can name its holder. The
@@ -96,7 +125,7 @@ def take_locks(part: str, paths: dict) -> list:
     for name, wait, shared in PARTITION_LOCKS[part]:
         path = paths[name]
         path.parent.mkdir(parents=True, exist_ok=True)
-        f = open(path, "a+")
+        f = open_lock(path)
         mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
         try:
             fcntl.flock(f, mode | fcntl.LOCK_NB)
@@ -116,6 +145,43 @@ def take_locks(part: str, paths: dict) -> list:
         f.flush()
         held.append(f)
     return held
+
+
+def instance_lock(part: str, i: int, count: int):
+    """The lock an instance's run holds shared while it runs, so another
+    run on this host counts it (running_instances). Kept open for the run."""
+    WORK.mkdir(parents=True, exist_ok=True)
+    f = open_lock(WORK / f"{part}-{i}-of-{count}.lock")
+    fcntl.flock(f, fcntl.LOCK_SH)
+    return f
+
+
+def running_instances() -> int:
+    """The instances some run on this host holds (instance_lock), whose
+    warm trees may still grow."""
+    n = 0
+    for p in sorted(WORK.glob("*.lock")):
+        with open_lock(p) as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                n += 1
+    return n
+
+
+def disk_problem(count: int, running: int = 0) -> str:
+    """Why WORK's filesystem cannot hold `count` instances beside `running`
+    ones; "" when it can."""
+    where = WORK
+    while not where.exists():
+        where = where.parent
+    st = statvfs(where)
+    free, bound = st.f_bavail * st.f_frsize, (count + running) * INSTANCE_BYTES
+    if free < bound:
+        return (f"selftest-split: {free >> 20} MiB free under {where}, below the {bound >> 20} MiB {count} "
+                f"instance(s) need beside {running} running on this host ({INSTANCE_BYTES >> 20} MiB each, "
+                "a warm tree copy)")
+    return ""
 
 
 def kvm_device() -> str:
@@ -284,6 +350,10 @@ def cmd_run(args) -> int:
     if chosen is None:
         print(f"selftest-split: no {args.partition} instance {','.join(map(str, sorted(args.instance or ())))} at --instances {n}")
         return 1
+    why = disk_problem(len(chosen), running_instances())
+    if why:
+        print(why)
+        return 1
     commit = commit_id(ROOT)
     image = image_record()
     if args.inputs:
@@ -293,6 +363,7 @@ def cmd_run(args) -> int:
         print(f"selftest-split: kvm needs {kvm_device()} (VE21: gx10 only)")
         return 1
     locks = take_locks(args.partition, lock_paths())  # noqa: F841  (held until exit)
+    instances_held = [instance_lock(*x[:3]) for x in chosen]  # noqa: F841  (held until exit)
     running = [launch(*x, commit, args.log_dir, image) for x in chosen]
     rc = 0
     for proc, f, log in running:

@@ -11,12 +11,18 @@ host runs repo code before a signed-tag check) has one exception here: that
 code runs only inside the container `kozane-st`, which is unprivileged and
 sees nothing of the host but the work tree, the git directory read-only and
 the cargo registry volume. The worker refuses a container set up other
-than step 4 makes it, and checks the commit out itself, with host git's
-hooks, attributes and global configuration off. On the host it opens no
-path under the work tree's `build/`, which the container writes and
-`git clean` keeps: a link left there would point the host at a host file.
-It copies the inputs in, and reads each run's output and logs, with
-`docker exec`, inside the container.
+than step 4 makes it. Host git touches the git directory only, never the
+work tree, which the container writes: a repository, configuration or
+attributes a run planted there would make host git run a command (a
+submodule's own git, a filter). On the host, git verifies and fetches the
+bundle, refuses a commit whose tree holds a gitlink or a `.gitmodules`,
+and sets HEAD and the index, with hooks, attributes, global
+configuration and submodule recursion off. git inside the container then
+checks the commit out over whatever the last run left and refuses a tree
+that differs from it. The host opens no other path under the work tree
+either (a link left there would point it at a host file): it copies the
+inputs in, and reads each run's output and logs, with `docker exec`,
+inside the container.
 
 ## Setup, once per worker host (owner)
 
@@ -62,11 +68,26 @@ It copies the inputs in, and reads each run's output and logs, with
        docker exec kozane-st git config --global --add safe.directory /work
 
    `start` checks this setup with `docker inspect`: not privileged, no
-   `--cap-add`, no `--pid`, `--network` or `--ipc` of `host` or of another
-   container, the image's user `dev` (no `--user`), `/dev/net/tun` as the
-   only device, no `seccomp=unconfined`, `apparmor=unconfined`,
-   `label=disable` or `systempaths=unconfined`, and only these three
-   mounts. Any other flag in that list refuses every start.
+   `--cap-add` or `--group-add`, no `--pid`, `--network` or `--ipc` of
+   `host` or of another container, no `--uts` or `--userns`, the cgroup
+   namespace `private` (the default on cgroup v2), the image's user `dev`
+   (no `--user`), `/dev/net/tun` as the only device and no
+   `--device-cgroup-rule`, this one `--security-opt` and only these three
+   mounts. docker inspect prints the seccomp option as the profile's
+   compact JSON; the worker compares its sha256 with the digest it holds
+   for `docker/seccomp-userns.json` of the same commit, so a profile other
+   than the one step 1 installs refuses. Any other flag in that list
+   refuses every start. Check the digest once the container runs; the
+   two lines must show the same hex:
+
+       docker inspect -f '{{index .HostConfig.SecurityOpt 0}}' kozane-st | shasum -a 256
+       grep '^seccomp_sha256=' /usr/local/libexec/kozane-selftest-worker
+
+   If they differ, remove the container and run step 4 again with the
+   profile step 1 installed. If they still differ, do not edit the
+   installed worker: tell the session the printed digest and
+   `docker version --format '{{.Client.Version}}'` (the CLI may print the
+   option differently); the session brings a reviewed worker for it.
 
 5. The session's public key, in `~/.ssh/authorized_keys`, on one line:
 
@@ -99,8 +120,19 @@ ended. Then:
 ends with `SELFTEST-WORKER-END <exit>`, or `SELFTEST-WORKER-END stopped`
 after `ssh ... <worker> stop`, which restarts the container and so kills
 the run. A launch that fails ends with `SELFTEST-WORKER-END exec-failed`.
-`start` itself restarts the container before the checkout, ending
-anything an ended run left behind, and holds `~/kozane-selftest/lock`
-while it runs, so two starts cannot interleave; only a start killed
-outright (SIGKILL) leaves the lock, which the owner removes with `rmdir`.
-stdin is refused over 256 MiB (the payload is about 16 MB at M11).
+`start` itself restarts the container (`docker restart`, which ends
+anything an ended run left behind) before git in it checks the commit
+out with the image's git (`/usr/bin`, not one a run left in the
+container's `~/.cargo/bin`). The checkout keeps `build/` and the cargo
+targets, whose contents the run replaces as it uses them, and removes
+every other untracked or ignored file, whatever .gitignore a run left,
+and any nested repository. What a run leaves outside `/work` (the
+container's home and `/tmp`) outlives the restart: the check covers the
+tree, not the container. To reset the container, recreate it (setup
+step 4). Every request holds
+`~/kozane-selftest/lock` while it runs, and refuses while another holds
+it, so no `status`, `log` or `stop` lands in the middle of a start (poll
+`status` only once `start` has returned). Only a request killed outright
+(SIGKILL) leaves the lock, which the owner removes with `rmdir` (and
+`docker start kozane-st` if docker reports it stopped). stdin is refused
+over 256 MiB (the payload is about 16 MB at M11).
