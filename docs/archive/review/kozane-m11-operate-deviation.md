@@ -1806,3 +1806,36 @@ Minors, fixed:
 
 CHECK-SELFTEST-FIXTURES 61 → 63, SELFTEST-WORKER-CASES 72 → 75,
 SELFTEST-SPLIT-FIXTURES 34 → 38, PROOF-LOCK-FIXTURES 2 → 4.
+
+## Final sweep
+
+- **The dev container's PID 1 reaped nothing.** `make -C docker run`
+  started the container with `sleep inf` as PID 1, which never waits for
+  an orphan, so every process whose parent exited first stayed a zombie
+  until the container went. The final self-test of 7d02bc7 ran four
+  days in a container up since 2026-11-29: about 146,000 zombie `git`
+  processes, and a few thousand of swtpm, sleep, tail and flock, filled
+  the container's pids limit (153,548), and from then on nothing in it
+  could fork. 176 rest cases failed on it, each with an unrelated
+  first line (cargo exit 101 in release-tool or host-launcher, P49's
+  ssh-keygen "Resource temporarily unavailable"), and none of them is
+  a verdict on its case. A pass needs make to fail and print the case's
+  needle, which a fork failure does not print, so the 1,156 passes
+  before and around it stand. The run was stopped; the container is
+  now started with `--init` (docker-init reaps), and the worker setup
+  in selftest-workers.md says the same.
+- **selftest-split refuses a PID 1 that does not reap**, before any
+  instance starts, the way it refuses a disk without room: /proc/1/comm
+  must name docker-init, tini, init or systemd. Two cases,
+  split-reaper-run and split-reaper-names; split-disk-run's anchor moved
+  with the line both checks share.
+- **What the sweep re-runs at the new commit:** the 176 rest cases that
+  failed, the 101 it had not reached, every split-* case (the tool they
+  test changed), and the kvm, kzc, qemu, solver and pds partitions
+  whole; then make check once. The rest cases that passed at 7d02bc7
+  are not run again: the change touches selftest-split, its suite, the
+  case table and the container recipe. No other case injects into
+  these; a pins case runs the split suite only unmutated, where its four
+  new fixtures pass, so none of them can be stopped by it first.
+
+SELFTEST-SPLIT-FIXTURES 38 → 42.

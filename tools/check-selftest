@@ -428,6 +428,8 @@ CASES_FOR_GATE = {
              "split-qemu-load",
              # Review round 6: the split's load lock waits and is shared; its disk bound.
              "split-rest-shared", "split-rest-waits", "split-disk-run", "split-disk-bound",
+             # M11 final sweep: a PID 1 that reaps orphans.
+             "split-reaper-run", "split-reaper-names",
              # M11 review 5: build/ only inside the container, the container's whole setup, one start, stdin.
              "worker-cap-add", "worker-pid-host", "worker-ns-host", "worker-ns-container", "worker-user-dev", "worker-devices",
              "worker-inputs-in-container", "worker-out-in-container", "worker-log-in-container", "worker-status-in-container",
@@ -6719,8 +6721,17 @@ CASES = {
         t, "tools/selftest-split", '    "rest": (("load", True, True),),\n', '    "rest": (("load", False, True),),\n'),
         "FAIL locks: rest beside a running qemu waits, then takes the lock"),
     "split-disk-run": (["pins"], lambda t: edit(
-        t, "tools/selftest-split", "    why = disk_problem(len(chosen), running_instances())\n", '    why = ""\n'),
+        t, "tools/selftest-split", "    why = reaper_problem() or disk_problem(len(chosen), running_instances())\n",
+        '    why = reaper_problem()\n'),
         "FAIL disk: run refuses a full filesystem before any instance starts"),
+    # M11 final sweep: `sleep inf` as PID 1 filled the pids limit with zombies.
+    "split-reaper-run": (["pins"], lambda t: edit(
+        t, "tools/selftest-split", "    why = reaper_problem() or disk_problem(len(chosen), running_instances())\n",
+        "    why = disk_problem(len(chosen), running_instances())\n"),
+        "FAIL reaper: run refuses under sleep as PID 1 before any instance starts"),
+    "split-reaper-names": (["pins"], lambda t: edit(
+        t, "tools/selftest-split", '    if name not in REAPERS:\n', '    if False:\n'),
+        "FAIL reaper: sleep as PID 1 refuses, naming --init"),
     "split-disk-bound": (["pins"], lambda t: edit(
         t, "tools/selftest-split", "    if free < bound:\n", "    if False:\n"),
         "FAIL disk: one byte short of two instances"),
@@ -6787,8 +6798,8 @@ CASES = {
         "            except ValueError:\n                pass\n"),
         "FAIL deny: prerequisites: an installed include with a { and no } (F6-4)"),
     "split-disk-running": (["pins"], lambda t: edit(
-        t, "tools/selftest-split", "    why = disk_problem(len(chosen), running_instances())\n",
-        "    why = disk_problem(len(chosen))\n"),
+        t, "tools/selftest-split", "    why = reaper_problem() or disk_problem(len(chosen), running_instances())\n",
+        "    why = reaper_problem() or disk_problem(len(chosen))\n"),
         "FAIL disk: run refuses room for one instance beside one running on this host"),
     "split-disk-held": (["pins"], lambda t: edit(
         t, "tools/selftest-split", "    instances_held = [instance_lock(*x[:3]) for x in chosen]", "    instances_held = []"),

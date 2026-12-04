@@ -378,6 +378,7 @@ split-lock-regular
 split-lock-running
 split-pack-image
 split-qemu-load
+split-reaper-names
 split-rest-shared
 split-rest-waits
 suite-crash-capture-ship

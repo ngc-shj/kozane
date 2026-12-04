@@ -57,7 +57,7 @@ inside the container.
    Docker VM has 8 GB):
 
        docker volume create kozane-cargo-registry
-       docker run -d --name kozane-st \
+       docker run -d --init --name kozane-st \
            --security-opt seccomp=/usr/local/share/kozane/seccomp-userns.json \
            --device /dev/net/tun --ulimit memlock=-1 \
            --memory 40g --memory-swap 40g \

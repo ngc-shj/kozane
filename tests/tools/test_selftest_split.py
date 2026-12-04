@@ -235,16 +235,20 @@ def main() -> int:
     disk("one byte short of two instances", 2 * split.INSTANCE_BYTES - 4096,
          f"{(2 * split.INSTANCE_BYTES >> 20) - 1} MiB free under /")
 
-    def disk_run(free: int, running: bool) -> tuple:
+    def disk_run(free: int, running: bool, pid1: str = "docker-init") -> tuple:
         """cmd_run for one rest instance with `free` bytes, beside an
         instance another run holds when `running`: (rc, what it printed,
         the launches with the instances running at each). Nothing past the
         disk check touches this host: its locks, commit, image and launch
         are the fixture's (TQ7-5)."""
-        saved = split.statvfs, split.launch, split.lock_paths, split.commit_id, split.image_record, split.WORK
+        saved = (split.statvfs, split.launch, split.lock_paths, split.commit_id, split.image_record, split.WORK,
+                 split.reaper_problem)
         said, started = io.StringIO(), []
         with tempfile.TemporaryDirectory() as d:
             d = pathlib.Path(d)
+            (d / "comm").write_text(pid1 + "\n")
+            real_reaper = split.reaper_problem
+            split.reaper_problem = lambda: real_reaper(d / "comm")
             split.WORK = d / "work"
             split.WORK.mkdir()
             split.statvfs = lambda path: argparse.Namespace(f_bavail=free // 4096, f_frsize=4096)
@@ -265,7 +269,7 @@ def main() -> int:
             finally:
                 other.close()
                 (split.statvfs, split.launch, split.lock_paths, split.commit_id, split.image_record,
-                 split.WORK) = saved
+                 split.WORK, split.reaper_problem) = saved
         return rc, said.getvalue().strip(), started
 
     ran += 1
@@ -287,6 +291,30 @@ def main() -> int:
     failures += not ok
     print(f"{'ok  ' if ok else 'FAIL'} disk: run holds its instance's lock while it runs, beside a finished one: "
           f"{rc} {said!r} {started}")
+
+    # PID 1 must reap orphans, or a multi-day run fills the container's
+    # pids limit with zombies (M11 final sweep: `sleep inf` as PID 1).
+    def reaper(name, comm, want):
+        nonlocal failures, ran
+        ran += 1
+        with tempfile.TemporaryDirectory() as d:
+            path = pathlib.Path(d) / "comm"
+            if comm is not None:
+                path.write_text(comm)
+            got = split.reaper_problem(path)
+        ok = want in got if want else got == ""
+        failures += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} reaper: {name}: {got!r}")
+
+    reaper("docker --init's PID 1 reaps", "docker-init\n", None)
+    reaper("sleep as PID 1 refuses, naming --init", "sleep\n", "PID 1 is 'sleep', which reaps no orphan")
+    reaper("an unreadable PID 1 refuses", None, "cannot read")
+    ran += 1
+    rc, said, started = disk_run(split.INSTANCE_BYTES, False, pid1="sleep")
+    ok = rc == 1 and "Recreate the container with --init" in said and started == []
+    failures += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} reaper: run refuses under sleep as PID 1 before any instance starts: "
+          f"{rc} {said!r}")
 
     # The bound the disk cases above derive from: its value is reviewed
     # (the measured 2-4 GB warm tree and a GiB), not only its use (TQ8-3).

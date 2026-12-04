@@ -184,6 +184,26 @@ def disk_problem(count: int, running: int = 0) -> str:
     return ""
 
 
+# PID 1 must reap: an orphan's zombie otherwise holds a pid until the
+# container goes. The M11 final sweep ran under `sleep inf` as PID 1 and,
+# four days in, filled the container's pids limit; every case after that
+# failed on "Cannot fork". `docker run --init` makes PID 1 docker-init.
+REAPERS = {"docker-init", "tini", "init", "systemd"}
+PID1_COMM = pathlib.Path("/proc/1/comm")
+
+
+def reaper_problem(comm: pathlib.Path = PID1_COMM) -> str:
+    """Why PID 1 here would leave orphans as zombies; "" when it reaps."""
+    try:
+        name = comm.read_text().strip()
+    except OSError as e:
+        return f"selftest-split: cannot read {comm} ({e.strerror}): no run without a PID 1 that reaps"
+    if name not in REAPERS:
+        return (f"selftest-split: PID 1 is {name!r}, which reaps no orphan; their zombies fill the pids "
+                "limit over a long run. Recreate the container with --init (make -C docker run)")
+    return ""
+
+
 def kvm_device() -> str:
     return os.environ.get("KOZANE_KVM_DEV", "/dev/kvm")
 
@@ -350,7 +370,7 @@ def cmd_run(args) -> int:
     if chosen is None:
         print(f"selftest-split: no {args.partition} instance {','.join(map(str, sorted(args.instance or ())))} at --instances {n}")
         return 1
-    why = disk_problem(len(chosen), running_instances())
+    why = reaper_problem() or disk_problem(len(chosen), running_instances())
     if why:
         print(why)
         return 1

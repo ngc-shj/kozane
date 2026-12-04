@@ -32,7 +32,9 @@ run: build
 	# No NET_ADMIN: integration tests create an unprivileged user + network
 	# namespace (allowed by seccomp-userns.json) and run QEMU and wireguard-go
 	# inside it; /dev/net/tun alone grants nothing in the container's own netns.
-	docker run -d --name $(container) \
+	# --init: `sleep inf` as PID 1 reaps no orphan, and four days of self-test
+	# zombies filled the container's pids limit until nothing could fork (M11).
+	docker run -d --init --name $(container) \
 		--security-opt seccomp=$(abspath seccomp-userns.json) \
 		--device /dev/net/tun \
 		$(kvm_flags) \
