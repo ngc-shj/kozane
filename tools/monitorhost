@@ -74,9 +74,11 @@ SO_PEERCRED uid is not kozane-mon's is answered `refused`. kozane-notify
 enforces the payload: exit 0, 1, 2 or `other`; cause codes from
 sigsum-monitor's CAUSES and the tick's own, anything else `other`; at most
 ITEMS_MAX items and PAYLOAD_MAX bytes. It POSTs the payload (the body
-only) to the configured URL with `Authorization: Bearer <token>`, the
-token read from its file for each delivery, no redirect followed, and
-answers `delivered` for a 2xx within ADAPTER_TIMEOUT, else `failed`.
+only) to the service's ping URL (O1, Healthchecks.io): the configured URL,
+then the check's UUID (the token, read from its file for each delivery),
+then `/fail` for an alert, so that the service alarms on an alert and on
+a missed heartbeat alike; no redirect followed. It answers `delivered`
+for a 2xx within ADAPTER_TIMEOUT, else `failed`.
 
 install --prefix P (the rehearsal's loopback, M11 plan C8 legs 4, 5 and 7:
 the monitor host's side on the gateway host itself): past the rehearsal
@@ -186,6 +188,9 @@ NOTIFY_CONF = f"{NOTIFY_CONF_DIR}/notify.conf"
 NOTIFY_CONF_KEYS = ("url",)
 NOTIFY_TOKEN = f"{NOTIFY_CONF_DIR}/token"
 TOKEN_MAX = 1024
+# The token is a Healthchecks.io check's UUID, its ping URL's last part (O1).
+PING_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+HEARTBEAT_HEAD = b"kozane-monitor v1 kind=heartbeat "
 CAPTURE_MAX = H.capture_const("CAPTURE_MAX")
 SEGMENT_HEADER_MAX = H.capture_const("SEGMENT_HEADER_MAX")
 ENTRY = re.compile(r"([0-9]{20})\.([a-z0-9][a-z0-9_-]{0,62})\.seg")
@@ -546,8 +551,8 @@ def check_url(url: str) -> str:
 
 def check_token(data: bytes, shown: str) -> str:
     text = data.decode(errors="replace").removesuffix("\n")
-    if not text or len(text) > TOKEN_MAX or not all(0x21 <= ord(ch) < 0x7F for ch in text):
-        raise Refused(f"monitorhost: {shown} is not one line of 1 to {TOKEN_MAX} printable characters")
+    if not PING_UUID.fullmatch(text):
+        raise Refused(f"monitorhost: {shown} is not one line holding a Healthchecks.io check's UUID")
     return text
 
 
@@ -1487,9 +1492,9 @@ def read_private(path: pathlib.Path, limit: int) -> bytes:
 
 
 def deliver_http(seam: H.Seam, payload: bytes, timeout: float) -> tuple:
-    """The production adapter (O1 undecided, see the deviation log): POST
-    the payload to the configured URL with the token as a bearer token,
-    no redirect followed; delivered on a 2xx."""
+    """The production adapter (O1: Healthchecks.io): POST the payload to
+    the configured URL + /<the check's UUID>, + /fail for an alert, no
+    redirect followed; delivered on a 2xx."""
     try:
         conf = H.parse_kv(read_private(seam.p(NOTIFY_CONF), 4096).decode(), NOTIFY_CONF_KEYS)
         url = urllib.parse.urlsplit(check_url(conf["url"]))
@@ -1502,8 +1507,9 @@ def deliver_http(seam: H.Seam, payload: bytes, timeout: float) -> tuple:
     signal.setitimer(signal.ITIMER_REAL, timeout)
     conn = cls(url.hostname, url.port, timeout=timeout, **kw)
     try:
-        conn.request("POST", (url.path or "/") + (f"?{url.query}" if url.query else ""), body=payload,
-                     headers={"Authorization": f"Bearer {token}", "Content-Type": "text/plain; charset=us-ascii"})
+        ping = f"{url.path.rstrip('/')}/{token}" + ("" if payload.startswith(HEARTBEAT_HEAD) else "/fail")
+        conn.request("POST", ping + (f"?{url.query}" if url.query else ""), body=payload,
+                     headers={"Content-Type": "text/plain; charset=us-ascii"})
         r = conn.getresponse()
         r.read(4096)
         status = r.status

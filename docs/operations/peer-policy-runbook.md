@@ -1394,6 +1394,9 @@ Who connected, from where, and when (C12):
 - **RM11-5** Keys and state made before M11, the tree up to v0.3.0 and
   release 2's code are trusted on procedure, not under the signed-tag
   check.
+- **RM11-6** Healthchecks.io notifies on a change of state alone: while
+  the check is down after an alert, a later alert reaches its log but no
+  one. Act on the first alert, and read the check's log until it is up.
 
 The first production deployment ([M10 deploy plan](../archive/review/kozane-m10-deploy-plan.md),
 [deploy.md](deploy.md)) adds its own:

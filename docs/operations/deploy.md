@@ -502,7 +502,7 @@ host-setup install-ship --gateway gw1 --island <ul9c-island address> --island-po
 **12.5 Install (monitor host).** As root, from the checkout:
 
 ```
-monitorhost install --uid-base <n> --notify-url https://<alert service>/<path> --notify-token <token file> --ship-key gw1 <shipping key .pub> <its fingerprint>
+monitorhost install --uid-base <n> --notify-url https://hc-ping.com --notify-token <token file> --ship-key gw1 <shipping key .pub> <its fingerprint>
 ```
 
 - `--uid-base` (1000 to 60000) gives the accounts explicit ids:
@@ -516,9 +516,12 @@ monitorhost install --uid-base <n> --notify-url https://<alert service>/<path> -
   entries (twice what its shipper sends between two hourly ticks) and
   an equal share of its 2 GiB, so one gateway's backlog never takes
   another's place.
-- `--notify-token` names a file holding the token on one line. The token
-  is copied to `/etc/kozane/notify/token`, readable by `kozane-notify`
-  alone; it is never on a command line.
+- `--notify-token` names a file holding, on one line, the UUID of the
+  owner's Healthchecks.io check: the last part of its ping URL
+  `https://hc-ping.com/<uuid>`. Anyone who has it can send the heartbeat,
+  so it is a secret: the owner writes the file on the monitor host and
+  hands it to no one. It is copied to `/etc/kozane/notify/token`,
+  readable by `kozane-notify` alone; it is never on a command line.
 - It makes the inbox a filesystem of its own, mounted at
   `/var/spool/kozane/inbox`: a loop image of 2413 MiB at
   `/var/lib/kozane-inbox.img`, which holds every gateway's share, one
@@ -587,20 +590,25 @@ each fail. Whatever is sent is read as a segment and refused
 kozane-segment v1 header line`), and the next tick's alert carries
 `inbox-refused`.
 
-**The alert service is not chosen yet (M11 open item O1).** What is built
-is its interface: `kozane-notify` POSTs each notification as `text/plain`
-to `--notify-url` with `Authorization: Bearer <token>`, follows no
-redirect, and counts only a 2xx answer within 90 s as delivered. The URL
-must be `https` (plain `http` only to the loopback). The body is one head
+**The alert service is Healthchecks.io (M11 O1).** `kozane-notify` POSTs
+each notification as `text/plain` to `--notify-url` + `/<uuid>` for a
+heartbeat and + `/<uuid>/fail` for an alert, follows no redirect, and
+counts only a 2xx answer within 90 s as delivered. The URL must be
+`https` (plain `http` only to the loopback). The service keeps each body
+in the check's log. The body is one head
 line, `kozane-monitor v1 kind=<heartbeat|alert> exit=<0|1|2|other>
 items=<n> dropped=<n>`, then one line per item: `finding <id>
 <new|standing> <gateway|->` or `cause <code> <new|standing>
-<gateway|->`. Whatever service the owner names must do one thing by
-itself: alarm when an hourly heartbeat is missing. That alarm is what
-reports a tick that never ran, and a notifier that is down (RM11-3). Once
-it is chosen, test the three alarms: a deliberate alert, a tick killed so
-that the `OnFailure=` alert arrives, and the timer stopped until the
-missed-heartbeat alarm fires.
+<gateway|->`. The check's period is 1 hour and its grace 1 hour: a tick
+delivers up to 59 minutes after its start, so two heartbeats can be
+almost two hours apart. The service alarms by itself when a heartbeat is
+missing; that alarm is what reports a tick that never ran, and a notifier
+that is down (RM11-3). It notifies on a change of state alone: after one
+alert the check stays down, and a later alert, a new finding in it
+included, reaches the check's log but no one (RM11-6), so act on the first
+and read the log. Test the three alarms: a deliberate alert, a tick
+killed so that the `OnFailure=` alert arrives, and the timer stopped
+until the missed-heartbeat alarm fires.
 
 ## 13. The hop account (ul9c-island)
 

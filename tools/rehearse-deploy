@@ -133,13 +133,13 @@ import os
 import pathlib
 import pwd
 import re
-import secrets
 import shutil
 import socket
 import stat
 import subprocess
 import sys
 import time
+import uuid
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -778,7 +778,7 @@ def assert_tick(text: str, kind: str):
     if item and not any(re.fullmatch(item, line) for line in lines[1:]):
         raise Failed(f"the notification holds no `{item}` item: {lines[1:][:8]}")
     if f.get("token") != "yes":
-        raise Failed("the notification did not carry the token")
+        raise Failed("the notification did not carry the token on its kind's ping path")
 
 
 def assert_notifier(text: str):
@@ -2826,7 +2826,7 @@ os.execv(sys.executable, [sys.executable, "-I", {monitor!r}, *sys.argv[1:], *ext
 # kozane-notify and its adapter), a unit under a dynamic user of its own
 # (S3): it holds no token and writes no file. Each POST of at most LIMIT
 # bytes is one line on its output, which the journal keeps, with the
-# sha256 of its Authorization header; 503 while FLAG exists. Its first
+# sha256 of its path (the check's UUID is in it, O1); 503 while FLAG exists. Its first
 # line names the port it listens on (0 asks for a free one: the suite's).
 STUB_MARK = "kozane-rehearsal-stub "
 STUB = """import hashlib, http.server, json, os, sys
@@ -2841,8 +2841,8 @@ class Stub(http.server.BaseHTTPRequestHandler):
             return self.answer(413)
         body = self.rfile.read(int(length))
         status = 503 if os.path.exists(flag) else 204
-        auth = hashlib.sha256(self.headers.get("Authorization", "").encode()).hexdigest()
-        print(%r + json.dumps({"auth": auth, "status": status, "payload": body.decode(errors="replace")}), flush=True)
+        path = hashlib.sha256(self.path.encode()).hexdigest()
+        print(%r + json.dumps({"path": path, "status": status, "payload": body.decode(errors="replace")}), flush=True)
         self.answer(status)
     def answer(self, status):
         self.send_response(status)
@@ -2900,23 +2900,25 @@ def journal(run: Run, unit: str, since: int) -> str:
 
 
 def stub_records(text: str, token: str) -> list:
-    """The stub's output as its deliveries, each with whether it bore
-    `token`. The stub is another account's: a marked line that is not a
-    record of its shape is refused, never guessed at."""
-    want = hashlib.sha256(f"Bearer {token}".encode()).hexdigest()
+    """The stub's output as its deliveries, each with whether it went to
+    the ping path its kind needs: /`token` for a heartbeat, /`token`/fail
+    for anything else (O1). The stub is another account's: a marked line
+    that is not a record of its shape is refused, never guessed at."""
+    beat, fail = (hashlib.sha256(f"/{token}{tail}".encode()).hexdigest() for tail in ("", "/fail"))
     out = []
     for line in text.splitlines():
         if not line.startswith(STUB_MARK):
             continue
         try:
             r = json.loads(line[len(STUB_MARK):])
-            ok = isinstance(r, dict) and set(r) == {"auth", "status", "payload"} and r["status"] in (204, 503) \
-                and isinstance(r["auth"], str) and isinstance(r["payload"], str)
+            ok = isinstance(r, dict) and set(r) == {"path", "status", "payload"} and r["status"] in (204, 503) \
+                and isinstance(r["path"], str) and isinstance(r["payload"], str)
         except ValueError:
             ok = False
         if not ok:
             raise Refused(f"rehearse-deploy: {STUB_UNIT} printed a line that is no delivery record: {line[:200]!r}")
-        out.append({"token": r["auth"] == want, "status": r["status"], "payload": r["payload"]})
+        want = beat if r["payload"].startswith(MH.HEARTBEAT_HEAD.decode()) else fail
+        out.append({"token": r["path"] == want, "status": r["status"], "payload": r["payload"]})
     return out
 
 
@@ -3143,7 +3145,7 @@ def cmd_loopback(a):
     tool(HOST_SETUP, "install-ship", *(x for k in H.SHIP_CONF_KEYS for x in (f"--{k.replace('_', '-')}", SHIP_CONF[k])),
          *pins, "--prefix", prefix, "--expect-commit", commit, *run.seam_args())
     (work / "stub").mkdir(mode=0o700)
-    (work / "stub/token").write_text(secrets.token_hex(16) + "\n")
+    (work / "stub/token").write_text(f"{uuid.uuid4()}\n")
     shim = SHIM.format(hold=str(host.p(pp(run, TICK_HOLD))), args=str(host.p(pp(run, TICK_ARGS))), monitor=str(MONITOR))
     host.write(pp(run, TICK_MONITOR), shim.encode(), 0o755)
     host.mkdir(str(pathlib.PurePosixPath(pp(run, TICK_ARGS)).parent), 0o755)

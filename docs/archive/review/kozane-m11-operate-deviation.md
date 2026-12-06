@@ -1847,3 +1847,26 @@ SELFTEST-SPLIT-FIXTURES 34 → 38, PROOF-LOCK-FIXTURES 2 → 4.
   client-setup-build-netns pass at the commit that lists it.
 
 SELFTEST-SPLIT-FIXTURES 38 → 42.
+
+## O1: the alert service
+
+- **Healthchecks.io, chosen by the owner (2026-12-06).** The plan asked
+  for a service that alarms on a missed heartbeat by itself; push-only
+  services (ntfy, Pushover) cannot. The adapter keeps its verdict
+  contract and changes its request: the token is the check's UUID (the
+  last part of its ping URL, so install and every delivery refuse
+  anything else), sent in the path rather than a bearer header: a
+  heartbeat to `<url>/<uuid>`, any alert to `<url>/<uuid>/fail`. The
+  rehearsal's stub records the sha256 of the path instead of the
+  Authorization header, and counts a delivery as bearing the token only
+  on its kind's path. C8 ran the bearer form; the path form is exercised
+  against the stand-in by both suites, and against the service itself in
+  C9 step 3. The session never holds the UUID: the owner writes it on the
+  monitor host.
+- **RM11-6, new:** the service notifies on a change of state alone, so
+  after one alert a later one reaches the check's log but no one. Accepted
+  with the runbook's rule (act on the first, read the log until the check
+  is up); the tick's evidence keeps every notification.
+- Cases monitorhost-ping-fail, monitorhost-ping-uuid and
+  rehearse-stub-kind; monitorhost-install-token-shape and
+  rehearse-stub-token repointed. MONITORHOST-CASES 221 → 224.

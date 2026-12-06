@@ -430,6 +430,8 @@ CASES_FOR_GATE = {
              "split-rest-shared", "split-rest-waits", "split-disk-run", "split-disk-bound",
              # M11 final sweep: a PID 1 that reaps orphans.
              "split-reaper-run", "split-reaper-names",
+             # M11 O1: Healthchecks.io's ping paths, the check's UUID the token.
+             "monitorhost-ping-fail", "monitorhost-ping-uuid", "rehearse-stub-kind",
              # M11 review 5: build/ only inside the container, the container's whole setup, one start, stdin.
              "worker-cap-add", "worker-pid-host", "worker-ns-host", "worker-ns-container", "worker-user-dev", "worker-devices",
              "worker-inputs-in-container", "worker-out-in-container", "worker-log-in-container", "worker-status-in-container",
@@ -4520,7 +4522,7 @@ CASES = {
         'for name in sorted(set(os.listdir(node)) - {"image.toml"}):'),
         'FAIL deny: rebuild inputs: nothing of the node directory'),
     "rehearse-stub-token": (["pins"], lambda t: edit(
-        t, 'tools/rehearse-deploy', 'out.append({"token": r["auth"] == want,',
+        t, 'tools/rehearse-deploy', 'out.append({"token": r["path"] == want,',
         'out.append({"token": True,'),
         'FAIL allow: the stub prints one record for each notification'),
     "rehearse-shim-hold": (["pins"], lambda t: edit(
@@ -5339,7 +5341,7 @@ CASES = {
         '        pass\n'),
         'FAIL install deny: a shipping key of another type'),
     "monitorhost-install-token-shape": (["pins"], lambda t: edit(
-        t, 'tools/monitorhost', '    if not text or len(text) > TOKEN_MAX or not all(0x21 <= ord(ch) < 0x7F for ch in text):\n',
+        t, 'tools/monitorhost', '    if not PING_UUID.fullmatch(text):\n',
         '    if False:\n'),
         'FAIL install deny: a token with a space'),
     "monitorhost-install-key-twice": (["pins"], lambda t: edit(
@@ -6732,6 +6734,17 @@ CASES = {
     "split-reaper-names": (["pins"], lambda t: edit(
         t, "tools/selftest-split", '    if name not in REAPERS:\n', '    if False:\n'),
         "FAIL reaper: sleep as PID 1 refuses, naming --init"),
+    # M11 O1: an alert that did not go to /fail would never alarm.
+    "monitorhost-ping-fail": (["pins"], lambda t: edit(
+        t, "tools/monitorhost", """ + ("" if payload.startswith(HEARTBEAT_HEAD) else "/fail")\n""", "\n"),
+        "FAIL real path: an alert goes to the URL's path + /<the check's UUID>/fail"),
+    "monitorhost-ping-uuid": (["pins"], lambda t: edit(
+        t, "tools/monitorhost", """        ping = f"{url.path.rstrip('/')}/{token}" + """, """        ping = url.path + """),
+        "FAIL real path: a heartbeat goes to the URL's path + /<the check's UUID>"),
+    "rehearse-stub-kind": (["pins"], lambda t: edit(
+        t, "tools/rehearse-deploy", '        want = beat if r["payload"].startswith(MH.HEARTBEAT_HEAD.decode()) else fail\n',
+        "        want = beat\n"),
+        "FAIL allow: the stub prints one record for each notification"),
     "split-disk-bound": (["pins"], lambda t: edit(
         t, "tools/selftest-split", "    if free < bound:\n", "    if False:\n"),
         "FAIL disk: one byte short of two instances"),

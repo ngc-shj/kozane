@@ -13,8 +13,8 @@ Cases: C2's tick matrix (heartbeat, a new then standing finding, exit 2,
 a crash, a signal and an unexpected code, receive failing with the entry
 kept and its paired success, count-cap refusals in the next tick, the
 notifier failing, hung or missing); the real notification path (stub 2xx,
-5xx, hung, refused; kozane-notify hung; the token at the stub and in no
-process's cmdline or environ; a foreign uid refused, kozane-mon's
+5xx, hung, refused; kozane-notify hung; the check's UUID in the ping
+path, /fail for an alert, and in no process's cmdline or environ; a foreign uid refused, kozane-mon's
 accepted; kozane-notify's normalisation; the token file's mode); every
 cause code from sigsum-monitor's source reaching the stub as itself
 (T103, T110); the payload's bound; the rendered units (systemd-analyze
@@ -47,7 +47,6 @@ import json
 import os
 import pathlib
 import re
-import secrets
 import shutil
 import socket
 import stat
@@ -57,6 +56,7 @@ import tempfile
 import threading
 import time
 import tokenize
+import uuid
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/tools"))
@@ -80,7 +80,7 @@ BLOCK = 4096
 PY310_ENTRIES = ("tools/monitorhost", "tools/sigsum-monitor", "tests/tools/test_monitorhost.py",
                  "tests/tools/test_sigsum_monitor.py")
 AFTER_PY310 = {"tomllib"}
-TOKEN ="SYNTHETIC-token-" + secrets.token_hex(16)
+TOKEN = str(uuid.uuid4())
 FID = "0123456789abcdef"
 
 # The stand-in sigsum-monitor: logs its argv; `receive` exits 2 when told
@@ -462,10 +462,11 @@ def case_real_path(base) -> list:
         rc, text = w.tick()
         req = stub.requests
         out.append(("real path: stub 2xx: the tick exits 0, the payload in the body",
-                    rc == 0 and len(req) == 1 and req[0][0] == "/hb/kozane"
+                    rc == 0 and len(req) == 1
                     and req[0][2] == "kozane-monitor v1 kind=heartbeat exit=0 items=0 dropped=0\n", text + repr(req)))
-        out.append(("real path: the token reaches the stub as the bearer token",
-                    len(req) == 1 and req[0][1].get("Authorization") == f"Bearer {TOKEN}", repr(req)))
+        out.append(("real path: a heartbeat goes to the URL's path + /<the check's UUID>, with no other header for it",
+                    len(req) == 1 and req[0][0] == f"/hb/kozane/{TOKEN}" and "Authorization" not in req[0][1],
+                    repr(req)))
         out.append(("real path: the token is in no process's cmdline or environ while it is delivered",
                     len(req) == 1 and stub.leaks == [], repr(stub.leaks)))
         lines = [x for x in (w.tree / "tools/monitorhost").read_text().splitlines() if "token" in x.lower()]
@@ -489,6 +490,8 @@ def case_real_path(base) -> list:
         reply = s.recv(64)
         s.close()
         body = stub.requests[-1][2]
+        out.append(("real path: an alert goes to the URL's path + /<the check's UUID>/fail",
+                    stub.requests[-1][0] == f"/hb/kozane/{TOKEN}/fail", repr(stub.requests[-1])))
         out.append(("real path: kozane-notify normalises an out-of-range exit and an over-long cause to other",
                     reply == b"delivered\n" and body == "kozane-monitor v1 kind=alert exit=other items=2 dropped=0\n"
                                                         "cause other new gw1\ncause spool-quota new gw1\n", body))
@@ -1013,7 +1016,7 @@ def case_install(base) -> list:
     out.append(("install: a re-run makes no account, mount or file change",
                 rc == 0 and [c for c in changing(i.calls()) if not c.startswith("systemctl enable --now kozane-notify")]
                 == [], text + "\n".join(i.calls())))
-    (i.w.base / "token").write_text("SYNTHETIC-other-token\n")
+    (i.w.base / "token").write_text(f"{uuid.uuid4()}\n")
     rc, text = i.run()
     out.append(("install deny: a different token is never written over the pinned one",
                 rc == 1 and "token exists and differs" in text and tok.read_text() == f"{TOKEN}\n", text))
@@ -1531,8 +1534,7 @@ def case_evidence(base) -> list:
     held = b"".join(p.read_bytes() for d in ev for p in d.rglob("*") if p.is_file())
     out.append(("evidence deny: neither the notifier's token nor its URL is in it (the stub received both)",
                 bool(held) and TOKEN.encode() not in held and b"/hb/kozane" not in held
-                and stub.requests and stub.requests[0][0] == "/hb/kozane"
-                and stub.requests[0][1].get("Authorization") == f"Bearer {TOKEN}", repr(stub.requests)[:300]))
+                and stub.requests and stub.requests[0][0] == f"/hb/kozane/{TOKEN}/fail", repr(stub.requests)[:300]))
 
     def aged(name: str, n: int, size: int = 0) -> World:
         w = World(base, name)
@@ -1818,12 +1820,15 @@ def case_install_guards(base) -> list:
     def token(text: str):
         return lambda i: (i.w.base / "token").write_text(text) and None
 
-    out.append(("install deny: a token with a space", *refused("guard-token-space", "is not one line of 1 to 1024 printable characters", token("two words\n"))))
-    out.append(("install deny: a token of 1025 characters", *refused("guard-token-long", "is not one line of 1 to 1024 printable characters", token("t" * 1025))))
+    uuid_only = "is not one line holding a Healthchecks.io check's UUID"
+    out.append(("install deny: a token with a space", *refused("guard-token-space", uuid_only, token("two words\n"))))
+    out.append(("install deny: a token that is a whole ping URL", *refused("guard-token-url", uuid_only, token(f"https://hc-ping.com/{TOKEN}\n"))))
+    out.append(("install deny: a check's UUID in capitals", *refused("guard-token-upper", uuid_only, token(TOKEN.upper() + "\n"))))
+    out.append(("install deny: a check's UUID and a second line", *refused("guard-token-lines", uuid_only, token(f"{TOKEN}\n{TOKEN}\n"))))
     i = Install(base, "guard-token-bound")
-    (i.w.base / "token").write_text("t" * 1024 + "\n")
+    (i.w.base / "token").write_text(f"{TOKEN}\n")
     rc, text = i.run("--dry-run")
-    out.append(("install: a token of 1024 characters (paired) is taken", rc == 0, text))
+    out.append(("install: a check's UUID on one line (paired) is taken", rc == 0, text))
 
     out.append(("install deny: one key shipping for two gateways",
                 *refused("guard-twice", "a gateway or a key is named twice",

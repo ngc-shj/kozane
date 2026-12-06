@@ -1446,10 +1446,10 @@ def later_piece_cases(base: pathlib.Path) -> list:
         m = re.fullmatch(r"listening on 127\.0\.0\.1:(\d+)\n", first)
         port = int(m[1]) if m else 0
 
-        def post(token: str, body: bytes = b"kozane-monitor v1 kind=heartbeat\n") -> int:
+        def post(path: str, body: bytes = b"kozane-monitor v1 kind=heartbeat exit=0 items=0 dropped=0\n") -> int:
             c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
             try:
-                c.request("POST", "/", body=body, headers={"Authorization": f"Bearer {token}"})
+                c.request("POST", path, body=body)
                 return c.getresponse().status
             except OSError:
                 return -1
@@ -1466,12 +1466,13 @@ def later_piece_cases(base: pathlib.Path) -> list:
                 return str(e)
         codes, refused = [], {}
         if port:
-            codes = [post("SYNTHETIC-token"), post("another"), post("SYNTHETIC-token", b"x" * limit)]
+            codes = [post("/SYNTHETIC-token"), post("/another"), post("/SYNTHETIC-token/fail", b"x" * limit),
+                     post("/SYNTHETIC-token/fail")]
             refused = {n: status_line(b"POST / HTTP/1.1\r\n" + h + b"\r\n") for n, h in (
                 ("over", b"Content-Length: %d\r\n" % (limit + 1)), ("long", b"Content-Length: 9999999999\r\n"),
                 ("none", b""), ("text", b"Content-Length: +5\r\n"))}
             flag.touch()
-            codes.append(post("SYNTHETIC-token"))
+            codes.append(post("/SYNTHETIC-token"))
     finally:
         stub.kill()
         printed = first + stub.communicate()[0]
@@ -1480,19 +1481,21 @@ def later_piece_cases(base: pathlib.Path) -> list:
     except RD.Refused as e:
         record, why = [], str(e)
     out.append(("deny: a notification longer than PAYLOAD_MAX is refused on its Content-Length, unread and unrecorded "
-                "(S3)", refused.get("over", "").split()[1:2] == ["413"] and len(record) == 4, repr(refused)))
+                "(S3)", refused.get("over", "").split()[1:2] == ["413"] and len(record) == 5, repr(refused)))
     out.append(("deny: a notification whose Content-Length is absent, no number or longer than nine digits (S3)",
                 [refused.get(n, "").split()[1:2] for n in ("long", "none", "text")] == [["411"]] * 3
-                and len(record) == 4, repr(refused)))
-    out.append(("allow: the stub prints one record for each notification of at most PAYLOAD_MAX bytes, whether it bore "
-                "the token, and answers 503 on demand", codes == [204, 204, 204, 503]
-                and [(r["token"], r["status"]) for r in record] == [(True, 204), (False, 204), (True, 204), (True, 503)]
+                and len(record) == 5, repr(refused)))
+    out.append(("allow: the stub prints one record for each notification of at most PAYLOAD_MAX bytes, whether it went "
+                "to the token's ping path for its kind (a heartbeat's /fail does not), and answers 503 on demand",
+                codes == [204, 204, 204, 204, 503]
+                and [(r["token"], r["status"]) for r in record]
+                == [(True, 204), (False, 204), (True, 204), (False, 204), (True, 503)]
                 and record[0]["payload"].startswith("kozane-monitor v1") and len(record[2]["payload"]) == limit,
                 f"{codes} {why} {printed[:600]}"))
-    out.append(("deny: the stub holds no token and writes no file: a record carries the header's digest (S3)",
-                "SYNTHETIC-token" not in printed and len(re.findall(r'"auth": "[0-9a-f]{64}"', printed)) == 4
+    out.append(("deny: the stub holds no token and writes no file: a record carries the path's digest (S3)",
+                "SYNTHETIC-token" not in printed and len(re.findall(r'"path": "[0-9a-f]{64}"', printed)) == 5
                 and sorted(os.listdir(d)) == ["args", "fail", "hold", "monitor", "shim"], printed[:400]))
-    line = RD.STUB_MARK + json.dumps({"auth": "0" * 64, "status": 204, "payload": "x"})
+    line = RD.STUB_MARK + json.dumps({"path": "0" * 64, "status": 204, "payload": "x"})
     got = refusal(RD.stub_records, f"Started the stub.\nlistening on 127.0.0.1:1\n{line}\n", "t") \
         or RD.stub_records(f"Started the stub.\nlistening on 127.0.0.1:1\n{line}\n", "t")
     out.append(("allow: of the stub unit's journal only its marked lines are records",
