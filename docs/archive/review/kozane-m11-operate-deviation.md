@@ -1837,5 +1837,13 @@ SELFTEST-SPLIT-FIXTURES 34 → 38, PROOF-LOCK-FIXTURES 2 → 4.
   case table and the container recipe. No other case injects into
   these; a pins case runs the split suite only unmutated, where its four
   new fixtures pass, so none of them can be stopped by it first.
+- **The re-run at 01b19c2 passed but for root-env-home** (rest 278 of
+  279, kvm 4, kzc 2, solver 16, pds 16, qemu 75; make check green).
+  That case drops HOME from DEV_IMAGE_ROOT_ENV, which client-setup's
+  build check (earlier in pins) pins word for word, so its line stopped
+  make before rehearse-deploy's pd_target check ran; the case had never
+  passed since aefcade added it. Reviewed and listed in PREEMPTIBLE with
+  that line: under make -i the pd_target needle prints. The case and
+  client-setup-build-netns pass at the commit that lists it.
 
 SELFTEST-SPLIT-FIXTURES 38 → 42.

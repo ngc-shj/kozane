@@ -7648,6 +7648,9 @@ PREEMPTIBLE = {
     # line names monitorhost's tree, never client-setup's needle.
     **dict.fromkeys(("tree-link-inside", "tree-link-mode", "tree-link-hop-outside"),
                     re.escape("FAIL install deny: a container's /work link in a build tree the monitor runs (F6-3)")),
+    # The final sweep: client-setup's build (earlier in pins) pins the same
+    # DEV_IMAGE_ROOT_ENV word for word; its line never names the pd_target.
+    "root-env-home": re.escape("FAIL allow: build runs make client as root on the image's toolchain, with the dev seccomp and tun"),
 }
 
 
