@@ -1,6 +1,6 @@
 # Self-test worker hosts
 
-The full self-test (`tools/check-selftest`, about 1,400 mutant cases) takes
+The full self-test (`tools/check-selftest`, about 1,700 mutant cases) takes
 about two days on one host. `tools/selftest-split` splits it into instances;
 a worker host runs some of them and the `make check` host merges every log.
 
@@ -10,7 +10,14 @@ unreviewed code of the commit under test, so M11 plan D18's rule (no owner
 host runs repo code before a signed-tag check) has one exception here: that
 code runs only inside the container `kozane-st`, which is unprivileged and
 sees nothing of the host but the work tree, the git directory read-only and
-the cargo registry volume. The worker refuses a container set up other
+the cargo registry volume. A host that holds any Kozane private key is
+never a worker: not the key host (z1mn: the fleet's keys, where tags are
+signed), not the rebuilder (mrx33: its attestation and submitter keys).
+The self-test runs the commit before its review; there, what D18 keeps
+from beside the keys would be beside them, held off by the container
+boundary alone. Both were workers until M11's review round 10; the owner
+retired them (2026-12-08), and removing their `command=` lines and
+`kozane-st` is the owner's step before the next tag. The worker refuses a container set up other
 than step 4 makes it. Host git touches the git directory only, never the
 work tree, which the container writes: a repository, configuration or
 attributes a run planted there would make host git run a command (a

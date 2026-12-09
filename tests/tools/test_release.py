@@ -2,7 +2,9 @@
 (M5 plan C13, C12). The envelope check is mksecrets' own test.
 
 Usage: python3 tests/tools/test_release.py   (after `make release-tool release-seams`)
-The launcher is a shell stand-in for `kozane-vm --build-info`. M10 plan C5:
+The launcher is a shell stand-in for `kozane-vm --build-info`; `make` takes
+it with the record `launcher-record` writes, and never runs it (M11 D18
+split). M10 plan C5:
 releases are made and verified with the test-seams verifier
 (`--release-bin`), the synthetic image carries its trust blob for the test
 log's submitter, and the proofs come from tools/sigsum-testlog.
@@ -10,6 +12,8 @@ Prints "RELEASE-FIXTURES <n>" and exits non-zero on any mismatch.
 """
 
 import hashlib
+import importlib.machinery
+import importlib.util
 import os
 import pathlib
 import re
@@ -22,6 +26,11 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 import measure  # noqa: E402
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_loader("release_py", importlib.machinery.SourceFileLoader(
+    "release_py", str(ROOT / "tools/release.py")))
+release_py = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(release_py)
 
 RELEASE = [sys.executable, str(ROOT / "tools/release.py")]
 SEQ = re.search(r"^pub const RELEASE_SEQ: u32 = (\d+);$", (ROOT / "crates/release-seq/src/lib.rs").read_text(), re.M)[1]
@@ -41,9 +50,20 @@ LAUNCHER_FD = b'#!/bin/sh\ncase "$0" in /proc/self/fd/*) echo SEAMS=0 ;; *) echo
 RANGES = [(0x1000, 0x400), (0x2000, 0x800), (0x3000, 0x400), (0x3800, 0x400), (0x4000, SLOT), (0x4000 + SLOT, SLOT)]
 
 
-def run(*args) -> tuple:
-    r = subprocess.run(list(args), cwd=ROOT, capture_output=True, text=True)
+def run(*args, env=None) -> tuple:
+    """args run in the checkout; KOZANE_TAG_OID and KOZANE_IMAGE only as
+    `env` gives them (make compares the launcher record with them)."""
+    if env is None:
+        env = {k: v for k, v in os.environ.items() if k not in ("KOZANE_TAG_OID", "KOZANE_IMAGE")}
+    r = subprocess.run(list(args), cwd=ROOT, capture_output=True, text=True, env=env)
     return r.returncode, r.stdout + r.stderr
+
+
+def tree_commit() -> str:
+    """What release.py names this tree by: HEAD, `-dirty` with changes."""
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=ROOT, check=True, capture_output=True, text=True).stdout.strip()
+    return git("rev-parse", "HEAD") + ("-dirty" if git("status", "--porcelain", "--untracked-files=no") else "")
 
 
 def testlog(*args) -> bytes:
@@ -97,11 +117,39 @@ def write_pcrs(pkg: pathlib.Path):
     (pkg / "pcrs").write_text("".join(p.hex() + "\n" for p in pcrs))
 
 
+def launcher_record(d, launcher="kozane-vm") -> tuple:
+    """`launcher-record` over d/launcher, to d/<launcher>.record."""
+    record = d / f"{launcher}.record"
+    record.unlink(missing_ok=True)
+    return run(*RELEASE, "launcher-record", "--kozane-vm", str(d / launcher), "--out", str(record))
+
+
+def hand_record(d, launcher="kozane-vm", **changed) -> pathlib.Path:
+    """The record launcher-record would write for d/launcher, written
+    without running it, `changed` in place of its fields."""
+    fields = {"kozane_vm_sha256": hashlib.sha256((d / launcher).read_bytes()).hexdigest(), "seams": "0",
+              "commit": tree_commit(), "tag_oid": "", "image": "", **changed}
+    record = d / f"{launcher}.record"
+    record.write_text("".join(f"{k}={v}\n" for k, v in fields.items()))
+    return record
+
+
+def make_args(d, out="rel", launcher="kozane-vm", bin=SEAMS_BIN, where=None) -> list:
+    """`where`: the launcher's and the record's paths, in place of d's."""
+    vm, record = where or (d / launcher, d / f"{launcher}.record")
+    return [*RELEASE, "make", "--keys", str(d / "keys"), "--pkg", str(d / "pkg"), "--out", str(d / out),
+            "--kozane-vm", str(vm), "--launcher-record", str(record), "--allow-dirty",
+            "--release-bin", bin]
+
+
 def make(d, out="rel", launcher="kozane-vm", attach=True):
-    """`make`, then (by default) a test-log proof attached as the owner
-    would: `sigsum-submit`'s output through `attach-proof`."""
-    rc, text = run(*RELEASE, "make", "--keys", str(d / "keys"), "--pkg", str(d / "pkg"), "--out", str(d / out),
-                   "--kozane-vm", str(d / launcher), "--allow-dirty", "--release-bin", SEAMS_BIN)
+    """`launcher-record`, `make`, then (by default) a test-log proof
+    attached as the owner would: `sigsum-submit`'s output through
+    `attach-proof`."""
+    rc, text = launcher_record(d, launcher)
+    if rc == 0:
+        rc, more = run(*make_args(d, out, launcher))
+        text += more
     if rc == 0 and attach:
         rc, more = attach_proof(d, out)
         text += more
@@ -209,9 +257,172 @@ def case_ships_launcher(d):
 
 
 def case_make_launcher_seams(d):
-    """M9 plan C4: a launcher built with the test seams is no release."""
+    """M9 plan C4: a launcher built with the test seams is no release; the
+    launcher stage refuses it and writes no record."""
     rc, out = make(d, launcher="kozane-vm-seams")
-    return rc == 1 and "built with test seams" in out and not (d / "rel").exists(), out
+    return rc == 1 and "built with test seams" in out and not (d / "kozane-vm-seams.record").exists() \
+        and not (d / "rel").exists(), out
+
+
+def case_make_never_runs_launcher(d):
+    """M11 D18 split: make ships the launcher without running it, though it
+    would leave a mark if run (the stage holding the keys runs no code the
+    owner has not reviewed)."""
+    mark = d / "ran"
+    (d / "kozane-vm-marks").write_bytes(f"#!/bin/sh\n: > {mark}\necho SEAMS=0\n".encode())
+    (d / "kozane-vm-marks").chmod(0o755)
+    hand_record(d, "kozane-vm-marks")
+    rc, out = run(*make_args(d, launcher="kozane-vm-marks"))
+    return rc == 0 and not mark.exists() \
+        and (d / "rel/kozane-vm").read_bytes() == (d / "kozane-vm-marks").read_bytes(), out
+
+
+# A tools/release that logs each subcommand it is given before running it:
+# whether make reached the keys (`sign`) shows in the log.
+LOGGING_BIN = """#!/bin/sh
+echo "$1" >> {log}
+exec {bin} "$@"
+"""
+
+
+def logged_make(d, env=None, where=None) -> tuple:
+    """make with LOGGING_BIN as --release-bin: (rc, output, subcommands)."""
+    log, wrapper = d / "release.log", d / "release-logged"
+    log.unlink(missing_ok=True)
+    wrapper.write_text(LOGGING_BIN.format(log=log, bin=SEAMS_BIN))
+    wrapper.chmod(0o755)
+    rc, out = run(*make_args(d, bin=str(wrapper), where=where), env=env)
+    return rc, out, log.read_text().split() if log.exists() else []
+
+
+def case_record_agrees_keys_used(d):
+    """The allow beside each refusal below: a record that agrees, under the
+    tag object and image the environment names, and the log shows the
+    signing it reached."""
+    hand_record(d, tag_oid="7a" * 20, image="sha256:" + "5e" * 32)
+    rc, out, calls = logged_make(d, env=dict(os.environ, KOZANE_TAG_OID="7a" * 20, KOZANE_IMAGE="sha256:" + "5e" * 32))
+    return rc == 0 and "sign" in calls, out + repr(calls)
+
+
+PINNED = {"KOZANE_TAG_OID": "7a" * 20, "KOZANE_IMAGE": "sha256:" + "5e" * 32}
+
+
+def recorded_under(d, pins: dict) -> tuple:
+    """The real launcher-record under `pins`, as keyhost-docker's launcher
+    stage runs it: (rc, output, the record's text)."""
+    record = d / "kozane-vm.record"
+    record.unlink(missing_ok=True)
+    rc, out = run(*RELEASE, "launcher-record", "--kozane-vm", str(d / "kozane-vm"), "--out", str(record),
+                  env=dict(os.environ, **pins))
+    return rc, out, record.read_text() if record.is_file() else ""
+
+
+def case_record_written_under_pins(d):
+    """launcher-record writes the tag object and image the environment
+    names, and make under the same names reaches the keys."""
+    rc, out, text = recorded_under(d, PINNED)
+    want = (f"kozane_vm_sha256={hashlib.sha256((d / 'kozane-vm').read_bytes()).hexdigest()}\nseams=0\n"
+            f"commit={tree_commit()}\ntag_oid={PINNED['KOZANE_TAG_OID']}\nimage={PINNED['KOZANE_IMAGE']}\n")
+    rc2, out2, calls = logged_make(d, env=dict(os.environ, **PINNED)) if rc == 0 else (1, "", [])
+    return rc == 0 and text == want and rc2 == 0 and "sign" in calls, out + text + out2 + repr(calls)
+
+
+def case_record_written_other_image(d):
+    """make under another image than the one launcher-record ran under is
+    refused before tools/release runs."""
+    rc, out, _ = recorded_under(d, PINNED)
+    rc2, out2, calls = logged_make(d, env=dict(os.environ, **dict(PINNED, KOZANE_IMAGE="sha256:" + "6f" * 32)))
+    return rc == 0 and rc2 == 1 and "record differs from this release: image " in out2 and calls == [], \
+        out + out2 + repr(calls)
+
+
+def record_refused(d, field: str, value: str):
+    """A record whose `field` differs from the release is refused before
+    tools/release runs at all, so before any key is read."""
+    env = dict(os.environ, KOZANE_TAG_OID="7a" * 20, KOZANE_IMAGE="sha256:" + "5e" * 32)
+    hand_record(d, **{"tag_oid": "7a" * 20, "image": "sha256:" + "5e" * 32, field: value})
+    rc, out, calls = logged_make(d, env=env)
+    leftovers = [p.name for p in d.iterdir() if p.name.startswith(".rel.")]
+    return rc == 1 and f"record differs from this release: {field} " in out and calls == [] \
+        and not (d / "rel").exists() and not leftovers, out + repr(calls)
+
+
+def case_record_digest(d):
+    return record_refused(d, "kozane_vm_sha256", "0" * 64)
+
+
+def case_record_seams(d):
+    return record_refused(d, "seams", "1")
+
+
+def case_record_commit(d):
+    return record_refused(d, "commit", "0" * 40)
+
+
+def case_record_tag_oid(d):
+    return record_refused(d, "tag_oid", "8b" * 20)
+
+
+def case_record_image(d):
+    return record_refused(d, "image", "sha256:" + "6f" * 32)
+
+
+def case_record_shape(d):
+    """A record that is not launcher-record's lines, in order, is refused."""
+    record = hand_record(d)
+    record.write_text("".join(reversed(record.read_text().splitlines(keepends=True))))
+    rc, out, calls = logged_make(d)
+    return rc == 1 and "is not the launcher stage's record" in out and calls == [], out
+
+
+def launcher_refused(d, needle: str):
+    """make refuses a launcher (or record) by `needle` before tools/release
+    runs, leaving nothing."""
+    rc, out, calls = logged_make(d)
+    leftovers = [p.name for p in d.iterdir() if p.name.startswith(".rel.")]
+    return rc == 1 and "the launcher stage's output" in out and needle in out and calls == [] \
+        and not (d / "rel").exists() and not leftovers, out + repr(calls)
+
+
+def case_launcher_taken_symlink(d):
+    hand_record(d)
+    (d / "kozane-vm").rename(d / "kozane-vm-real")
+    (d / "kozane-vm").symlink_to(d / "kozane-vm-real")
+    return launcher_refused(d, "Too many levels of symbolic links")
+
+
+def case_launcher_taken_fifo(d):
+    hand_record(d)
+    (d / "kozane-vm").unlink()
+    os.mkfifo(d / "kozane-vm")
+    return launcher_refused(d, "is not a regular file or a directory")
+
+
+def case_launcher_taken_directory(d):
+    hand_record(d)
+    (d / "kozane-vm").unlink()
+    (d / "kozane-vm").mkdir()
+    return launcher_refused(d, "is a directory deeper than the tree may go")
+
+
+def case_launcher_taken_oversized(d):
+    with open(d / "kozane-vm", "r+b") as f:
+        f.truncate((64 << 20) + 1)
+    hand_record(d)
+    return launcher_refused(d, "is larger than 67108864 bytes")
+
+
+def case_record_taken_symlink(d):
+    record = hand_record(d)
+    record.rename(d / "record-real")
+    record.symlink_to(d / "record-real")
+    return launcher_refused(d, "Too many levels of symbolic links")
+
+
+def case_record_taken_oversized(d):
+    record = hand_record(d)
+    record.write_text(record.read_text() + "#" * 4096 + "\n")
+    return launcher_refused(d, "is larger than 4096 bytes")
 
 
 def case_launcher_changed(d):
@@ -231,9 +442,155 @@ def case_verify_launcher_seams(d):
     return made and rc == 1 and "built with test seams" in out, out
 
 
+def makefile_rule(name: str) -> tuple:
+    """(prerequisites, recipe lines) of the Makefile's rule `name`."""
+    lines = (ROOT / "Makefile").read_text().splitlines()
+    for i, line in enumerate(lines):
+        if line.startswith(f"{name}:"):
+            recipe = []
+            for more in lines[i + 1:]:
+                if not more.startswith("\t"):
+                    break
+                recipe.append(more)
+            return line.split(":", 1)[1].split(), recipe
+    return None, []
+
+
+def case_make_release_builds_no_launcher(d):
+    """`make release`, which holds the keys, neither builds the launcher nor
+    runs it: launcher-record is its own target, run where no key is (M11
+    D18 split), writing launcher_dir, from which release takes both by
+    release.py's defaults (S11-5)."""
+    deps, recipe = makefile_rule("release")
+    rdeps, rrecipe = makefile_rule("launcher-record")
+    text = "\n".join(recipe)
+    dirs = re.findall(r"^launcher_dir := \$\(BUILD\)/(.*)$", (ROOT / "Makefile").read_text(), re.M)
+    return (deps == ["release-tool"] and "launcher-record" not in text and "kozane-vm" not in text
+            and "release.py make " in text and rdeps == ["host-launcher"]
+            and dirs == [str(release_py.LAUNCHER_DIR.relative_to(ROOT / "build"))]
+            and any("release.py launcher-record --dir $(launcher_dir)" in line for line in rrecipe)), \
+        repr((deps, recipe, rrecipe, dirs))
+
+
+def case_make_defaults_launcher_dir(d):
+    """make given neither --kozane-vm nor --launcher-record takes both from
+    LAUNCHER_DIR, never from the build's target (S11-5)."""
+    seen = []
+    argv, real = sys.argv, release_py.make
+    sys.argv = ["release.py", "make", "--keys", str(d / "keys"), "--pkg", str(d / "pkg"), "--out", str(d / "rel")]
+    release_py.make = seen.append
+    try:
+        rc = release_py.main()
+    finally:
+        sys.argv, release_py.make = argv, real
+    got = [(a.kozane_vm, a.launcher_record) for a in seen]
+    want = [(str(release_py.LAUNCHER_DIR / "kozane-vm"), str(release_py.LAUNCHER_DIR / "launcher.record"))]
+    return rc == 0 and got == want, repr(got)
+
+
+def pair_refused(d, *flags):
+    """make given one of --kozane-vm and --launcher-record without the
+    other: refused before anything runs."""
+    rc, out, calls = logged_make_args(d, *flags)
+    return rc == 2 and "--kozane-vm and --launcher-record go together" in out and calls == [] \
+        and not (d / "rel").exists(), out + repr(calls)
+
+
+def logged_make_args(d, *flags):
+    log, wrapper = d / "release.log", d / "release-logged"
+    log.unlink(missing_ok=True)
+    wrapper.write_text(LOGGING_BIN.format(log=log, bin=SEAMS_BIN))
+    wrapper.chmod(0o755)
+    rc, out = run(*RELEASE, "make", "--keys", str(d / "keys"), "--pkg", str(d / "pkg"), "--out", str(d / "rel"),
+                  *flags, "--allow-dirty", "--release-bin", str(wrapper))
+    return rc, out, log.read_text().split() if log.exists() else []
+
+
+def case_make_launcher_alone(d):
+    return pair_refused(d, "--kozane-vm", str(d / "kozane-vm"))
+
+
+def case_make_record_alone(d):
+    return pair_refused(d, "--launcher-record", str(d / "kozane-vm.record"))
+
+
+def case_make_launcher_empty(d):
+    """An empty --kozane-vm is no launcher at all."""
+    return pair_refused(d, "--kozane-vm", "", "--launcher-record", str(d / "kozane-vm.record"))
+
+
+def case_make_without_launcher_dir(d):
+    """make given neither flag, with no LAUNCHER_DIR, names `make
+    launcher-record` before anything runs (F12-6)."""
+    if release_py.LAUNCHER_DIR.exists():
+        return False, f"{release_py.LAUNCHER_DIR} exists in this tree; the case needs it absent"
+    rc, out, calls = logged_make_args(d)
+    return rc == 1 and "`make launcher-record` makes" in out and calls == [] and not (d / "rel").exists(), \
+        out + repr(calls)
+
+
+def dir_recorded(d) -> tuple:
+    """`launcher-record --dir d/launcher` over d/kozane-vm."""
+    return run(*RELEASE, "launcher-record", "--kozane-vm", str(d / "kozane-vm"), "--dir", str(d / "launcher"))
+
+
+def case_record_dir_reaches_keys(d):
+    """launcher-record --dir writes the launcher it checked beside its
+    record in that new directory, and make taking both from there reaches
+    the keys (S11-5)."""
+    rc, out = dir_recorded(d)
+    names = sorted(p.name for p in (d / "launcher").iterdir()) if (d / "launcher").is_dir() else []
+    same = names == ["kozane-vm", "launcher.record"] and (d / "launcher/kozane-vm").read_bytes() == LAUNCHER
+    rc2, out2, calls = logged_make(d, where=(d / "launcher/kozane-vm", d / "launcher/launcher.record")) \
+        if rc == 0 else (1, "", [])
+    return rc == 0 and same and rc2 == 0 and "sign" in calls, out + out2 + repr((names, calls))
+
+
+def case_record_dir_exists(d):
+    """launcher-record --dir refuses a directory that already exists and
+    writes nothing into it."""
+    (d / "launcher").mkdir()
+    rc, out = dir_recorded(d)
+    return rc == 1 and "already exists" in out and not any((d / "launcher").iterdir()), out
+
+
+def case_record_dir_seams(d):
+    """launcher-record --dir over a test-seams build leaves no directory."""
+    rc, out = run(*RELEASE, "launcher-record", "--kozane-vm", str(d / "kozane-vm-seams"), "--dir", str(d / "launcher"))
+    return rc == 1 and "built with test seams" in out and not os.path.lexists(d / "launcher"), out
+
+
+def link_refused(d, link: pathlib.Path, target: pathlib.Path, where: tuple):
+    """launcher-record's directory, sound, reached through `link` (to
+    `target`) at a directory level of the paths make is given: refused
+    before tools/release runs, leaving nothing."""
+    rc, out = dir_recorded(d)
+    link.symlink_to(target)
+    rc2, out2, calls = logged_make(d, where=where)
+    leftovers = [p.name for p in d.iterdir() if p.name.startswith(".rel.")]
+    return rc == 0 and rc2 == 1 and "the launcher stage's output" in out2 and "a link at any level" in out2 \
+        and calls == [] and not (d / "rel").exists() and not leftovers, out + out2 + repr(calls)
+
+
+def case_launcher_dir_link(d):
+    """S11-5: the launcher's own directory a link."""
+    return link_refused(d, d / "linked", d / "launcher", (d / "linked/kozane-vm", d / "linked/launcher.record"))
+
+
+def case_launcher_parent_link(d):
+    """S11-5: a directory above the launcher's a link (build/host, say)."""
+    return link_refused(d, d / "up", d, (d / "up/launcher/kozane-vm", d / "up/launcher/launcher.record"))
+
+
+def case_record_parent_link(d):
+    """S11-5: the record's directory a link, the launcher's sound."""
+    return link_refused(d, d / "linked", d / "launcher", (d / "launcher/kozane-vm", d / "linked/launcher.record"))
+
+
 def case_launcher_run_from_its_read(d):
-    """make and verify run the launcher bytes they hashed, from the one read
-    of the file, not the path: a swap after the read is never run."""
+    """launcher-record and verify run the launcher bytes they hashed, from
+    the one read of the file, not the path: a swap after the read is never
+    run."""
     rc, out = make(d, launcher="kozane-vm-fd")
     rc2, out2 = verify(d) if rc == 0 else (rc, "")
     return rc == 0 and rc2 == 0, out + out2
@@ -271,8 +628,10 @@ def case_sign_fails_leaves_nothing(d):
     for f in ("ed25519.pub", "ml-dsa-65.pub", "ml-dsa-65.key", "sigsum-submitter.pub"):
         (bad / f).write_bytes((d / "keys" / f).read_bytes())
     (bad / "ed25519.key").write_text("00\n")
-    rc, out = run(*RELEASE, "make", "--keys", str(bad), "--pkg", str(d / "pkg"), "--out", str(d / "rel"),
-                  "--kozane-vm", str(d / "kozane-vm"), "--allow-dirty", "--release-bin", SEAMS_BIN)
+    launcher_record(d)
+    args = make_args(d)
+    args[args.index("--keys") + 1] = str(bad)
+    rc, out = run(*args)
     leftovers = [p.name for p in d.iterdir() if p.name.startswith(".rel.")]
     rc2, out2 = make(d)
     return rc == 1 and not leftovers and rc2 == 0 and (d / "rel/manifest.sig").exists(), out + out2
@@ -529,8 +888,8 @@ def case_shipped_refuses_seams_release(d):
 
 def case_release_bin_shipped(d):
     """--release-bin names the test-seams build; the shipped one is refused."""
-    rc, out = run(*RELEASE, "make", "--keys", str(d / "keys"), "--pkg", str(d / "pkg"), "--out", str(d / "rel"),
-                  "--kozane-vm", str(d / "kozane-vm"), "--allow-dirty", "--release-bin", BIN)
+    launcher_record(d)
+    rc, out = run(*make_args(d, bin=BIN))
     return rc == 1 and "reports 'SEAMS=0', want SEAMS=1" in out and not (d / "rel").exists(), out
 
 
@@ -538,8 +897,8 @@ def case_default_bin_seams(d):
     """A seams build at RELEASE_BIN is refused: tools/release.py run from a
     copy of the tree whose shipped path holds the seams binary."""
     tree = d / "tree"
-    for rel in ("tools/release.py", "tools/measure.py", "tools/hostspec.py", "crates/release-seq/src/lib.rs",
-                "crates/limits/src/lib.rs"):
+    for rel in ("tools/release.py", "tools/measure.py", "tools/hostspec.py", "tools/safecopy.py",
+                "crates/release-seq/src/lib.rs", "crates/limits/src/lib.rs"):
         (tree / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / rel, tree / rel)
     shipped = tree / "build/release/target/release/release"
@@ -567,8 +926,8 @@ def case_envelope_shipped_mksecrets(d):
     has none): refused naming the target without it, and with it (a
     stand-in) handed exactly check-envelope and the signed PCRs."""
     tree = d / "tree"
-    for rel in ("tools/release.py", "tools/measure.py", "tools/hostspec.py", "crates/release-seq/src/lib.rs",
-                "crates/limits/src/lib.rs"):
+    for rel in ("tools/release.py", "tools/measure.py", "tools/hostspec.py", "tools/safecopy.py",
+                "crates/release-seq/src/lib.rs", "crates/limits/src/lib.rs"):
         (tree / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / rel, tree / rel)
     make(d)
@@ -644,10 +1003,41 @@ CASES = [
     ("a package whose pcrs disagree with measure.py is refused", case_pkg_pcrs),
     ("the release ships u-boot.bin under the signed firmware_sha256", case_ships_firmware),
     ("the release ships kozane-vm under the signed kozane_vm_sha256", case_ships_launcher),
-    ("make refuses a kozane-vm built with test seams", case_make_launcher_seams),
+    ("launcher-record refuses a kozane-vm built with test seams", case_make_launcher_seams),
+    # M11 D18 split: make takes the launcher in, never runs it.
+    ("make ships a kozane-vm it never runs", case_make_never_runs_launcher),
+    ("make release builds and runs no launcher", case_make_release_builds_no_launcher),
+    # S11-5: make release takes launcher-record's own directory.
+    ("make takes the launcher and record from LAUNCHER_DIR by default", case_make_defaults_launcher_dir),
+    ("make refuses --kozane-vm without --launcher-record", case_make_launcher_alone),
+    ("make refuses --launcher-record without --kozane-vm", case_make_record_alone),
+    ("make refuses an empty --kozane-vm beside a record", case_make_launcher_empty),
+    ("make with no launcher directory names make launcher-record", case_make_without_launcher_dir),
+    ("launcher-record --dir writes both, and make from there reaches the keys", case_record_dir_reaches_keys),
+    ("launcher-record --dir refuses an existing directory", case_record_dir_exists),
+    ("launcher-record --dir over a test-seams build leaves no directory", case_record_dir_seams),
+    ("make refuses a launcher directory that is a link before the keys", case_launcher_dir_link),
+    ("make refuses a link above the launcher's directory before the keys", case_launcher_parent_link),
+    ("make refuses a record directory that is a link before the keys", case_record_parent_link),
+    ("make with an agreeing record reaches the keys", case_record_agrees_keys_used),
+    ("launcher-record writes the environment's tag object and image, and make under them reaches the keys",
+     case_record_written_under_pins),
+    ("make under another image than launcher-record's is refused before the keys", case_record_written_other_image),
+    ("make refuses a record of another digest before the keys", case_record_digest),
+    ("make refuses a record of seams=1 before the keys", case_record_seams),
+    ("make refuses a record of another commit before the keys", case_record_commit),
+    ("make refuses a record of another tag object before the keys", case_record_tag_oid),
+    ("make refuses a record of another image before the keys", case_record_image),
+    ("make refuses a record out of shape before the keys", case_record_shape),
+    ("make refuses a kozane-vm that is a symlink before the keys", case_launcher_taken_symlink),
+    ("make refuses a kozane-vm that is a FIFO before the keys", case_launcher_taken_fifo),
+    ("make refuses a kozane-vm that is a directory before the keys", case_launcher_taken_directory),
+    ("make refuses an oversized kozane-vm before the keys", case_launcher_taken_oversized),
+    ("make refuses a record that is a symlink before the keys", case_record_taken_symlink),
+    ("make refuses an oversized record before the keys", case_record_taken_oversized),
     ("a kozane-vm changed after signing is refused", case_launcher_changed),
     ("verify refuses a signed kozane-vm built with test seams", case_verify_launcher_seams),
-    ("make and verify run the kozane-vm bytes they hashed", case_launcher_run_from_its_read),
+    ("launcher-record and verify run the kozane-vm bytes they hashed", case_launcher_run_from_its_read),
     ("verify refuses a kozane-vm that is a symlink", case_launcher_symlink),
     ("an existing OUT is refused", case_existing_out),
     ("release keys inside the repo are refused", case_keys_in_repo),

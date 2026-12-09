@@ -49,6 +49,7 @@ import pathlib
 import re
 import shutil
 import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -65,6 +66,9 @@ import gate_fixture as GF  # noqa: E402
 TREE_FILES = ("tools/monitorhost", "tools/hostspec.py", "tools/safecopy.py", "tools/sigsum-monitor",
               "tools/capture-ship", "tools/host-setup", "crates/layout/src/lib.rs")
 UID, GID = os.getuid(), os.getgid()
+# A group the caller is in other than its own (the dev image's kvm): what
+# /mnt/c can be given without root, a gid of no kozane-* account.
+OTHER_GID = next((g for g in os.getgroups() if g != GID), None)
 CAPTURE_MAX = 64 << 20
 # The inbox's bounds per gateway, written here: 120 entries (twice the 60
 # segments a one-minute shipper sends between two hourly ticks) and a share
@@ -130,6 +134,8 @@ elif name == "systemctl" and argv[:2] == ["enable", "--now"] and argv[2].endswit
     s["mounted"] = not conf.get("mount_fails")
 elif name == "fallocate":
     pathlib.Path(argv[-1]).write_bytes(b"")
+elif name == "mkfs.ext4":
+    sys.exit(conf.get("mkfs", 0))
 elif name == "sshd":
     sys.exit(conf.get("sshd", 0))
 state.write_text(json.dumps(s))
@@ -220,10 +226,11 @@ class World:
     def receive(self, data: bytes, gateway: str = "gw1", **env) -> tuple:
         return self.mh("receive", gateway, stdin=data, env=env)
 
-    def notify(self, *extra) -> subprocess.Popen:
-        """The real kozane-notify, once it listens."""
+    def notify(self, *extra, env: dict = None) -> subprocess.Popen:
+        """The real kozane-notify, once it listens; `env` in place of this
+        process's environment."""
         p = subprocess.Popen([sys.executable, "-B", str(self.tree / "tools/monitorhost"), "notify", *map(str, extra),
-                              *self.seam()], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                              *self.seam()], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
         self.procs.append(p)
         line = p.stdout.readline()
         assert "listening" in line, line + p.stdout.read()
@@ -277,14 +284,16 @@ class Stub:
     request until released. Scans every process's cmdline and environ for
     the token while kozane-notify waits on it."""
 
-    def __init__(self, status: int = 200, hang: bool = False):
+    def __init__(self, status: int = 200, hang: bool = False, tls: pathlib.Path = None):
         self.requests, self.leaks, self.release, self.status = [], [], threading.Event(), status
         stub = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_POST(self):
                 body = self.rfile.read(int(self.headers["Content-Length"]))
-                stub.requests.append((self.path, dict(self.headers), body.decode()))
+                # The request line's own path: http.server folds a leading
+                # `//` into `/` in self.path.
+                stub.requests.append((self.requestline.split(" ")[1], dict(self.headers), body.decode()))
                 stub.leaks += token_holders()
                 if hang:
                     stub.release.wait(30)
@@ -295,13 +304,36 @@ class Stub:
                 pass
 
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.url = f"http://127.0.0.1:{self.server.server_port}/hb/kozane"
+        if tls is not None:
+            # A handshake the client refuses ends in accept(), which the
+            # server drops: nothing is recorded.
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(tls / "leaf.pem", tls / "leaf.key")
+            self.server.socket = ctx.wrap_socket(self.server.socket, server_side=True)
+        self.origin = f"{'https' if tls else 'http'}://127.0.0.1:{self.server.server_port}"
+        self.url = f"{self.origin}/hb/kozane"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def close(self):
         self.release.set()
         self.server.shutdown()
         self.server.server_close()
+
+
+def test_ca(d: pathlib.Path) -> pathlib.Path:
+    """A CA of this case's own and a leaf it signs for 127.0.0.1: `d`,
+    holding ca.pem, leaf.pem and leaf.key."""
+    d.mkdir(parents=True)
+    (d / "leaf.ext").write_text("subjectAltName=IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\n"
+                                "keyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n")
+    ec = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-noenc"]
+    for argv in (["req", "-x509", *ec, "-keyout", "ca.key", "-out", "ca.pem", "-days", "1", "-subj", "/CN=kozane test CA",
+                  "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign"],
+                 ["req", *ec, "-keyout", "leaf.key", "-out", "leaf.csr", "-subj", "/CN=127.0.0.1"],
+                 ["x509", "-req", "-in", "leaf.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-out", "leaf.pem", "-days", "1",
+                  "-extfile", "leaf.ext"]):
+        subprocess.run(["openssl", *argv], cwd=d, check=True, capture_output=True)
+    return d
 
 
 def token_holders() -> list:
@@ -553,6 +585,55 @@ def case_real_path(base) -> list:
         w.notify()
         rc, text = w.tick()
         out.append(("real path: kozane-mon's uid (paired) is accepted", rc == 0 and len(stub.requests) == 1, text))
+    finally:
+        w.stop()
+        stub.close()
+    return out
+
+
+def case_real_path_tls(base) -> list:
+    """T9b-5: https, as Healthchecks.io is reached: the notifier trusts the
+    service through the CA store it is given (SSL_CERT_FILE here), and a
+    base URL with an empty path or a lone `/` still pings /<UUID>."""
+    out = []
+    ca = test_ca(base / "tls-ca")
+    clean = {k: v for k, v in os.environ.items() if k not in ("SSL_CERT_FILE", "SSL_CERT_DIR")}
+
+    def alert(w: World) -> bytes:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        s.settimeout(30)
+        s.connect(str(w.p("/run/kozane-notify/notify.sock")))
+        s.send(b"kozane-tick v1 exit=2 dropped=0\ncause spool-quota new gw1\n")
+        reply = s.recv(64)
+        s.close()
+        return reply
+
+    for name, path in (("an empty path", ""), ("a lone /", "/")):
+        w = World(base, f"tls-{len(path)}")
+        stub = Stub(tls=ca)
+        try:
+            w.http_conf(stub.origin + path)
+            w.notify(env={**clean, "SSL_CERT_FILE": str(ca / "ca.pem")})
+            rc, text = w.tick()
+            reply = alert(w)
+            got = [r[0] for r in stub.requests]
+            out.append((f"real path TLS: https with {name}, the test CA in SSL_CERT_FILE: the heartbeat at /<UUID>, "
+                        "the alert at /<UUID>/fail",
+                        rc == 0 and reply == b"delivered\n" and got == [f"/{TOKEN}", f"/{TOKEN}/fail"],
+                        text + repr(reply) + repr(got)))
+        finally:
+            w.stop()
+            stub.close()
+
+    w = World(base, "tls-untrusted")
+    stub = Stub(tls=ca)
+    try:
+        w.http_conf(stub.url)
+        w.notify("--adapter-timeout", 5, env=clean)
+        rc, text = w.tick()
+        out.append(("real path TLS deny: a service whose CA the notifier was not given: no delivery, nothing recorded, "
+                    "the tick exits non-zero",
+                    rc != 0 and "SSLCertVerificationError" in text and stub.requests == [], text))
     finally:
         w.stop()
         stub.close()
@@ -923,9 +1004,9 @@ def ed25519_pub(seed: int) -> tuple:
 
 
 class Install:
-    def __init__(self, base: pathlib.Path, name: str):
+    def __init__(self, base: pathlib.Path, name: str, host: str = "host"):
         self.w = World(base, name)
-        self.root = self.base_root = self.w.base / "host"
+        self.root = self.base_root = self.w.base / host
         self.root.mkdir()
         for d in ("etc", "var/lib"):
             (self.root / d).mkdir(parents=True)
@@ -1003,7 +1084,7 @@ def case_install(base) -> list:
     # Under a tenth of an ext4 image is the filesystem's own and root's:
     # 2413 MiB made leaves kozane-inbox more than these 2112.
     out.append(("install: the inbox's image holds every gateway's share, a segment being written and ext4's own part",
-                f"fallocate -l {(INBOX_BYTES + CAPTURE_MAX) * 8 // 7 >> 20}M $ROOT/var/lib/kozane-inbox.img" in calls
+                f"fallocate -l {(INBOX_BYTES + CAPTURE_MAX) * 8 // 7 >> 20}M $ROOT/var/lib/kozane-inbox.img.new" in calls
                 and "fallocate -l 2413M " in "\n".join(calls), "\n".join(calls)))
     out.append(("install: the inbox on its own filesystem, its segments setgid, the units enabled",
                 "systemctl enable --now var-spool-kozane-inbox.mount" in calls
@@ -1054,11 +1135,99 @@ def case_wsl(base) -> list:
              "binfmt_misc/WSLInterop is present"),
             ("c-mode", lambda i: i.p("/mnt/c").chmod(0o755), "/mnt/c has mode 0755"),
             ("c-owner", lambda i: UID, "/mnt/c is owned by uid"),
+            # TA11-6: each half of the owner clause alone: a kozane-* uid
+            # beside a group of none, then a kozane-* group of a foreign uid.
+            ("c-owner-uid", lambda i: (os.chown(i.p("/mnt/c"), -1, OTHER_GID), UID)[1], "/mnt/c is owned by uid"),
+            ("c-owner-gid", lambda i: (kozane_group(i), None)[1], "/mnt/c is owned by uid"),
             ("wsl-mode", lambda i: i.p("/mnt/wsl").chmod(0o777), "/mnt/wsl (uid"),
-            ("wsl-owner", lambda i: (i.p("/mnt/c").rmdir(), UID)[1], "/mnt/wsl (uid")):
+            ("wsl-owner", lambda i: (i.p("/mnt/c").rmdir(), UID)[1], "/mnt/wsl (uid"),
+            ("c-link", lambda i: (i.p("/mnt/c").rmdir(), i.p("/mnt/c").symlink_to(i.p("/mnt/wsl")), None)[2],
+             "/mnt/c is a link"),
+            # The caller's gid made a kozane-* group's: no chown needed.
+            ("wsl-group", lambda i: (i.p("/mnt/wsl").chmod(0o775), kozane_group(i), None)[2], "/mnt/wsl (uid")):
+        if name == "c-owner-uid" and OTHER_GID is None:
+            # Failed by name (TR12-6): the other rows still run.
+            out.append((f"WSL deny: {name} refuses before anything is written", False,
+                        "the caller has no supplementary group to give /mnt/c"))
+            continue
         rc, text = shape(name, make)
         out.append((f"WSL deny: {name} refuses before anything is written",
                     rc == 1 and needle in text and "would make" not in text, text))
+    rc, text = shape("wsl-group-foreign", lambda i: i.p("/mnt/wsl").chmod(0o775))
+    out.append(("WSL: /mnt/wsl 0775 of a group no kozane-* account has is allowed",
+                rc == 0 and "WSL check" not in text, text))
+    return out
+
+
+def kozane_group(i):
+    with open(i.p("/etc/group"), "a") as f:
+        f.write(f"kozane-extra:x:{GID}:\n")
+
+
+def case_notify_url(base) -> list:
+    """check_url, one control per URL."""
+    mh = load(ROOT / "tools/monitorhost", "monitorhost_url")
+    out = []
+
+    def refused(url: str) -> str:
+        try:
+            mh.check_url(url)
+        except mh.Refused as e:
+            return str(e)
+        return ""
+
+    for name, url, needle in (
+            ("notify URL deny: user info", "https://user@hc.example/ping", "must be https"),
+            ("notify URL deny: a password alone (TA11-6)", "https://:pw@hc.example/ping", "must be https"),
+            ("notify URL deny: a fragment", "https://hc.example/ping#x", "must be https"),
+            ("notify URL deny: another scheme", "ftp://hc.example/ping", "must be https"),
+            ("notify URL deny: a non-printable character", "https://hc.example/ping\x7f", "must be https"),
+            ("notify URL deny: a port out of range", "https://hc.example:99999/ping", "the notifier URL: ")):
+        why = refused(url)
+        out.append((name, needle in why, repr(url) + " " + why))
+    for name, url in (("notify URL allow: https to a host", "https://hc.example/ping/kozane"),
+                      ("notify URL allow: http to 127.0.0.1", "http://127.0.0.1:8000/ping"),
+                      ("notify URL allow: http to localhost", "http://localhost/ping")):
+        why = refused(url)
+        out.append((name, why == "" and mh.check_url(url) == url, why))
+    return out
+
+
+def case_inbox_image(base) -> list:
+    """F10-4: the image is made as .new and renamed into place."""
+    out = []
+    i = Install(base, "inbox-stale")
+    # A leftover that is a link: made again over it, the link would carry
+    # the image's bytes elsewhere and itself become the image.
+    elsewhere = i.w.base / "elsewhere"
+    elsewhere.write_bytes(b"not the inbox's")
+    i.p("/var/lib/kozane-inbox.img.new").symlink_to(elsewhere)
+    rc, text = i.run()
+    calls = i.calls()
+    out.append(("inbox image: a leftover .new is removed and the image made again, then renamed into place",
+                rc == 0 and i.p("/var/lib/kozane-inbox.img").is_file() and not i.p("/var/lib/kozane-inbox.img").is_symlink()
+                and elsewhere.read_bytes() == b"not the inbox's"
+                and not os.path.lexists(i.p("/var/lib/kozane-inbox.img.new"))
+                and "mkfs.ext4 -q -F $ROOT/var/lib/kozane-inbox.img.new" in calls, text + "\n".join(calls)))
+    i = Install(base, "inbox-interrupted")
+    i.conf.write_text(json.dumps({**json.loads(i.conf.read_text()), "mkfs": 1}))
+    rc1, text1 = i.run()
+    interrupted = os.path.lexists(i.p("/var/lib/kozane-inbox.img"))
+    i.conf.write_text(json.dumps({**json.loads(i.conf.read_text()), "mkfs": 0}))
+    i.log.unlink(missing_ok=True)
+    rc2, text2 = i.run()
+    calls = i.calls()
+    out.append(("inbox image: a making interrupted before mkfs finished leaves no image; the next run makes it whole",
+                rc1 == 1 and not interrupted and rc2 == 0 and "mkfs.ext4 -q -F $ROOT/var/lib/kozane-inbox.img.new" in calls
+                and i.p("/var/lib/kozane-inbox.img").exists(), text1 + text2 + "\n".join(calls)))
+    i = Install(base, "inbox-complete")
+    i.p("/var/lib/kozane-inbox.img").write_bytes(b"a complete image")
+    rc, text = i.run()
+    calls = i.calls()
+    out.append(("inbox image: an existing image is never formatted again, its bytes kept",
+                rc == 0 and i.p("/var/lib/kozane-inbox.img").read_bytes() == b"a complete image"
+                and not any(c.startswith(("fallocate", "chmod", "mkfs.ext4")) for c in calls),
+                text + "\n".join(calls)))
     return out
 
 
@@ -1076,8 +1245,9 @@ class Loopback(Install):
     """A host with the launcher already at the prefix (None: absent), and
     a stand-in monitor under the prefix for --tick-monitor."""
 
-    def __init__(self, base: pathlib.Path, name: str, launcher: bytes | None = b"", prefix: str = PREFIX):
-        super().__init__(base, name)
+    def __init__(self, base: pathlib.Path, name: str, launcher: bytes | None = b"", prefix: str = PREFIX,
+                 host: str = "host"):
+        super().__init__(base, name, host)
         self.prefix, self.top = prefix, self.root / prefix.lstrip("/")
         self.marker = self.w.base / "launcher-ran"
         GF.place_launcher(self.root, GF.launcher(marker=self.marker) if launcher == b"" else launcher, prefix)
@@ -1957,6 +2127,13 @@ def case_install_guards(base) -> list:
                 and not any(c.startswith("ssh-keygen") for c in i.calls()), text))
     i = Loopback(base, "guard-prefix-quote", prefix=PREFIX + ",x")
     rc, text = i.install()
+    out.append(("install --prefix deny: a prefix with a character outside hostspec's set, refused at the gate",
+                rc == 1 and f"{PREFIX + ',x'!r} has a character outside [A-Za-z0-9._/-]" in text
+                and i.calls() == [], text))
+    # The prefix passes the gate; the root it lies under is this tool's own
+    # check, since forced commands and ExecStart= name the two together.
+    i = Loopback(base, "guard-root-quote", host="host,x")
+    rc, text = i.install()
     out.append(("install --prefix deny: a prefix a forced command would need quoted",
                 rc == 1 and "has a character a forced command or ExecStart= would need quoted" in text
                 and i.calls() == [], text))
@@ -2121,8 +2298,8 @@ def main() -> int:
     # per-instance TMPDIR pushed it past that (the M11 split run).
     with tempfile.TemporaryDirectory(prefix="mh-", dir="/tmp") as d:
         base = pathlib.Path(d)
-        for case in (case_matrix, case_real_path, case_causes, case_units, case_receive, case_hygiene, case_install,
-                     case_wsl, case_loopback, case_loopback_gate, case_loopback_flags, case_tick_state_durable,
+        for case in (case_matrix, case_real_path, case_real_path_tls, case_causes, case_units, case_receive, case_hygiene, case_install,
+                     case_wsl, case_notify_url, case_inbox_image, case_loopback, case_loopback_gate, case_loopback_flags, case_tick_state_durable,
                      case_tick_custodian, case_evidence, case_ship_key_file, case_guards, case_install_guards,
                      case_py310):
             try:

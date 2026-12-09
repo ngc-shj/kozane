@@ -39,12 +39,25 @@ SECCOMP = "seccomp=" + json.dumps(json.loads((ROOT / "docker/seccomp-userns.json
 # much disk and memory.
 SMALL_CAP = 65536
 
+# The worker's two inspect formats, written here apart from the script's:
+# the stub answers only these, so a field the worker stops asking for
+# cannot pass on a canned answer.
+SHAPE_FORMAT = ("{{.HostConfig.Privileged}} caps:{{len .HostConfig.CapAdd}} pid:{{.HostConfig.PidMode}} "
+                "net:{{.HostConfig.NetworkMode}} ipc:{{.HostConfig.IpcMode}} user:{{.Config.User}} "
+                "devices:{{range .HostConfig.Devices}}{{.PathOnHost}}:{{.PathInContainer}}:{{.CgroupPermissions}},{{end}} "
+                "uts:{{.HostConfig.UTSMode}} userns:{{.HostConfig.UsernsMode}} cgroupns:{{.HostConfig.CgroupnsMode}} "
+                "rules:{{len .HostConfig.DeviceCgroupRules}} groups:{{len .HostConfig.GroupAdd}} "
+                "opts:{{len .HostConfig.SecurityOpt}}{{range .Mounts}} {{.Type}}:{{.Destination}}:{{.RW}}:{{.Source}}{{end}}")
+SECCOMP_FORMAT = "{{index .HostConfig.SecurityOpt 0}}"
+
 STUB = """#!/bin/sh
 case "$1" in
 inspect)
+	[ "$2" = -f ] && [ "$4" = kozane-st ] && [ $# -eq 4 ] || { echo "stub: inspect $*" >&2; exit 125; }
 	case "$3" in
-	'{{index .HostConfig.SecurityOpt 0}}') cat "$STUB_DIR/seccomp" ;;
-	*) cat "$STUB_DIR/seen" ;;
+	'@SECCOMP_FORMAT@') cat "$STUB_DIR/seccomp" ;;
+	'@SHAPE_FORMAT@') cat "$STUB_DIR/seen" ;;
+	*) echo "stub: inspect format" >&2; exit 125 ;;
 	esac ;;
 exec)
 	shift
@@ -76,7 +89,7 @@ restart)
 	printf '%s\\n' "$@" > "$STUB_DIR/restart"
 	echo "docker restart" >> "$STUB_DIR/calls" ;;
 esac
-"""
+""".replace("@SECCOMP_FORMAT@", SECCOMP_FORMAT).replace("@SHAPE_FORMAT@", SHAPE_FORMAT)
 
 PLANTED = """#!/bin/sh
 echo "planted $*" >> "$STUB_DIR/calls"

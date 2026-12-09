@@ -154,6 +154,22 @@ Finding IDs (F*, S*, T*) cite it.
       (no `:latest`) and is required; and an image-ID run with
       `--no-cache` builds;
     - no `build/`, `target/` or `__pycache__` carried over.
+  - **No unreviewed code beside the keys (the D18 split, 2026-12-06;
+    deviation log "D18 split").** tools/keyhost-docker runs each step in
+    a container of its own: the tools' crates fetched with network and no
+    key, built with `--network none` and no key into a second volume
+    named after the oid (`kozane-tools-<oid>`, made by `verified` beside
+    the registry volume); for `release`, the launcher fetched and built
+    the same way into per-run volumes, its build info checked there; then
+    keyhost with `--network none`, which copies the launcher once (no
+    link, a regular file, bounded), recomputes its digest, compares the
+    build's record and never runs it. log-bundle and log-release run as
+    check (offline, all of KEYDIR), submit (network; public/, the config,
+    the submitter key and its .pub; the cwd read-only, --out alone
+    writable) and finish (offline), bound by the check's record of the
+    inputs, carried on the host. The owner's review at X covers the code
+    that runs with a key reachable and what builds it; the launcher is
+    signed without it (RM11-7).
   - `/etc/kozane/allowed_signers` is written by the owner from the
     compared fingerprint, root-owned, outside any checkout.
   - The steps are written in deploy.md as shell, not as a repo tool,
@@ -1253,6 +1269,27 @@ Notifier config, tokens and ping URLs are stripped from every artifact
 
   C9 step 1 compares the monitor's trust-bearing fields. Fleet keys are
   not rotated in M11.
+- **RM11-6 (O1):** Healthchecks.io notifies on a change of state alone
+  (audit-map).
+- **RM11-7 (the D18 split):** the owner's D18 review at a tag covers the
+  code that runs with a key reachable and what builds it (tools/keyhost-
+  docker, docker/Makefile and the image, tools/keyhost, tools/release.py
+  and what they import or run, the policy and release tools), not the
+  launcher. `kozane-vm` and its crates are built from the tag in a
+  container with no key, no network and no capability, and `release`
+  signs the bytes that build made without the owner having reviewed
+  their diff. The launcher's record is written by that same build: it
+  checks consistency, not origin. A launcher build that escapes its
+  container reaches the key host as the dev user, who can read the keys.
+  Mitigated: the release is logged and rebuilt (D15, RM11-2). Accepted
+  by the owner before the tag, or the tag is not signed.
+- **RM11-8 (owner, 2026-12-08): keyhost-docker's checkout guard is an
+  accident guard.** It refuses a checkout D18 did not leave as it is: not
+  at the tag's commit, edited, ignored or untracked files, a `.git` or
+  `.git/config` a D18 clone does not write. It is not a defence against
+  someone who writes the key host's `.git` on purpose: that person
+  already reaches the key host. Findings of that kind after review round
+  18 are out of scope.
 
 ## User operation scenarios
 
@@ -1403,7 +1440,8 @@ entry per ID.
 
 - **O1:** the alert and heartbeat service. It must alarm on a missed
   heartbeat, and the owner chooses it. C2's real-adapter cases need it,
-  or a stub with the same interface.
+  or a stub with the same interface. Decided: Healthchecks.io (deviation
+  log, O1; RM11-6).
 
 ## Go/No-Go Gate
 

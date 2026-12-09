@@ -1066,3 +1066,137 @@ the same commit; bullets under "Review round 8".
 | TQ8-3 | Minor | INSTANCE_BYTES unpinned | pin and case |
 | TQ8-4 | Minor | .gitmodules' case-insensitive match unproven | deny row and case |
 | TQ8-5 | Minor | pin_problem's chain=False had no case | case added |
+
+# Round 9
+
+Base: the signed v0.3.0 (42a9db0) to the working tree, the D18 split
+uncommitted on d7383d8; the owner's standard is that nothing half-done is
+released, so the whole release candidate, three experts. 9a: the split,
+what reaches a key, and the three commits after round 8 (01b19c2,
+4a9bdf8, d7383d8); 9b: the rest, where 9a did not reach.
+
+| ID | Sev | Finding | Disposition |
+|---|---|---|---|
+| F1 | Critical | tests/integration/run.py ran `release.py make` without the now required `--launcher-record`: `make test` failed in setup | the launcher recorded first, then make |
+| S1 | Major | KEYDIR or the submitter key inside the checkout passed (keyhost's D4 check sees /work in the container); the launcher's unreviewed build mounts the checkout | refused, both directions, for KEYDIR, the key, every path argument and the cwd |
+| S2 | Major | the networked submit mounted the cwd read-write | cwd read-only, --out alone writable; a cwd holding the checkout refused |
+| F2 | Major | "a failed submit may run again" unreachable through keyhost-docker | a failed run starts again with a new --out; a second check says so |
+| T9-1, T9-2 | Major | finish's binding untested; launcher-record's environment fields never written under test | cases and mutations |
+| S3–S8, F3–F9, T9-3…T9-11 | Minor | carried record, stand-in flags, launcher containers' privileges, image bound to the oid, mount sources, key host as a worker; finish wedge, log-bundle's pin after submit, stale texts, `/`, traps; mutation and stub gaps | fixed (deviation log, "Review round 9") |
+| T9b-1…T9b-5 | Major | rebuild_attestation's branches, identity R, the worker's inspect template, /dev/shm floor test, https untested | cases, a lock, a TLS stub, mutations |
+| S9b-1, F-9b-1, F-9b-2, T9b-6, T9b-A1 | Minor | prefix charset in one place; skip-generation names `failed`; torn header recovery; wall time; a prefix needle | fixed; T9b-6: the assumption recorded in the case (round 10) |
+
+# Round 10
+
+Base: round 9's fixes and the files no round had covered, six experts
+(three on each). Round 9's findings verified resolved; no widening.
+
+| ID | Sev | Finding | Disposition |
+|---|---|---|---|
+| N1 | Major | the check's record carried in one environment string: E2BIG past about 300 ledger versions | carried as a file beside --out, which submit sees read-only (KOZANE_CHECKED_FILE) |
+| F10-1 / S10-1 | Major | self-test workers were z1mn and mrx33, both holding keys; the docs said a key host never is one | owner, 2026-12-08: both retired; docs and the worker's header say no host with a Kozane key; removing their `command=` lines and `kozane-st` is the owner's |
+| TA10-1, TA10-2 | Major | `set -e` proven only where another guard also stops; image inspect stubs answered any subject | a submit failure case; stubs answer kozane-dev:<oid> alone, argv asserted |
+| T10-1…T10-4 | Major | write-slot's --fleet and --keys-pub ignored by the stub; Dockerfile.monitor under no gate (P50); custodian refusals and WSL branches untested | stub honours them; P1, P2 and P50 over Dockerfile.monitor; denies and mutations |
+| N2, N3, SN1, SN3–SN5, TA10-3…TA10-8, TA10-10, TA10-11, F10-2…F10-6, S10-2…S10-5, T10-5…T10-9 | Minor | log-bundle's attach and a ledger already holding the proof; KEYDIR made before the guards; launcher taken through links the build made; the config's key read by sed; pin and public/ links; clause and stub gaps; stale O1 texts; inbox image; P47's synthetic trees; status-seen durability; ship unit confinement; rebuild containers' privileges; an equal-time export overwriting an accepted slot; a standing mismatch beside a match; check_url, no-verdict, link and FIFO cases; rehearse clauses; selftest-workers.md's commands | fixed (deviation log, "Review round 10") |
+| TA10-9 (= T9b-6) | Minor | the two-gateway deadline case depends on wall time | kept: the run takes each gateway's anchor and status from audit-verify's whole report, so a stub cannot stand in without forging it; the case states its load assumption; a red there is rerun alone before it is read as load: at worst a false red, never a false green |
+
+# Round 11
+
+Base: round 10's fixes and what no round had yet covered
+(rehearse-deploy's legs, sigsum-monitor's spool internals, rotate.rs's
+serve and request, the rest of the operations docs), six experts. Round
+10's findings verified resolved; no widening.
+
+| ID | Sev | Finding | Disposition |
+|---|---|---|---|
+| TA11-1 | Major | the "no key container after a failed launcher build" assertion still named the pre-round-10 record path, so it could not fail | judged by what each run runs, with the run count; a mutation that runs the key container after the failure |
+| T11-1 | Major | spool_position's refusals (a `--to` before the read position, a generation the spool lacks) untested for drop-spool and reanchor | denies, the boundary allow at the read position, a mutation per clause |
+| S11-1, S11-2 | Minor | the config read by sed and by tomllib could name two keys; the worker retirement read as done | only init's and add-operators' lines, each once; keyhost-docker refuses while `kozane-st` exists; the owner's check before a tag in deploy.md |
+| S11-3, S11-4, S11-5, RD-1…RD-3 | Minor | the ship unit could read /etc/ssh and shadow; rebuild's inspect allowed other namespaces and security options; `make release` took the launcher through directories its build wrote; the rehearsal left the shipped policy pinned to its throwaway roster and write-slot checked no pin; an unbounded root copy; `_dev`/`_standin` reachable through sudo | InaccessiblePaths and native syscalls; exact SecurityOpt and namespace modes; `launcher-record --dir` and a walk with no link at any level, the pair always given together; teardown removes build/host-setup/commit and write-slot takes `--expect-pin`; bounded copy; a marker only the dev container carries |
+| F11-1…F11-3, FB11-1…FB11-4 | Minor | the moved-aside proof; undocumented refusals; review-log labels; the N pins judged in the process that took them; leg 4's drop that dropped nothing; a gap before the first anchor; guards the rehearsal's prose overstated | docs and messages name the recovery; pins judged before each install; a forward drop judged; re-provision named for that gap; every phase from prepare through seams0 refuses while production runs |
+| TA11-2…TA11-9, T11-2…T11-7, T11-9…T11-11 | Minor | clause, stub and sibling gaps | cases and mutations; the runbook's ack block run and verified; deploy.md's inline spans checked; verdict fails on any judged FAIL |
+| T11-8 | Minor | about 40 rehearse-deploy judge clauses with exact deny rows and no check-selftest mutation | decided (2026-12-08, the owner gave no other instruction): for these pure judges an exact-needle deny row per clause is the proof; removing a clause fails its row deterministically. The audit found every clause with its row; mutations stay where a judge had none |
+| TA11-10 / S11-3 (R35) | Minor | the confined ship unit only pinned as text | the owner asked for a real run: C8 is rehearsed at the new X, the ship leg under the confined unit, before the tag |
+
+# Round 12
+
+Base: round 11's fixes, and the last uncovered slices (sigsum-monitor's
+log side, init, ack, enrol and the rebuilder; the rest of the operations
+prose), four reviews. Round 11's findings verified resolved; no widening.
+
+| ID | Sev | Finding | Disposition |
+|---|---|---|---|
+| S12-1 | Major | the ship unit hid three paths by name: uid 0 still read /etc/kozane/swtpm.key, and AF_UNIX reached D-Bus and docker.sock | allow-list: /etc/kozane and /var/lib/kozane are empty read-only tmpfs with ship.conf, ship/ and the state bound back; no AF_UNIX; the rehearsal's unit also hides production's logs; the real run is C8 at X |
+| FB12-1 | Major | `enrol --reprovision` discarded a new TPM's first boot already received, which only another re-provisioning recovered | the stream is kept from that boot (seq 0, the record's srk and reset, signed under the new key); an unreadable spool or a conflict refuses, discarding nothing; docs: enrol before the first start |
+| TB12-1 | Major (pre-existing) | the log signature, cosignature, rollback and recorded-root checks had no deny row or mutation | rows with unchanged state, the quorum boundary, mutations |
+| TR12-2 | Major | keyhost-docker's config check never ran over a config with its genesis_pin | allow for record-keys and log-release over it; deny twice; mutations |
+| F12-1…F12-6, S12-2…S12-6, FB12-2…FB12-4, FS12-1, TB12-2…TB12-4, TR12-1, TR12-3…TR12-7 | Minor | keyhost's defaulted launcher pair; teardown and config wording; a stop that hid the phase's error; leg 4's timing; the two-step release in one checkout; production states not listed; the dev marker under a wider grant; the worker's default name; init's checkpoint and keys; a sibling "aside"; an unexamined signature check read as a refusal; one manifest acked twice; read bounds, the WAIT edge, init and rebuilder refusals; the pair rule; an fd leak in the reader on two or three fds; a crash without a supplementary group; reanchor at the read position | fixed: the pair required at keyhost and together at release.py; inactive or failed alone proceed; SUDO_UID refused beside the marker and the grant's shape documented; rows and mutations throughout |
+
+# Round 13
+
+Base: round 12's fixes and the last unread prose, four reviews. Round
+12's findings verified resolved; no widening.
+
+| ID | Sev | Finding | Disposition |
+|---|---|---|---|
+| FT13-3 | Major | test_deploy_doc skipped `tools/provision` and `policy` spans, so wrong runbook commands passed | provision parsed with its own rules (`--expect-pin`, the record-keys pair), policy against its usage block; an unknown `tools/` span fails by name; what stays unchecked is named in the header |
+| T13-1 | Major | the ship unit's deny side was proven only on its text | C8 leg 4 probes the installed unit's sandbox from inside (swtpm.key unreadable, no AF_UNIX; ship.conf readable, state writable); a probe that cannot run fails by name |
+| S13-1, F13-2, F13-3, F13-5…F13-7, FB13-1, FB13-2, FS13-4, FS13-5, S13-2, S13-3, T13-3…T13-9, FA13-6 | Minor | the rehearsal unit's in-unit gate saw the sandbox's view; re-provisioning wedged on an unreadable spool or a boot whose first checkpoint had not arrived; migrate took two acks of one manifest; empty launcher names; the runbook's provision lines; keyhost-docker's hints and the volumes read as proof; no check that the checkout is the tag's; the separate-custodian path and D18; rows, mutations and comments | the bind sources checked outside before every start; `--discard-spool --reason` on purpose, the other cases refused naming what to do; migrate refuses; keyhost-docker refuses a checkout not at the tag's commit or with changes (the owner, 2026-12-08: an accident guard); docs corrected |
+
+# Round 14
+
+Base: round 13's fixes, three reviews. Round 13's findings verified
+resolved; no widening.
+
+| ID | Sev | Finding | Disposition |
+|---|---|---|---|
+| F14-1 | Major | re-provisioning waited for a signed first checkpoint, so an old boot whose auditkey failed (only unsigned checkpoints) wedged it | the wait ends on a signed checkpoint or one unsigned for an auditkey boot error (reason 128 and up, auditkey-core's `CODE_BASE`); a pending one still waits, so a new TPM's first boot is not discarded; the refusal names both ways on |
+| T14-1 | Major | keyhost-docker's checkout guard was proven only through git stubs that ignore its hardening | rows against real git in a throwaway repository: clean and second run allowed; past the tag, untracked, modified, ignored, no object, a commit's id, `GIT_DIR` exported, a repo-local fsmonitor, no git — each refused before docker; mutations for `env -i` and `core.fsmonitor=false` |
+| S14-1…S14-3, F14-2, F14-4, T14-2…T14-10, T14-A1 | Minor | the probe left production's `swtpm.key` unasked; a fragment or drop-in could change the unit started; ignored files and a commit id passed the guard; an unreadable non-gap stream in a conflict reached the discard path; an SCM_PIDFD fd was not owned; the island could be a host name; single-clause rows and mutations missing | the probe requires production's key present and unreadable; `systemctl show` must give the `/run` file alone, no drop-in, no pending reload; `--ignored` and a tag-type check; any unreadable stream beside another is a conflict; every received fd owned; `--island` an IP address in install-ship and the shipper (T13-2 closed; F13-1 and F13-4 were fixed in round 13's docs); the rows and mutations added |
+
+# Round 15
+
+Base: round 14's fixes, three reviews. Round 14's findings verified
+resolved, including the narrowed first-checkpoint rule against
+audit-core's and auditkey-core's reason codes; no widening.
+
+| ID | Sev | Finding | Disposition |
+|---|---|---|---|
+| T15-1 | Major | `hostspec-ship-island-name-shipper` could never pass: its mutant breaks test_host_setup, which stops make before test_capture_ship prints the needle | removed; `hostspec-ship-island-name` and `capture-ship-conf-check` prove what it claimed |
+| S15-1, F15-1…F15-3, T15-2…T15-6 | Minor | the key container's git ran with the checkout's own config; a host-wide drop-in could block the ship start; the boot-error boundary was a hand copy, reasons 2 and 3 unpinned; git missing reported as HEAD unreadable; status failure unproven; the fixture read the runner's git config; the pidfd test could pass vacuously; two island injections were dead | config keys outside what a D18 clone writes, and info/attributes, refused by name; gx10 has no host-wide drop-in (fail-closed if one appears); `CODE_BASE` read from source, refused by name if absent, rows for 2, 3 and `CODE_BASE - 1`; `git is not on PATH` by name; rows and mutations added; the fixture isolated; the answer asserted; the injections pass the name on |
+
+# Round 16
+
+Base: round 15's fixes, three reviews. Round 15's findings verified
+resolved; a real D18 clone (git 2.56) checked against the allow-list;
+no widening.
+
+| ID | Sev | Finding | Disposition |
+|---|---|---|---|
+| T16-1 | Major | `deploy-doc-image-subject` wrote `kozane-dev:latest`, which check-pins (P48, first in pins) refuses before test_deploy_doc prints the needle | the mutant names `kozane-dev:v$oid`, which the stub refuses and P48 does not name; every case changed since v0.3.0 swept against the layers' suite order, no other |
+| S16-1…S16-3, F16-1…F16-4, T16-2 | Minor | a replace ref, an index mark or a cached stat let the guard call an edited tree clean; allowed config names with any value; a linked worktree's attributes read from the wrong directory; deploy.md named `remote.origin.*`; PREREQ_READ lacked auditkey-core; two cases share a mutant | replace refs off and refused; status against a fresh index; values pinned; the git directory must be the checkout's own `.git`; the doc and the list corrected; the shared mutants kept, each proving its own row |
+
+# Round 17
+
+Base: round 16's fixes, three reviews. A real D18 clone (git 2.43 on
+D18's `PATH`, 2.56, reftable) passes the guard; no widening. S16-3 was
+only partly resolved in round 16 (a `commondir` inside a real `.git`).
+
+| ID | Sev | Finding | Disposition |
+|---|---|---|---|
+| T17-1 | Major | the test's git stub signalled the outermost process naming keyhost-docker, which can be outside the test (a gate's runner) | the stub signals only the test's own child, refuses otherwise with exit 125; a mutant proves it |
+| S17-1/F17-3, S17-2/F17-2, F17-1, S17-3, F17-4, T17-2…T17-4 | Minor | a `commondir` redirected config and attributes; a partial clone's lazy fetch ran its configured program before the config check; a subsection holding `=` passed as an allowed name; the fresh index could be left on a hangup; signal rows depended on the runner's dispositions; missing rows | `.git` judged on the file system, config and attributes read as files before any git opens the repository, names whole, values per line, `GIT_NO_LAZY_FETCH=1`; traps before the index, HUP added and cleared after; SIGINT restored and SIGHUP reset in the child; rows and mutations added |
+
+# Round 18
+
+Base: round 17's fixes, three reviews. A real D18 clone passes the
+guard under git 2.43 (D18's `PATH`) and 2.56, from a toy repository and
+from v0.3.0; value parsing and the traps checked by experiment. No
+Critical or Major. The owner closed the review rounds here (2026-12-08:
+Minor findings only) and fixed the guard's scope as an accident guard
+(plan RM11-8).
+
+| ID | Sev | Finding | Disposition |
+|---|---|---|---|
+| T18-1…T18-4, F18-1 | Minor | the stub's stop-at-test and exit-125 paths have no row (round 17's "a mutant proves it" covers the walk only); SIGTERM's disposition is not reset in the child; the trailing-newline count and the `extensions.*` pins have no row; the online step makes its temporary directory before its traps | accepted as they stand: the stub signals no process outside the test today, an ignored SIGTERM fails rows loudly, the pins fail closed, and the online window leaves only a copy of `checked` in the run directory |
+| S18-1…S18-3 | Minor, Info | a link at `.git/config` or `info/attributes` lets the host and the key container read different files; `.git`-named paths and empty directories are invisible to status; the online step's and the fresh index's temporary directories can outlive a signal in a narrow window | S18-1 needs a checkout written to on purpose: out of scope (RM11-8); S18-2: deploy.md now says what status does not list; S18-3 accepted with T18-4 |

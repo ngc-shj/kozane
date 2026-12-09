@@ -128,14 +128,116 @@ What it holds to:
   that one value.
 - **Nothing reused.** The clone is new. `make verified` removes the
   `kozane-dev` container, builds the dev image with `--no-cache`, and
-  makes the cargo registry volume `kozane-cargo-<oid>`; it refuses when
-  that volume exists. The script's own temporary directory is removed
-  when it ends, passed or refused.
+  makes the cargo registry volume `kozane-cargo-<oid>` and the tools'
+  build volume `kozane-tools-<oid>`; it refuses when either exists. The
+  script's own temporary directory is removed when it ends, passed or
+  refused.
 
 Its last line prints `KOZANE_IMAGE=sha256:... KOZANE_TAG_OID=...`. Export
-both: `tools/keyhost-docker` runs that image by its ID, with that volume,
-and refuses without them or with a tag such as `:latest`. `dest` is the
-checkout every later step on this host uses. Keep the transcript.
+both: `tools/keyhost-docker` runs that image by its ID, with those
+volumes, and refuses without them or with a tag such as `:latest`.
+`dest` is the checkout every later step on this host uses. Keep the
+transcript.
+
+**What runs beside the keys.** `keyhost-docker` runs each step in a
+container of its own, with the checkout read-only (M11 D18 split):
+
+- the shipped policy and release tools' crates are fetched with network
+  and no key, then built with `--network none` and no key, into
+  `kozane-tools-<oid>`; only `public/roster.sha256` is shown to that
+  build, for its pin;
+- for `release`, the launcher (`kozane-vm`) is fetched and built the same
+  way into two volumes made for that run and removed after it, without
+  the tools' volume; its `--build-info` is checked there
+  (`release.py launcher-record`);
+- `keyhost` itself builds nothing. It runs with `--network none` and the
+  whole key directory. `release` copies the launcher once, never runs it,
+  recomputes its digest and checks the launcher build's record (digest,
+  `seams=0`, commit, tag object, image ID) before it reads a key; it
+  takes both from the root of the launcher's volume, so no link the build
+  made below it can redirect them.
+  `log-bundle` and `log-release` run in three containers: the checks
+  before logging (log-bundle's includes the policy build's pin) and the
+  attach, ack and hand-off checks after it run as above; between them, the
+  one step that reaches the Sigsum log sees only `public/`,
+  `sigsum-submit.toml`, the submitter key and its `.pub`, read-only, the
+  directory it is run from read-only, and `--out` alone writable. What the
+  first step recorded of the inputs is copied on the host before the
+  networked step runs, into the directory it is run from, and named to the
+  later two, so that step cannot rewrite it. Their inputs and `--out` lie outside KEYDIR, and that
+  directory may neither be KEYDIR, lie in it, nor hold it. A log step that
+  fails starts again with a new `--out`; a message logged once is logged
+  again as the same entry. `log-release` leaves the release it is given as
+  it was; `log-bundle` attaches the proof to the ledger it is given, so a
+  ledger that already carries that version's proof is refused before
+  anything is logged (move the proof out of the ledger to log it again:
+  any other file left in `proofs/` is refused by `policy verify`).
+- Every container but the one below drops every capability and runs with
+  `no-new-privileges`. The root container that hands a new build volume
+  to the dev user sees that volume alone, with no network and no
+  capability but `CHOWN`.
+- `keyhost-docker` refuses, before any container runs: a checkout that
+  is not at the commit of the tag object `KOZANE_TAG_OID` names (an
+  annotated tag object; a commit's id is refused), or that has changes
+  or files git ignores (keyhost-docker itself makes only the empty
+  `build/`, which git does not list; a `__pycache__/` left by a tool run
+  without `-B` is refused by name: remove it or make a fresh D18 clone;
+  git lists neither empty directories nor paths named `.git` inside the
+  tree, and nothing on the key path reads them) — an accident guard
+  (plan RM11-8): it catches a checkout D18 did not leave as it is, not
+  one written to on purpose; run from `dest`, as it is; a checkout whose
+  `.git` is a link or no directory (a linked worktree or a `gitdir:`
+  file) or holds a `commondir`, which would send git to another
+  directory's configuration, objects and `info/attributes`, named, or
+  whose git directory, as git resolves it, is not that `.git`; a
+  checkout whose `.git/config` holds any key a D18 clone on Linux does
+  not write, or a value it does not write (it writes
+  `core.repositoryformatversion` 0 or 1, `core.filemode = true`,
+  `core.bare = false`, `core.logallrefupdates = true`,
+  `remote.origin.url`/`fetch`, `branch.*.remote`/`merge`;
+  `core.symlinks` may only be `true`, `extensions.objectformat` only
+  `sha1`, `extensions.refstorage` only `files` or `reftable`;
+  `core.ignorecase` and `core.precomposeunicode`, which a clone writes
+  only on a case-insensitive or macOS file system, are refused, so the
+  key host's D18 clone lives on Linux; each key is judged whole, so a
+  subsection holding `=` is no `remote.origin.url`, and a value split
+  over lines is refused), each named, or a non-empty
+  `.git/info/attributes`: the key container's own git runs with them,
+  and they can name a program (`core.fsmonitor`, `filter.*`,
+  `core.hooksPath`, `core.sshCommand`) or another file or repository
+  (`include.*`, a partial clone's promisor remote); the guard reads both
+  as files before any git opens the checkout, since a partial clone's
+  git fetches an object it lacks, running what its configuration names,
+  as soon as it looks for one (its git also runs with
+  `GIT_NO_LAZY_FETCH=1`, which git 2.44 and later honour); a checkout
+  that holds any ref under `refs/replace/` (a D18 clone fetches none;
+  the guard reads objects as they are, so a replacement the checkout
+  followed shows as a change); a configuration, git directory, HEAD,
+  tree, replace refs or status that cannot be read, or no fresh index
+  (status is judged against an index read fresh from HEAD into a
+  temporary directory in the current directory, removed on every exit
+  the shell sees, a hangup included, so an assume-unchanged or
+  skip-worktree mark or a cached stat in the checkout's own index hides
+  no edit); no `git` on `PATH`; `KOZANE_IMAGE` other than
+  `kozane-dev:<oid>`'s ID; a key directory, submitter key, path argument
+  or current directory inside the checkout or holding it (the launcher's
+  build sees the checkout); a path with a comma or a newline; `/` as the
+  current directory; a submitter key, its `.pub`, `public/`,
+  `public/roster.sha256` or `sigsum-submit.toml` that is a link; a
+  `sigsum-submit.toml` that holds any line but the `key`, `domain` and
+  `genesis_pin = "…"` lines init and add-operators write, a name twice,
+  no key, or cannot be read; and `--kozane-vm`, `--launcher-record`,
+  `--phase`, `--policy-bin` and `--release-bin`, which are its own or
+  the fixtures'.
+- No host that holds a Kozane private key (this key host, the
+  rebuilder) may be a self-test worker (selftest-workers.md): a worker
+  runs the commit under test before its review. `keyhost-docker` refuses
+  to run while a container named `kozane-st` (the worker's default name)
+  exists on this host;
+  the worker's `command=` line in `~/.ssh/authorized_keys` is the owner's
+  to remove, and before signing a tag the owner checks it is gone
+  (`grep -n kozane-selftest-worker ~/.ssh/authorized_keys` prints
+  nothing) on this host and on the rebuilder.
 
 **A second run.** Nothing an earlier run made is taken up again, so a
 second run for the same tag meets two refusals:
@@ -143,14 +245,17 @@ second run for the same tag meets two refusals:
 - `D18: <dest> exists; each verified tag gets a new clone: …`. A run that
   was refused left its clone behind, unverified: remove it, or give
   `dest` a new name.
-- `docker: the volume kozane-cargo-<oid> already exists; D18 reuses none
-  (S65). …`. That volume is made last, so an earlier run for this tag
-  passed on this host. If only its last line was lost, nothing needs to
-  run again: `KOZANE_TAG_OID` is the `<oid>` in the volume's name, and
+- `docker: the volume kozane-cargo-<oid> or kozane-tools-<oid> already
+  exists; D18 reuses none (S65). …`. Those volumes are made last, by
+  `make verified`: they show it ran for this tag on this host, not that
+  the signed-source steps before it passed. If you ran those steps and
+  only the last line was lost, nothing needs to run again: `KOZANE_TAG_OID` is the `<oid>` in
+  the volumes' names, and
   `docker image inspect --format '{{.Id}}' kozane-dev:<oid>` prints
-  `KOZANE_IMAGE`. To check the tag again all the same, remove the volume
-  first, `docker volume rm kozane-cargo-<oid>` (removing it reuses
-  nothing; the image is built again), and give `dest` a new name.
+  `KOZANE_IMAGE`. To check the tag again all the same, remove the volumes
+  first, `docker volume rm kozane-cargo-<oid> kozane-tools-<oid>`
+  (removing them reuses nothing; the image is built again), and give
+  `dest` a new name.
 
 ## What is yours to do by hand
 
@@ -261,7 +366,11 @@ rehearse-deploy prepare --log <rehearsal log> --expect-commit X --template <NODE
   write (for example `/root/<name>`).
 - Run every phase through `sudo` from that account, never from a root
   shell: `tools/rebuild` runs as that account, and a phase refuses when
-  there is none.
+  there is none. The grant names `tools/rehearse-deploy` by its path,
+  never `ALL`, a shell or `env`, with sudo's `env_reset` (the default), no
+  `SETENV` and no `env_keep` for `KOZANE_REHEARSAL_DEV` or `SUDO_*`: the
+  dev-image steps refuse unless the marker only the dev container
+  carries is set and no `SUDO_UID` is.
 - `prepare` adds the account `kozane-rehearsal-legs-mon` (id 59985). The
   rehearsal's monitor of legs 1 to 3 reads the gateway's console: it runs
   as that account, never as root or as you, with no other group, no new
@@ -275,8 +384,29 @@ rehearse-deploy prepare --log <rehearsal log> --expect-commit X --template <NODE
 - A phase that fails names its check and stops. Run `teardown` with the
   same log, then start again from `preflight` with a new log: a failed
   check stays in its log.
+- Leg 4 (`ship`) also probes the shipper's sandbox from inside (check
+  `ship-sandbox`): a transient unit (`systemd-run --wait --pipe
+  --collect`) with the installed unit's `[Service]` settings finds the
+  prefix's `swtpm.key` and production's `/etc/kozane/swtpm.key`
+  unreadable (production's key must be present on the host; the check
+  refuses by name if it is not) and no AF_UNIX socket (EAFNOSUPPORT),
+  while `ship.conf` is readable and the state directory writable. A probe
+  that cannot run fails the phase by name; it writes nothing. Before
+  every start of the rehearsal shipper and before the probe, `systemctl
+  show` must report the unit loaded from
+  `/run/systemd/system/kozane-rehearsal-capture-ship.service` alone: an
+  `/etc` fragment, any drop-in, or a file changed since its daemon-reload
+  refuses by name.
+- Every phase from `prepare` through `seams0` refuses while production
+  runs; `teardown` and `finish` do not.
 - The rehearsal removes itself (`teardown`), and checks that nothing of it
-  is left. To check again, this must print no `FAIL`:
+  is left. It rebuilt the shipped policy build pinned to its throwaway
+  roster, so teardown also removes `build/host-setup/commit`: the steps
+  that run a built binary (`provision`, `install-release`, `upgrade`,
+  `write-slot`) then refuse (`… commit is missing; run host-setup
+  build`) until `host-setup build --pin-file <roster.sha256>
+  --expect-commit X` runs again. To check again, this must print no
+  `FAIL`:
 
 ```
 host-check clean --manifest <rehearsal log>/manifest
@@ -334,7 +464,9 @@ tools/keyhost-docker log-bundle <KEYDIR> --ledger <work>/ledger --version 0 --ou
 ```
 
 - Read the diff that the first `genesis` prints before you run the second.
-- `log-bundle` logs version 0 on the public log.
+- `log-bundle` logs version 0 on the public log. It sees only the keys
+  it uses, so `<work>` lies outside `<KEYDIR>`, in the directory you run
+  it from.
 - Hand `log-bundle`'s `--out` and `peers`' `--out` to the gateway host.
 
 ## 5–7. Provisioning (gateway host, then key host, then gateway host)
@@ -387,7 +519,8 @@ tools/keyhost-docker release-pub-sums <KEYDIR> > <release-pub.sha256>
 ```
 
 - `release` refuses unless the package was built at the key host's HEAD,
-  with both trees clean.
+  with both trees clean. It builds the launcher apart from the keys and
+  signs it without running it (What runs beside the keys, above).
 - `release-pub-sums` prints the `sha256sum` lines of the three release
   public keys. Carry that file to the gateway host apart from the
   hand-off, and compare it there with what was printed here.
@@ -458,8 +591,9 @@ PID 1, reached through its Windows host, ul9c-island (step 13). The
 steps, in this order:
 
 **12.1 A checkout the session cannot write.** On the monitor host, check
-the tag X by the signed-source steps, and keep the checkout root-owned,
-writable by root alone down to `/`. `monitorhost install` refuses any
+the tag X by the signed-source steps as yourself (`make verified` builds
+the image under your uid), then make the checkout root-owned
+(`sudo chown -R root:root <dest>`), writable by root alone down to `/`. `monitorhost install` refuses any
 other tree. The units and the inbox's forced command run this checkout
 with `python3 -I`, so it stays where it is.
 
@@ -525,7 +659,9 @@ monitorhost install --uid-base <n> --notify-url https://hc-ping.com --notify-tok
 - It makes the inbox a filesystem of its own, mounted at
   `/var/spool/kozane/inbox`: a loop image of 2413 MiB at
   `/var/lib/kozane-inbox.img`, which holds every gateway's share, one
-  segment being written, and ext4's own part. It writes
+  segment being written, and ext4's own part; it is made whole as
+  `.img.new` and renamed into place, so an interrupted run leaves nothing
+  half-made, and an existing image is never formatted again. It writes
   `/etc/kozane/inbox/authorized_keys`, one line per gateway
   (`restrict,command="… monitorhost receive <gateway>"`), and the sshd
   drop-in `/etc/ssh/sshd_config.d/60-kozane-inbox.conf`, which gives
@@ -660,5 +796,10 @@ Either way, `clear` makes a new SRK, so the package must be made again:
 move `<NODEDIR>/pkg` and `<NODEDIR>/pkg-public` aside, replace the
 working directory's `provisioned` copy, and run `package`. Then steps 8
 and 9 again, with the new package; an equal `release_seq` re-pins.
+Before the gateway's first start on the new TPM, enrol it again in the
+monitor with the new record (`enrol --reprovision`; runbook, "The
+monitor"). A first boot that reached the monitor before the
+enrol is kept from its first line and verified by the next run; until
+the enrol, each run says `gap`.
 `install-release` keeps the installed `slot-a.bin` and `slot-b.bin`; it
 installs `provision nv`'s new `slot-a.bin` only where none is installed.

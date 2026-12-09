@@ -8,6 +8,7 @@
 // The stand-ins and the root prefix need the test seams.
 #![cfg(feature = "test-seams")]
 
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -330,15 +331,24 @@ fn below_the_free_space_floor_the_log_stops_before_its_filesystem_is_full() {
     // asked for, and the console is more than the filesystem holds. Elsewhere the
     // case has no such filesystem and proves nothing (rotate/tests.rs
     // holds the same case over a counted one).
+    // Another run of this case (a second `cargo test` in the same
+    // container) fills the same filesystem: one at a time, the lock held to
+    // the end, declared first so it is released last.
+    let lock = std::fs::OpenOptions::new().create(true).append(true).open("/dev/shm/kozane-vm-it-floor.lock").unwrap();
+    // SAFETY: flock on a descriptor `lock` owns for the whole call.
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0, "{}", std::io::Error::last_os_error());
     let shm = Shm(PathBuf::from(format!("/dev/shm/kozane-vm-it-{}-floor", std::process::id())));
     // A killed run's directory (its Drop never ran) holds the space this
-    // case measures: every one goes, whatever its pid.
+    // case measures: it goes once its pid is gone. A live one's is never
+    // taken from under it.
     for stale in std::fs::read_dir("/dev/shm").into_iter().flatten().flatten() {
         let name = stale.file_name().to_string_lossy().into_owned();
-        if name.starts_with("kozane-vm-it-") && name.ends_with("-floor") {
+        let pid = name.strip_prefix("kozane-vm-it-").and_then(|n| n.strip_suffix("-floor")).filter(|n| n.parse::<u32>().is_ok());
+        if pid.is_some_and(|pid| !Path::new("/proc").join(pid).exists()) {
             let _ = std::fs::remove_dir_all(stale.path());
         }
     }
+    // Measured under the lock, after the dead runs' space is back.
     let free = free_bytes(Path::new("/dev/shm"));
     if std::fs::create_dir_all(shm.0.join("kozane")).is_err() || !(8 << 20..layout::capture::CAPTURE_MAX * 2).contains(&free) {
         // A skip is asked for, never silent: the run would count as passed.

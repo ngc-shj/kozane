@@ -545,6 +545,218 @@ fn a_reader_that_takes_no_answer_fails_instead_of_holding_the_launcher() {
     asking.join().unwrap();
 }
 
+// ---------------------------------------------------------------- the reader's answer check (T11-7)
+
+/// request() over a real pair whose launcher end has already queued
+/// `answer`: the reader's request then reads it.
+fn answered(answer: impl FnOnce(&OwnedFd)) -> Result<Option<File>, String> {
+    let (launcher, reader) = channel().unwrap();
+    answer(&launcher);
+    request(&reader)
+}
+
+fn ino(f: &File) -> u64 {
+    std::os::unix::fs::MetadataExt::ino(&f.metadata().unwrap())
+}
+
+#[test]
+fn the_reader_takes_granted_with_its_fd() {
+    let devnull = File::open("/dev/null").unwrap();
+    let got = answered(|l| send(l, GRANTED, Some(devnull.as_raw_fd())).unwrap()).unwrap();
+    assert_eq!(got.map(|f| ino(&f)), Some(ino(&devnull)));
+}
+
+#[test]
+fn the_reader_takes_refused_without_an_fd() {
+    assert!(answered(|l| send(l, REFUSED, None).unwrap()).unwrap().is_none());
+}
+
+#[test]
+fn the_reader_refuses_refused_with_an_fd() {
+    let devnull = File::open("/dev/null").unwrap();
+    let e = answered(|l| send(l, REFUSED, Some(devnull.as_raw_fd())).unwrap()).unwrap_err();
+    assert_eq!(e, "rotation answer 0x6e with an fd");
+}
+
+#[test]
+fn the_reader_refuses_granted_without_an_fd() {
+    let e = answered(|l| send(l, GRANTED, None).unwrap()).unwrap_err();
+    assert_eq!(e, "rotation answer 0x79 without an fd");
+}
+
+#[test]
+fn the_reader_refuses_an_unknown_answer_byte() {
+    let devnull = File::open("/dev/null").unwrap();
+    let e = answered(|l| send(l, REQUEST, Some(devnull.as_raw_fd())).unwrap()).unwrap_err();
+    assert_eq!(e, "rotation answer 0x72 with an fd");
+}
+
+#[test]
+fn the_reader_refuses_a_two_byte_answer() {
+    let e = answered(|l| {
+        // SAFETY: send of two bytes from a local.
+        assert_eq!(unsafe { libc::send(l.as_raw_fd(), [GRANTED, GRANTED].as_ptr().cast(), 2, 0) }, 2);
+    })
+    .unwrap_err();
+    assert!(e.starts_with("rotation answer: 2 bytes"), "{e}");
+}
+
+/// `byte` with every fd of `fds` in one SCM_RIGHTS message, as no
+/// launcher sends it.
+fn send_fds(sock: &OwnedFd, byte: u8, fds: &[RawFd]) {
+    let mut b = [byte];
+    let mut iov = libc::iovec { iov_base: b.as_mut_ptr().cast(), iov_len: 1 };
+    let size = std::mem::size_of_val(fds) as u32;
+    // SAFETY: CMSG_SPACE of a small size.
+    let space = unsafe { libc::CMSG_SPACE(size) } as usize;
+    let mut control = vec![0u8; space];
+    // SAFETY: msghdr is plain data.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.as_mut_ptr().cast();
+    msg.msg_controllen = space;
+    // SAFETY: `control` holds one cmsghdr with room for `fds`; sendmsg with
+    // `msg`, whose buffers outlive the call.
+    unsafe {
+        let c = libc::CMSG_FIRSTHDR(&msg);
+        (*c).cmsg_level = libc::SOL_SOCKET;
+        (*c).cmsg_type = libc::SCM_RIGHTS;
+        (*c).cmsg_len = libc::CMSG_LEN(size) as usize;
+        for (i, fd) in fds.iter().enumerate() {
+            std::ptr::write_unaligned(libc::CMSG_DATA(c).cast::<RawFd>().add(i), *fd);
+        }
+        assert_eq!(libc::sendmsg(sock.as_raw_fd(), &msg, 0), 1);
+    }
+}
+
+/// Granted with the write ends of `count` pipes in one message:
+/// request()'s refusal, and for each pipe whether every write end is
+/// closed once request() has returned (the test's own closed before it).
+fn granted_with(count: usize) -> (String, Vec<bool>) {
+    let pipes: Vec<[RawFd; 2]> = (0..count)
+        .map(|_| {
+            let mut p = [0 as RawFd; 2];
+            // SAFETY: pipe2 into a local pair.
+            assert_eq!(unsafe { libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) }, 0);
+            p
+        })
+        .collect();
+    let (launcher, reader) = channel().unwrap();
+    send_fds(&launcher, GRANTED, &pipes.iter().map(|p| p[1]).collect::<Vec<_>>());
+    // SAFETY: each write end was made above and is closed once, here.
+    pipes.iter().for_each(|p| drop(unsafe { OwnedFd::from_raw_fd(p[1]) }));
+    let e = request(&reader).unwrap_err();
+    let shut = pipes
+        .iter()
+        .map(|p| {
+            // SAFETY: each read end was made above and is owned once, here.
+            let r = unsafe { OwnedFd::from_raw_fd(p[0]) };
+            let mut b = [0u8; 1];
+            // SAFETY: read into a local; EOF, not EAGAIN, when no write end
+            // is left open.
+            unsafe { libc::read(r.as_raw_fd(), b.as_mut_ptr().cast(), 1) == 0 }
+        })
+        .collect();
+    (e, shut)
+}
+
+#[test]
+fn the_reader_refuses_granted_with_two_fds_and_closes_both() {
+    // Two fit in the space for one: no truncation, a message of another shape.
+    assert_eq!(granted_with(2), ("rotation answer: not one fd".to_string(), vec![true, true]));
+}
+
+#[test]
+fn the_reader_refuses_a_truncated_answer_and_closes_the_fds_it_was_given() {
+    let (e, shut) = granted_with(3);
+    assert_eq!(e, format!("rotation answer: 1 bytes, flags {:#x}", libc::MSG_CMSG_CLOEXEC | libc::MSG_CTRUNC));
+    assert_eq!(shut, [true, true, true]);
+}
+
+#[test]
+fn the_reader_refuses_an_answer_with_credentials_it_has_no_room_for() {
+    // The one other control message a reader's end can be handed:
+    // SO_PASSCRED's, larger than the space for one fd.
+    let (launcher, reader) = channel().unwrap();
+    let on: libc::c_int = 1;
+    // SAFETY: setsockopt with a local int.
+    let set = unsafe {
+        libc::setsockopt(
+            reader.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PASSCRED,
+            (&on as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as u32,
+        )
+    };
+    assert_eq!(set, 0);
+    send(&launcher, REFUSED, None).unwrap();
+    let e = request(&reader).unwrap_err();
+    assert_eq!(e, format!("rotation answer: 1 bytes, flags {:#x}", libc::MSG_CMSG_CLOEXEC | libc::MSG_CTRUNC));
+}
+
+/// Serializes the tests that make this process's own pidfds, so that one
+/// counts only those another left open.
+static OWN_PIDFDS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// A refusal sent to a reader that set SO_PASSPIDFD (Linux 6.5), an opt-in
+/// request() never makes: its SCM_PIDFD fits in the space for one fd
+/// beside no fd. request()'s answer, and how many pidfds of this process
+/// are open once it has returned; None where the kernel lacks the option.
+fn refused_with_a_pidfd() -> Option<(Result<Option<File>, String>, usize)> {
+    const SO_PASSPIDFD: libc::c_int = 76;
+    let _one = OWN_PIDFDS.lock().unwrap_or_else(|e| e.into_inner());
+    let (launcher, reader) = channel().unwrap();
+    let on: libc::c_int = 1;
+    // SAFETY: setsockopt with a local int.
+    let set = unsafe {
+        libc::setsockopt(
+            reader.as_raw_fd(),
+            libc::SOL_SOCKET,
+            SO_PASSPIDFD,
+            (&on as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as u32,
+        )
+    };
+    if set != 0 {
+        assert_eq!(errno().raw_os_error(), Some(libc::ENOPROTOOPT));
+        return None;
+    }
+    send(&launcher, REFUSED, None).unwrap();
+    let answer = request(&reader);
+    // A pidfd's fdinfo names its process; the sender is this one.
+    let own = format!("Pid:\t{}\n", std::process::id());
+    let open = std::fs::read_dir("/proc/self/fdinfo")
+        .unwrap()
+        .filter_map(|e| std::fs::read_to_string(e.unwrap().path()).ok())
+        .filter(|info| info.contains(&own))
+        .count();
+    Some((answer, open))
+}
+
+#[test]
+fn the_reader_refuses_a_refusal_that_carries_a_control_message_of_another_kind() {
+    // Only SCM_PIDFD reaches the `other` clause (T13-5). Where the kernel
+    // lacks it the test says so by name and judges nothing.
+    let Some((answer, _)) = refused_with_a_pidfd() else {
+        eprintln!("skipped the_reader_refuses_a_refusal_that_carries_a_control_message_of_another_kind: no SO_PASSPIDFD");
+        return;
+    };
+    assert_eq!(answer.unwrap_err(), "rotation answer: not one fd");
+}
+
+#[test]
+fn the_reader_closes_the_pidfd_of_an_answer_it_refuses() {
+    // F14-4: the pidfd the kernel installed is the reader's to close. The
+    // answer is refused for it (T15-5): none arrived would pass vacuously.
+    let Some((answer, open)) = refused_with_a_pidfd() else {
+        eprintln!("skipped the_reader_closes_the_pidfd_of_an_answer_it_refuses: no SO_PASSPIDFD");
+        return;
+    };
+    assert_eq!((answer.unwrap_err(), open), ("rotation answer: not one fd".to_string(), 0));
+}
+
 // ---------------------------------------------------------------- the reader over the real pair
 
 #[test]

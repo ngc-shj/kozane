@@ -31,6 +31,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -123,10 +124,17 @@ class World:
         (pkg2 / "u-boot.bin").write_bytes(b"another u-boot stand-in " * 32)
         rc, out = test_release.run(*test_release.RELEASE, "make", "--keys", str(self.rel_dir / "keys"), "--pkg", str(pkg2),
                                    "--out", str(self.rel_dir / "rel2"), "--kozane-vm", str(self.rel_dir / "kozane-vm"),
-                                   "--allow-dirty", "--release-bin", test_release.SEAMS_BIN)
+                                   "--launcher-record", str(self.rel_dir / "kozane-vm.record"), "--allow-dirty", "--release-bin", test_release.SEAMS_BIN)
         assert rc == 0, out
         rc, out = test_release.attach_proof(self.rel_dir, "rel2")
         assert rc == 0, out
+        # rel's manifest signed again: ML-DSA's signature is hedged, so the
+        # same manifest under another checksum (FB12-4).
+        rc, out = test_release.run(*test_release.make_args(self.rel_dir, "rel-again"))
+        assert rc == 0, out
+        rc, out = test_release.attach_proof(self.rel_dir, "rel-again")
+        assert rc == 0, out
+        assert (self.rel_dir / "rel-again/manifest").read_bytes() == (self.rel_dir / "rel/manifest").read_bytes()
         # A release at a 40-hex commit, as a rebuild attestation names one
         # (D16): `make` names this tree's, which may be dirty.
         rebuilt = self.rel_dir / "rebuilt"
@@ -134,7 +142,7 @@ class World:
         for name in ("keys", "pkg"):
             (rebuilt / name).symlink_to(self.rel_dir / name)
         assert test_release.signed_release(rebuilt, COMMIT)
-        self.releases = {name: self.rel_dir / name for name in ("rel", "rel2")}
+        self.releases = {name: self.rel_dir / name for name in ("rel", "rel2", "rel-again")}
         self.releases["rb"] = rebuilt / "rel"
         self.release_msgs = {name: hashlib.sha256(b"kozane-release-v1\0" + (p / "manifest").read_bytes()
                                                   + (p / "manifest.sig").read_bytes()).digest()
@@ -178,6 +186,8 @@ def ack_sig(d: pathlib.Path, rel: str, key=None, namespace="kozane-release-ack",
 class Case:
     """A monitor state over one fleet and a log directory."""
 
+    tool = None  # MONITOR, as it is when the command runs
+
     def __init__(self, d: pathlib.Path, entries: list, keys_pub=None, policy=None, log=TL.LOG, release_keys=None,
                  checkpoint=None, cosigners=(0, 1, 2), time=TL.TIME):
         self.d = d
@@ -202,7 +212,7 @@ class Case:
             flags += [x for log, path in self.urls.items() for x in ("--log-url", f"{log}=file://{path}")]
             flags += ["--policy", self.policy] if self.policy else []
         try:
-            r = subprocess.run([str(x) for x in (*MONITOR, args[0], "--state", self.state, *args[1:], *flags)],
+            r = subprocess.run([str(x) for x in (*(self.tool or MONITOR), args[0], "--state", self.state, *args[1:], *flags)],
                                cwd=ROOT, capture_output=True, text=True, env=env, timeout=timeout)
         except subprocess.TimeoutExpired:
             return None, f"TIMEOUT after {timeout} s"
@@ -326,9 +336,9 @@ class Gw:
             sigs.append(out)
         return [rec, "--record-sigs", *sigs]
 
-    def reprovision(self, text: str = None, signers=(0, 1), key=None) -> tuple:
+    def reprovision(self, text: str = None, signers=(0, 1), key=None, extra=()) -> tuple:
         rec, *sigs = self.sign(text or record(srk=NEW_SRK, reset=0), *signers)
-        return self.enrol("--reprovision", rec, *sigs, key=key)
+        return self.enrol("--reprovision", rec, *sigs, *extra, key=key)
 
 
 def tail_key(n: int, reset: int, gw: str = "gw1") -> str:
@@ -854,6 +864,12 @@ def case_rotate_with_the_anchor_not_current(d):
                          setup=failed_capture)
 
 
+def case_rotate_with_no_anchor(d):
+    c, g = enrolled(d)
+    before = c.snapshot()
+    return unchanged(c, before, *g.enrol("--rotate", key=AV.Key()), "enrol --rotate: gateway gw1 has no anchor line yet")
+
+
 def case_reprovision_with_an_unexamined_capture(d):
     return enrol_refused(d, "not examined; run first", lambda c, g: g.reprovision(),
                          setup=lambda c, g: g.receive(boot(g.key, 2, AV.RESET_AT_PROVISION + 2, group(bundles()))))
@@ -1054,6 +1070,89 @@ def case_drop_spool_inside_a_line(d):
     inside = f"0:{int(at.split(':')[1]) + 3}"
     return unchanged(c, before, *c.monitor("drop-spool", "gw1", "--to", inside, "--reason", "mid-line"),
                      "is not at the start of a line")
+
+
+def line_below_read(c: Case, first) -> str:
+    """The start of the anchor line, one line start below the read
+    position an anchored gateway's first boot leaves."""
+    raw = AV.capture(first)
+    read = c.gateway("gw1")["spool"]["streams"][0]["read"]
+    assert read == [0, len(raw)], read
+    start = raw.rindex(b"\n", 0, len(raw) - 1) + 1
+    return f"0:{start}"
+
+
+def spool_position_refused(d, command: str, to) -> tuple:
+    """`command --to` a position spool_position refuses (T11-1): the
+    refusal names the read position, the state as it was."""
+    c, g, first = anchored(d)
+    at = f"{g.gen}:{g.offset}"
+    g.receive(boot(g.key, 2, AV.RESET_AT_PROVISION + 3, group(bundles()), tail=0))
+    c.run()
+    to = to(c, first)
+    before = c.snapshot()
+    return unchanged(c, before, *c.monitor(command, "gw1", "--to", to, "--reason", "r"),
+                     f"--to {to} is not in gateway gw1's spool at or past its read position {at}")
+
+
+def case_drop_spool_below_the_read_position(d):
+    return spool_position_refused(d, "drop-spool", line_below_read)
+
+
+def case_drop_spool_an_absent_generation(d):
+    return spool_position_refused(d, "drop-spool", lambda c, first: "1:0")
+
+
+def case_reanchor_below_the_read_position(d):
+    return spool_position_refused(d, "reanchor", line_below_read)
+
+
+def case_reanchor_an_absent_generation(d):
+    return spool_position_refused(d, "reanchor", lambda c, first: "1:0")
+
+
+def case_reanchor_past_the_read_position(d):
+    """--to a line start past the read position: a line the gateway
+    shipped between the boots is passed over, the gap recovered."""
+    c, g, first = anchored(d)
+    g.receive(raw=b"a line between the boots\n")
+    at = f"{g.gen}:{g.offset}"
+    dev = boot(g.key, 2, AV.RESET_AT_PROVISION + 3, group(bundles()), tail=0)
+    g.receive(dev)
+    c.run()
+    rc1, out1 = c.monitor("reanchor", "gw1", "--to", at, "--reason", "recovery")
+    rc2, out2 = c.run()
+    return (rc1 == 0 and f"re-anchored at {at}" in out1 and rc2 == 1 and "CAUSE" not in out2
+            and c.gateway("gw1")["anchor"] == dev.lines[-1].decode(), out1 + out2)
+
+
+def case_drop_spool_at_the_read_position(d):
+    """--to exactly the read position: taken, the cleared log keeps it,
+    nothing dropped, and the gap stands."""
+    c, g, at = not_resuming(d)
+    c.run()
+    read = c.gateway("gw1")["spool"]["streams"][0]["read"]
+    to = f"{read[0]}:{read[1]}"
+    rc1, out1 = c.monitor("drop-spool", "gw1", "--to", to, "--reason", "at the read position")
+    rc2, out2 = c.run()
+    return (rc1 == 0 and f"is read from {to} (was {to})" in out1 and rc2 == 2 and "CAUSE gap - gateway gw1" in out2
+            and c.gateway("gw1")["spool"]["streams"][0]["read"] == read
+            and json.loads(c.snapshot())["cleared"][-1]["drop-spool"]["to"] == read, out1 + out2)
+
+
+def case_spool_file_shorter_than_its_piece(d):
+    """A spool file cut by one byte (T11-6): the run says so, the
+    gateway's spool and the file as they were."""
+    c, g = enrolled(d)
+    g.receive(boot(g.key, 1, AV.RESET_AT_PROVISION + 1, group(bundles()), tail=0))
+    (f,) = (c.state / "spool").rglob("*.seg")
+    f.write_bytes(f.read_bytes()[:-1])
+    before, cut = c.gateway("gw1"), f.read_bytes()
+    rc, out = c.run()
+    after = c.gateway("gw1")
+    return (rc == 2 and f"CAUSE other - gateway gw1: the spool file {f.name} is shorter than its piece" in out
+            and after["anchor"] is None and after["spool"]["streams"] == before["spool"]["streams"]
+            and f.read_bytes() == cut, out)
 
 
 def case_gateway_above_the_head_then_a_new_capture(d):
@@ -2045,6 +2144,38 @@ def case_reanchor_without_a_reason(d):
     return reanchor_refused(d, "reanchor needs a non-empty --reason", reason=())
 
 
+def case_reanchor_an_unenrolled_gateway(d):
+    c, g, first = anchored(d)
+    before = c.snapshot()
+    return unchanged(c, before, *c.monitor("reanchor", "gw2", "--to", f"{g.gen}:{g.offset}", "--reason", "recovery"),
+                     "reanchor: gateway gw2 is not enrolled")
+
+
+def case_reanchor_with_no_anchor(d):
+    c, g = enrolled(d)
+    before = c.snapshot()
+    return unchanged(c, before, *c.monitor("reanchor", "gw1", "--to", "0:0", "--reason", "recovery"),
+                     "reanchor: gateway gw1 has no anchor line yet")
+
+
+def case_reanchor_a_gap_before_the_first_anchor(d):
+    """FB11-3: the first boot after provisioning never captured. drop-spool
+    past it leaves the gap; reanchor's refusal names re-provisioning."""
+    c, g = enrolled(d)
+    g.receive(raw=b"noise\n")
+    at = f"{g.gen}:{g.offset}"
+    g.receive(boot(g.key, 2, AV.RESET_AT_PROVISION + 3, group(bundles()), tail=0))
+    c.run()
+    rc1, out1 = c.monitor("drop-spool", "gw1", "--to", at, "--reason", "past the noise")
+    rc2, out2 = c.run()
+    before = c.snapshot()
+    ok, out3 = unchanged(c, before, *c.monitor("reanchor", "gw1", "--to", at, "--reason", "recovery"),
+                         "reanchor: gateway gw1 has no anchor line yet (nothing verified since its record); a gap "
+                         "before the first anchor is recovered by re-provisioning the node and enrol --reprovision")
+    return (ok and rc1 == 0 and rc2 == 2 and "CAUSE gap - gateway gw1" in out2 and "the first boot after "
+            "provisioning" in out2, out1 + out2 + out3)
+
+
 def case_reanchor_no_signed_checkpoint(d):
     def unsigned(key):
         dev = AV.Device(key, AV.boot_id(2), AV.RESET_AT_PROVISION + 3)
@@ -2268,6 +2399,16 @@ def case_migrate_refuses_held_captures(d):
     return unchanged(c, before, *c.monitor("migrate", "--release", W.releases["rel"]), "M10 captures are held")
 
 
+def case_migrate_a_gateway_not_in_m10s_shape(d):
+    c, g, dev, line = m10_case(d)
+    state = json.loads(c.snapshot())
+    state["gateways"]["gw1"]["seen"] = []
+    (c.state / "state.json").write_text(json.dumps(state, indent=1, sort_keys=True) + "\n")
+    before = c.snapshot()
+    return unchanged(c, before, *c.monitor("migrate", "--release", W.releases["rel"]),
+                     "migrate: gateway gw1 is not in M10's shape")
+
+
 def case_migrate_after_drop_capture(d):
     name = "ab" * 32 + ".cap"
     c, g, dev, line = m10_case(d, captures=[name])
@@ -2442,17 +2583,50 @@ def case_rebuild_sigsum_verify_refusing_alone(d):
     return attestation_refused(d, "the verifiers disagree", extra="echo 'Sigsum proof failed to verify: stub' >&2; exit 1")
 
 
+def case_rebuild_sigsum_verify_usage_error(d):
+    """sigsum-go's exit 2 (a usage error) is no verdict, never a refusal."""
+    return attestation_refused(d, "sigsum-verify did not examine the proof (exit 2)", extra="exit 2")
+
+
+def case_rebuild_sigsum_verify_exit_1_of_no_proof(d):
+    """Exit 1 without a proof failure's message is no verdict either."""
+    return attestation_refused(d, "sigsum-verify did not examine the proof (exit 1): other",
+                               extra="echo other >&2; exit 1")
+
+
 def case_rebuild_mismatch_is_a_finding(d):
     """A mismatch: a finding at once, its leaf accounted, the release's
-    match state still "no" (T72)."""
+    match state never "yes" (T72): "mismatch" while the finding stands
+    (S10-5), "no" once it is cleared."""
     att = attestation(result="mismatch:pcrs")
     c = rebuild_case(d, entries=[(rebuild_message(att), RB_A_SUB)])
     rc1, out1 = c.monitor("receive-attestation", *rebuild_files(c, att))
     rc2, out2 = c.run()
     status = match_state(c)
+    found = [line.split()[1] for line in out2.splitlines() if line.startswith("FINDING ") and " mismatch: " in line]
+    rc3, out3 = c.monitor("clear", found[0], "--reason", "investigated") if found else (1, "no finding")
+    rc4, cleared = c.monitor("status", "gw1")
     return (rc1 == 1 and "mismatch: rebuilder a rebuilt release" in out1 and "result=mismatch:pcrs" in out1 and rc2 == 1
-            and "mismatch: rebuilder a" in out2 and "unaccounted" not in out2 and "match=no" in status,
-            out1 + out2 + status)
+            and "mismatch: rebuilder a" in out2 and "unaccounted" not in out2 and "match=mismatch" in status
+            and rc3 == 0 and rc4 == 0 and "match=no" in cleared, out1 + out2 + status + out3 + cleared)
+
+
+def case_status_mismatch_beside_a_match(d):
+    """S10-5: rebuilder a matches, rebuilder b's mismatch stands: the
+    release is exported match=mismatch, not yes, until b's finding is
+    cleared."""
+    att_a, att_b = attestation(), attestation(result="mismatch:pcrs")
+    c = rebuild_case(d, entries=[(rebuild_message(att_a), RB_A_SUB), (rebuild_message(att_b, RB_B), RB_B_SUB)],
+                     rebuilders=(("a", RB_A, RB_A_SUB), ("b", RB_B, RB_B_SUB)))
+    rc1, out1 = c.monitor("receive-attestation", *rebuild_files(c, att_a))
+    rc2, out2 = c.monitor("receive-attestation", *rebuild_files(c, att_b, signer=RB_B, submitter=RB_B_SUB))
+    disputed = match_state(c)
+    found = [line.split()[1] for line in out2.splitlines()
+             if line.startswith("FINDING ") and " mismatch: rebuilder b" in line]
+    rc3, out3 = c.monitor("clear", found[0], "--reason", "b's build host was broken") if found else (1, "no finding")
+    rc4, out4 = c.monitor("status", "gw1")
+    return (rc1 == 0 and rc2 == 1 and "match=mismatch" in disputed and "match=yes" not in disputed and rc3 == 0
+            and rc4 == 0 and "match=yes" in out4, out1 + out2 + disputed + out3 + out4)
 
 
 def unrebuilt_case(d, after: int) -> tuple:
@@ -2835,7 +3009,11 @@ def case_one_gateways_hung_verification_leaves_the_other_verified(d):
     """A stub audit-verify that hangs on gw1's key alone: gw1 spends its
     share of the deadline, gw2 is verified on its own. gw2's verification
     is real: its share is 20 s (4 s took longer on the monitor host, C8
-    leg 8)."""
+    leg 8). It stays real because the run takes gw2's anchor, status and
+    floor from audit-verify's whole report, which a stub exiting at once
+    would have to forge. So the case assumes a host that verifies one
+    boot within 20 s: under heavier load (a full self-test beside it) a
+    spool-timeout for gw2 is the load's, not a regression."""
     c, g1, g2 = two_gateways(d)
     stub = d / "audit-verify-stub"
     stub.write_text("#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in */audit.pub) grep -q " + g1.key.pub.strip()
@@ -4154,6 +4332,742 @@ def case_replay_a_record_whose_url_is_of_no_log(d):
     return meta_refused(d, lambda meta: meta.update(urls={"../../x": "http://log.example"}))
 
 
+# --- review 12: enrol --reprovision keeps the new TPM's first boot (FB12-1) --
+
+
+def new_tpm(g: Gw, n: int = 2, reset: int = 1, key=None):
+    """A boot of the re-provisioned TPM: record(srk=NEW_SRK, reset=0)'s
+    first at reset 1."""
+    return boot(key or g.key, n, reset, group(bundles()), tail=0, srk=NEW_SRK)
+
+
+def reprovisioned_after(d, make, tail: int = 0, firmware: bool = True) -> dict:
+    """An anchored gateway whose old TPM printed `tail` unsigned lines past
+    the anchor, then the new TPM's boots `make(g)`, received and run before
+    `enrol --reprovision`, and a run after it."""
+    c, g, first = anchored(d)
+    devs = make(g)
+    first.events(tail)
+    raw = AV.capture(raw=first.lines[len(first.lines) - tail:]) if tail else b""
+    raw += AV.capture(*devs) if firmware else AV.capture(raw=[line for dev in devs for line in dev.lines])
+    seq0 = [0, g.offset + raw.index(devs[0].lines[0] + b"\r")]
+    g.receive(raw=raw)
+    rc1, out1 = c.run()
+    read, held = streams(c)[0]["read"], c.spool()
+    rc2, out2 = g.reprovision()
+    kept, spool = streams(c), c.spool()
+    rc3, out3 = c.run()
+    return {"c": c, "devs": devs, "read": read, "seq0": seq0, "held": held, "kept": kept, "spool": spool,
+            "rcs": (rc1, rc2, rc3), "gap": "CAUSE gap - gateway gw1" in out1, "out": out1 + out2 + out3, "after": out3}
+
+
+def verified_from_the_record(r: dict, causes: str = "") -> tuple:
+    """The run after the enrol verified the new TPM's boots from the record:
+    its anchor is their last line, the discontinuity its only finding."""
+    gw = r["c"].gateway("gw1")
+    found = [line for line in r["after"].splitlines() if line.startswith("FINDING")]
+    return (r["rcs"] == (2, 0, 1) and r["gap"] and len(found) == 1 and "discontinuity" in found[0]
+            and [line for line in r["after"].splitlines() if line.startswith("CAUSE")] == ([causes] if causes else [])
+            and gw["record"] is None and gw["anchor"] == r["devs"][-1].lines[-1].decode(), r["out"])
+
+
+def case_reprovision_keeps_the_first_boot_received_before_it(d):
+    """FB12-1: the first boot was received, and a run said gap, before the
+    enrol: the spool is kept from its seq 0 (T13-4: past the old read
+    position, which held the old TPM's lines), and the next run verifies it
+    from the record."""
+    r = reprovisioned_after(d, lambda g: [new_tpm(g)], tail=2)
+    ok, out = verified_from_the_record(r)
+    return ok and r["kept"][0]["read"] == r["seq0"] and r["seq0"] > r["read"], out + json.dumps(r["kept"])
+
+
+def case_reprovision_keeps_a_first_boot_at_the_read_position(d):
+    r = reprovisioned_after(d, lambda g: [new_tpm(g)], firmware=False)
+    ok, out = verified_from_the_record(r)
+    return ok and r["kept"][0]["read"] == r["read"], out
+
+
+def case_reprovision_keeps_the_first_of_two_new_boots(d):
+    r = reprovisioned_after(d, lambda g: [new_tpm(g), new_tpm(g, 3, 2)])
+    return verified_from_the_record(r, f"CAUSE unverified-tail {tail_key(3, 2)} gateway gw1: a boot ended, and no signed "
+                                       f"checkpoint covers its end; the next boot is {tail_key(3, 2)}")
+
+
+def case_reprovision_discards_a_first_boot_under_another_key(d):
+    r = reprovisioned_after(d, lambda g: [new_tpm(g, key=AV.Key())])
+    return r["rcs"][:2] == (2, 0) and not r["kept"] and not r["spool"], r["out"]
+
+
+def unreadable(d) -> tuple:
+    """An anchored gateway whose spool lost the file of its last piece."""
+    c, g, first = anchored(d)
+    g.receive(new_tpm(g))
+    c.run()
+    (c.state / "spool/gw1" / streams(c)[0]["gens"][-1]["pieces"][-1]["file"]).unlink()
+    return c, g
+
+
+def case_reprovision_with_an_unreadable_spool(d):
+    c, g = unreadable(d)
+    before, held = c.snapshot(), c.spool()
+    ok, out = unchanged(c, before, *g.reprovision(), "enrol --reprovision: the spool cannot be read to find the new "
+                                                     "TPM's first boot (the spool: ")
+    return ok and c.spool() == held and "(--discard-spool --reason TEXT gives it up)" in out, out
+
+
+def case_reprovision_with_a_conflict_holding_the_first_boot(d):
+    c, g, first = anchored(d)
+    at, raw = g.offset, AV.capture(new_tpm(g))
+    g.receive(raw=raw)
+    c.run()
+    g.send(forged(raw), offset=at)
+    c.run()
+    before = c.snapshot()
+    ok, out = unchanged(c, before, *g.reprovision(), "enrol --reprovision: gateway gw1 has 2 spool streams, and one "
+                                                     "holds the new TPM's first boot; clear the conflict first")
+    return ok and len(streams(c)) == 2, out
+
+
+# --- review 13: enrol --reprovision's ways out (F13-2, F13-3, T13-3, T13-4) --
+
+
+def case_reprovision_discards_an_unreadable_spool_given_up(d):
+    """F13-2: `--discard-spool --reason` gives up a spool that cannot be
+    read: discarded as before the keep, the reason in the cleared log."""
+    c, g = unreadable(d)
+    was = streams(c)
+    rc, out = g.reprovision(extra=("--discard-spool", "--reason", "the spool disk lost a file"))
+    gone = json.loads(c.snapshot())["cleared"][-1:]
+    want = [{"id": f"gw1@reprovision:{NEW_SRK.hex()}", "time": NOW, "reason": "the spool disk lost a file",
+             "discard-spool": {"gateway": "gw1", "unreadable": gone[0]["discard-spool"]["unreadable"] if gone else None,
+                               "streams": [{"id": s["id"], "read": s["read"]} for s in was]}}]
+    return (rc == 0 and "discontinuity" in out and streams(c) == [] and c.spool() == {} and gone == want
+            and gone[0]["discard-spool"]["unreadable"].startswith("the spool: "), out + json.dumps(gone))
+
+
+def case_reprovision_discard_spool_of_a_readable_spool(d):
+    c, g, first = anchored(d)
+    before = c.snapshot()
+    return unchanged(c, before, *g.reprovision(extra=("--discard-spool", "--reason", "x")),
+                     "enrol --reprovision --discard-spool: the spool can be read; it is not given up by hand")
+
+
+def case_reprovision_discard_spool_without_a_reason(d):
+    c, g = unreadable(d)
+    before = c.snapshot()
+    return unchanged(c, before, *g.reprovision(extra=("--discard-spool", "--reason", " ")),
+                     "enrol --discard-spool needs a non-empty --reason")
+
+
+def case_discard_spool_without_reprovision(d):
+    c, g = unreadable(d)
+    before = c.snapshot()
+    return unchanged(c, before, *g.enrol("--rotate", "--discard-spool", "--reason", "x"),
+                     "enrol --discard-spool goes with --reprovision")
+
+
+def case_reprovision_with_a_conflict_begun_behind_the_read_position(d):
+    """F13-2: a candidate of another nonce, past the read position, holds
+    nothing there: the conflict is named, not an unreadable spool."""
+    c, g, dev = gen_case(d)
+    c.run()
+    g.send(b"audit: x seq=9\n", gen=1, nonce=NONCE2, offset=streams(c)[0]["read"][1] + 50)
+    c.run()
+    before = c.snapshot()
+    ok, out = unchanged(c, before, *g.reprovision(), "enrol --reprovision: gateway gw1 has 2 spool streams, and one "
+                                                     "cannot be read from the read position (the spool has a hole")
+    return ok and "clear the conflict first" in out and streams(c)[1]["behind"], out
+
+
+def case_reprovision_discards_a_conflict_without_the_first_boot(d):
+    """T13-3: two streams, neither holding the record's first boot: the
+    spool goes, as before the keep."""
+    c, g, first = anchored(d)
+    g.send(forged(AV.capture(first)), offset=0)
+    c.run()
+    was = streams(c)
+    rc, out = g.reprovision()
+    return len(was) == 2 and rc == 0 and "discontinuity" in out and streams(c) == [] and c.spool() == {}, out
+
+
+def waiting_first_boot(d) -> tuple:
+    """The new TPM's first boot received up to its ready checkpoint, not
+    including it, and run: (case, gateway, its device, the rest)."""
+    c, g, first = anchored(d)
+    dev = new_tpm(g)
+    at = next(i for i, line in enumerate(dev.lines) if line.startswith(b"audit: checkpoint srk="))
+    raw = AV.capture(dev)
+    cut = raw.index(dev.lines[at])
+    g.receive(raw=raw[:cut])
+    c.run()
+    return c, g, dev, raw[cut:]
+
+
+def case_reprovision_before_the_first_checkpoint_arrived(d):
+    """F13-3: a boot whose seq 0 arrived but no signed checkpoint after it
+    may be the record's first: refused, nothing discarded."""
+    c, g, dev, rest = waiting_first_boot(d)
+    before, held = c.snapshot(), c.spool()
+    ok, out = unchanged(c, before, *g.reprovision(), "enrol --reprovision: gateway gw1: a boot began whose first "
+                                                     "checkpoint has not arrived (nothing was discarded); if it may be "
+                                                     "the new TPM's first boot, run again once that checkpoint has")
+    return ok and c.spool() == held, out
+
+
+def case_reprovision_once_the_first_checkpoint_arrived(d):
+    c, g, dev, rest = waiting_first_boot(d)
+    g.receive(raw=rest)
+    rc1, out1 = c.run()
+    rc2, out2 = g.reprovision()
+    kept = streams(c)
+    rc3, out3 = c.run()
+    return (rc2 == 0 and len(kept) == 1 and rc3 == 1 and c.gateway("gw1")["anchor"] == dev.lines[-1].decode(),
+            out1 + out2 + out3)
+
+
+def case_reprovision_keeps_a_first_boot_of_a_later_generation(d):
+    """T13-4: the old TPM's lines in generation 0, the new TPM's first boot
+    in generation 1: kept from its seq 0, generation 0's pieces gone."""
+    c, g, first = anchored(d)
+    first.events(2)
+    g.receive(raw=AV.capture(raw=first.lines[-2:]))
+    old = set(c.spool())
+    dev = new_tpm(g)
+    header, raw = g.rotate(NONCE1), AV.capture(dev)
+    g.send(header + raw)
+    c.run()
+    read = streams(c)[0]["read"]
+    rc, out = g.reprovision()
+    kept = streams(c)
+    rc2, out2 = c.run()
+    want = [1, len(header) + raw.index(dev.lines[0] + b"\r")]
+    return (rc == 0 and len(kept) == 1 and kept[0]["read"] == want and want > read
+            and [e["gen"] for e in kept[0]["gens"]] == [1] and not old & set(c.spool()) and rc2 == 1
+            and c.gateway("gw1")["anchor"] == dev.lines[-1].decode(), out + out2 + json.dumps(kept))
+
+
+def case_reprovision_discards_an_old_srk_boot_otherwise_the_first(d):
+    """T13-4: a boot on the old TPM with the record's reset + 1 and restart
+    0, signed under --pub, is not the new TPM's first boot."""
+    r = reprovisioned_after(d, lambda g: [boot(g.key, 2, 1, group(bundles()), tail=0, srk=AV.SRK)])
+    return r["rcs"][1] == 0 and not r["kept"] and not r["spool"], r["out"]
+
+
+# --- review 14: a boot that cannot sign; an unreadable stream (F14-1, F14-2) --
+
+
+# auditkey's boot errors, from CODE_BASE up, sign nothing that boot;
+# audit-core's reasons below it may still be followed by a signed
+# checkpoint.
+CODE_BASE = int(re.search(r"^pub const CODE_BASE: u32 = (0x[0-9a-f]+);$",
+                          (ROOT / "crates/auditkey-core/src/lib.rs").read_text(), re.M)[1], 16)
+BAD_MAGIC = CODE_BASE | 1
+PENDING, REFUSED, BAD_REPLY = (int(re.search(rf"^pub const REASON_{name}: u32 = (\d+);$",
+                                             (ROOT / "crates/audit-core/src/lib.rs").read_text(), re.M)[1])
+                               for name in ("PENDING", "REFUSED", "BAD_REPLY"))
+
+
+def old_boot(d, checkpoint) -> tuple:
+    """An anchored gateway, then a boot on the old TPM (its auditkey the
+    reason to re-provision) whose lines end with `checkpoint(dev)`, if
+    any, received and run: (case, gateway)."""
+    c, g, first = anchored(d)
+    dev = AV.Device(g.key, AV.boot_id(2), AV.RESET_AT_PROVISION + 2)
+    dev.line("audit: ready")
+    dev.events(2)
+    if checkpoint:
+        checkpoint(dev)
+        dev.events(2)
+    g.receive(dev)
+    c.run()
+    return c, g
+
+
+def case_reprovision_after_an_old_boot_whose_auditkey_could_not_sign(d):
+    """F14-1: its unsigned checkpoint says it never signs, so it is not the
+    new TPM's first boot: the spool goes."""
+    c, g = old_boot(d, lambda dev: dev.unsigned(BAD_MAGIC))
+    rc, out = g.reprovision()
+    return rc == 0 and "discontinuity" in out and streams(c) == [] and c.spool() == {}, out
+
+
+def case_reprovision_after_an_old_boot_unsigned_at_code_base(d):
+    c, g = old_boot(d, lambda dev: dev.unsigned(CODE_BASE))
+    rc, out = g.reprovision()
+    return rc == 0 and streams(c) == [] and c.spool() == {}, out
+
+
+def old_boot_waiting(d, checkpoint) -> tuple:
+    """`old_boot`'s boot may still be the new TPM's: refused, naming both
+    ways on."""
+    c, g = old_boot(d, checkpoint)
+    before, held = c.snapshot(), c.spool()
+    ok, out = unchanged(c, before, *g.reprovision(), "enrol --reprovision: gateway gw1: a boot began whose first "
+                                                     "checkpoint has not arrived (nothing was discarded); if it may be "
+                                                     "the new TPM's first boot, run again once that checkpoint has; "
+                                                     "otherwise start the node on the new TPM, receive and run its "
+                                                     "capture, then enrol again")
+    return ok and c.spool() == held, out
+
+
+def case_reprovision_after_an_old_boot_with_no_checkpoint(d):
+    """F14-1: a boot with no checkpoint line yet may still be the new
+    TPM's."""
+    return old_boot_waiting(d, None)
+
+
+def case_reprovision_after_an_old_boot_unsigned_refused(d):
+    """F15-2: `tpm` refused a quote; auditkey may sign the next one."""
+    return old_boot_waiting(d, lambda dev: dev.unsigned(REFUSED))
+
+
+def case_reprovision_after_an_old_boot_unsigned_bad_reply(d):
+    return old_boot_waiting(d, lambda dev: dev.unsigned(BAD_REPLY))
+
+
+def case_reprovision_after_an_old_boot_unsigned_below_code_base(d):
+    return old_boot_waiting(d, lambda dev: dev.unsigned(CODE_BASE - 1))
+
+
+def case_reprovision_without_auditkey_core_source(d):
+    """F15-2: CODE_BASE is read from crates/auditkey-core, not copied; a
+    tree without it refuses enrol --reprovision by name, and nothing
+    else needs it."""
+    tree = d / "tree"
+    (tree / "tools").mkdir(parents=True)
+    for p in (ROOT / "tools").iterdir():
+        if p.is_file():
+            shutil.copyfile(p, tree / "tools" / p.name)
+    shutil.copytree(ROOT / "crates", tree / "crates",
+                    ignore=lambda at, names: [n for n in names if n in ("auditkey-core", "__fuzz__", "target")])
+    c, g = old_boot(d, lambda dev: dev.unsigned(BAD_MAGIC))
+    c.tool = [sys.executable, "-B", str(tree / "tools/sigsum-monitor")]
+    rc0, out0 = c.run()
+    before, held = c.snapshot(), c.spool()
+    ok, out = unchanged(c, before, *g.reprovision(), "enrol --reprovision: auditkey-core's CODE_BASE cannot be read")
+    return rc0 == 0 and ok and c.spool() == held, out0 + out
+
+
+def case_reprovision_after_a_first_boot_whose_checkpoint_is_pending(d):
+    """A checkpoint due before auditkey's notification is unsigned, and
+    the boot signs later: the new TPM's first boot may be that one."""
+    c, g, first = anchored(d)
+    dev = AV.Device(g.key, AV.boot_id(2), AV.RESET_AT_PROVISION + 1, srk=NEW_SRK)
+    dev.line("audit: ready")
+    dev.unsigned(PENDING)
+    dev.events(2)
+    g.receive(dev)
+    c.run()
+    before, held = c.snapshot(), c.spool()
+    ok, out = unchanged(c, before, *g.reprovision(), "enrol --reprovision: gateway gw1: a boot began whose first "
+                                                     "checkpoint has not arrived")
+    return ok and c.spool() == held, out
+
+
+def gapped_at_the_read_position(d) -> tuple:
+    """An anchored gateway whose one stream begins past its read position:
+    a hole no command leaves, so the state is given it by hand."""
+    c, g, first = anchored(d)
+    g.receive(new_tpm(g))
+    c.run()
+    state = json.loads(c.snapshot())
+    s = state["gateways"]["gw1"]["spool"]["streams"][0]
+    s["gens"][0]["start"] = s["read"][1] + 1
+    (c.state / "state.json").write_text(json.dumps(state, indent=1, sort_keys=True) + "\n")
+    return c, g
+
+
+def case_reprovision_with_one_stream_gapped_at_the_read_position(d):
+    """F14-2: one stream has no conflict to clear: --discard-spool is named."""
+    c, g = gapped_at_the_read_position(d)
+    before = c.snapshot()
+    ok, out = unchanged(c, before, *g.reprovision(), "enrol --reprovision: the spool cannot be read to find the new "
+                                                     "TPM's first boot (the spool has a hole")
+    return ok and "(--discard-spool --reason TEXT gives it up)" in out, out
+
+
+def case_reprovision_gives_up_one_stream_gapped_at_the_read_position(d):
+    c, g = gapped_at_the_read_position(d)
+    rc, out = g.reprovision(extra=("--discard-spool", "--reason", "a hole at the read position"))
+    gone = json.loads(c.snapshot())["cleared"][-1:]
+    return (rc == 0 and streams(c) == [] and c.spool() == {} and len(gone) == 1
+            and gone[0]["reason"] == "a hole at the read position"
+            and gone[0]["discard-spool"]["unreadable"].startswith("the spool has a hole"), out + json.dumps(gone))
+
+
+def case_reprovision_with_a_conflict_one_stream_of_which_lost_a_piece(d):
+    """F14-2: with two streams, a stream unreadable for a lost piece (no
+    gap) is the conflict's to clear: --discard-spool gives up nothing."""
+    c, g, first = anchored(d)
+    at, raw = g.offset, AV.capture(new_tpm(g))
+    g.receive(raw=raw)
+    c.run()
+    g.send(forged(raw), offset=at)
+    c.run()
+    (c.state / "spool/gw1" / streams(c)[1]["gens"][-1]["pieces"][-1]["file"]).unlink()
+    before = c.snapshot()
+    ok, out = unchanged(c, before, *g.reprovision(extra=("--discard-spool", "--reason", "x")),
+                        "enrol --reprovision: gateway gw1 has 2 spool streams, and one cannot be read from the read "
+                        "position (the spool: ")
+    return ok and "clear the conflict first" in out and len(streams(c)) == 2, out
+
+
+# --- review 13: migrate keeps one checksum per manifest (S13-2) -------------
+
+
+def migrate_acks(d, rels: tuple) -> tuple:
+    """migrate of an M10 state that acked `rels`, each given --release."""
+    c, g, dev, line = m10_case(d)
+    state = json.loads(c.snapshot())
+    state["acks"] = [checksum(W.release_msgs[rel]) for rel in rels]
+    (c.state / "state.json").write_text(json.dumps(state, indent=1, sort_keys=True) + "\n")
+    before = c.snapshot()
+    return c, before, c.monitor("migrate", "--release", *(W.releases[rel] for rel in rels))
+
+
+def case_migrate_two_acks_of_one_manifest(d):
+    c, before, (rc, out) = migrate_acks(d, ("rel", "rel-again"))
+    return unchanged(c, before, rc, out, f"migrate: acked checksums {checksum(W.release_msgs['rel'])} and "
+                                         f"{checksum(W.release_msgs['rel-again'])} are one manifest "
+                                         f"(manifest_sha256={manifest_of('rel')}) signed twice")
+
+
+def case_migrate_two_acks_of_two_manifests(d):
+    c, before, (rc, out) = migrate_acks(d, ("rel", "rel2"))
+    return rc == 0 and sorted(json.loads(c.snapshot())["releases"]) == sorted(
+        checksum(W.release_msgs[rel]) for rel in ("rel", "rel2")), out
+
+
+# --- review 12: init's refusals (FB12-2, TB12-4) ----------------------------
+
+
+EMPTY_ROOT = hashlib.sha256(b"").hexdigest()
+
+
+def init_with(d, *extra, release_keys=None, fleets=None) -> tuple:
+    """init_again with every option given: `fleets` as (NAME, KEYS_PUB)
+    pairs, then `extra`."""
+    c = Case(d, bundles())
+    shutil.rmtree(c.state)
+    given = [x for name, keys in fleets or [("f1", W.keys_pub)] for x in ("--fleet", name, keys, c.ledger)]
+    rc, out = c.monitor("init", "--release-keys", release_keys or W.rel_dir / "keys", "--ack-signers", W.signers,
+                        "--record-keys", W.record_keys, "--roster-sha256", W.roster_sha256, *given, *extra)
+    return c, rc, out
+
+
+def init_with_refused(d, needle, *extra, **kw) -> tuple:
+    c, rc, out = init_with(d, *extra, **kw)
+    return rc == 2 and needle in out and not os.path.lexists(c.state) and not os.path.lexists(c.d / "state.init"), out
+
+
+def keys_without(d, keys: pathlib.Path, name: str) -> pathlib.Path:
+    copy = d / f"keys-without-{name}"
+    shutil.copytree(keys, copy)
+    (copy / name).unlink()
+    return copy
+
+
+def case_init_refuses_a_checkpoint_of_no_policy_log(d):
+    return init_with_refused(d, f"--checkpoint: log {LOG2.pub.hex()} is not a log of the trust policy",
+                             "--checkpoint", f"{LOG2.pub.hex()}=0:{EMPTY_ROOT}")
+
+
+def case_init_refuses_a_log_checkpointed_twice(d):
+    return init_with_refused(d, f"--checkpoint: log {TL.LOG.pub.hex()} is given twice",
+                             "--checkpoint", f"{TL.LOG.pub.hex()}=0:{EMPTY_ROOT}",
+                             "--checkpoint", f"{TL.LOG.pub.hex()}=0:{EMPTY_ROOT}")
+
+
+def case_init_refuses_size_0_with_another_root(d):
+    return init_with_refused(d, f"--checkpoint: log {TL.LOG.pub.hex()}: size 0 is the empty tree, whose root is "
+                                f"{EMPTY_ROOT}", "--checkpoint", f"{TL.LOG.pub.hex()}=0:{'11' * 32}")
+
+
+def case_init_takes_size_0_with_the_empty_root(d):
+    c, rc, out = init_with(d, "--checkpoint", f"{TL.LOG.pub.hex()}=0:{EMPTY_ROOT}")
+    rc2, out2 = c.run() if rc == 0 else (rc, "")
+    return rc == 0 and rc2 == 0 and '"size": 2' in c.snapshot().decode(), out + out2
+
+
+def case_init_refuses_release_keys_without_the_submitter_key(d):
+    return init_with_refused(d, "--release-keys has no sigsum-submitter.pub",
+                             release_keys=keys_without(d, W.rel_dir / "keys", "sigsum-submitter.pub"))
+
+
+def case_init_refuses_fleet_keys_without_the_submitter_key(d):
+    keys = keys_without(d, W.keys_pub, "sigsum-submitter.pub")
+    return init_with_refused(d, f"--fleet f1: {keys} has no sigsum-submitter.pub", fleets=[("f1", keys)])
+
+
+def case_init_refuses_release_keys_without_ed25519(d):
+    return init_with_refused(d, "--release-keys has no ed25519.pub",
+                             release_keys=keys_without(d, W.rel_dir / "keys", "ed25519.pub"))
+
+
+def case_init_refuses_release_keys_without_ml_dsa(d):
+    return init_with_refused(d, "--release-keys has no ml-dsa-65.pub",
+                             release_keys=keys_without(d, W.rel_dir / "keys", "ml-dsa-65.pub"))
+
+
+def case_init_refuses_duplicate_fleet_names(d):
+    return init_with_refused(d, "init needs --fleet NAME KEYS_PUB LEDGER, names distinct identifiers",
+                             fleets=[("f1", W.keys_pub), ("f1", W.keys_retired)])
+
+
+def case_init_refuses_a_fleet_name_not_an_identifier(d):
+    return init_with_refused(d, "init needs --fleet NAME KEYS_PUB LEDGER, names distinct identifiers",
+                             fleets=[("f-1", W.keys_pub)])
+
+
+def case_init_refuses_an_existing_state(d):
+    c = Case(d, bundles())
+    before = c.snapshot()
+    rc, out = c.monitor("init", "--release-keys", W.rel_dir / "keys", "--ack-signers", W.signers, "--record-keys",
+                        W.record_keys, "--roster-sha256", W.roster_sha256, "--fleet", "f1", W.keys_pub, c.ledger)
+    ok, out = unchanged(c, before, rc, out, f"the monitor state {c.state} already exists")
+    return ok and not os.path.lexists(c.d / "state.init"), out
+
+
+def case_init_refuses_after_an_interrupted_init(d):
+    c = Case(d, bundles())
+    shutil.rmtree(c.state)
+    (c.d / "state.init").mkdir()
+    (c.d / "state.init/left").write_text("by the interrupted init\n")
+    rc, out = c.monitor("init", "--release-keys", W.rel_dir / "keys", "--ack-signers", W.signers, "--record-keys",
+                        W.record_keys, "--roster-sha256", W.roster_sha256, "--fleet", "f1", W.keys_pub, c.ledger)
+    return (rc == 2 and f"{c.d / 'state.init'} exists (an interrupted init); remove it" in out
+            and not os.path.lexists(c.state) and (c.d / "state.init/left").exists(), out)
+
+
+# --- review 12: ack, enrol-rebuilder, receive-attestation (FB12-4, FS12-1,
+# TB12-2, TB12-4) ---
+
+
+def case_ack_a_manifest_acked_under_another_checksum(d):
+    """FB12-4: rel-again is rel's manifest signed again: another checksum
+    of one manifest would leave an attestation's release ambiguous."""
+    c = Case(d, bundles())
+    rc1, out1 = c.monitor("ack", W.releases["rel"], ack_sig(d, "rel"))
+    before = c.snapshot()
+    ok, out2 = unchanged(c, before, *c.monitor("ack", W.releases["rel-again"], ack_sig(d, "rel-again", name="again.sig")),
+                         f"ack: manifest_sha256={manifest_of('rel')} is acked already, as release "
+                         f"{checksum(W.release_msgs['rel'])}")
+    return ok and rc1 == 0, out1 + out2
+
+
+def case_ack_the_same_release_again_and_another_manifest(d):
+    c = Case(d, bundles())
+    runs = [c.monitor("ack", W.releases[rel], ack_sig(d, rel, name=f"{i}.sig")) for i, rel in enumerate(("rel", "rel", "rel2"))]
+    acks = json.loads(c.snapshot())["acks"]
+    return (all(rc == 0 for rc, _ in runs) and acks == [checksum(W.release_msgs[rel]) for rel in ("rel", "rel2")],
+            "".join(out for _, out in runs))
+
+
+def case_enrol_rebuilder_a_bad_name(d):
+    c = rebuild_case(d, rebuilders=())
+    before = c.snapshot()
+    return unchanged(c, before, *enrol_rebuilder(c, "Bad.Name", RB_A, RB_A_SUB),
+                     "enrol-rebuilder: name 'Bad.Name' is not [a-z0-9_-]+")
+
+
+def case_enrol_rebuilder_a_name_enrolled_before(d):
+    """Fresh keys under a name enrolled once: refused, the first kept."""
+    c = rebuild_case(d)
+    before = c.snapshot()
+    return unchanged(c, before, *enrol_rebuilder(c, "a", RB_B, RB_B_SUB), "enrol-rebuilder: rebuilder a is already enrolled")
+
+
+def release_stub(c: Case, then: str) -> pathlib.Path:
+    """`--release-bin` to the seams build, its check-rebuild-sig replaced."""
+    stub = c.d / "release-stub"
+    stub.write_text(f'#!/bin/sh\ncase "$1" in check-rebuild-sig) {then};; *) exec {test_release.SEAMS_BIN} "$@";; esac\n')
+    stub.chmod(0o755)
+    return stub
+
+
+def rebuild_sig_unexamined(d, then: str, needle: str) -> tuple:
+    """FS12-1: check-rebuild-sig ending otherwise than in its own does-not-
+    verify outcome examined nothing: refused, never `no key verifies`."""
+    c = rebuild_case(d)
+    files = rebuild_files(c, attestation())
+    before = c.snapshot()
+    return unchanged(c, before, *c.monitor("receive-attestation", *files, "--release-bin", release_stub(c, then),
+                                           "--policy-bin", W.policy_bin, "--now", NOW, seams=False), needle)
+
+
+def case_rebuild_check_rebuild_sig_usage_error(d):
+    return rebuild_sig_unexamined(d, "echo usage >&2; exit 2",
+                                  "receive-attestation: check-rebuild-sig did not examine the attestation (exit 2: usage)")
+
+
+def case_rebuild_check_rebuild_sig_exit_1_of_no_verdict(d):
+    return rebuild_sig_unexamined(d, "echo 'release: the attestation signature is 63 bytes, not 64' >&2; exit 1",
+                                  "receive-attestation: check-rebuild-sig did not examine the attestation (exit 1: "
+                                  "release: the attestation signature is 63 bytes, not 64)")
+
+
+def case_rebuild_check_rebuild_sig_not_run(d):
+    """T13-6: check-rebuild-sig that cannot be run (the release binary lost
+    its exec bit after --build-info) examined nothing."""
+    c = rebuild_case(d)
+    files = rebuild_files(c, attestation())
+    stub = c.d / "release-once"
+    stub.write_text(f'#!/bin/sh\ncase "$1" in --build-info) chmod -x "$0";; esac\nexec {test_release.SEAMS_BIN} "$@"\n')
+    stub.chmod(0o755)
+    before = c.snapshot()
+    return unchanged(c, before, *c.monitor("receive-attestation", *files, "--release-bin", stub, "--policy-bin",
+                                           W.policy_bin, "--now", NOW, seams=False),
+                     "receive-attestation: check-rebuild-sig did not examine the attestation ([Errno 13]")
+
+
+def case_rebuild_attributed_to_the_second_rebuilder(d):
+    """T13-6: an attestation signed by the second enrolled rebuilder: the
+    first's key refuses it, and it is b's."""
+    att = attestation()
+    c = rebuild_case(d, entries=[(rebuild_message(att, RB_B), RB_B_SUB)],
+                     rebuilders=(("a", RB_A, RB_A_SUB), ("b", RB_B, RB_B_SUB)))
+    rc, out = c.monitor("receive-attestation", *rebuild_files(c, att, signer=RB_B, submitter=RB_B_SUB))
+    return (rc == 0 and "from rebuilder b for release" in out
+            and [x["rebuilder"] for x in json.loads(c.snapshot())["attestations"]] == ["b"], out)
+
+
+def case_rebuild_attestation_received_again_after_a_clear(d):
+    """TB12-2: an attestation received again, its finding cleared: nothing
+    changes, and the finding is not raised again."""
+    c = rebuild_case(d)
+    files = rebuild_files(c, attestation(ct="fail"))
+    rc1, out1 = c.monitor("receive-attestation", *files)
+    found = [line.split()[1] for line in out1.splitlines() if line.startswith("FINDING ")]
+    rc2, out2 = c.monitor("clear", found[0], "--reason", "its ct host was broken") if found else (1, "no finding")
+    before = c.snapshot()
+    rc3, out3 = c.monitor("receive-attestation", *files)
+    return (rc1 == 1 and rc2 == 0 and rc3 == 0 and "was received before; nothing changed" in out3 and "FINDING" not in out3
+            and c.snapshot() == before, out1 + out2 + out3)
+
+
+READ_BOUNDS = (4096, 64, 64 << 10)
+
+
+def bounded(d, which: int, extra: int) -> tuple:
+    """receive-attestation with file `which` (the attestation, its
+    signature, its proof) grown to its bound plus `extra` bytes: (whether
+    the state is unchanged, the read refusal's text for that file, the
+    output)."""
+    c = rebuild_case(d)
+    files = rebuild_files(c, attestation())
+    data = files[which].read_bytes()
+    files[which].write_bytes(data + b"\n" * (READ_BOUNDS[which] + extra - len(data)))
+    before = c.snapshot()
+    rc, out = c.monitor("receive-attestation", *files)
+    return rc == 2 and c.snapshot() == before, f"receive-attestation: {files[which]} is more than {READ_BOUNDS[which]} bytes", out
+
+
+def case_rebuild_attestation_of_exactly_its_bound_is_read(d):
+    kept, refusal, out = bounded(d, 0, 0)
+    return kept and refusal not in out and "field lines, not 5" in out, out
+
+
+def case_rebuild_attestation_a_byte_past_its_bound(d):
+    kept, refusal, out = bounded(d, 0, 1)
+    return kept and refusal in out, out
+
+
+def case_rebuild_signature_a_byte_past_its_bound(d):
+    kept, refusal, out = bounded(d, 1, 1)
+    return kept and refusal in out, out
+
+
+def case_rebuild_proof_of_exactly_its_bound_is_read(d):
+    kept, refusal, out = bounded(d, 2, 0)
+    return kept and refusal not in out and "release check-rebuild-proof:" in out, out
+
+
+def case_rebuild_proof_a_byte_past_its_bound(d):
+    kept, refusal, out = bounded(d, 2, 1)
+    return kept and refusal in out, out
+
+
+# --- review 12: the log side's refusals (TB12-1) ----------------------------
+
+
+def flip_last_word(path: pathlib.Path, prefix: str):
+    """One hex digit of the last word of the first line of `path` that
+    begins with `prefix` changed."""
+    lines = path.read_text().splitlines()
+    i = next(i for i, line in enumerate(lines) if line.startswith(prefix))
+    j = len(lines[i]) - 10
+    lines[i] = lines[i][:j] + ("1" if lines[i][j] == "0" else "0") + lines[i][j + 1:]
+    path.write_text("\n".join(lines) + "\n")
+
+
+def case_log_signature_one_byte_flipped(d):
+    """The head's log signature changed, its cosignatures intact."""
+    c = Case(d, bundles())
+    before = c.snapshot()
+    flip_last_word(c.log_dir / "get-tree-head", "signature=")
+    return unchanged(c, before, *c.run(), "the tree head's log signature does not verify")
+
+
+def case_cosigners_exactly_the_quorum(d):
+    c = Case(d, bundles(), cosigners=(0, 1))
+    rc, out = c.run()
+    return rc == 0 and '"size": 2' in c.snapshot().decode(), out
+
+
+def case_cosignature_one_byte_flipped_at_the_quorum(d):
+    c = Case(d, bundles(), cosigners=(0, 1))
+    before = c.snapshot()
+    flip_last_word(c.log_dir / "get-tree-head", "cosignature=")
+    return unchanged(c, before, *c.run(), "the tree head lacks a quorum of cosignatures")
+
+
+def case_head_below_the_checkpoint(d):
+    """A head smaller than the stored checkpoint: a rollback."""
+    c = Case(d, bundles())
+    c.run()
+    before = c.snapshot()
+    c.regrow(bundles()[:1])
+    return unchanged(c, before, *c.run(), "the tree head's size 1 is below the checkpoint's 2")
+
+
+def case_leaves_below_the_recorded_checkpoint_give_another_root(d):
+    """The head and its consistency proof genuine, a leaf below the owner-
+    recorded checkpoint changed."""
+    root = TL.mth([TL.leaf_hash(m, key=k) for m, k in bundles()]).hex()
+    c = Case(d, bundles() + [(TL.sha256(b"later"), OTHER)], checkpoint=f"{TL.LOG.pub.hex()}=2:{root}")
+    before = c.snapshot()
+    page = c.log_dir / "get-leaves/0/3"
+    rows = page.read_text().splitlines()
+    rows[0] = rows[0][:5] + ("1" if rows[0][5] == "0" else "0") + rows[0][6:]
+    page.write_text("\n".join(rows) + "\n")
+    return unchanged(c, before, *c.run(), f"the leaves up to the recorded checkpoint give another root than its {root}")
+
+
+def case_recorded_checkpoint_of_another_root(d):
+    c = Case(d, bundles() + [(TL.sha256(b"later"), OTHER)], checkpoint=f"{TL.LOG.pub.hex()}=2:{'11' * 32}")
+    before = c.snapshot()
+    return unchanged(c, before, *c.run(), "the consistency proof from 2 to 3 does not verify")
+
+
+# --- review 12: boundaries (TB12-3, TR12-7) ---------------------------------
+
+
+def case_waiting_at_exactly_wait(d):
+    rc, out = clock_case(d, NOW - WAIT - 60, NOW - WAIT, 200)
+    return rc == 0 and "CAUSE" not in out, out
+
+
+def case_reanchor_at_exactly_the_read_position(d):
+    """--to the read position itself, where the gap's boot begins: the boot
+    verifies from seq 0 and the read position moves to its end."""
+    c, g, at, dev = gapped(d)
+    read = streams(c)[0]["read"]
+    rc, out = c.monitor("reanchor", "gw1", "--to", f"{read[0]}:{read[1]}", "--reason", "recovery")
+    gw = c.gateway("gw1")
+    return (rc == 0 and at == f"{read[0]}:{read[1]}" and gw["anchor"] == dev.lines[-1].decode()
+            and gw["spool"]["streams"][0]["read"] == [g.gen, g.offset], out)
+
+
 CASES = [
     # First: a cause added to a run with no gateway fails every such case, this one by name (T207).
     ("a whole zero-item result: no cause (T121)", case_spool_child_zero_items),
@@ -4201,6 +5115,7 @@ CASES = [
     ("reprovision refuses a record signed by another fleet's keys", case_reprovision_unpinned_signer),
     ("enrol refuses a new gateway already enrolled", case_enrol_new_for_an_enrolled_gateway),
     ("rotate refuses with a signed checkpoint past the anchor", case_rotate_with_the_anchor_not_current),
+    ("rotate refuses a gateway with no anchor line", case_rotate_with_no_anchor),
     ("reprovision refuses with a capture not examined", case_reprovision_with_an_unexamined_capture),
     ("missing state is not examinable", case_missing_state),
     ("an unreadable findings list is not examinable", case_unreadable_findings),
@@ -4231,6 +5146,11 @@ CASES = [
     ("drop-spool refuses an empty reason", case_drop_spool_without_a_reason),
     ("drop-spool refuses a --to past the spool's end", case_drop_spool_past_the_end),
     ("drop-spool refuses a --to inside a line", case_drop_spool_inside_a_line),
+    ("drop-spool refuses a --to one line start below the read position", case_drop_spool_below_the_read_position),
+    ("drop-spool refuses a --to in a generation the spool does not hold", case_drop_spool_an_absent_generation),
+    ("drop-spool takes a --to of exactly the read position, the gap standing", case_drop_spool_at_the_read_position),
+    ("run refuses a spool file one byte shorter than its piece, the spool kept",
+     case_spool_file_shorter_than_its_piece),
     ("a size above the head, then a new capture once it is within: exit 0", case_gateway_above_the_head_then_a_new_capture),
     ("a pending acceptance is judged again into a split view", case_gateway_pending_judged_into_a_split_view),
     ("an acceptance after the last checkpoint, signed in the next capture", case_gateway_tail_acceptance_signed_next),
@@ -4316,6 +5236,13 @@ CASES = [
     ("reanchor refuses a --to that is not a seq-0 boot", case_reanchor_not_a_seq_0_boot),
     ("reanchor refuses without a reason", case_reanchor_without_a_reason),
     ("reanchor refuses a boot with no signed checkpoint", case_reanchor_no_signed_checkpoint),
+    ("reanchor refuses a gateway not enrolled", case_reanchor_an_unenrolled_gateway),
+    ("reanchor refuses a gateway with no anchor line", case_reanchor_with_no_anchor),
+    ("reanchor refuses a --to one line start below the read position", case_reanchor_below_the_read_position),
+    ("reanchor refuses a --to in a generation the spool does not hold", case_reanchor_an_absent_generation),
+    ("reanchor takes a --to a line start past the read position", case_reanchor_past_the_read_position),
+    ("reanchor refuses a gap before the first anchor, naming re-provisioning (FB11-3)",
+     case_reanchor_a_gap_before_the_first_anchor),
     ("reanchor's boot updates the status (F55)", case_reanchor_feeds_status),
     ("reanchor's boot raises its BelowFloor (F55)", case_reanchor_below_floor_is_raised),
     ("rotate with only unsigned lines past the anchor", case_rotate_with_only_unsigned_lines),
@@ -4335,6 +5262,7 @@ CASES = [
     ("migrate refuses a directory of no ack", case_migrate_a_directory_of_no_ack),
     ("a second migrate changes nothing", case_migrate_twice_is_a_no_op),
     ("migrate refuses held M10 captures", case_migrate_refuses_held_captures),
+    ("migrate refuses a gateway not in M10's shape", case_migrate_a_gateway_not_in_m10s_shape),
     ("migrate after drop-capture", case_migrate_after_drop_capture),
     ("drop-capture refuses an empty reason", case_drop_capture_without_a_reason),
     ("an acceptance after the last checkpoint of a boot that ended stays until cleared",
@@ -4352,7 +5280,11 @@ CASES = [
     ("a rebuild proof release check-rebuild-proof alone refuses is refused (T53)",
      case_rebuild_check_rebuild_proof_refusing_alone),
     ("a rebuild proof sigsum-verify alone refuses is refused (T53)", case_rebuild_sigsum_verify_refusing_alone),
+    ("sigsum-verify's usage error is no verdict", case_rebuild_sigsum_verify_usage_error),
+    ("sigsum-verify's exit 1 without a proof failure is no verdict", case_rebuild_sigsum_verify_exit_1_of_no_proof),
     ("a rebuild mismatch is a finding at once, the match state stays no", case_rebuild_mismatch_is_a_finding),
+    ("status S10-5: a standing mismatch beside another's match exports match=mismatch until cleared",
+     case_status_mismatch_beside_a_match),
     ("unrebuilt is absent a second before REBUILD_GRACE", case_unrebuilt_absent_a_second_before_the_grace),
     ("unrebuilt is raised a second after REBUILD_GRACE", case_unrebuilt_raised_a_second_after_the_grace),
     ("unrebuilt runs from a migrated ack's migrate time (T48)", case_unrebuilt_migrated_ack),
@@ -4525,6 +5457,95 @@ CASES = [
     ("replay refuses a record whose meta.json has another member", case_replay_a_record_with_another_member),
     ("replay refuses a record whose meta.json names a log by no key hash", case_replay_a_record_whose_url_is_of_no_log),
     ("ledger refuses when policy verify exits 0 without its verifies line", case_ledger_whose_verify_says_nothing),
+    # Review round 12.
+    ("reprovision keeps the new TPM's first boot received and run before it; the next run verifies it (FB12-1)",
+     case_reprovision_keeps_the_first_boot_received_before_it),
+    ("reprovision keeps a first boot that begins at exactly the read position",
+     case_reprovision_keeps_a_first_boot_at_the_read_position),
+    ("reprovision keeps the spool from the first of two new boots", case_reprovision_keeps_the_first_of_two_new_boots),
+    ("reprovision discards a first boot not signed under --pub", case_reprovision_discards_a_first_boot_under_another_key),
+    ("reprovision refuses a spool it cannot read, nothing discarded", case_reprovision_with_an_unreadable_spool),
+    ("reprovision refuses a conflict whose stream holds the first boot", case_reprovision_with_a_conflict_holding_the_first_boot),
+    ("reprovision --discard-spool gives up an unreadable spool, the reason cleared (F13-2)",
+     case_reprovision_discards_an_unreadable_spool_given_up),
+    ("reprovision --discard-spool refuses a spool that can be read", case_reprovision_discard_spool_of_a_readable_spool),
+    ("reprovision --discard-spool refuses an empty --reason", case_reprovision_discard_spool_without_a_reason),
+    ("enrol --discard-spool refuses without --reprovision", case_discard_spool_without_reprovision),
+    ("reprovision names a conflict whose candidate begins behind the read position",
+     case_reprovision_with_a_conflict_begun_behind_the_read_position),
+    ("reprovision discards a conflict whose streams hold no first boot (T13-3)",
+     case_reprovision_discards_a_conflict_without_the_first_boot),
+    ("reprovision refuses a boot whose first checkpoint has not arrived (F13-3)",
+     case_reprovision_before_the_first_checkpoint_arrived),
+    ("reprovision keeps that boot once its first checkpoint arrived", case_reprovision_once_the_first_checkpoint_arrived),
+    ("reprovision keeps a first boot of a later generation, the earlier one gone (T13-4)",
+     case_reprovision_keeps_a_first_boot_of_a_later_generation),
+    ("reprovision discards an old-srk boot otherwise the first", case_reprovision_discards_an_old_srk_boot_otherwise_the_first),
+    # Review round 14.
+    ("reprovision discards an old boot whose auditkey could not sign (F14-1)",
+     case_reprovision_after_an_old_boot_whose_auditkey_could_not_sign),
+    ("reprovision discards an old boot unsigned for auditkey-core's CODE_BASE itself",
+     case_reprovision_after_an_old_boot_unsigned_at_code_base),
+    ("reprovision refuses an old boot with no checkpoint, naming both ways on",
+     case_reprovision_after_an_old_boot_with_no_checkpoint),
+    # Review round 15.
+    ("reprovision refuses an old boot whose only checkpoint is refused (F15-2)",
+     case_reprovision_after_an_old_boot_unsigned_refused),
+    ("reprovision refuses an old boot whose only checkpoint had a bad reply",
+     case_reprovision_after_an_old_boot_unsigned_bad_reply),
+    ("reprovision refuses an old boot unsigned just below auditkey-core's CODE_BASE",
+     case_reprovision_after_an_old_boot_unsigned_below_code_base),
+    ("reprovision refuses by name without auditkey-core's source; run needs none",
+     case_reprovision_without_auditkey_core_source),
+    ("reprovision refuses a first boot whose only checkpoint is pending",
+     case_reprovision_after_a_first_boot_whose_checkpoint_is_pending),
+    ("reprovision names --discard-spool for one stream with a hole at the read position (F14-2)",
+     case_reprovision_with_one_stream_gapped_at_the_read_position),
+    ("reprovision --discard-spool gives up one stream with a hole at the read position",
+     case_reprovision_gives_up_one_stream_gapped_at_the_read_position),
+    ("reprovision refuses a conflict one stream of which lost a piece, even with --discard-spool",
+     case_reprovision_with_a_conflict_one_stream_of_which_lost_a_piece),
+    ("migrate refuses two acks of one manifest (S13-2)", case_migrate_two_acks_of_one_manifest),
+    ("migrate takes two acks of two manifests", case_migrate_two_acks_of_two_manifests),
+    ("init refuses a --checkpoint of a log not in the trust policy (FB12-2)", case_init_refuses_a_checkpoint_of_no_policy_log),
+    ("init refuses a log checkpointed twice", case_init_refuses_a_log_checkpointed_twice),
+    ("init refuses size 0 with another root than the empty tree's", case_init_refuses_size_0_with_another_root),
+    ("init takes size 0 with the empty tree's root", case_init_takes_size_0_with_the_empty_root),
+    ("init refuses release keys without the submitter key", case_init_refuses_release_keys_without_the_submitter_key),
+    ("init refuses a fleet's keys without the submitter key", case_init_refuses_fleet_keys_without_the_submitter_key),
+    ("init refuses release keys without ed25519.pub", case_init_refuses_release_keys_without_ed25519),
+    ("init refuses release keys without ml-dsa-65.pub", case_init_refuses_release_keys_without_ml_dsa),
+    ("init refuses two fleets of one name", case_init_refuses_duplicate_fleet_names),
+    ("init refuses a fleet name that is not an identifier", case_init_refuses_a_fleet_name_not_an_identifier),
+    ("init refuses a state that exists, which stays as it was", case_init_refuses_an_existing_state),
+    ("init refuses after an interrupted init, whose directory stays", case_init_refuses_after_an_interrupted_init),
+    ("ack refuses a manifest acked already under another checksum (FB12-4)", case_ack_a_manifest_acked_under_another_checksum),
+    ("ack of the same release again changes nothing; another manifest is acked",
+     case_ack_the_same_release_again_and_another_manifest),
+    ("enrol-rebuilder refuses a name that is not [a-z0-9_-]+", case_enrol_rebuilder_a_bad_name),
+    ("enrol-rebuilder refuses fresh keys under a name enrolled before", case_enrol_rebuilder_a_name_enrolled_before),
+    ("check-rebuild-sig's usage error examined nothing (FS12-1)", case_rebuild_check_rebuild_sig_usage_error),
+    ("check-rebuild-sig that cannot be run examined nothing (T13-6)", case_rebuild_check_rebuild_sig_not_run),
+    ("an attestation signed by the second enrolled rebuilder is its", case_rebuild_attributed_to_the_second_rebuilder),
+    ("check-rebuild-sig's exit 1 other than does-not-verify examined nothing",
+     case_rebuild_check_rebuild_sig_exit_1_of_no_verdict),
+    ("an attestation received again after its finding is cleared changes nothing (TB12-2)",
+     case_rebuild_attestation_received_again_after_a_clear),
+    ("an attestation of exactly its bound is read", case_rebuild_attestation_of_exactly_its_bound_is_read),
+    ("an attestation a byte past its bound is refused", case_rebuild_attestation_a_byte_past_its_bound),
+    ("an attestation signature a byte past its bound is refused", case_rebuild_signature_a_byte_past_its_bound),
+    ("a rebuild proof of exactly its bound is read", case_rebuild_proof_of_exactly_its_bound_is_read),
+    ("a rebuild proof a byte past its bound is refused", case_rebuild_proof_a_byte_past_its_bound),
+    ("a log signature with one byte flipped is not examinable (TB12-1)", case_log_signature_one_byte_flipped),
+    ("cosigners exactly the quorum count", case_cosigners_exactly_the_quorum),
+    ("cosigners exactly the quorum, one cosignature byte flipped: lacks a quorum",
+     case_cosignature_one_byte_flipped_at_the_quorum),
+    ("a head below the stored checkpoint is not examinable", case_head_below_the_checkpoint),
+    ("leaves that give another root at the recorded checkpoint are not examinable",
+     case_leaves_below_the_recorded_checkpoint_give_another_root),
+    ("a recorded checkpoint of another root is not examinable", case_recorded_checkpoint_of_another_root),
+    ("waiting is absent at exactly WAIT (TB12-3)", case_waiting_at_exactly_wait),
+    ("reanchor takes a --to of exactly the read position (TR12-7)", case_reanchor_at_exactly_the_read_position),
 ]
 
 

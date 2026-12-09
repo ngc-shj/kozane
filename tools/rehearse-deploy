@@ -39,9 +39,13 @@ Shared, assumed installed: `host-setup install-system` on gx10 (users,
 bridges, QEMU, the backend) and `host-setup build` at X (its seams builds,
 build/host-seams, are what `upgrade` and `write-slot` use under the
 prefix). --template is the gateway template install-system was run with.
-The taps are fixed names: every phase refuses while kozane-vm.service or
-host-setup's provisioning swtpm is active, and production stays stopped
-throughout. What a later phase needs and this tree does not hold (the
+The taps are fixed names: every phase from prepare through seams0 refuses,
+before its first change, while kozane-vm.service or host-setup's
+provisioning swtpm is active, and unless this tree is at X and clean;
+production stays stopped until teardown has passed. teardown (which stops
+the rehearsal's units whatever runs beside them) and finish (which reads
+the log) refuse neither. A phase that fails after its first change stops
+the rehearsal's unit, wherever it failed. What a later phase needs and this tree does not hold (the
 commands, docker and the dev image for the invoking user, sigsum-go's
 verifier in that image, the loopback's ports, the accounts' ids, an
 unprivileged account confined as the monitors run, sshd's directory, the
@@ -203,6 +207,8 @@ SWTPM_UNIT = "kozane-rehearsal-swtpm.service"
 VM_UNIT = H.REHEARSAL_VM_UNIT
 SOCKETS = "/run/kozane-swtpm"
 ACTIVE = ("active", "activating", "reloading", "deactivating")
+# The states of a unit the rehearsal may run beside: down, by itself or not.
+STOPPED = ("inactive", "failed")
 NODE = "gw1"
 # The ledger's one peer: a throwaway `kzc keygen` (F100).
 CLIENT_IP = "10.200.0.10"
@@ -223,6 +229,8 @@ STUB_UNIT = "kozane-rehearsal-notify-stub.service"
 # inbox's 120 entries a gateway.
 ROTATE_AT = 2048
 LOOP_WAIT_S = 1800
+# Leg 4's stops for a line the monitor has not read (drop_target).
+DROP_TRIES = 3
 # Under the prefix. What the unprivileged monitors read, as root's copies
 # that nobody else can write: the test log's files, the ledger, each
 # custodian step's inputs. The work directory stays root's alone.
@@ -272,7 +280,7 @@ LEG_CHECKS = {
         "retire-unmatched", "pin-refuses-n"),
     2: ("write-slot", "console-floor", "status-floor", "below-floor", "reanchor"),
     3: ("rebuild-attested", "retire-at-3"),
-    4: ("ship-generations", "ship-rotations", "ship-reboot-cut", "ship-cleared", "ship-drop-spool",
+    4: ("ship-generations", "ship-rotations", "ship-sandbox", "ship-reboot-cut", "ship-cleared", "ship-drop-spool",
         "ship-known-hosts"),
     5: ("loopback-deny", "wsl-check"),
     6: ("migrate",),
@@ -290,11 +298,19 @@ REQUIRED_CHECKS = (*GATEWAY_CHECKS, *(c for leg in sorted(LEG_CHECKS) for c in L
 
 # rehearse-deploy's KOZANE_SIGSUM_SUBMIT: the message logged in the
 # rehearsal's one test log (`_standin`).
+# The dev image's steps (`_dev`, `_standin`) run only where dev() set this:
+# root's own `docker run --env`. sudo's env_reset strips it, so the sudo
+# grant never reaches them (RD-3); and sudo always sets SUDO_UID, which
+# dev()'s container never carries, so a grant that keeps the marker does
+# not reach them either (S12-5).
+DEV_MARK = "KOZANE_REHEARSAL_DEV"
+
 STANDIN = """#!/usr/bin/env python3
 # rehearse-deploy's KOZANE_SIGSUM_SUBMIT: a proof from the rehearsal's test log.
-import subprocess, sys
+import os, subprocess, sys
 out, key = (sys.argv[sys.argv.index(flag) + 1] for flag in ("-o", "-k"))
-subprocess.run([sys.executable, "-B", {rd!r}, "_standin", {entries!r}, out, key], stdin=sys.stdin, check=True)
+subprocess.run([sys.executable, "-B", {rd!r}, "_standin", {entries!r}, out, key], stdin=sys.stdin, check=True,
+               env=dict(os.environ, KOZANE_REHEARSAL_DEV="1"))
 """
 
 PROBE = ("import errno, socket, sys\ns = socket.socket(socket.AF_UNIX)\ntry:\n    s.connect(sys.argv[1])\n"
@@ -394,11 +410,14 @@ def assert_pin(text: str, release_seq: str):
 
 def assert_swtpm_eacces(text: str):
     """S1: each swtpm socket exists (root saw a socket), and a connect from a
-    uid that is not root's fails with EACCES; the control socket among them."""
+    uid that is not root's fails with EACCES; the data and the control
+    socket both among them."""
     exists = set(re.findall(r"^socket path=(\S+) exists=yes$", text, re.M))
     probes = re.findall(r"^probe uid=(\d+) path=(\S+) result=(\S+)$", text, re.M)
     if not any(p.endswith("/tpm.sock.ctrl") for _, p, _ in probes):
         raise Failed("no probe of the control socket")
+    if not any(p.endswith("/tpm.sock") for _, p, _ in probes):
+        raise Failed("no probe of the data socket")
     for uid, path, result in probes:
         if path not in exists:
             raise Failed(f"{path} was not seen as a socket; an EACCES there proves nothing")
@@ -716,8 +735,9 @@ def assert_cleared(text: str, gateway: str):
 
 
 def assert_drop_spool(text: str, gateway: str):
-    """D5's custodian step: drop-spool at a line start the spool holds, at or
-    past its read position, and a next run without a gap or a failed cut."""
+    """D5's custodian step: drop-spool at a line start the spool holds, past
+    its read position (lines dropped), and a next run without a gap or a
+    failed cut."""
     f = kv_lines(text)
     m = re.search(rf"sigsum-monitor: gateway {gateway}'s spool is read from (\d+):(\d+) \(was (\d+):(\d+)\)",
                   f.get("drop", ""))
@@ -725,6 +745,8 @@ def assert_drop_spool(text: str, gateway: str):
         raise Failed(f"drop-spool exited {f.get('drop_exit')!r}: {f.get('drop', '')[:200]!r}")
     if (int(m[1]), int(m[2])) < (int(m[3]), int(m[4])):
         raise Failed(f"drop-spool moved the read position back, from {m[3]}:{m[4]} to {m[1]}:{m[2]}")
+    if (m[1], m[2]) == (m[3], m[4]):
+        raise Failed(f"drop-spool left the read position at {m[3]}:{m[4]}; it dropped nothing")
     bad = [c for c in cause_codes(f.get("after", "")) if c in ("gap", "failed")]
     if bad:
         raise Failed(f"the run after drop-spool raised {bad[0]}")
@@ -754,6 +776,34 @@ def assert_known_hosts(text: str):
                      f"({f.get('inbox_new')!r} entries)")
     if f.get("restored_result") != "success":
         raise Failed(f"with the pin restored the shipper's unit ended {f.get('restored_result')!r}")
+
+
+def assert_ship_sandbox(text: str):
+    """T13-1: the shipper's sandbox at run time, asked from inside it: the
+    prefix's swtpm.key and production's (each there outside) unreadable
+    and no AF_UNIX socket; ship.conf readable and the state directory
+    writable. The rehearsal runs on production's host (S14-1): with no
+    production key there the clause is refused, never passed on nothing."""
+    f = kv_lines(text)
+    if f.get("swtpm_key_present") != "yes":
+        raise Failed(f"the prefix's swtpm.key is not a file outside the sandbox ({f.get('swtpm_key_present')!r}): "
+                     "its unreadable probe proves nothing")
+    if f.get("swtpm_key_read") != "1":
+        raise Failed(f"in the shipper's sandbox test -r of the prefix's swtpm.key gave {f.get('swtpm_key_read')!r}, "
+                     "not 1")
+    if f.get("prod_swtpm_key_present") != "yes":
+        raise Failed(f"production's {H.SWTPM_KEY} is not a file on this host ({f.get('prod_swtpm_key_present')!r}): "
+                     "the rehearsal shares production's host, and an unreadable probe of no file proves nothing")
+    if f.get("prod_swtpm_key_read") != "1":
+        raise Failed(f"in the shipper's sandbox test -r of production's {H.SWTPM_KEY} gave "
+                     f"{f.get('prod_swtpm_key_read')!r}, not 1")
+    if f.get("af_unix") != "EAFNOSUPPORT":
+        raise Failed(f"in the shipper's sandbox socket(AF_UNIX) gave {f.get('af_unix')!r}, not EAFNOSUPPORT")
+    if f.get("ship_conf_read") != "0":
+        raise Failed(f"in the shipper's sandbox test -r of ship.conf gave {f.get('ship_conf_read')!r}, not 0")
+    if f.get("ship_state_write") != "0":
+        raise Failed(f"in the shipper's sandbox test -w of its state directory gave {f.get('ship_state_write')!r}, "
+                     "not 0")
 
 
 # Leg 7's ticks: the head of the payload the stub must have got, and one of
@@ -831,6 +881,11 @@ def assert_worktree_pruned(text: str, path: str):
             raise Failed(f"git still lists the worktree {line[9:]}")
 
 
+# tools/provision nv's refusal over NV indices that exist (its slot-a.bin
+# refusal says "already exists" too, and is another reason).
+NV_EXISTS = ("provision: NV index ", " already exists; deleting it needs both operators' delete authorizations")
+
+
 def assert_reprovision(text: str):
     """Scenario 3: over the NV indices the first provisioning left, `nv`
     without the delete keys refuses because they exist, and with them it
@@ -838,7 +893,7 @@ def assert_reprovision(text: str):
     f = kv_lines(text)
     if f.get("nv_without_delete_keys_exit") in (None, "0"):
         raise Failed(f"nv without the delete keys exited {f.get('nv_without_delete_keys_exit')!r}, not refused")
-    if "already exists" not in f.get("nv_without_delete_keys", ""):
+    if not all(s in f.get("nv_without_delete_keys", "") for s in NV_EXISTS):
         raise Failed("nv without the delete keys refused for another reason than existing NV indices")
     if f.get("nv_with_delete_keys_exit") != "0":
         raise Failed(f"nv with the delete keys exited {f.get('nv_with_delete_keys_exit')!r}")
@@ -965,7 +1020,9 @@ def verdict(gateway: str) -> list:
     except Failed as e:
         return [f"gateway: {e}"]
     problems = []
-    for check in REQUIRED_CHECKS:
+    # A check outside REQUIRED_CHECKS (console-after-n, a phase's own) that
+    # failed keeps it from printing too.
+    for check in [*REQUIRED_CHECKS, *sorted(set(got) - set(REQUIRED_CHECKS))]:
         if check not in got:
             problems.append(f"gateway: {check} never ran")
         elif "FAIL" in got[check]:
@@ -1150,6 +1207,7 @@ class Run:
         (round 5 F2); one its guards refused changed nothing and is (F6-1)."""
         self.state["started"] = self.phase
         self.save()
+        self.a.begun = True
 
     def write(self, name: str, data: str, append: bool = False):
         """A file of the log, root's 0644, never through a link."""
@@ -1380,11 +1438,14 @@ def open_log(log: pathlib.Path, seam: H.Seam, role: str) -> dict:
 
 def refuse_production_active(run: Run):
     """The rehearsal and production share the taps' names and the
-    provisioning swtpm's sockets: never beside a running production unit."""
+    provisioning swtpm's sockets: never beside a running production unit.
+    Only a unit that is plainly down passes; any other state (refreshing,
+    maintenance, none read) is refused (S12-4)."""
     for unit in (PROD_UNIT, PROVISION_UNIT):
         state = run.host.unit_value(unit, "ActiveState")
-        if state in ACTIVE:
-            raise Refused(f"rehearse-deploy: {unit} is {state}; the rehearsal never runs beside production "
+        if state not in STOPPED:
+            raise Refused(f"rehearse-deploy: {unit} is {state or 'in no state systemctl reports'}; the rehearsal "
+                          "never runs beside production "
                           f"(fixed tap names, one swtpm socket path): systemctl stop {unit} first, and keep it "
                           "stopped until the rehearsal's teardown")
 
@@ -1425,15 +1486,18 @@ def dev(run: Run, step: str, params: dict):
     run.host.change(["docker", "run", "--rm", "--user", "0:0", "--network", "host", *H.DEV_IMAGE_ROOT_ENV,
                      "--mount", f"type=bind,src={ROOT},dst=/work", "--mount", f"type=bind,src={ROOT}/.git,dst={ROOT}/.git",
                      "--mount", f"type=bind,src={work},dst={work}",
-                     "-w", work, IMAGE, "python3", "-B", "/work/tools/rehearse-deploy", "_dev", step,
+                     "-w", work, "--env", f"{DEV_MARK}=1", IMAGE, "python3", "-B", "/work/tools/rehearse-deploy",
+                     "_dev", step,
                      json.dumps({**params, "work": work})], interactive=True)
 
 
-def copy_in(src: pathlib.Path, dst: pathlib.Path):
+def copy_in(src: pathlib.Path, dst: pathlib.Path, total: int = None, depth: int = None):
     try:
-        safecopy.copy_in(src, dst)
+        safecopy.copy_in(src, dst, total=total, depth=depth)
     except safecopy.CopyError as e:
         raise Refused(f"rehearse-deploy: {e}")
+    except RecursionError:
+        raise Refused(f"rehearse-deploy: {src} is deeper than a copy walks")
 
 
 def as_user(ids: tuple, cmd: list, **kw) -> subprocess.CompletedProcess:
@@ -1518,16 +1582,17 @@ def clear_path(path: pathlib.Path):
         path.unlink()
 
 
-def root_copy(src: pathlib.Path, dst: pathlib.Path, gid: int = None):
+def root_copy(src: pathlib.Path, dst: pathlib.Path, gid: int = None, total: int = None, depth: int = None):
     """`src` (a file or a tree) as root's own copy at `dst`, replacing what
     is there: never through a link (tools/safecopy), directories 0755 and
     files 0644, or with `gid` 0750 and 0640 for that group alone. `dst`
-    lies under directories only root can write."""
+    lies under directories only root can write. `total` and `depth` bound
+    a tree another account writes (safecopy)."""
     dmode, fmode = (0o755, 0o644) if gid is None else (0o750, 0o640)
     root_dir(dst.parent, dmode, gid)
     new = dst.with_name(f".{dst.name}.new")
     clear_path(new)
-    copy_in(src, new)
+    copy_in(src, new, total, depth)
     for q in [new, *new.rglob("*")]:
         os.chmod(q, dmode if q.is_dir() else fmode)
         if gid is not None:
@@ -1665,6 +1730,27 @@ def pin_n(run: Run, names):
         raise Refused(f"rehearse-deploy: N's {', '.join(missing)} were not built")
     run.state["n_pins"] = pins
     run.save()
+
+
+def judge_n_pins(run: Run, pkg: str = "pkg"):
+    """T122, judged right before each install of N (after verify_n where it
+    runs): every pin state.json holds against the file now, N's envelopes
+    where `pkg` holds them (upgrade sets N's package aside as pkg.old). A
+    pin that cannot be read refuses by name."""
+    pins = run.state.get("n_pins")
+    if not isinstance(pins, dict) or not pins:
+        raise Refused(f"rehearse-deploy: state.json holds no pins of N's artifacts (n_pins={pins!r:.100})")
+    work, now, moved = pathlib.Path(run.state["work"]), {}, {}
+    for name, pin in sorted(pins.items()):
+        if not (isinstance(pin, str) and HEX64.fullmatch(pin)):
+            raise Refused(f"rehearse-deploy: state.json's pin of N's {name} is {pin!r:.100}, not a sha256")
+        name = re.sub(r"^node/pkg/", f"node/{pkg}/", name)
+        moved[name] = pin
+        try:
+            now[name] = sha256_of(work / name)
+        except OSError as e:
+            raise Refused(f"rehearse-deploy: N's {name}: {e.strerror}; its pin cannot be checked")
+    run.judge("n-pinned", assert_pins, moved, now)
 
 
 def verify_n(run: Run) -> str:
@@ -1937,7 +2023,8 @@ PREREQ_NET = (("index.crates.io", 443), ("static.crates.io", 443), ("github.com"
 PROTECTED_HOMES = ("/home", "/root", "/run/user")
 # What the unprivileged monitors and units read from this tree.
 PREREQ_READ = ("tools/sigsum-monitor", "tools/audit-verify", "tools/monitorhost", "tools/hostspec.py",
-               "tools/rebuild", "crates/layout/src/lib.rs", TEST_POLICY_REL, "build/host-seams/target/release/release")
+               "tools/rebuild", "crates/layout/src/lib.rs", "crates/auditkey-core/src/lib.rs", TEST_POLICY_REL,
+               "build/host-seams/target/release/release")
 CAN_READ = ("import os, sys\nfor p in sys.argv[1:]:\n    if not os.access(p, os.R_OK):\n        print(p)\n")
 
 
@@ -2389,14 +2476,15 @@ def boot(run: Run, release_seq: str):
     wait_console(run, "console", release_seq)
 
 
-def stop_on_failure(run: Run, fn, *args):
-    """`fn`; the rehearsal's unit stopped when it fails, so nothing runs
-    past a failed phase."""
-    try:
-        return fn(*args)
-    except BaseException:
-        run.host.change(["systemctl", "stop", VM_UNIT], ok_codes=(0, 5))
-        raise
+# The phases during which the rehearsal's unit may run.
+VM_PHASES = ORDER[1:ORDER.index("teardown")]
+
+
+def stop_after_failure(a):
+    """A phase that failed after its first change (Run.begin), wherever:
+    the rehearsal's unit stopped, so nothing runs past a failed phase."""
+    if getattr(a, "begun", False) and a.cmd in VM_PHASES:
+        HS.Host(a).change(["systemctl", "stop", VM_UNIT], ok_codes=(0, 5))
 
 
 def cmd_gateway(a):
@@ -2412,14 +2500,12 @@ def cmd_gateway(a):
     provision(run, 1, delete_keys=False)
     dev(run, "n-package", {})
     pin_n(run, n_artifacts(work))
-    # T122: every pin checked again before anything of N is installed.
-    pins = run.state["n_pins"]
-    run.judge("n-pinned", assert_pins, pins, sha256s(work, pins))
     run.judge("n-verify", assert_n_verify, run.transcript("n-verify.txt", verify_n(run)))
+    judge_n_pins(run)
     run.judge("pin-firmware", assert_pin, run.transcript("pin-firmware.txt", install_n(run)), N_SEQ)
-    stop_on_failure(run, boot, run, N_SEQ)
+    boot(run, N_SEQ)
     monitor_init(run)
-    text = stop_on_failure(run, monitor_status, run, "n")
+    text = monitor_status(run, "n")
     run.judge("status-n", assert_status, text, NODE, int(N_SEQ), 0, "A")
     run.passed()
     print(f"rehearse-deploy: N runs ({VM_UNIT}). Next: sudo tools/rehearse-deploy upgrade --log {run.log}")
@@ -2512,10 +2598,10 @@ def cmd_upgrade(a):
     r = tool(HOST_SETUP, "upgrade", h / "release", "--package", node / "pkg", "--expect-release-pub-sha256", sums,
              "--prefix", prefix, "--expect-commit", commit, *run.seam_args(), capture=True, check=False)
     run.judge("upgrade", assert_upgrade, run.transcript("upgrade.txt", r.stdout + r.stderr), r.returncode, prefix)
-    stop_on_failure(run, wait_console, run, "console-n1", X_SEQ, "0", "A", since)
+    wait_console(run, "console-n1", X_SEQ, "0", "A", since)
     run.judge("generations", assert_generations, run.transcript("generations.txt", generations(run)))
     monitor_step(run, "ack", h / "release/release", h / "release/ack.sig")
-    text = stop_on_failure(run, monitor_status, run, "n1")
+    text = monitor_status(run, "n1")
     run.judge("status-n1", assert_status, text, NODE, int(X_SEQ), 0, "A")
     retire(run, "retire-at-2", "n", RETIRE_AT_N)
     retire(run, "retire-unmatched", "n1", RETIRE_UNMATCHED)
@@ -2536,15 +2622,15 @@ def cmd_fence(a):
     work = pathlib.Path(run.state["work"])
     h, node = work / "h", work / "node"
     dev(run, "floor", {})
-    stop_on_failure(run, monitor_status, run, "pre-fence")
+    monitor_status(run, "pre-fence")
     since = console_size(run)
     r = tool(HOST_SETUP, "write-slot", h / "v1/v1.slot", "--status", work / "exports/pre-fence.json",
              "--fleet", node / "fleet/fleet.toml", "--keys-pub", h / "v1/keys-pub", "--prefix", prefix,
              "--expect-commit", commit, *run.seam_args(), capture=True, check=False)
     run.judge("write-slot", assert_write_slot, run.transcript("write-slot.txt", r.stdout + r.stderr), r.returncode,
               prefix, 1, "slot-b.bin")
-    stop_on_failure(run, wait_console, run, "console-floor", X_SEQ, "1", "B", since)
-    text = stop_on_failure(run, monitor_status, run, "floor")
+    wait_console(run, "console-floor", X_SEQ, "1", "B", since)
+    text = monitor_status(run, "floor")
     run.judge("status-floor", assert_status, text, NODE, int(X_SEQ), 1, "B")
     run.passed()
     print(f"rehearse-deploy: N+1 accepts the floor bundle. Next: sudo tools/rehearse-deploy below-floor --log {run.log}")
@@ -2601,6 +2687,24 @@ def n_boot(run: Run, nroot: str, shared: tuple, signed: bool = False) -> tuple:
     return below, accepted
 
 
+def last_line_start(run: Run) -> tuple:
+    """(gen, offset) of the last line start in the console's current
+    generation: its end when that ends with a newline. Read while the
+    launcher is stopped, the next boot's first byte or the start of the
+    line its start completes with the cut marker (rotate.rs close_cut)."""
+    logs = run.host.p(pp(run, H.LOG_DIR))
+    counter, log = parse_counter(read_log_file(logs, "console.gen")), logs / "console.log"
+    if not counter:
+        raise Refused(f"rehearse-deploy: {logs}/console.gen names no generation; the drop has no line start")
+    try:
+        fd = os.open(log, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as e:
+        raise Refused(f"rehearse-deploy: {log}: {e.strerror}")
+    with os.fdopen(fd, "rb") as f:
+        data = f.read()
+    return counter[0], data.rfind(b"\n") + 1
+
+
 def next_boot_start(run: Run) -> str:
     """GEN:OFFSET of the next boot's first console byte, read while the
     launcher is stopped: the current generation's end, past the cut marker
@@ -2647,6 +2751,7 @@ def cmd_below_floor(a):
     stop_vm(run)
     tool(HOST_SETUP, "install-node", "--prefix", nroot, "--expect-commit", commit, *run.seam_args())
     run.host.write(HS.prefixed(nroot, H.SWTPM_KEY), run.host.p(pp(run, H.SWTPM_KEY)).read_bytes(), 0o600)
+    judge_n_pins(run, "pkg.old")
     try:
         assert_pin(run.transcript("pin-firmware-n-root.txt", install_n(run, nroot, "pkg.old")), N_SEQ)
     except Failed as e:
@@ -2663,7 +2768,7 @@ def cmd_below_floor(a):
     # takes a boot's first line, and a start makes no generation (F6).
     to, since = next_boot_start(run), console_size(run)
     HS.start_rehearsal_vm(run.host, prefix)
-    stop_on_failure(run, wait_console, run, "console-after-n", X_SEQ, "1", "B", since)
+    wait_console(run, "console-after-n", X_SEQ, "1", "B", since)
     gap = monitor_run(run)
     re_ = monitor(run, "reanchor", NODE, "--to", to, "--reason", "rehearsal: N booted outside the capture")
     after = monitor_run(run)
@@ -2714,6 +2819,7 @@ def rebuilder_key(keys: pathlib.Path):
 
 def cmd_rebuild(a):
     run = Run(a, a.cmd)
+    refuse_production_active(run)
     commit, prefix = run.state["commit"], run.state["prefix"]
     HS.check_commit(commit)
     run.begin()
@@ -2756,7 +2862,7 @@ def cmd_rebuild(a):
         got = monitor(run, "receive-attestation", work / "rebuild/attestation", work / "rebuild/attestation.sig",
                       work / "rebuild/proof", image=True)
         out += [f"receive_exit={got.returncode}", f"receive={flat(got)}"]
-        releases = json.loads(stop_on_failure(run, monitor_status, run, "rebuilt"))["releases"].values()
+        releases = json.loads(monitor_status(run, "rebuilt"))["releases"].values()
         out.append("status_match=" + next((x["match"] for x in releases if x.get("commit") == commit), ""))
     run.judge("rebuild-attested", assert_rebuild, run.transcript("rebuild.txt", "\n".join(out) + "\n"), commit)
     old = [node / name for name in ("pkg.old", "pkg-public.old")]
@@ -2773,6 +2879,8 @@ def cmd_rebuild(a):
 
 def cmd_migrate(a):
     run = Run(a, a.cmd)
+    refuse_production_active(run)
+    HS.check_commit(run.state["commit"])
     run.begin()
     work = pathlib.Path(run.state["work"])
     h = work / "h"
@@ -3056,10 +3164,143 @@ def shipper_state(run: Run) -> dict:
     return json.loads(r.stdout)
 
 
+# The rehearsal shipper's unit as systemd reads it, its [Service] settings
+# read back from the installed file. Its binds follow a link in their
+# source, and capture-ship's own prefix gate sees only the sandbox's view
+# of them (S13-1): each source is judged out here before every start.
+SHIP_BINDS = ("BindReadOnlyPaths", "BindPaths", "ReadWritePaths")
+# T13-1's probe: what its own command replaces of the unit's [Service].
+SHIP_PROBE_OWN = ("Type", "ExecStart")
+AF_UNIX_PROBE = ("import errno, socket\ntry:\n    socket.socket(socket.AF_UNIX).close()\n    print('af_unix=open')\n"
+                 "except OSError as e:\n    print('af_unix=' + errno.errorcode.get(e.errno, str(e.errno)))\n")
+
+
+def installed_ship_unit(run: Run) -> list:
+    """The installed rehearsal ship unit's [Service] settings, (key, value)
+    in order, the file read as a trust file is (root's, no link, no one
+    else can write it); refused by name when it cannot be."""
+    path = run.host.p(f"{H.RUNTIME_UNIT_DIR}/{HS.REHEARSAL_SHIP_SERVICE}")
+    try:
+        text = H.read_root_only(path, run.seam, "rehearse-deploy").decode()
+    except (H.GateError, UnicodeDecodeError) as e:
+        raise Refused(f"rehearse-deploy: the installed {HS.REHEARSAL_SHIP_SERVICE} cannot be read: {e}")
+    section, out = "", []
+    for line in map(str.strip, text.splitlines()):
+        if line.startswith("[") and line.endswith("]"):
+            section = line
+        elif section == "[Service]" and line and not line.startswith(("#", ";")):
+            k, sep, v = line.partition("=")
+            if not sep:
+                raise Refused(f"rehearse-deploy: the installed {HS.REHEARSAL_SHIP_SERVICE} holds {line[:100]!r}, "
+                              "no setting")
+            out.append((k, v))
+    return out
+
+
+def ship_bind_problems(seam: H.Seam, prefix: str, settings: list) -> list:
+    """S13-1: every source the unit binds in (SHIP_BINDS) under the prefix,
+    and the prefix's parents and every component down to the source
+    present, no link, root's and writable by no one else."""
+    top = seam.p(prefix)
+    sources = [item.split(":")[0].lstrip("-+") for k, v in settings if k in SHIP_BINDS for item in v.split()]
+    problems = [] if sources else [f"{HS.REHEARSAL_SHIP_SERVICE} binds nothing in"]
+    problems += H.parent_problems(top, seam)
+    for source in map(pathlib.PurePosixPath, sources):
+        if pathlib.PurePosixPath(prefix) not in source.parents or ".." in source.parts:
+            problems.append(f"{source} is not under the prefix {prefix}")
+        else:
+            problems += H.component_problems(top, "/" + str(source.relative_to(prefix)), seam)
+    return list(dict.fromkeys(problems))
+
+
+# S14-2: what systemd starts is the file read above, nothing over it: no
+# fragment elsewhere (/etc/systemd/system's wins over /run's), no drop-in,
+# and nothing written since its daemon-reload.
+SHIP_SOURCE = ("FragmentPath", "DropInPaths", "NeedDaemonReload")
+
+
+def ship_source_problems(shown: str) -> list:
+    """`systemctl show` of SHIP_SOURCE for the rehearsal shipper's unit,
+    judged: each clause that does not hold, by name."""
+    unit = f"{H.RUNTIME_UNIT_DIR}/{HS.REHEARSAL_SHIP_SERVICE}"
+    try:
+        f = kv_lines(shown)
+    except Failed as e:
+        return [f"systemctl show {HS.REHEARSAL_SHIP_SERVICE}: {e}"]
+    problems = []
+    if f.get("FragmentPath") != unit:
+        problems.append(f"systemd loads {HS.REHEARSAL_SHIP_SERVICE} from {f.get('FragmentPath')!r}, not {unit}")
+    if f.get("DropInPaths") != "":
+        problems.append(f"{HS.REHEARSAL_SHIP_SERVICE} has drop-ins over it: {f.get('DropInPaths')!r}")
+    if f.get("NeedDaemonReload") != "no":
+        problems.append(f"{unit} is not what systemd loaded (NeedDaemonReload={f.get('NeedDaemonReload')!r})")
+    return problems
+
+
+def ship_source(run: Run) -> list:
+    return ship_source_problems(run.host.ro(["systemctl", "show", *(x for p in SHIP_SOURCE for x in ("-p", p)),
+                                             HS.REHEARSAL_SHIP_SERVICE]))
+
+
+def start_ship(run: Run) -> str:
+    """The rehearsal shipper's unit, started only once what systemd would
+    start is the installed file alone (S14-2) and what it binds in passes
+    S13-1's gate; its Result."""
+    problems = ship_source(run) + ship_bind_problems(run.seam, run.state["prefix"], installed_ship_unit(run))
+    if problems:
+        raise Refused(f"rehearse-deploy: {HS.REHEARSAL_SHIP_SERVICE} is not started; what it is or binds in is "
+                      "refused:\n  " + "\n  ".join(problems))
+    return start_unit(run, HS.REHEARSAL_SHIP_SERVICE)
+
+
+def ship_probe_argv(settings: list, prefix: str) -> list:
+    """T13-1: a transient unit with the installed unit's [Service] settings
+    asking its sandbox each clause, its exit (or errno) printed by name.
+    coreutils' test asks the kernel (faccessat, effective ids), whatever a
+    shell's builtin would say for uid 0."""
+    script = (f"/usr/bin/test -r {HS.prefixed(prefix, H.SWTPM_KEY)}; echo swtpm_key_read=$?\n"
+              f"/usr/bin/test -r {H.SWTPM_KEY}; echo prod_swtpm_key_read=$?\n"
+              f"/usr/bin/python3 -I -c \"{AF_UNIX_PROBE}\"\n"
+              f"/usr/bin/test -r {HS.prefixed(prefix, H.SHIP_CONF)}; echo ship_conf_read=$?\n"
+              f"/usr/bin/test -w {pathlib.PurePosixPath(HS.prefixed(prefix, H.SHIP_STATE)).parent}; "
+              "echo ship_state_write=$?\n")
+    return ["systemd-run", "--wait", "--pipe", "--collect", "--quiet",
+            *(f"--property={k}={v}" for k, v in settings if k not in SHIP_PROBE_OWN), "--", "/bin/sh", "-c", script]
+
+
+def probe_ship_sandbox(run: Run) -> str:
+    """T13-1's transcript: whether the prefix's swtpm.key and production's
+    are files outside, then the probe's lines. It writes nothing: the
+    shipper's next run meets what its last one left. Refused by name when
+    it cannot run, or when the unit systemd would start is not the
+    installed file alone (S14-2): the probe would ask of another sandbox."""
+    try:
+        present = stat.S_ISREG(run.host.p(pp(run, H.SWTPM_KEY)).lstat().st_mode)
+    except OSError:
+        present = False
+    try:
+        production = stat.S_ISREG(run.host.p(H.SWTPM_KEY).lstat().st_mode)
+    except OSError:
+        production = False
+    problems = ship_source(run)
+    if problems:
+        raise Refused("rehearse-deploy: the shipper's sandbox probe is not run; it would not ask of the unit systemd "
+                      "starts:\n  " + "\n  ".join(problems))
+    argv = ship_probe_argv(installed_ship_unit(run), run.state["prefix"])
+    try:
+        rc, out = run.host.rc(argv)
+    except Refused as e:
+        raise Refused(f"rehearse-deploy: the shipper's sandbox probe did not run: {e}")
+    if rc != 0:
+        raise Refused(f"rehearse-deploy: the shipper's sandbox probe (systemd-run) exited {rc}: {out.strip()[-300:]!r}")
+    return (f"swtpm_key_present={'yes' if present else 'no'}\n"
+            f"prod_swtpm_key_present={'yes' if production else 'no'}\n{out}")
+
+
 def ship_round(run: Run) -> tuple:
     """The shipper's unit, then the tick's: (the shipper's Result, tick())."""
     log_api(run)
-    return start_unit(run, HS.REHEARSAL_SHIP_SERVICE), tick(run)
+    return start_ship(run), tick(run)
 
 
 def sidecars(run: Run) -> list:
@@ -3121,6 +3362,15 @@ def wait_for(what: str, ready, seconds: int = 60):
         raise Refused(f"rehearse-deploy: {what} after {seconds} s")
 
 
+def hand_over(state: pathlib.Path, dst: pathlib.Path, gid: int):
+    """Root's copy of the legs' monitor state, a tree that account writes:
+    no larger or deeper than a monitor state a run's record holds
+    (sigsum-monitor's REPLAY_MAX, and REPLAY_DEPTH less the record's own
+    top), or refused (RD-2)."""
+    sm = load("sigsum-monitor")
+    root_copy(state, dst, gid, total=sm.REPLAY_MAX, depth=sm.REPLAY_DEPTH - 1)
+
+
 def cmd_loopback(a):
     run = Run(a, a.cmd)
     refuse_production_active(run)
@@ -3163,7 +3413,7 @@ def cmd_loopback(a):
     # account copies that.
     mon = loop_ids(MH.REHEARSAL_MON)
     handed = under(run, "/handover") / "state"
-    root_copy(under(run, MONITOR_DIR) / "state", handed, mon[1])
+    hand_over(under(run, MONITOR_DIR) / "state", handed, mon[1])
     as_user(mon, ["cp", "-R", "--", handed, host.p(pp(run, MH.MON_STATE))])
     shutil.rmtree(handed.parent)
     mon_gateway(run)
@@ -3217,6 +3467,30 @@ def await_later_boot(run: Run, boot: tuple) -> tuple:
         time.sleep(30)
 
 
+def drop_target(run: Run) -> tuple:
+    """Leg 4's drop-spool --to: the console's last line start, read with
+    the launcher stopped and everything shipped and read, strictly past
+    the monitor's read position. The round after the stop may read up to
+    it (the stop flushes the line the wait saw): then the launcher runs
+    again for a line past that, DROP_TRIES times in all (F12-5)."""
+    for _ in range(DROP_TRIES):
+        deadline = time.monotonic() + LOOP_WAIT_S
+        while ship_round(run) and last_line_start(run) <= stream(run)["read"]:
+            if time.monotonic() > deadline:
+                raise Refused(f"rehearse-deploy: the console printed no line past the monitor's read position in "
+                              f"{LOOP_WAIT_S} s")
+            time.sleep(30)
+        stop_vm(run)
+        ship_round(run)
+        to, read = last_line_start(run), stream(run)["read"]
+        if to > read:
+            return to
+        restart_rotating(run)
+    raise Refused(f"rehearse-deploy: {DROP_TRIES} times the monitor read up to the console's last line start "
+                  f"({to[0]}:{to[1]}, read {read[0]}:{read[1]}) once the launcher stopped: nothing was left to drop. "
+                  "The rehearsal's timing, not a drop-spool defect")
+
+
 def cmd_ship(a):
     run = Run(a, a.cmd)
     refuse_production_active(run)
@@ -3245,6 +3519,8 @@ def cmd_ship(a):
             f"inbox_left={inbox_count(run)}\nshipper_gen={state['gen']}\n"
             f"monitor_gen={stream(run)['gen']}\n")
     run.judge("ship-rotations", assert_rotations, run.transcript("ship-rotations.txt", text))
+    # T13-1: the sandbox the shipper ran in, asked from inside it.
+    run.judge("ship-sandbox", assert_ship_sandbox, run.transcript("ship-sandbox.txt", probe_ship_sandbox(run)))
 
     # A restart: the cut, and the next boot verified.
     boot = boot_seen(run)
@@ -3264,11 +3540,24 @@ def cmd_ship(a):
             f"clear={flat(r) if r else ''}\nafter={causes(t['journal'])}\n")
     run.judge("ship-cleared", assert_cleared, run.transcript("ship-cleared.txt", text), NODE)
 
-    read = stream(run)["read"]
-    r = mon_monitor(run, "drop-spool", NODE, "--to", f"{read[0]}:{read[1]}", "--reason", "rehearsal: drop-spool")
-    _, t = ship_round(run)
-    text = f"drop_exit={r.returncode}\ndrop={flat(r)}\nafter={causes(t['journal'])}\n"
+    # drop-spool forward (FB11-2): held until the console has a line past
+    # the read position, the launcher stopped, everything shipped and read
+    # up to the last signed checkpoint; the read position then goes past
+    # the unread tail to the last line start the console holds (the next
+    # boot's first byte, or a line its start cuts), and the next boot is
+    # verified from the anchor.
+    to = drop_target(run)
+    r = mon_monitor(run, "drop-spool", NODE, "--to", f"{to[0]}:{to[1]}", "--reason", "rehearsal: drop-spool")
+    boot = boot_seen(run)
+    restart_rotating(run)
+    after, t = await_later_boot(run, boot)
+    seen = causes(t["journal"])
+    text = f"drop_exit={r.returncode}\ndrop={flat(r)}\nafter={seen}\n"
     run.judge("ship-drop-spool", assert_drop_spool, run.transcript("ship-drop-spool.txt", text), NODE)
+    # That restart's own unverified tail, cleared by its key as above.
+    key = tail_key(seen, NODE, after[0])
+    if key:
+        mon_monitor(run, "clear", key, "--reason", "rehearsal: the unverified tail of the restart after drop-spool")
 
     # Another host key in the pins: nothing is sent, the offset stays.
     known = pp(run, H.SHIP_KNOWN_HOSTS)
@@ -3282,7 +3571,7 @@ def cmd_ship(a):
         # The unit fails only once the console holds a line to send.
         for _ in range(10):
             since = int(time.time())
-            result = start_unit(run, ship)
+            result = start_ship(run)
             if result != "success":
                 break
             time.sleep(30)
@@ -3292,7 +3581,7 @@ def cmd_ship(a):
     finally:
         host.write(known, good, 0o600)
     text = (f"ship_result={result}\nship={ship_refusal(said)}\nstate_kept={'yes' if kept else 'no'}\n"
-            f"inbox_new={new}\nrestored_result={start_unit(run, ship)}\n")
+            f"inbox_new={new}\nrestored_result={start_ship(run)}\n")
     run.judge("ship-known-hosts", assert_known_hosts, run.transcript("ship-known-hosts.txt", text))
     run.passed()
     print(f"rehearse-deploy: shipped over the loopback. Next: sudo tools/rehearse-deploy ticks --log {run.log}")
@@ -3394,6 +3683,7 @@ def cmd_ticks(a):
 def cmd_reprovision(a):
     run = Run(a, a.cmd)
     refuse_production_active(run)
+    HS.check_commit(run.state["commit"])
     run.begin()
     run.host.change(["systemctl", "stop", VM_UNIT], ok_codes=(0, 5))
     text = provision(run, 2, delete_keys=True)
@@ -3404,6 +3694,7 @@ def cmd_reprovision(a):
 
 def cmd_seams0(a):
     run = Run(a, a.cmd)
+    refuse_production_active(run)
     HS.check_commit(run.state["commit"])
     run.begin()
     dev(run, "seams0", {})
@@ -3597,8 +3888,11 @@ def dev_main(step: str, p: dict) -> int:
             except nh.Refused as e:
                 raise Refused(str(e))
             sh(["make", "-s", "-C", ROOT, "host-launcher"])
+            tool(RELEASE_PY, "launcher-record", "--dir", work / "launcher")
             tool(RELEASE_PY, "make", "--keys", kd / "release-keys", "--pkg", node / "pkg-public",
-                 "--out", work / "release-raw", "--release-bin", RELEASE_SEAMS)
+                 "--out", work / "release-raw", "--kozane-vm", work / "launcher/kozane-vm",
+                 "--launcher-record", work / "launcher/launcher.record",
+                 "--release-bin", RELEASE_SEAMS)
             tool(KEYHOST, "log-release", kd, "--release", work / "release-raw", "--out", h / "release", *seams, env=env)
         elif step == "floor":
             dev_floor(work, kd, h, node, seams, env)
@@ -3689,6 +3983,8 @@ def dev_seams0(work, kd, h, node, roster):
         (node0 / "node" / f).unlink(missing_ok=True)
     sh(["make", "-s", "-C", ROOT, "policy-tool", f"GENESIS_PIN_FILE={roster}", "release-tool", "mksecrets-tool",
         "host-launcher"])
+    # What keyhost-docker's launcher stage hands the release (M11 D18 split).
+    sh([sys.executable, "-B", RELEASE_PY, "launcher-record", "--dir", work / "launcher0"])
     out = []
     steps = (
         ("nodehost_package", [sys.executable, "-B", NODEHOST, "package", node0, "--keys-pub", h / "v0/keys-pub",
@@ -3698,7 +3994,8 @@ def dev_seams0(work, kd, h, node, roster):
         ("verify_package_node", [POLICY_BIN, "verify", "--fleet", node0 / "fleet/fleet.toml",
                                  "--package-node", node0 / "pkg/node.sha256"]),
         ("keyhost_release", [sys.executable, "-B", KEYHOST, "release", kd, "--pkg", node0 / "pkg-public",
-                             "--out", work / "release0"]))
+                             "--out", work / "release0", "--kozane-vm", work / "launcher0/kozane-vm",
+                             "--launcher-record", work / "launcher0/launcher.record"]))
     try:
         for name, cmd in steps:
             rc = sh(cmd, check=False).returncode
@@ -3754,6 +4051,9 @@ COMMANDS = {"preflight": cmd_preflight, "prepare": cmd_prepare, "gateway": cmd_g
 
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] in (["_dev"], ["_standin"]) and (os.environ.get(DEV_MARK) != "1" or "SUDO_UID" in os.environ):
+        print(f"rehearse-deploy: {argv[0]} is a dev-image step; it runs only from dev()'s container", file=sys.stderr)
+        return 1
     if argv[:1] == ["_dev"]:
         return dev_main(argv[1], json.loads(argv[2]))
     if argv[:1] == ["_standin"]:
@@ -3781,7 +4081,16 @@ def main(argv=None) -> int:
         # The seam is the tests' (deploy plan T15): never as root.
         if a.cmd != "check-evidence" and os.geteuid() == 0 and H.Seam(a.root, a.trusted_uid).seamed:
             raise Refused("rehearse-deploy: --root and --trusted-uid are the test seam; refused as root")
-        COMMANDS[a.cmd](a)
+        try:
+            COMMANDS[a.cmd](a)
+        except BaseException:
+            # The phase's own error is the one raised: a stop that fails
+            # too is said beside it, never in its place (F12-4).
+            try:
+                stop_after_failure(a)
+            except BaseException as e:
+                print(f"rehearse-deploy: stopping {VM_UNIT} after the failure failed too: {e!r}", file=sys.stderr)
+            raise
     except Refused as e:
         print(e, file=sys.stderr)
         return 1

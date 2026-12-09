@@ -312,6 +312,185 @@ CASES_FOR_GATE = {
              "rehearse-verdict-accounts", "rehearse-n-boot-restore", "rehearse-n-boot-own-lines", "rehearse-rebuild-inputs-named",
              "rehearse-stub-token", "rehearse-shim-hold", "host-setup-teardown-account-name", "host-setup-ship-prefix-gate",
              "host-setup-ship-prefix-paths", "host-setup-ship-prefix-runtime-dir", "host-setup-ship-prefix-unit", "host-setup-ship-prefix-unit-chars",
+             "hostspec-prefix-charset", "capture-ship-skip-unfinished-drop", "host-setup-reseed-torn-header",
+             "host-setup-reseed-torn-gen", "host-setup-reseed-torn-hex", "host-setup-reseed-torn-newline",
+             "rebuild-att-size", "rebuild-att-size-edge", "rebuild-att-ascii", "rebuild-att-newline",
+             "rebuild-att-domain", "rebuild-att-count", "rebuild-att-key", "rebuild-att-eq", "rebuild-att-manifest",
+             "rebuild-att-commit", "rebuild-att-image", "rebuild-att-result", "rebuild-att-field-long",
+             "rebuild-att-field-max", "rebuild-att-field-case", "rebuild-att-ct", "rebuild-att-ct-fail",
+             "rebuild-att-render-set", "rebuild-att-render-trip", "rebuild-sig-small-order-r",
+             "selftest-worker-inspect-format", "monitorhost-notify-tls-verify", "monitorhost-notify-tls-store",
+             "monitorhost-notify-path-slash",
+             "check-pins-p1-monitor-dockerfile",
+             "check-pins-p50-sigsum-args",
+             "check-pins-p50-go-version",
+             "check-pins-p50-missing",
+             "check-pins-p47-limits-gone",
+             "check-pins-p47-synthetic-shape",
+             "monitorhost-wsl-c-link",
+             "monitorhost-wsl-group",
+             "monitorhost-wsl-group-any",
+             "monitorhost-url-userinfo",
+             "monitorhost-url-fragment",
+             "monitorhost-url-scheme",
+             "monitorhost-url-printable",
+             "monitorhost-url-port",
+             "monitorhost-url-localhost",
+             "monitorhost-inbox-stale",
+             "monitorhost-inbox-staged",
+             "monitorhost-inbox-reformat",
+             "worker-inspect-container",
+             "worker-inspect-seccomp-container",
+             "rehearse-migrate-m10-state",
+             "rehearse-migrate-run-before-exit",
+             "rehearse-migrate-run-before-reason",
+             "rehearse-migrate-exit",
+             "rehearse-migrate-run-after",
+             "rehearse-migrate-floor",
+             "rehearse-reprovision-reason",
+             "rehearse-reprovision-with-keys",
+             "rehearse-reprovision-names",
+             "rehearse-migrate-changed", "rehearse-reprovision-reset",
+             "hostspec-status-nofollow", "hostspec-status-nonblock",
+             "workers-doc-request", "workers-doc-split-parse", "workers-doc-split-named",
+             "workers-doc-inline-split", "workers-doc-inline-request", "workers-doc-reads",
+             "rehearse-ship-probe-prod-line",
+             "rehearse-ship-probe-prod-present",
+             "rehearse-ship-sandbox-prod-present",
+             "rehearse-ship-sandbox-prod-key",
+             "rehearse-ship-source-fragment",
+             "rehearse-ship-source-dropin",
+             "rehearse-ship-source-reload",
+             "rehearse-ship-source-start",
+             "rehearse-ship-source-probe",
+             "rehearse-ship-source-props",
+             "rehearse-ship-gate-parents",
+             "rehearse-ship-probe-did-not-run",
+             "hostspec-ship-island-name",
+             "host-setup-ship-island-name",
+             "deploy-doc-policy-drift",
+             "deploy-doc-provision-pin",
+             "deploy-doc-provision-keys-pair",
+             "deploy-doc-provision-nv-keys",
+             "deploy-doc-provision-whole",
+             "deploy-doc-provision-inline",
+             "deploy-doc-policy-flag",
+             "deploy-doc-policy-subcommand",
+             "deploy-doc-policy-ledger",
+             "deploy-doc-policy-unread",
+             "deploy-doc-tools-unknown",
+             "deploy-doc-runbook-record-pin",
+             "deploy-doc-runbook-nv-keys",
+             "rehearse-ship-gate-start",
+             "rehearse-ship-gate-round",
+             "rehearse-ship-gate-components",
+             "rehearse-ship-gate-climb",
+             "rehearse-ship-gate-none",
+             "rehearse-ship-unit-trust",
+             "rehearse-ship-binds-state",
+             "rehearse-ship-binds-etc",
+             "rehearse-ship-sandbox-present",
+             "rehearse-ship-sandbox-key",
+             "rehearse-ship-sandbox-af-unix",
+             "rehearse-ship-sandbox-conf",
+             "rehearse-ship-sandbox-state",
+             "rehearse-ship-probe-installed",
+             "rehearse-ship-probe-exit",
+             "rehearse-ship-probe-own",
+             "rehearse-ship-probe-key-file",
+             "release-missing-dir-names-make",
+             "host-setup-ship-tmpfs",
+             "host-setup-ship-tmpfs-production-under-prefix",
+             "host-setup-ship-bind-etc",
+             "host-setup-ship-bind-state",
+             "host-setup-ship-rw-logs",
+             "host-setup-ship-prod-logs",
+             "host-setup-ship-af-unix",
+             "host-setup-ship-af-unix-line",
+             "rehearse-production-refreshing",
+             "rehearse-production-no-state",
+             "rehearse-production-failed",
+             "rehearse-dev-sudo-uid",
+             "rehearse-stop-keeps-phase-error",
+             "rehearse-drop-target-retry",
+             "release-make-pair",
+             "rebuild-inspect-security-opt-exact",
+             "rebuild-inspect-pid-mode",
+             "rebuild-inspect-userns-mode",
+             "rebuild-inspect-uts-mode",
+             "rebuild-inspect-ipc-host",
+             "rebuild-inspect-ipc-container",
+             "rebuild-inspect-ipc-shareable",
+             "release-walked-nofollow",
+             "release-make-default-launcher",
+             "release-make-default-record",
+             "release-record-dir-keep",
+             "release-record-dir-new",
+             "release-record-dir-cleanup",
+             "make-launcher-record-dir",
+             "make-release-defaults",
+             "monitorhost-wsl-c-mode",
+             "monitorhost-wsl-c-owner-uid",
+             "monitorhost-wsl-c-owner-gid",
+             "monitorhost-wsl-owner",
+             "monitorhost-wsl-mode",
+             "monitorhost-url-password",
+             "deploy-doc-ack-block",
+             "deploy-doc-ack-verify",
+             "deploy-doc-image-subject",
+             "deploy-doc-worker-subject",
+             "deploy-doc-inline-release",
+             "deploy-doc-inline-client",
+             "deploy-doc-deploy-span",
+             "host-setup-write-slot-pin-required",
+             "host-setup-write-slot-pin",
+             "host-setup-teardown-build-commit",
+             "host-setup-ship-inaccessible",
+             "host-setup-ship-arch",
+             "rehearse-swtpm-data-socket",
+             "rehearse-drop-spool-forward",
+             "rehearse-reprovision-nv-index",
+             "rehearse-reprovision-provision-drift",
+             "rehearse-reprovision-ctr-name",
+             "rehearse-verdict-unrequired",
+             "rehearse-kv-twice",
+             "rehearse-write-slot-gate-line",
+             "rehearse-write-slot-restart-line",
+             "rehearse-migrate-second-exit",
+             "rehearse-n-pins-pkg-old",
+             "rehearse-n-pins-unreadable",
+             "rehearse-n-pins-gateway-order",
+             "rehearse-n-pins-below-floor",
+             "rehearse-migrate-production",
+             "rehearse-migrate-commit",
+             "rehearse-rebuild-production",
+             "rehearse-stop-after-failure",
+             "rehearse-handover-bounds",
+             "rehearse-handover-call",
+             "rehearse-copy-recursion",
+             "rehearse-dev-marker-check",
+             "rehearse-dev-marker-set",
+             "rehearse-drop-to-line-start",
+             "host-setup-write-slot-fleet",
+             "host-setup-write-slot-keys-pub",
+             "host-setup-write-slot-current-no-fleet",
+             "host-setup-write-slot-equal-time",
+             "host-setup-reseed-torn-long",
+             "host-setup-reseed-torn-bound",
+             "host-setup-ship-unit-private-devices",
+             "host-setup-ship-unit-kernel-tunables",
+             "host-setup-ship-unit-kernel-modules",
+             "host-setup-ship-unit-kernel-logs",
+             "host-setup-ship-unit-control-groups",
+             "host-setup-ship-unit-clock",
+             "host-setup-ship-unit-namespaces",
+             "host-setup-ship-unit-suid",
+             "host-setup-ship-unit-personality",
+             "host-setup-ship-unit-syscall-filter",
+             "rebuild-create-cap-drop",
+             "rebuild-create-no-new-privileges",
+             "rebuild-inspect-cap-drop",
+             "rebuild-inspect-no-new-privileges",
              "host-setup-rotate-at", "host-setup-rotate-at-positive", "host-setup-teardown-unit-file", "host-setup-teardown-accounts",
              "host-setup-teardown-account-absent", "host-setup-teardown-account-busy", "host-setup-teardown-unit-file-dry", "capture-ship-prefix-gate",
              "capture-ship-prefix-trust", "capture-ship-prefix-paths", "capture-ship-prefix-hook", "monitorhost-loopback-gate",
@@ -507,6 +686,12 @@ CASES_FOR_GATE = {
              "client-setup-export-by-fd",
              # M10 plan C2, C5: the release verifier and release.py.
              "release-blob-unchecked", "release-seams-field", "release-attach-cross-check", "release-bin-unchecked",
+             # M11 D18 split: the launcher taken in, never run.
+             "release-make-runs-launcher", "release-record-digest", "release-record-seams", "release-record-commit",
+             "release-record-tag-oid", "release-record-image", "release-record-shape", "release-launcher-before-keys",
+             "release-launcher-copy", "release-launcher-size", "release-launcher-depth", "release-record-copy",
+             "release-record-size", "docker-verified-tools-volume", "docker-verified-tools-exists",
+             "make-release-builds-no-launcher", "release-record-writer",
              # M10 plan OWN: the owner's slot and release, one per deny.
              "own-slot-unsigned", "own-slot-c1-leaf", "own-slot-c1-quorum", "own-slot-missing",
              "own-release-blob", "own-release-c1-leaf-text", "own-release-c1-quorum-text", "own-release-sig-text",
@@ -608,6 +793,175 @@ CASES_FOR_GATE = {
                      "keyhost-genesis-restart", "keyhost-genesis-done", "keyhost-diff-binding", "keyhost-sign-pending",
                      "keyhost-sign-genesis-first", "keyhost-record-sign-head", "keyhost-release-commit",
                      "keyhost-release-commit-missing", "keyhost-release-dirty", "keyhost-docker-pin-missing",
+                     # M11 D18 split.
+                     "keyhost-docker-owned-alone", "keyhost-docker-tools-offline", "keyhost-docker-key-offline", "keyhost-docker-launcher-offline",
+                     "keyhost-docker-launcher-keyless", "keyhost-docker-launcher-volumes-go", "keyhost-docker-online-partial",
+                     "keyhost-docker-online-inside", "keyhost-docker-online-cwd", "keyhost-docker-launcher-given",
+                     "keyhost-docker-volumes-made", "keyhost-release-launcher-record",
+                     "keyhost-docker-online-holds-keydir", "keyhost-docker-submit-full", "keyhost-docker-phases-merged",
+                     "keyhost-docker-phase-given", "keyhost-docker-key-privileged", "keyhost-docker-tools-pid-host",
+                     "keyhost-docker-submit-network-host", "keyhost-docker-launcher-device-cap",
+                     "keyhost-docker-owned-caps", "keyhost-phases-in-order", "keyhost-phase-binding",
+                     "keyhost-checked-removed",
+                     "keyhost-docker-keydir-in-repo", "keyhost-docker-holds-repo", "keyhost-docker-key-in-repo",
+                     "keyhost-docker-cwd-holds-repo", "keyhost-docker-path-comma", "keyhost-docker-root-cwd",
+                     "keyhost-docker-stand-ins", "keyhost-docker-image-bound", "keyhost-docker-key-link",
+                     "keyhost-docker-submit-links", "keyhost-docker-out-is-cwd", "keyhost-docker-submit-cwd-ro",
+                     "keyhost-docker-checked-passed", "keyhost-docker-checked-left", "keyhost-docker-key-caps",
+                     "keyhost-docker-launcher-caps", "keyhost-docker-stage-fails", "keyhost-docker-signal-cleanup",
+                     "keyhost-docker-fetch-keyless", "keyhost-docker-launcher-owned", "keyhost-checked-carried",
+                     "keyhost-checked-required", "keyhost-finish-binding", "keyhost-check-again",
+                     "keyhost-phase-out-link", "keyhost-bundle-pin-first", "keyhost-release-input-untouched",
+                     "keyhost-bundle-checked-removed",
+                     "keyhost-docker-checked-copy", "keyhost-docker-carried-gone", "keyhost-docker-checked-link",
+                     "keyhost-docker-launcher-root", "keyhost-docker-pin-link",
+                     "keyhost-docker-key-pub-link", "keyhost-docker-path-newline", "keyhost-docker-arg-apart",
+                     "keyhost-docker-keydir-late", "keyhost-docker-image-subject", "keyhost-docker-signal-term",
+                     "keyhost-ledger-attached", "keyhost-docker-config-shape", "keyhost-docker-config-key-once",
+                     "keyhost-docker-config-domain-once", "keyhost-docker-worker-up", "keyhost-docker-worker-unknown",
+                     "keyhost-docker-online-int", "keyhost-docker-online-term", "keyhost-docker-keydir-early",
+                     "keyhost-docker-launcher-failed-key", "keyhost-checked-file-link", "keyhost-checked-file-kind",
+                     "keyhost-ledger-attached-all", "keyhost-ledger-attached-version",
+             "keyhost-docker-checkout-commondir",
+             "keyhost-docker-checkout-git-link",
+             "keyhost-docker-checkout-config-promisor",
+             "keyhost-docker-checkout-config-first",
+             "keyhost-docker-checkout-no-lazy-fetch",
+             "keyhost-docker-checkout-config-name-whole",
+             "keyhost-docker-checkout-config-lines",
+             "keyhost-docker-checkout-config-values-read",
+             "keyhost-docker-checkout-config-symlinks",
+             "keyhost-docker-checkout-config-logallrefupdates",
+             "keyhost-docker-checkout-config-format",
+             "keyhost-docker-checkout-fresh-hup",
+             "keyhost-docker-signal-hup",
+             "keyhost-docker-online-hup",
+             "keyhost-docker-checkout-stat-index",
+             "keyhost-stub-signals-own-child",
+             "keyhost-docker-checkout-gitdir-own",
+             "keyhost-docker-checkout-config-filemode",
+             "keyhost-docker-checkout-config-bare",
+             "keyhost-docker-checkout-config-ignorecase",
+             "keyhost-docker-checkout-config-value",
+             "keyhost-docker-checkout-no-replace",
+             "keyhost-docker-checkout-replace-refs",
+             "keyhost-docker-checkout-replace-read",
+             "keyhost-docker-checkout-fresh-index",
+             "keyhost-docker-checkout-read-tree",
+             "keyhost-docker-checkout-tree-read",
+             "keyhost-docker-checkout-fresh-made",
+             "keyhost-docker-checkout-fresh-exit",
+             "keyhost-docker-checkout-fresh-int",
+             "keyhost-docker-checkout-fresh-term",
+             "keyhost-docker-checkout-fresh-gone",
+             "monitor-reprovision-waiting-refused",
+             "monitor-reprovision-waiting-bad-reply",
+             "monitor-reprovision-waiting-below-code-base",
+             "monitor-reprovision-code-base-read",
+             "keyhost-docker-checkout-config-fsmonitor",
+             "keyhost-docker-checkout-config-filter",
+             "keyhost-docker-checkout-config-include",
+             "keyhost-docker-checkout-config-extra",
+             "keyhost-docker-checkout-config-clone",
+             "keyhost-docker-checkout-config-read",
+             "keyhost-docker-checkout-gitdir-read",
+             "keyhost-docker-checkout-attributes",
+             "keyhost-docker-checkout-no-git",
+             "keyhost-docker-checkout-status-read",
+             "monitor-reprovision-waiting-unsigned",
+             "monitor-reprovision-waiting-pending",
+             "monitor-reprovision-waiting-code-base",
+             "monitor-reprovision-waiting-both-exits",
+             "monitor-reprovision-conflict-unreadable",
+             "monitor-reprovision-one-stream-gap",
+             "monitor-reprovision-one-stream-given-up",
+             "keyhost-docker-checkout-env-cleared",
+             "keyhost-docker-checkout-tag-type",
+             "keyhost-docker-checkout-peel",
+             "keyhost-docker-checkout-head-read",
+             "keyhost-docker-checkout-ignored",
+             "keyhost-release-empty-vm",
+             "keyhost-release-empty-record",
+             "keyhost-docker-hint-image",
+             "keyhost-docker-hint-volume",
+             "keyhost-docker-online-needs-out",
+             "keyhost-docker-online-needs-config",
+             "keyhost-docker-online-needs-key",
+             "keyhost-docker-checkout-head",
+             "keyhost-docker-checkout-tag",
+             "keyhost-docker-checkout-clean",
+             "monitor-reprovision-conflict-kept",
+             "monitor-reprovision-conflict-behind",
+             "monitor-reprovision-discard-cleared",
+             "monitor-reprovision-discard-readable",
+             "monitor-discard-spool-reason",
+             "monitor-discard-spool-reprovision",
+             "monitor-reprovision-waiting",
+             "monitor-reprovision-waiting-ends",
+             "monitor-reprovision-first-boot-read",
+             "monitor-reprovision-first-boot-srk",
+             "monitor-reprovision-first-boot-restart",
+             "monitor-reprovision-first-boot-gens",
+             "monitor-migrate-manifest-once",
+             "monitor-rebuild-sig-not-run",
+             "monitor-read-bounded-sig",
+             "keyhost-release-empty",
+             "monitor-reprovision-first-boot",
+             "monitor-reprovision-first-boot-at-read",
+             "monitor-reprovision-first-boot-reset",
+             "monitor-reprovision-first-boot-signed",
+             "monitor-reprovision-unreadable",
+             "monitor-reprovision-conflict",
+             "monitor-init-checkpoint-policy-log",
+             "monitor-init-checkpoint-twice",
+             "monitor-init-checkpoint-empty-root",
+             "monitor-init-checkpoint-empty-root-allow",
+             "monitor-init-release-submitter",
+             "monitor-init-fleet-submitter",
+             "monitor-init-ed25519",
+             "monitor-init-ml-dsa",
+             "monitor-init-fleet-distinct",
+             "monitor-init-fleet-identifier",
+             "monitor-init-exists",
+             "monitor-init-interrupted",
+             "monitor-ack-manifest-once",
+             "monitor-ack-manifest-same-release",
+             "monitor-rebuilder-name",
+             "monitor-rebuilder-name-once",
+             "monitor-rebuild-sig-examined",
+             "monitor-rebuild-sig-exit-1",
+             "monitor-rebuild-sig-next-key",
+             "monitor-head-log-signature",
+             "monitor-head-cosignature",
+             "monitor-quorum-exactly-met",
+             "monitor-head-rollback",
+             "monitor-recorded-root",
+             "monitor-attestation-once",
+             "monitor-read-bounded-edge",
+             "monitor-read-bounded-proof-edge",
+             "monitor-read-bounded",
+             "monitor-read-bounded-proof",
+             "monitor-read-bounded-whole",
+             "monitor-waiting-at-wait",
+             "monitor-spool-position-reanchor-at-read",
+             "keyhost-docker-config-pin-line",
+             "keyhost-docker-config-pin-once",
+             "keyhost-release-launcher-required",
+             "keyhost-release-record-required",
+             "nodehost-retire-mismatch-commit",
+             "monitor-spool-position-below-read",
+             "monitor-spool-position-reanchor-below-read",
+             "monitor-spool-position-absent-gen",
+             "monitor-spool-position-at-read",
+             "monitor-piece-short",
+             "monitor-reanchor-no-anchor-recovery", "nodehost-retire-mismatch", "nodehost-retire-seen-durable",
+                     "monitor-status-mismatch-standing",
+                     "monitor-rotate-no-anchor",
+                     "monitor-reanchor-unenrolled",
+                     "monitor-reanchor-no-anchor",
+                     "monitor-migrate-shape",
+                     "monitor-sigsum-verify-no-verdict",
+                     "monitor-sigsum-verify-exit-1",
                      "keyhost-docker-pin-passed", "pin-lf-optional", "submit-pin-required", "keyhost-docker-link", "nodehost-docker-link", "pin-mismatch", "pin-exit",
                      # M10 deploy plan C4: each nodehost handoff call site and guard.
                      "nodehost-handoff-config", "nodehost-handoff-package", "nodehost-handoff-client-conf",
@@ -699,6 +1053,15 @@ CASES_FOR_GATE = {
              "rotate-floor-grant-lifts-cap", "rotate-floor-grant-resumes", "rotate-floor-asks-while-dropping", "rotate-floor-boundary",
              "rotate-answer-dontwait", "rotate-empty-datagram", "rotate-fixture-header", "rotate-fixture-counter",
              "rotate-fixture-sidecar", "rotate-floor-ignored",
+             "rotate-request-pidfd-closes",
+             "rotate-request-other-clause",
+             "rotate-request-ctrunc-closes",
+             "rotate-request-two-fds-closes",
+             "rotate-request-two-fds-shape",
+             "rotate-request-refused-fd",
+             "rotate-request-granted-no-fd",
+             "rotate-request-unknown-byte",
+             "rotate-request-one-byte",
              # M11 review 2: the fixes' controls.
              "rotate-early-cap", "rotate-early-cap-floor-eq", "rotate-early-cap-lift", "rotate-early-cap-lift-floor-eq",
              "rotate-early-cap-lift-own-only",
@@ -2478,7 +2841,8 @@ CASES = {
         t, "tools/host-setup", '        if a.delete_keys_stdin and a.step != "nv":', "        if False:"),
         "FAIL deny: --delete-keys-stdin on record"),
     "keyhost-docker-outside": (["pins"], lambda t: edit(
-        t, "tools/keyhost-docker", '\t\t"$keydir"/* | "$here"/*) ;;', '\t\t*) ;;'),
+        t, "tools/keyhost-docker", '\t\t*) echo "keyhost-docker: $prev $arg is outside KEYDIR and the current directory; '
+        'copy it here" >&2; exit 2 ;;', '\t\t*) ;;'),
         "FAIL deny: a keyhost-docker --out outside KEYDIR and the cwd"),
     "keyhost-release-pub-sums": (["transparency"], lambda t: edit(
         t, "tools/keyhost", '        print(f"{hashlib.sha256((pub / f).read_bytes()).hexdigest()}  {f}")',
@@ -2720,7 +3084,7 @@ CASES = {
         '            e["type"] = "file"'),
         'FAIL deny: inventory a changed byte, mtime kept'),
     "rehearse-production-active": (["pins"], lambda t: edit(
-        t, "tools/rehearse-deploy", '        if state in ACTIVE:',
+        t, "tools/rehearse-deploy", '        if state not in STOPPED:',
         '        if False:'),
         'FAIL deny: prepare while kozane-vm.service is active'),
     # The needle is the first catcher's: test_provision checks the same prefix rule and runs before test_client_setup.
@@ -3182,8 +3546,8 @@ CASES = {
         "---- tests::the_rebuild_message_matches_its_known_answers stdout ----"),
     # M11 plan D17: each of the monitor's rebuild conditions dropped reddens its case.
     "monitor-rebuild-identity": (["transparency"], lambda t: edit(
-        t, 'tools/sigsum-monitor', '        except Unexaminable:\n            continue\n        return name\n',
-        '        except Unexaminable:\n            pass\n        return name\n'),
+        t, 'tools/sigsum-monitor', '        if p.returncode == 0:\n            return name\n',
+        '        if True:\n            return name\n'),
         'FAIL a rebuild attestation under no enrolled signing key is refused'),
     "monitor-rebuild-acked": (["transparency"], lambda t: edit(
         t, 'tools/sigsum-monitor', '        acked = [c for c in state["acks"] if state["releases"][c]["manifest_sha256"] == fields["manifest_sha256"]]\n',
@@ -3394,10 +3758,860 @@ CASES = {
         'to take (D6)" >&2; exit 2; }\n', ""),
         "FAIL deny: keyhost-docker without KEYDIR's roster.sha256"),
     "keyhost-docker-pin-passed": (["transparency"], lambda t: edit(
-        t, "tools/keyhost-docker", '\tGENESIS_PIN_FILE="$pin" make -s -C /work policy-tool release-tool >&2 || exit 1\n',
-        "\tmake -s -C /work policy-tool release-tool >&2 || exit 1\n"),
-        "FAIL allow: keyhost-docker mounts the repo, KEYDIR, the cwd and the submitter's directory read-only, "
-        "and pins the build to roster.sha256"),
+        t, "tools/keyhost-docker", '\tGENESIS_PIN_FILE="$pin" make -s -C /work policy-tool release-tool || exit 1\n',
+        "\tmake -s -C /work policy-tool release-tool || exit 1\n"),
+        "FAIL allow: keyhost-docker fetches with network and no key, builds with neither"),
+    # M11 D18 split: which container sees what.
+    "keyhost-docker-tools-offline": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", 'docker run --rm $hard --network none -e CARGO_NET_OFFLINE=true -w /work --mount "$checkout"',
+        'docker run --rm $hard -e CARGO_NET_OFFLINE=true -w /work --mount "$checkout"'),
+        "FAIL allow: keyhost-docker fetches with network and no key, builds with neither"),
+    "keyhost-docker-owned-alone": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '\t\t--mount "type=volume,src=$1,dst=/v" "$image" chown dev:dev /v >&2\n',
+        '\t\t--mount "type=bind,src=$keydir,dst=$keydir" --mount "type=volume,src=$1,dst=/v" "$image" chown dev:dev '
+        '/v >&2\n'),
+        "FAIL allow: keyhost-docker fetches with network and no key, builds with neither"),
+    # Review of the split (2026-12-07): the cwd that holds KEYDIR, the log
+    # phases, every step's options.
+    "keyhost-docker-online-holds-keydir": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '"$here"/*)\n\t[ -z "$online" ] || {', '"$here"/*)\n\ttrue || {'),
+        "FAIL deny: keyhost-docker log-release run from the directory holding KEYDIR"),
+    "keyhost-docker-submit-full": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '\tif [ "$mode" = submit ]; then\n', "\tif false; then\n"),
+        "FAIL allow: keyhost-docker log-bundle checks and finishes offline with all of KEYDIR"),
+    "keyhost-docker-phases-merged": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker",
+        '\tkeyhost offline "$@" --phase check\n', '\tkeyhost submit "$@" --phase check\n'),
+        "FAIL allow: keyhost-docker log-bundle checks and finishes offline with all of KEYDIR"),
+    "keyhost-docker-phase-given": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", "\t--phase) echo \"keyhost-docker: --phase is this script's: it runs each phase in its own "
+        "container\" >&2; exit 2 ;;\n", ""),
+        "FAIL deny: keyhost-docker log-release given --phase"),
+    "keyhost-docker-key-privileged": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", "\tdocker run --rm -i $hard -e KOZANE_IMAGE=", "\tdocker run --rm -i $hard --privileged -e KOZANE_IMAGE="),
+        "FAIL allow: keyhost-docker fetches with network and no key, builds with neither"),
+    "keyhost-docker-tools-pid-host": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", 'docker run --rm $hard --network none -e CARGO_NET_OFFLINE=true -w /work --mount "$checkout"',
+        'docker run --rm $hard --network none --pid host -e CARGO_NET_OFFLINE=true -w /work --mount "$checkout"'),
+        "FAIL allow: keyhost-docker fetches with network and no key, builds with neither"),
+    "keyhost-docker-submit-network-host": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '\t\tset -- --mount "type=bind,src=$here,dst=$here,readonly" --mount',
+        '\t\tset -- --network host --mount "type=bind,src=$here,dst=$here,readonly" --mount'),
+        "FAIL allow: keyhost-docker log-bundle checks and finishes offline with all of KEYDIR"),
+    "keyhost-docker-launcher-device-cap": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", "\tdocker run --rm $hard --network none -e CARGO_NET_OFFLINE=true -e KOZANE_IMAGE=",
+        "\tdocker run --rm $hard --network none --cap-add SYS_ADMIN --device /dev/kvm -e CARGO_NET_OFFLINE=true "
+        "-e KOZANE_IMAGE="),
+        "FAIL allow: keyhost-docker release builds the launcher apart"),
+    "keyhost-docker-owned-caps": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", " --cap-drop ALL --cap-add CHOWN --security-opt no-new-privileges", ""),
+        "FAIL allow: keyhost-docker fetches with network and no key, builds with neither"),
+    "keyhost-phase-binding": (["transparency"], lambda t: edit(
+        t, "tools/keyhost",
+        '    if carried != seen or (out / CHECKED).read_text() != seen:\n', "    if False:\n"),
+        "FAIL deny: log-release's submit phase over a release changed since the check phase"),
+    "keyhost-checked-removed": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", '    (out / CHECKED).unlink(missing_ok=True)\n    handed_on(out, kd, config, ["release/",',
+        '    handed_on(out, kd, config, ["release/",'),
+        "FAIL allow: log-release's submit phase run again after it failed"),
+    "keyhost-phases-in-order": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", "    if sorted(os.listdir(out)) != want:\n", "    if False:\n"),
+        "FAIL deny: log-release's finish phase before its submit phase"),
+    # Review round 9 (2026-12-07): nothing that reaches a key in or around
+    # the checkout, the image bound to the oid, the networked phase's view,
+    # the check's record carried apart, every stage's failure.
+    "keyhost-docker-keydir-in-repo": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", 'apart KEYDIR "$keydir"\n', ""),
+        "FAIL deny: keyhost-docker init with KEYDIR inside the repository, before it is made"),
+    "keyhost-docker-holds-repo": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '\tcase "$repo/" in "${2%/}"/*) echo', '\tcase "$repo/" in "/nowhere"/*) echo'),
+        "FAIL deny: keyhost-docker with KEYDIR holding the repository"),
+    "keyhost-docker-key-in-repo": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '\tapart "the submitter key" "$key"\n', ""),
+        "FAIL deny: keyhost-docker init with the submitter key inside the repository"),
+    "keyhost-docker-cwd-holds-repo": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", 'apart "the current directory" "$here"\n', ""),
+        "FAIL deny: keyhost-docker run from a directory holding the repository"),
+    "keyhost-docker-path-comma": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '\tcase "$2" in *,* | *"\n', '\tcase "$2" in *"\n'),
+        "FAIL deny: keyhost-docker run from a directory whose name holds a comma"),
+    # Defence in depth: `apart` refuses / too (as holding the repository);
+    # the case proves which guard speaks.
+    "keyhost-docker-root-cwd": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '[ "$here" != / ] || {', 'true || {'),
+        "FAIL deny: keyhost-docker run from /"),
+    "keyhost-docker-stand-ins": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", "\t--policy-bin | --release-bin) echo", "\t--nothing-given) echo"),
+        "FAIL deny: keyhost-docker given --policy-bin"),
+    "keyhost-docker-image-bound": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '[ "$verified" = "$image" ] || {', 'true || {'),
+        "FAIL deny: keyhost-docker with KOZANE_IMAGE not the oid's verified image"),
+    "keyhost-docker-key-link": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '\t[ ! -L "$key" ] && [ ! -L "$key.pub" ] \\\n', '\ttrue \\\n'),
+        "FAIL deny: keyhost-docker with the config's submitter key a link"),
+    "keyhost-docker-submit-links": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '\tfor f in "$keydir/public" "$pin" "$keydir/sigsum-submit.toml"; do\n',
+        '\tfor f in "$pin" "$keydir/sigsum-submit.toml"; do\n'),
+        "FAIL deny: keyhost-docker log-release with public/ a link"),
+    "keyhost-docker-out-is-cwd": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '\t[ "$out" != "$here" ] || {', '\ttrue || {'),
+        "FAIL deny: keyhost-docker log-release with --out the current directory"),
+    "keyhost-docker-submit-cwd-ro": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", 'src=$here,dst=$here,readonly" --mount "type=bind,src=$out,dst=$out"',
+        'src=$here,dst=$here" --mount "type=bind,src=$out,dst=$out"'),
+        "FAIL allow: keyhost-docker log-bundle checks and finishes offline with all of KEYDIR"),
+    "keyhost-docker-checked-passed": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '\t\t${carried:+-e KOZANE_CHECKED_FILE="$carried/checked"} \\\n', ""),
+        "FAIL allow: keyhost-docker log-bundle checks and finishes offline with all of KEYDIR"),
+    "keyhost-docker-checked-left": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '\t[ -f "$out/checked" ] && [ ! -L "$out/checked" ] \\\n', '\ttrue \\\n'),
+        "FAIL deny: keyhost-docker log-release whose check phase left no record"),
+    "keyhost-docker-key-caps": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", "\tdocker run --rm -i $hard -e KOZANE_IMAGE=", "\tdocker run --rm -i -e KOZANE_IMAGE="),
+        "FAIL allow: keyhost-docker fetches with network and no key, builds with neither"),
+    "keyhost-docker-launcher-caps": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", "\tdocker run --rm $hard --network none -e CARGO_NET_OFFLINE=true -e KOZANE_IMAGE=",
+        "\tdocker run --rm --network none -e CARGO_NET_OFFLINE=true -e KOZANE_IMAGE="),
+        "FAIL allow: keyhost-docker release builds the launcher apart"),
+    "keyhost-docker-stage-fails": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", "set -eu\n", "set -u\n"),
+        "FAIL deny: keyhost-docker log-release whose submit container fails runs no finish"),
+    "keyhost-docker-signal-cleanup": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", "\ttrap 'exit 130' INT\n\ttrap 'exit 143' TERM\n\towned",
+        "\ttrap 'exit 143' TERM\n\towned"),
+        "FAIL deny: keyhost-docker release after SIGINT during the launcher build"),
+    "keyhost-docker-fetch-keyless": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", 'docker run --rm $hard -w /work --mount "$checkout" --mount',
+        'docker run --rm $hard -w /work --mount "type=bind,src=$keydir,dst=$keydir" --mount "$checkout" --mount'),
+        "FAIL allow: keyhost-docker fetches with network and no key, builds with neither"),
+    "keyhost-docker-launcher-owned": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '\towned "$lbuild"\n', ""),
+        "FAIL allow: keyhost-docker release builds the launcher apart"),
+    "keyhost-checked-carried": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", "if carried != seen or (out", "if (out"),
+        "FAIL deny: log-release's finish phase over a release and --out/checked both rewritten"),
+    "keyhost-checked-required": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", '    named = os.environ.get("KOZANE_CHECKED_FILE")\n',
+        '    named = os.environ.get("KOZANE_CHECKED_FILE") or str(out / CHECKED)\n'),
+        "FAIL deny: log-release's submit phase without KOZANE_CHECKED_FILE"),
+    "keyhost-finish-binding": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", "    # Carried apart from --out, which the networked phase can write.\n",
+        '    if a.phase == "finish":\n        return\n'),
+        "FAIL deny: log-release's finish phase over a release changed since the check phase"),
+    "keyhost-check-again": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", '    if a.phase == "check" and os.path.lexists(', '    if False and os.path.lexists('),
+        "FAIL deny: log-release's check phase again over an --out an earlier check made"),
+    "keyhost-phase-out-link": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", "    if pathlib.Path(a.out).is_symlink() or not out.is_dir():\n", "    if not out.is_dir():\n"),
+        "FAIL deny: log-release's submit phase over an --out that is a link"),
+    "keyhost-bundle-pin-first": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", "        policy_of(a, kd)  # the pin, checked before the entry is made\n", "        pass\n"),
+        "FAIL deny: log-bundle's check phase with a policy build not pinned to the roster"),
+    "keyhost-release-input-untouched": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", '"--release", out / "release", "--proof",', '"--release", rel, "--proof",'),
+        "FAIL allow: log-release attaches the proof to the copy it hands on"),
+    "keyhost-bundle-checked-removed": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", '    (out / CHECKED).unlink(missing_ok=True)\n    handed_on(out, kd, config, [f"v{n}.message"',
+        '    handed_on(out, kd, config, [f"v{n}.message"'),
+        "FAIL allow: log-bundle in three phases"),
+    # Review round 10 (2026-12-08): the check's record carried as a file,
+    # the launcher from its volume's root, the config's key line, every
+    # named mount source, each clause of the path and stage guards.
+    "keyhost-docker-checked-copy": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '\tcp "$out/checked" "$carried/checked"\n', '\techo forged > "$carried/checked"\n'),
+        "FAIL allow: keyhost-docker log-bundle checks and finishes offline with all of KEYDIR"),
+    "keyhost-docker-carried-gone": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", "\ttrap 'rm -rf \"$carried\"' EXIT\n", ""),
+        "FAIL allow: keyhost-docker log-bundle checks and finishes offline with all of KEYDIR"),
+    "keyhost-docker-checked-link": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '[ -f "$out/checked" ] && [ ! -L "$out/checked" ]', '[ -f "$out/checked" ]'),
+        "FAIL deny: keyhost-docker log-release whose check record is a link"),
+    "keyhost-docker-launcher-root": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker",
+        "--kozane-vm /home/dev/launcher/kozane-vm --launcher-record /home/dev/launcher/launcher.record",
+        "--kozane-vm /home/dev/launcher/host/target/release/kozane-vm "
+        "--launcher-record /home/dev/launcher/host/launcher.record"),
+        "FAIL allow: keyhost-docker release builds the launcher apart"),
+    "keyhost-docker-pin-link": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", 'for f in "$keydir/public" "$pin" "$keydir/sigsum-submit.toml"; do',
+        'for f in "$keydir/public" "$keydir/sigsum-submit.toml"; do'),
+        "FAIL deny: keyhost-docker record-keys with the roster pin a link"),
+    "keyhost-docker-key-pub-link": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '[ ! -L "$key" ] && [ ! -L "$key.pub" ]', '[ ! -L "$key" ]'),
+        "FAIL deny: keyhost-docker with the submitter key's .pub a link"),
+    "keyhost-docker-path-newline": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '\tcase "$2" in *,* | *"\n"*) echo', '\tcase "$2" in *,*) echo'),
+        "FAIL deny: keyhost-docker --out whose name holds a newline"),
+    "keyhost-docker-arg-apart": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '\t\tapart "$prev" "$p"\n', ""),
+        "FAIL deny: keyhost-docker --out whose name holds a comma"),
+    "keyhost-docker-keydir-late": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", 'apart KEYDIR "$keydir"\n',
+        'apart KEYDIR "$keydir"\n[ -d "$keydir" ] || mkdir -m 700 "$keydir"\n'),
+        "FAIL deny: keyhost-docker init with the submitter key inside the repository"),
+    "keyhost-docker-image-subject": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", "verified=$(docker image inspect --format '{{.Id}}' \"kozane-dev:$oid\")",
+        "verified=$(docker image inspect --format '{{.Id}}' \"$image\")"),
+        "FAIL allow: keyhost-docker fetches with network and no key, builds with neither"),
+    "keyhost-docker-signal-term": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", "\ttrap 'exit 143' TERM\n\towned", "\towned"),
+        "FAIL deny: keyhost-docker release after SIGTERM during the launcher build"),
+    "keyhost-ledger-attached": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", '    if phase in (None, "check") and os.path.lexists(attached):\n', "    if False:\n"),
+        "FAIL deny: log-bundle's check phase over a ledger already carrying the version's proof"),
+    # Review round 10: S10-5 and F10-6.
+    "nodehost-retire-mismatch": (["transparency"], lambda t: edit(
+        t, 'tools/nodehost', '    if disputed:\n', '    if False:\n'),
+        'FAIL retire-package deny S10-5: a standing rebuild mismatch beside a counted match'),
+    "nodehost-retire-seen-durable": (["transparency"], lambda t: edit(
+        t, 'tools/nodehost', '    write_durable(seen, hostspec.render_kv({"time": export["time"]}).encode())\n',
+        '    seen.unlink(missing_ok=True)\n    seen.write_text(hostspec.render_kv({"time": export["time"]}))\n'),
+        'FAIL retire-package allow F10-6: status-seen is written whole through status-seen.new'),
+    "monitor-status-mismatch-standing": (["transparency"], lambda t: edit(
+        t, 'tools/sigsum-monitor', '"match": "mismatch" if c in disputed\n', '"match": "mismatch" if False\n'),
+        "FAIL status S10-5: a standing mismatch beside another's match exports match=mismatch until cleared"),
+    # Review round 10: the custodian refusals and sigsum-verify's no verdict.
+    'monitor-rotate-no-anchor': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '        if g["anchor"] is None:\n            raise Unexaminable(f"enrol --rotate',
+        '        if False:\n            raise Unexaminable(f"enrol --rotate'),
+        'FAIL rotate refuses a gateway with no anchor line'),
+    'monitor-reanchor-unenrolled': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    if g is None:\n        raise Unexaminable(f"reanchor: gateway {gw} is not enrolled")',
+        '    if False:\n        raise Unexaminable(f"reanchor: gateway {gw} is not enrolled")'),
+        'FAIL reanchor refuses a gateway not enrolled'),
+    'monitor-reanchor-no-anchor': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    if g["anchor"] is None:\n        raise Unexaminable(f"reanchor: gateway',
+        '    if False:\n        raise Unexaminable(f"reanchor: gateway'),
+        'FAIL reanchor refuses a gateway with no anchor line'),
+    'monitor-migrate-shape': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '        if set(new) != GATEWAY_KEYS:',
+        '        if False:'),
+        "FAIL migrate refuses a gateway not in M10's shape"),
+    'monitor-sigsum-verify-no-verdict': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    raise Unexaminable(f"sigsum-verify did not examine the proof (exit {r.returncode}): {r.stderr.strip()}")',
+        '    return False'),
+        "FAIL sigsum-verify's usage error is no verdict"),
+    'monitor-sigsum-verify-exit-1': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    if r.returncode == 1 and r.stderr.startswith(("Sigsum proof failed to verify:", "Invalid proof:")):',
+        '    if r.returncode == 1:'),
+        "FAIL sigsum-verify's exit 1 without a proof failure is no verdict"),
+    # Review round 11 (2026-12-08): the config read one way, the worker's
+    # container, the networked phase's traps, the carried copy's kind, the
+    # ledger's proof by version, KEYDIR made last, no key container after a
+    # failed launcher build.
+    "keyhost-docker-config-shape": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", "\tgrep -Evqx '(key|domain|genesis_pin) = \"[^\"\\\\]*\"' \"$config\" || shape=$?\n",
+        "\tshape=1\n"),
+        "FAIL deny: keyhost-docker with an escape in the config's key"),
+    "keyhost-docker-config-key-once": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '[ "$(grep -c \'^key = \' "$config")" = 1 ]', "true"),
+        "FAIL deny: keyhost-docker with the config's key given twice"),
+    "keyhost-docker-config-domain-once": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '[ "$(grep -c \'^domain = \' "$config")" -le 1 ]', "true"),
+        "FAIL deny: keyhost-docker with the config's domain given twice"),
+    "keyhost-docker-worker-up": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", "if worker=$(docker container inspect", "if false && worker=$(docker container inspect"),
+        "FAIL deny: keyhost-docker on a host running the self-test worker's container"),
+    "keyhost-docker-worker-unknown": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '*) echo "keyhost-docker: cannot tell whether kozane-st exists: $worker" >&2; exit 2 ;;',
+        "*) ;;"),
+        "FAIL deny: keyhost-docker when docker cannot say whether kozane-st exists"),
+    "keyhost-docker-online-int": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", "\ttrap 'rm -rf \"$carried\"' EXIT\n\ttrap 'exit 130' INT\n",
+        "\ttrap 'rm -rf \"$carried\"' EXIT\n"),
+        "FAIL deny: keyhost-docker log-release after SIGINT during submit"),
+    "keyhost-docker-online-term": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", "\ttrap 'exit 143' TERM\n\tcp \"$out/checked\"", "\tcp \"$out/checked\""),
+        "FAIL deny: keyhost-docker log-release after SIGTERM during submit"),
+    "keyhost-docker-keydir-early": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", "verified=$(docker image inspect",
+        '[ -d "$keydir" ] || mkdir -m 700 "$keydir"\nverified=$(docker image inspect'),
+        "FAIL deny: keyhost-docker init with no image kozane-dev:<oid>, before KEYDIR is made"),
+    "keyhost-docker-launcher-failed-key": (["transparency"], lambda t: (
+        edit(t, "tools/keyhost-docker", "cp /work/build/host/target/release/kozane-vm /work/build/kozane-vm' >&2\n",
+             "cp /work/build/host/target/release/kozane-vm /work/build/kozane-vm' >&2 || lfail=1\n"),
+        edit(t, "tools/keyhost-docker", '\tkeyhost offline "$@"\nfi\n',
+             '\tkeyhost offline "$@"\n\t[ -z "${lfail:-}" ]\nfi\n')),
+        "FAIL deny: keyhost-docker release after a failed launcher build"),
+    "keyhost-checked-file-link": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", "if not named or pathlib.Path(named).is_symlink() or not",
+        "if not named or not"),
+        "FAIL deny: log-release's submit phase with KOZANE_CHECKED_FILE a link to the record"),
+    "keyhost-checked-file-kind": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", "pathlib.Path(named).is_symlink() or not pathlib.Path(named).is_file():",
+        "pathlib.Path(named).is_symlink():"),
+        "FAIL deny: log-release's submit phase with KOZANE_CHECKED_FILE a directory"),
+    "keyhost-ledger-attached-all": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", '    if phase in (None, "check") and os.path.lexists(attached):\n',
+        '    if phase == "check" and os.path.lexists(attached):\n'),
+        "FAIL deny: log-bundle in one run over a ledger already carrying the version's proof"),
+    "keyhost-ledger-attached-version": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", 'attached = pathlib.Path(a.ledger) / f"proofs/{int(n):010d}.proof"',
+        'attached = pathlib.Path(a.ledger) / "proofs"'),
+        "FAIL allow: log-bundle's check phase for version 1 over a ledger carrying version 0's proof"),
+    # Review round 11.
+    'monitor-spool-position-below-read': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', 'e is None or to < s["read"] or',
+        'e is None or'),
+        'FAIL drop-spool refuses a --to one line start below the read position'),
+    'monitor-spool-position-reanchor-below-read': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', 'e is None or to < s["read"] or',
+        'e is None or'),
+        'FAIL reanchor refuses a --to one line start below the read position'),
+    'monitor-spool-position-absent-gen': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', 'if e is None or to < s["read"] or',
+        'if to < s["read"] or'),
+        'FAIL drop-spool refuses a --to in a generation the spool does not hold'),
+    'monitor-spool-position-at-read': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', 'e is None or to < s["read"] or',
+        'e is None or to <= s["read"] or'),
+        'FAIL drop-spool takes a --to of exactly the read position, the gap standing'),
+    'monitor-piece-short': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    if len(data) != p["length"]:\n        raise Unexaminable(f"the spool file',
+        '    if False:\n        raise Unexaminable(f"the spool file'),
+        'FAIL run refuses a spool file one byte shorter than its piece, the spool kept'),
+    'monitor-reanchor-no-anchor-recovery': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '"before the first anchor is recovered by re-provisioning the node and enrol --reprovision")',
+        '"before the first anchor is recovered by reanchor")'),
+        'FAIL reanchor refuses a gap before the first anchor, naming re-provisioning (FB11-3)'),
+    # Review round 11.
+    'rotate-request-refused-fd': (['host'], lambda t: edit(
+        t, 'host/crates/kozane-vm/src/rotate.rs', '        (REFUSED, None) => Ok(None),\n',
+        '        (REFUSED, _) => Ok(None),\n'),
+        'the_reader_refuses_refused_with_an_fd ... FAILED'),
+    'rotate-request-granted-no-fd': (['host'], lambda t: edit(
+        t, 'host/crates/kozane-vm/src/rotate.rs', '        (GRANTED, Some(f)) => Ok(Some(f)),\n',
+        '        (GRANTED, f) => Ok(f),\n'),
+        'the_reader_refuses_granted_without_an_fd ... FAILED'),
+    'rotate-request-unknown-byte': (['host'], lambda t: edit(
+        t, 'host/crates/kozane-vm/src/rotate.rs', '        (GRANTED, Some(f)) => Ok(Some(f)),\n',
+        '        (_, Some(f)) => Ok(Some(f)),\n'),
+        'the_reader_refuses_an_unknown_answer_byte ... FAILED'),
+    'rotate-request-one-byte': (['host'], lambda t: edit(
+        t, 'host/crates/kozane-vm/src/rotate.rs', '    if n != 1 || msg.msg_flags & (libc::MSG_CTRUNC | libc::MSG_TRUNC) != 0 {\n        return Err(format!("rotation answer:',
+        '    if n < 1 || msg.msg_flags & (libc::MSG_CTRUNC | libc::MSG_TRUNC) != 0 {\n        return Err(format!("rotation answer:'),
+        'the_reader_refuses_a_two_byte_answer ... FAILED'),
+    "nodehost-retire-mismatch-commit": (["transparency"], lambda t: edit(
+        t, 'tools/nodehost', '                if isinstance(r, dict) and r.get("commit") == current and r.get("match") == "mismatch"]',
+        '                if isinstance(r, dict) and r.get("match") == "mismatch"]'),
+        'FAIL retire-package allow TA11-5: a standing rebuild mismatch for another commit beside a counted match'),
+    "keyhost-docker-config-pin-line": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", "'(key|domain|genesis_pin) = ", "'(key|domain) = "),
+        "FAIL allow: keyhost-docker record-keys over a config with its genesis_pin"),
+    "keyhost-docker-config-pin-once": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '[ "$(grep -c \'^genesis_pin = \' "$config")" -le 1 ]', "true"),
+        "FAIL deny: keyhost-docker with the config's genesis_pin given twice"),
+    "keyhost-release-launcher-required": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", '    p["release"].add_argument("--kozane-vm", required=True)\n',
+        '    p["release"].add_argument("--kozane-vm")\n'),
+        "FAIL deny: release with --launcher-record alone"),
+    "keyhost-release-record-required": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", '    p["release"].add_argument("--launcher-record", required=True)\n',
+        '    p["release"].add_argument("--launcher-record")\n'),
+        "FAIL deny: release with --kozane-vm alone"),
+    'monitor-reprovision-first-boot': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '"spool": {**empty_spool(g["receipts"]), "streams": [kept] if kept else []}}',
+        '"spool": empty_spool(g["receipts"])}'),
+        "FAIL reprovision keeps the new TPM's first boot received and run before it; the next run verifies it (FB12-1)"),
+    'monitor-reprovision-first-boot-at-read': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '            if start is not None and cp and',
+        '            if start and cp and'),
+        'FAIL reprovision keeps a first boot that begins at exactly the read position'),
+    'monitor-reprovision-first-boot-reset': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', 'int(fields["reset_at_provision"]) + 1, 0)',
+        'int(fields["reset_at_provision"]) + 2, 0)'),
+        'FAIL reprovision keeps the spool from the first of two new boots'),
+    'monitor-reprovision-first-boot-signed': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', ' == want and cp.verifies(key):\n',
+        ' == want:\n'),
+        'FAIL reprovision discards a first boot not signed under --pub'),
+    'monitor-reprovision-unreadable': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '            if not discard:\n',
+        '            if False:\n'),
+        'FAIL reprovision refuses a spool it cannot read, nothing discarded'),
+    'monitor-reprovision-conflict': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    if kept and len(streams) > 1:\n',
+        '    if False:\n'),
+        'FAIL reprovision refuses a conflict whose stream holds the first boot'),
+    'monitor-init-checkpoint-policy-log': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '        if log_hex not in policy["logs"]:\n',
+        '        if False:\n'),
+        'FAIL init refuses a --checkpoint of a log not in the trust policy (FB12-2)'),
+    'monitor-init-checkpoint-twice': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '        if log_hex in logs:\n',
+        '        if False:\n'),
+        'FAIL init refuses a log checkpointed twice'),
+    'monitor-init-checkpoint-empty-root': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', 'if logs[log_hex]["size"] == 0 and logs[log_hex]["root"] != sha256().hex():',
+        'if logs[log_hex]["size"] == 0 and False:'),
+        "FAIL init refuses size 0 with another root than the empty tree's"),
+    'monitor-init-checkpoint-empty-root-allow': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', 'if logs[log_hex]["size"] == 0 and logs[log_hex]["root"] != sha256().hex():',
+        'if logs[log_hex]["size"] == 0 and logs[log_hex]["root"] == sha256().hex():'),
+        "FAIL init takes size 0 with the empty tree's root"),
+    'monitor-init-release-submitter': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '("ed25519.pub", "ml-dsa-65.pub", SUBMITTER_FILE)',
+        '("ed25519.pub", "ml-dsa-65.pub")'),
+        'FAIL init refuses release keys without the submitter key'),
+    'monitor-init-fleet-submitter': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '            if not (tmp / "fleets" / name / "keys-pub" / SUBMITTER_FILE).is_file():\n',
+        '            if False:\n'),
+        "FAIL init refuses a fleet's keys without the submitter key"),
+    'monitor-init-ed25519': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '("ed25519.pub", "ml-dsa-65.pub", SUBMITTER_FILE)',
+        '("ml-dsa-65.pub", SUBMITTER_FILE)'),
+        'FAIL init refuses release keys without ed25519.pub'),
+    'monitor-init-ml-dsa': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '("ed25519.pub", "ml-dsa-65.pub", SUBMITTER_FILE)',
+        '("ed25519.pub", SUBMITTER_FILE)'),
+        'FAIL init refuses release keys without ml-dsa-65.pub'),
+    'monitor-init-fleet-distinct': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', 'len(set(names)) != len(names) or ',
+        ''),
+        'FAIL init refuses two fleets of one name'),
+    'monitor-init-fleet-identifier': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', ' or not all(n.isidentifier() for n in names):',
+        ':'),
+        'FAIL init refuses a fleet name that is not an identifier'),
+    'monitor-init-exists': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    if os.path.lexists(d):\n        raise Unexaminable(f"the monitor state {d} already exists")',
+        '    if False:\n        raise Unexaminable(f"the monitor state {d} already exists")'),
+        'FAIL init refuses a state that exists, which stays as it was'),
+    'monitor-init-interrupted': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    if os.path.lexists(tmp):\n',
+        '    if False:\n'),
+        'FAIL init refuses after an interrupted init, whose directory stays'),
+    'monitor-ack-manifest-once': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    if twin:\n',
+        '    if False:\n'),
+        'FAIL ack refuses a manifest acked already under another checksum (FB12-4)'),
+    'monitor-ack-manifest-same-release': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', 'twin = [c for c in state["acks"] if c != checksum.hex()\n            and ',
+        'twin = [c for c in state["acks"] if True\n            and '),
+        'FAIL ack of the same release again changes nothing; another manifest is acked'),
+    'monitor-rebuilder-name': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    if not GATEWAY.fullmatch(name):\n        raise Unexaminable(f"enrol-rebuilder: name',
+        '    if False:\n        raise Unexaminable(f"enrol-rebuilder: name'),
+        'FAIL enrol-rebuilder refuses a name that is not [a-z0-9_-]+'),
+    'monitor-rebuilder-name-once': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    if name in state["rebuilders"]:\n',
+        '    if False:\n'),
+        'FAIL enrol-rebuilder refuses fresh keys under a name enrolled before'),
+    'monitor-rebuild-sig-examined': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '        if p.returncode != 1 or p.stderr.strip() != REBUILD_SIG_REFUSED:\n',
+        '        if False:\n'),
+        "FAIL check-rebuild-sig's usage error examined nothing (FS12-1)"),
+    'monitor-rebuild-sig-exit-1': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', 'if p.returncode != 1 or p.stderr.strip() != REBUILD_SIG_REFUSED:',
+        'if p.returncode != 1:'),
+        "FAIL check-rebuild-sig's exit 1 other than does-not-verify examined nothing"),
+    'monitor-rebuild-sig-next-key': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '        if p.returncode != 1 or p.stderr.strip() != REBUILD_SIG_REFUSED:\n',
+        '        if True:\n'),
+        'FAIL an attestation signed by the second enrolled rebuilder is its'),
+    'monitor-head-log-signature': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    if not verified(log_key, head["sig"], cp):\n',
+        '    if False:\n'),
+        'FAIL a log signature with one byte flipped is not examinable (TB12-1)'),
+    'monitor-head-cosignature': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '        if verified(policy["witnesses"][name], sig, ',
+        '        if True or verified(policy["witnesses"][name], sig, '),
+        'FAIL cosigners exactly the quorum, one cosignature byte flipped: lacks a quorum'),
+    'monitor-quorum-exactly-met': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    return met >= need\n',
+        '    return met > need\n'),
+        'FAIL cosigners exactly the quorum count'),
+    'monitor-head-rollback': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    if head["size"] < size:\n',
+        '    if False:\n'),
+        'FAIL a head below the stored checkpoint is not examinable'),
+    'monitor-recorded-root': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '        if i + 1 == size and frontier_root(frontier) != root:\n',
+        '        if False:\n'),
+        'FAIL leaves that give another root at the recorded checkpoint are not examinable'),
+    'monitor-attestation-once': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    if any(x["leaf"] == leaf for x in state["attestations"]):\n',
+        '    if False:\n'),
+        'FAIL an attestation received again after its finding is cleared changes nothing (TB12-2)'),
+    'monitor-read-bounded-edge': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    if len(data) > limit:\n        raise Unexaminable(f"receive-attestation: {path} is more than',
+        '    if len(data) >= limit:\n        raise Unexaminable(f"receive-attestation: {path} is more than'),
+        'FAIL an attestation of exactly its bound is read'),
+    'monitor-read-bounded-proof-edge': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '(rb.ATTESTATION_MAX, 64, PROOF_MAX)',
+        '(rb.ATTESTATION_MAX, 64, PROOF_MAX - 1)'),
+        'FAIL a rebuild proof of exactly its bound is read'),
+    'monitor-read-bounded': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    if len(data) > limit:\n        raise Unexaminable(f"receive-attestation: {path} is more than',
+        '    if False:\n        raise Unexaminable(f"receive-attestation: {path} is more than'),
+        'FAIL an attestation a byte past its bound is refused'),
+    'monitor-read-bounded-proof': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '(rb.ATTESTATION_MAX, 64, PROOF_MAX)',
+        '(rb.ATTESTATION_MAX, 64, PROOF_MAX + 1)'),
+        'FAIL a rebuild proof a byte past its bound is refused'),
+    'monitor-read-bounded-whole': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '            data = f.read(limit + 1)\n',
+        '            data = f.read(limit)\n'),
+        'FAIL an attestation signature a byte past its bound is refused'),
+    'monitor-waiting-at-wait': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    if now - base > WAIT:\n',
+        '    if now - base >= WAIT:\n'),
+        'FAIL waiting is absent at exactly WAIT (TB12-3)'),
+    'monitor-spool-position-reanchor-at-read': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', 'e is None or to < s["read"] or',
+        'e is None or to <= s["read"] or'),
+        'FAIL reanchor takes a --to of exactly the read position (TR12-7)'),
+    'rotate-request-ctrunc-closes': (['host'], lambda t: edit(
+        t, 'host/crates/kozane-vm/src/rotate.rs', '        return Err(format!("rotation answer: {n} bytes, flags {:#x}", msg.msg_flags));\n',
+        '        std::mem::forget(fds);\n        return Err(format!("rotation answer: {n} bytes, flags {:#x}", msg.msg_flags));\n'),
+        'the_reader_refuses_a_truncated_answer_and_closes_the_fds_it_was_given ... FAILED'),
+    'rotate-request-two-fds-closes': (['host'], lambda t: edit(
+        t, 'host/crates/kozane-vm/src/rotate.rs', '        return Err("rotation answer: not one fd".into());\n',
+        '        std::mem::forget(fds);\n        return Err("rotation answer: not one fd".into());\n'),
+        'the_reader_refuses_granted_with_two_fds_and_closes_both ... FAILED'),
+    'rotate-request-two-fds-shape': (['host'], lambda t: edit(
+        t, 'host/crates/kozane-vm/src/rotate.rs', '    if !other.is_empty() || fds.len() > 1 {\n',
+        '    if !other.is_empty() {\n'),
+        'the_reader_refuses_granted_with_two_fds_and_closes_both ... FAILED'),
+    "keyhost-release-empty": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", "    if not a.kozane_vm or not a.launcher_record:\n", "    if False:\n"),
+        "FAIL deny: release with --kozane-vm and --launcher-record empty"),
+    'rotate-request-other-clause': (['host'], lambda t: edit(
+        t, 'host/crates/kozane-vm/src/rotate.rs', '    if !other.is_empty() || fds.len() > 1 {\n',
+        '    if !other.is_empty() && !fds.is_empty() || fds.len() > 1 {\n'),
+        'the_reader_refuses_a_refusal_that_carries_a_control_message_of_another_kind ... FAILED'),
+    'monitor-reprovision-conflict-kept': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    if kept and len(streams) > 1:\n',
+        '    if len(streams) > 1:\n'),
+        'FAIL reprovision discards a conflict whose streams hold no first boot (T13-3)'),
+    'monitor-reprovision-conflict-behind': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '            if len(streams) > 1:\n',
+        '            if False:\n'),
+        'FAIL reprovision names a conflict whose candidate begins behind the read position'),
+    'monitor-reprovision-discard-cleared': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', 'state["cleared"] += [{"id": f"{gw}@reprovision:',
+        'state["cleared"] += 0 * [{"id": f"{gw}@reprovision:'),
+        'FAIL reprovision --discard-spool gives up an unreadable spool, the reason cleared (F13-2)'),
+    'monitor-reprovision-discard-readable': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '        if a.discard_spool and unread is None:\n',
+        '        if False:\n'),
+        'FAIL reprovision --discard-spool refuses a spool that can be read'),
+    'monitor-discard-spool-reason': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    if a.discard_spool and not (a.reason or "").strip():\n',
+        '    if False:\n'),
+        'FAIL reprovision --discard-spool refuses an empty --reason'),
+    'monitor-discard-spool-reprovision': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    if a.discard_spool and not a.reprovision:\n',
+        '    if False:\n'),
+        'FAIL enrol --discard-spool refuses without --reprovision'),
+    'monitor-reprovision-waiting': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '            if waiting:\n',
+        '            if False:\n'),
+        'FAIL reprovision refuses a boot whose first checkpoint has not arrived (F13-3)'),
+    'monitor-reprovision-waiting-ends': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor',
+        '            if cp or (u and int(u["reason"]) >= boot_error):\n                waiting = False\n',
+        ''),
+        'FAIL reprovision discards a first boot not signed under --pub'),
+    'monitor-reprovision-first-boot-read': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '"read": read, "gens"',
+        '"read": s["read"], "gens"'),
+        "FAIL reprovision keeps the new TPM's first boot received and run before it; the next run verifies it (FB12-1)"),
+    'monitor-reprovision-first-boot-srk': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '(cp.srk.hex(), cp.reset, cp.restart) == want',
+        '(fields["srk_name"], cp.reset, cp.restart) == want'),
+        'FAIL reprovision discards an old-srk boot otherwise the first'),
+    'monitor-reprovision-first-boot-restart': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', 'int(fields["reset_at_provision"]) + 1, 0)',
+        'int(fields["reset_at_provision"]) + 1, 1)'),
+        "FAIL reprovision keeps the new TPM's first boot received and run before it; the next run verifies it (FB12-1)"),
+    'monitor-reprovision-first-boot-gens': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '"gens": [e for e in s["gens"] if e["gen"] >= read[0]]',
+        '"gens": s["gens"]'),
+        'FAIL reprovision keeps a first boot of a later generation, the earlier one gone (T13-4)'),
+    'monitor-migrate-manifest-once': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '        if m in by_manifest:\n',
+        '        if False:\n'),
+        'FAIL migrate refuses two acks of one manifest (S13-2)'),
+    'monitor-rebuild-sig-not-run': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '            raise Unexaminable(f"receive-attestation: check-rebuild-sig did not examine the attestation ({e})")\n',
+        '            continue\n'),
+        'FAIL check-rebuild-sig that cannot be run examined nothing (T13-6)'),
+    'monitor-read-bounded-sig': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '(rb.ATTESTATION_MAX, 64, PROOF_MAX)',
+        '(rb.ATTESTATION_MAX, 65, PROOF_MAX)'),
+        'FAIL an attestation signature a byte past its bound is refused'),
+    "keyhost-docker-checkout-head": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '[ "$head" = "$tagged" ] \\\n', "true \\\n"),
+        "FAIL deny: keyhost-docker in a checkout at another commit than the tag's"),
+    "keyhost-docker-checkout-tag": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '\t|| { echo "keyhost-docker: this checkout holds no tag object',
+        '\t|| true || { echo "keyhost-docker: this checkout holds no tag object'),
+        "FAIL deny: keyhost-docker in a checkout that holds no such tag object"),
+    "keyhost-docker-checkout-clean": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '[ -z "$changed" ] || {', 'true || {'),
+        "FAIL deny: keyhost-docker in a checkout with changes"),
+    "keyhost-docker-checkout-env-cleared": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", 'env -i PATH="$PATH" HOME=/nonexistent', 'env PATH="$PATH" HOME=/nonexistent'),
+        "FAIL deny: keyhost-docker past the tag with GIT_DIR naming a repository at it"),
+    "keyhost-docker-checkout-tag-type": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '[ "$(checked cat-file -t "$oid" 2> /dev/null)" = tag ] \\\n', "true \\\n"),
+        "FAIL deny: keyhost-docker with KOZANE_TAG_OID a commit's id"),
+    "keyhost-docker-checkout-peel": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '\t|| { echo "keyhost-docker: the tag object $oid names no commit"',
+        '\t|| true || { echo "keyhost-docker: the tag object $oid names no commit"'),
+        "FAIL deny: keyhost-docker with KOZANE_TAG_OID a tag object of no commit"),
+    "keyhost-docker-checkout-head-read": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '\t|| { echo "keyhost-docker: this checkout\'s HEAD cannot be read"',
+        '\t|| true || { echo "keyhost-docker: this checkout\'s HEAD cannot be read"'),
+        "FAIL deny: keyhost-docker in a checkout whose HEAD names no commit"),
+    "keyhost-docker-checkout-ignored": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", " --untracked-files=all --ignored)", " --untracked-files=all)"),
+        "FAIL deny: keyhost-docker in a checkout with an ignored .pyc under tools/"),
+    "keyhost-release-empty-vm": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", "    if not a.kozane_vm or not a.launcher_record:\n", "    if not a.launcher_record:\n"),
+        "FAIL deny: release with --kozane-vm empty"),
+    "keyhost-release-empty-record": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", "    if not a.kozane_vm or not a.launcher_record:\n", "    if not a.kozane_vm:\n"),
+        "FAIL deny: release with --launcher-record empty"),
+    "keyhost-docker-hint-image": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", "no image kozane-dev:$oid; the signed-source steps (deploy.md, D18) build it",
+        "no image kozane-dev:$oid; make -C docker verified oid=$oid builds it"),
+        "FAIL deny: keyhost-docker with no image kozane-dev:<oid>"),
+    "keyhost-docker-hint-volume": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", "the volume $v is missing; the signed-source steps (deploy.md, D18) make it",
+        "the volume $v is missing; make -C docker verified makes it"),
+        "FAIL deny: keyhost-docker init without the tools volume, before KEYDIR is made"),
+    "keyhost-docker-online-needs-out": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '[ -n "$out" ] || { echo "keyhost-docker: $cmd needs --out"',
+        'true || { echo "keyhost-docker: $cmd needs --out"'),
+        "FAIL deny: keyhost-docker log-release without --out"),
+    "keyhost-docker-online-needs-config": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker",
+        '\t[ -d "$keydir/public" ] && [ -f "$keydir/sigsum-submit.toml" ] && [ -n "$key" ] && [ -f "$key" ] \\\n',
+        "\ttrue \\\n"),
+        "FAIL deny: keyhost-docker log-bundle without sigsum-submit.toml"),
+    "keyhost-docker-online-needs-key": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", ' && [ -n "$key" ] && [ -f "$key" ] \\', ' && [ -n "$key" ] \\'),
+        "FAIL deny: keyhost-docker log-bundle whose config names a submitter key that is absent"),
+    'monitor-reprovision-waiting-unsigned': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '            if cp or (u and int(u["reason"]) >= boot_error):\n',
+        '            if cp:\n'),
+        'FAIL reprovision discards an old boot whose auditkey could not sign (F14-1)'),
+    'monitor-reprovision-waiting-pending': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '>= boot_error):', '>= 0):'),
+        'FAIL reprovision refuses a first boot whose only checkpoint is pending'),
+    'monitor-reprovision-waiting-code-base': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '>= boot_error):', '> boot_error):'),
+        "FAIL reprovision discards an old boot unsigned for auditkey-core's CODE_BASE itself"),
+    'monitor-reprovision-waiting-both-exits': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '            if waiting:\n', '            if False:\n'),
+        'FAIL reprovision refuses an old boot with no checkpoint, naming both ways on'),
+    'monitor-reprovision-conflict-unreadable': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '            if len(streams) > 1:\n',
+        '            if len(streams) > 1 and e.code == "gap":\n'),
+        'FAIL reprovision refuses a conflict one stream of which lost a piece, even with --discard-spool'),
+    'monitor-reprovision-one-stream-gap': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '            if len(streams) > 1:\n', '            if len(streams) > 0:\n'),
+        'FAIL reprovision names --discard-spool for one stream with a hole at the read position (F14-2)'),
+    'monitor-reprovision-one-stream-given-up': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '            if len(streams) > 1:\n', '            if len(streams) > 0:\n'),
+        'FAIL reprovision --discard-spool gives up one stream with a hole at the read position'),
+    'rotate-request-pidfd-closes': (['host'], lambda t: edit(
+        t, 'host/crates/kozane-vm/src/rotate.rs', '                    other.push(owned.take(1).next());\n',
+        '                    other.push(owned.take(0).next());\n'),
+        'the_reader_closes_the_pidfd_of_an_answer_it_refuses ... FAILED'),
+    "keyhost-docker-checkout-config-fsmonitor": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '\tremote.origin.url | remote.origin.fetch', '\tcore.fsmonitor | remote.origin.url | remote.origin.fetch'),
+        "FAIL deny: keyhost-docker refuses a repo-local core.fsmonitor and runs it nowhere"),
+    "keyhost-docker-checkout-config-filter": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '\tremote.origin.url | remote.origin.fetch', '\tfilter.*.clean | remote.origin.url | remote.origin.fetch'),
+        "FAIL deny: keyhost-docker in a checkout whose .git/config defines a filter"),
+    "keyhost-docker-checkout-config-include": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '\tremote.origin.url | remote.origin.fetch', '\tinclude.path | remote.origin.url | remote.origin.fetch'),
+        "FAIL deny: keyhost-docker in a checkout whose .git/config includes another file"),
+    "keyhost-docker-checkout-config-extra": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '[ -z "$extra" ] || {', 'true || {'),
+        "FAIL deny: keyhost-docker in a checkout whose .git/config defines a filter"),
+    "keyhost-docker-checkout-config-clone": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", " | branch.*.remote | branch.*.merge) ;;", ") ;;"),
+        "FAIL allow: keyhost-docker in a clone made as D18 makes it, at the tag, under real git"),
+    "keyhost-docker-checkout-config-read": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '\t|| { echo "keyhost-docker: this checkout\'s .git/config cannot be read"',
+        '\t|| true || { echo "keyhost-docker: this checkout\'s .git/config cannot be read"'),
+        "FAIL deny: keyhost-docker in a checkout whose .git/config cannot be read"),
+    "keyhost-docker-checkout-gitdir-read": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '\t|| { echo "keyhost-docker: this checkout\'s git directory cannot be read"',
+        '\t|| true || { echo "keyhost-docker: this checkout\'s git directory cannot be read"'),
+        "FAIL deny: keyhost-docker in a checkout whose git directory cannot be read"),
+    "keyhost-docker-checkout-attributes": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '[ ! -s "$repo/.git/info/attributes" ] ||', 'true ||'),
+        "FAIL deny: keyhost-docker in a checkout with a non-empty .git/info/attributes"),
+    "keyhost-docker-checkout-no-git": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", "command -v git > /dev/null ||", "true ||"),
+        "FAIL deny: keyhost-docker without git refuses, never passes"),
+    "keyhost-docker-checkout-status-read": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '\t|| { echo "keyhost-docker: this checkout\'s status cannot be read"',
+        '\t|| true || { echo "keyhost-docker: this checkout\'s status cannot be read"'),
+        "FAIL deny: keyhost-docker in a checkout whose status cannot be read"),
+    'monitor-reprovision-waiting-refused': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '>= boot_error):', '>= 2):'),
+        'FAIL reprovision refuses an old boot whose only checkpoint is refused (F15-2)'),
+    'monitor-reprovision-waiting-bad-reply': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '>= boot_error):', '>= 3):'),
+        'FAIL reprovision refuses an old boot whose only checkpoint had a bad reply'),
+    'monitor-reprovision-waiting-below-code-base': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '>= boot_error):', '>= boot_error - 1):'),
+        "FAIL reprovision refuses an old boot unsigned just below auditkey-core's CODE_BASE"),
+    'monitor-reprovision-code-base-read': (['transparency'], lambda t: edit(
+        t, 'tools/sigsum-monitor', '    boot_error = auditkey_code_base()\n', '    boot_error = 0x80\n'),
+        "FAIL reprovision refuses by name without auditkey-core's source; run needs none"),
+    "keyhost-docker-checkout-gitdir-own": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '[ "$gitdir" = "$repo/.git" ] ||', 'true ||'),
+        "FAIL deny: keyhost-docker in a checkout whose .git is no repository, below another"),
+    "keyhost-docker-checkout-config-filemode": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", "| core.filemode=true |", "| core.filemode=* |"),
+        "FAIL deny: keyhost-docker in a checkout whose .git/config sets core.filemode false"),
+    "keyhost-docker-checkout-config-bare": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", "| core.bare=false |", "| core.bare=* |"),
+        "FAIL deny: keyhost-docker in a checkout whose .git/config sets core.bare true"),
+    "keyhost-docker-checkout-config-ignorecase": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '\tremote.origin.url | remote.origin.fetch', '\tcore.ignorecase | remote.origin.url | remote.origin.fetch'),
+        "FAIL deny: keyhost-docker in a checkout whose .git/config sets core.ignorecase"),
+    "keyhost-docker-checkout-config-value": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", "\t\t\t*) printf ' %s' \"$k=$v\" ;;\n", "\t\t\t*) ;;\n"),
+        "FAIL deny: keyhost-docker in a checkout whose .git/config sets core.filemode false"),
+    "keyhost-docker-checkout-no-replace": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", "\t\tGIT_NO_REPLACE_OBJECTS=1 ${fresh", "\t\t${fresh"),
+        "FAIL deny: keyhost-docker in a checkout that follows a replace ref of the tag's commit"),
+    "keyhost-docker-checkout-replace-refs": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '[ -z "$replaced" ] || {', 'true || {'),
+        "FAIL deny: keyhost-docker in a checkout that holds a replace ref"),
+    "keyhost-docker-checkout-replace-read": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '\t|| { echo "keyhost-docker: this checkout\'s replace refs cannot be read"',
+        '\t|| true || { echo "keyhost-docker: this checkout\'s replace refs cannot be read"'),
+        "FAIL deny: keyhost-docker in a checkout whose replace refs cannot be read"),
+    "keyhost-docker-checkout-fresh-index": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", ' ${fresh:+"GIT_INDEX_FILE=$fresh/index"}', ''),
+        "FAIL deny: keyhost-docker in a checkout with a skip-worktree edit"),
+    "keyhost-docker-checkout-read-tree": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", "checked read-tree HEAD \\\n", "true \\\n"),
+        "FAIL allow: keyhost-docker in a clean checkout at the tag, under real git"),
+    "keyhost-docker-checkout-tree-read": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '\t|| { echo "keyhost-docker: this checkout\'s tree cannot be read"',
+        '\t|| true || { echo "keyhost-docker: this checkout\'s tree cannot be read"'),
+        "FAIL deny: keyhost-docker in a checkout whose tree cannot be read into a fresh index"),
+    "keyhost-docker-checkout-fresh-made": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '\t|| { echo "keyhost-docker: cannot make a fresh index in $here"',
+        '\t|| true || { echo "keyhost-docker: cannot make a fresh index in $here"'),
+        "FAIL deny: keyhost-docker where no fresh index can be made"),
+    "keyhost-docker-checkout-fresh-exit": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", "trap 'rm -rf \"$fresh\"' EXIT\n", ""),
+        "FAIL deny: keyhost-docker in a checkout with changes"),
+    "keyhost-docker-checkout-fresh-int": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", "' EXIT\ntrap 'exit 130' INT\n", "' EXIT\n"),
+        "FAIL deny: keyhost-docker after SIGINT during the checkout's status: no container, the fresh index gone"),
+    "keyhost-docker-checkout-fresh-term": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", "trap 'exit 143' TERM\nfresh=$(mktemp", "fresh=$(mktemp"),
+        "FAIL deny: keyhost-docker after SIGTERM during the checkout's status: no container, the fresh index gone"),
+    "keyhost-docker-checkout-fresh-gone": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", 'rm -rf "$fresh"\nfresh=\n', 'fresh=\n'),
+        "FAIL allow: keyhost-docker leaves no fresh index in the directory it ran from"),
+    "keyhost-docker-checkout-commondir": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '[ ! -e "$repo/.git/commondir" ] && [ ! -L "$repo/.git/commondir" ] ||', 'true ||'),
+        "FAIL deny: keyhost-docker in a checkout whose .git has a commondir"),
+    "keyhost-docker-checkout-git-link": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '[ -d "$repo/.git" ] && [ ! -L "$repo/.git" ] ||', 'true ||'),
+        "FAIL deny: keyhost-docker in a checkout whose .git is a link"),
+    "keyhost-docker-checkout-config-promisor": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", "\t*) printf ' %s' \"$k\" ;;\n", "\t*) ;;\n"),
+        "FAIL deny: keyhost-docker in a partial clone, naming its promisor configuration"),
+    "keyhost-docker-checkout-config-first": (["transparency"], lambda t: (
+        edit(t, "tools/keyhost-docker", "names=$(local_config --name-only --list)",
+             "checked cat-file -t \"$oid\" > /dev/null 2>&1 || :\nnames=$(local_config --name-only --list)"),
+        edit(t, "tools/keyhost-docker", ' GIT_NO_LAZY_FETCH=1 "$@"', ' "$@"')),
+        "FAIL deny: keyhost-docker in a partial clone that lacks the tag object fetches nothing"),
+    "keyhost-docker-checkout-no-lazy-fetch": (["transparency"], lambda t: (
+        edit(t, "tools/keyhost-docker", "\t*) printf ' %s' \"$k\" ;;\n", "\t*) ;;\n"),
+        edit(t, "tools/keyhost-docker", ' GIT_NO_LAZY_FETCH=1 "$@"', ' "$@"')),
+        "FAIL deny: keyhost-docker in a partial clone that lacks the tag object fetches nothing"),
+    "keyhost-docker-checkout-config-name-whole": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", 'case "$k" in\n\tremote.origin.url |', 'case "${k%%=*}" in\n\tremote.origin.url |'),
+        "FAIL deny: keyhost-docker in a checkout whose .git/config has a subsection holding ="),
+    "keyhost-docker-checkout-config-lines": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", "\t\t|| { printf ' %s' \"$k (a value over lines)\"; continue; }", "\t\t|| true"),
+        "FAIL deny: keyhost-docker in a checkout whose .git/config holds a value over lines"),
+    "keyhost-docker-checkout-config-values-read": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", "|| { printf ' %s' \"$k (unread)\"; continue; }", "|| continue"),
+        "FAIL deny: keyhost-docker in a checkout whose .git/config values cannot be read"),
+    "keyhost-docker-checkout-config-symlinks": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", "| core.symlinks=true |", "| core.symlinks=* |"),
+        "FAIL deny: keyhost-docker in a checkout whose .git/config sets core.symlinks false"),
+    "keyhost-docker-checkout-config-logallrefupdates": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", "| core.logallrefupdates=true \\\n", "| core.logallrefupdates=* \\\n"),
+        "FAIL deny: keyhost-docker in a checkout whose .git/config sets core.logallrefupdates false"),
+    "keyhost-docker-checkout-config-format": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", "core.repositoryformatversion=[01] |", "core.repositoryformatversion=* |"),
+        "FAIL deny: keyhost-docker in a checkout whose .git/config sets core.repositoryformatversion 2"),
+    "keyhost-docker-checkout-fresh-hup": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", "trap 'exit 129' HUP\ntrap 'exit 143' TERM\nfresh=", "trap 'exit 143' TERM\nfresh="),
+        "FAIL deny: keyhost-docker after SIGHUP during the checkout's status: no container, the fresh index gone"),
+    "keyhost-docker-signal-hup": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", "\ttrap 'exit 129' HUP\n\ttrap 'exit 130' INT\n\ttrap 'exit 143' TERM\n\towned",
+        "\ttrap 'exit 130' INT\n\ttrap 'exit 143' TERM\n\towned"),
+        "FAIL deny: keyhost-docker release after SIGHUP during the launcher build"),
+    "keyhost-docker-online-hup": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", "\ttrap 'exit 129' HUP\n\ttrap 'exit 143' TERM\n\tcp \"$out/checked\"",
+        "\ttrap 'exit 143' TERM\n\tcp \"$out/checked\""),
+        "FAIL deny: keyhost-docker log-release after SIGHUP during submit"),
+    "keyhost-docker-checkout-stat-index": (["transparency"], lambda t: (
+        edit(t, "tools/keyhost-docker", "checked read-tree HEAD \\\n\t|| { echo \"keyhost-docker: this checkout's tree "
+             "cannot be read\" >&2; exit 2; }\n", ""),
+        edit(t, "tools/keyhost-docker", ' ${fresh:+"GIT_INDEX_FILE=$fresh/index"}', '')),
+        "FAIL deny: keyhost-docker in a checkout with an edit that kept its size and times"),
+    "keyhost-stub-signals-own-child": (["transparency"], lambda t: edit(
+        t, "tests/tools/test_keyhost.py", '*tools/keyhost-docker*) kill -"$STUB_GIT_SIGNAL" "$p" ;;',
+        '*tools/keyhost-docker*) kill -"$STUB_GIT_SIGNAL" "$PPID" ;;'),
+        "FAIL deny: keyhost-docker after SIGINT during the checkout's status: no container, the fresh index gone"),
+    "keyhost-docker-key-offline": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '\tset -- --network none --mount "type=bind,src=$keydir,dst=$keydir" "$@"\n',
+        '\tset -- --mount "type=bind,src=$keydir,dst=$keydir" "$@"\n'),
+        "FAIL allow: keyhost-docker fetches with network and no key, builds with neither"),
+    "keyhost-docker-launcher-offline": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '\tdocker run --rm $hard --network none -e CARGO_NET_OFFLINE=true -e KOZANE_IMAGE=',
+        '\tdocker run --rm $hard -e CARGO_NET_OFFLINE=true -e KOZANE_IMAGE='),
+        "FAIL allow: keyhost-docker release builds the launcher apart"),
+    "keyhost-docker-launcher-keyless": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '\t\t--mount "type=volume,src=$lbuild,dst=/work/build" \\\n',
+        '\t\t--mount "type=volume,src=$lbuild,dst=/work/build" --mount "type=bind,src=$keydir,dst=$keydir" \\\n'),
+        "FAIL allow: keyhost-docker release builds the launcher apart"),
+    "keyhost-docker-launcher-volumes-go": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", "\ttrap 'docker volume rm -f \"$lcargo\" \"$lbuild\" > /dev/null 2>&1 || :' EXIT\n", ""),
+        "FAIL allow: keyhost-docker release builds the launcher apart"),
+    "keyhost-docker-online-partial": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '\tset -- --mount "type=bind,src=$keydir/public,dst=$keydir/public,readonly" \\\n',
+        '\tset -- --mount "type=bind,src=$keydir,dst=$keydir" \\\n'),
+        "FAIL allow: keyhost-docker log-bundle checks and finishes offline with all of KEYDIR"),
+    "keyhost-docker-online-inside": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '\t\t\t[ -z "$online" ] || { echo "keyhost-docker: $cmd sees only the keys it uses: $prev',
+        '\t\t\ttrue || { echo "keyhost-docker: $cmd sees only the keys it uses: $prev'),
+        "FAIL deny: keyhost-docker log-bundle with its ledger inside KEYDIR"),
+    # Defence in depth: with this guard gone the holds-KEYDIR one still
+    # refuses a run from KEYDIR; the case proves which guard speaks.
+    "keyhost-docker-online-cwd": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '\t[ -z "$online" ] \\\n\t\t|| { echo "keyhost-docker: $cmd sees only the keys it uses; run',
+        '\ttrue \\\n\t\t|| { echo "keyhost-docker: $cmd sees only the keys it uses; run'),
+        "FAIL deny: keyhost-docker log-release run from KEYDIR"),
+    "keyhost-docker-launcher-given": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker",
+        '\t--kozane-vm | --launcher-record) echo "keyhost-docker: $arg is the launcher stage\'s, not given" >&2; exit 2 ;;\n', ""),
+        "FAIL deny: keyhost-docker release given --kozane-vm"),
+    "keyhost-docker-volumes-made": (["transparency"], lambda t: edit(
+        t, "tools/keyhost-docker", '\tprintf \'%s\\n\' "$volumes" | grep -Fqx "$v" \\\n', "\ttrue \\\n"),
+        "FAIL deny: keyhost-docker without the tools volume"),
+    "keyhost-release-launcher-record": (["transparency"], lambda t: edit(
+        t, "tools/keyhost", ' "--launcher-record", a.launcher_record], capture=False)', "], capture=False)"),
+        "FAIL allow: release runs release.py make on the built launcher's record"),
     # M10 deploy plan C4: nodehost's handoff call sites and guards.
     "nodehost-handoff-config": (["transparency"], lambda t: edit(
         t, "tools/nodehost", '    handed_on(fleet, nd, ["fleet.toml"])\n', ""),
@@ -3415,7 +4629,8 @@ CASES = {
         t, "tools/nodehost", "    if path == ROOT or ROOT in path.parents:", "    if False:"),
         "FAIL deny: template with NODEDIR inside the repository"),
     "nodehost-template-overwrite": (["transparency"], lambda t: edit(
-        t, "tools/nodehost", "os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)", "os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)"),
+        t, "tools/nodehost", "fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)",
+        "fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)"),
         "FAIL deny: template over an existing template"),
     "nodehost-template-prefix": (["transparency"], lambda t: edit(
         t, "tools/nodehost", "        if ip not in prefix or ip in (prefix.network_address, prefix.broadcast_address):",
@@ -3877,6 +5092,62 @@ CASES = {
         t, "tools/release/src/lib.rs", "    sig::verify(keys, r.manifest, r.sig).map_err(|e| e.to_string())?;\n",
         '    sig::verify(keys, r.manifest, r.sig).map_err(|_| "the manifest does not verify".to_string())?;\n'),
         "---- tests::verify_release_refuses_the_owners_release_with_a_signed_byte_flipped stdout ----"),
+    # M11 D18 split: make takes the launcher in, never runs it; the
+    # record's checks come before any key; docker verified's tools volume.
+    "release-make-runs-launcher": (["pins"], lambda t: edit(
+        t, "tools/release.py", '    (staging / "kozane-vm").chmod(0o755)\n    return digest\n',
+        '    (staging / "kozane-vm").chmod(0o755)\n    checked_launcher(staging / "kozane-vm")\n    return digest\n'),
+        "FAIL make ships a kozane-vm it never runs"),
+    **{f"release-record-{name}": (["pins"], lambda t, field=field: edit(
+        t, "tools/release.py", "for k in LAUNCHER_RECORD if got[k] != want[k]]",
+        f"for k in LAUNCHER_RECORD if got[k] != want[k] and k != {field!r}]"), needle)
+       for name, field, needle in (
+           ("digest", "kozane_vm_sha256", "FAIL make refuses a record of another digest before the keys"),
+           ("seams", "seams", "FAIL make refuses a record of seams=1 before the keys"),
+           ("commit", "commit", "FAIL make refuses a record of another commit before the keys"),
+           ("tag-oid", "tag_oid", "FAIL make refuses a record of another tag object before the keys"),
+           ("image", "image", "FAIL make refuses a record of another image before the keys"))},
+    "make-release-builds-no-launcher": (["pins"], lambda t: edit(
+        t, "Makefile", "release: release-tool\n", "release: release-tool host-launcher\n"),
+        "FAIL make release builds and runs no launcher"),
+    "release-record-writer": (["pins"], lambda t: edit(
+        t, "tools/release.py", '"commit": tree_commit(),\n              "tag_oid": os.environ.get("KOZANE_TAG_OID", "")',
+        '"commit": tree_commit(),\n              "tag_oid": ""'),
+        "FAIL launcher-record writes the environment's tag object and image"),
+    "release-record-shape": (["pins"], lambda t: edit(
+        t, "tools/release.py", '    if [line.split("=", 1)[0] for line in lines] != list(LAUNCHER_RECORD):\n',
+        "    if False:\n"),
+        "FAIL make refuses a record out of shape before the keys"),
+    "release-launcher-before-keys": (["pins"], lambda t: edit(
+        t, "tools/release.py",
+        "        launcher = taken_launcher(a, staging, commit)\n        seams = checked_release_bin(a)\n",
+        "        seams = checked_release_bin(a)\n        launcher = taken_launcher(a, staging, commit)\n"),
+        "FAIL make refuses a record of another digest before the keys"),
+    "release-launcher-copy": (["pins"], lambda t: edit(
+        t, "tools/release.py", '        safecopy.copy_in(walked(a.kozane_vm, held), staging / "kozane-vm", safecopy.LIMIT, depth=0)\n',
+        '        shutil.copyfile(walked(a.kozane_vm, held), staging / "kozane-vm")\n'),
+        "FAIL make refuses a kozane-vm that is a symlink before the keys"),
+    "release-launcher-size": (["pins"], lambda t: edit(
+        t, "tools/release.py", 'staging / "kozane-vm", safecopy.LIMIT, depth=0)',
+        'staging / "kozane-vm", 2 * safecopy.LIMIT, depth=0)'),
+        "FAIL make refuses an oversized kozane-vm before the keys"),
+    "release-launcher-depth": (["pins"], lambda t: edit(
+        t, "tools/release.py", 'staging / "kozane-vm", safecopy.LIMIT, depth=0)',
+        'staging / "kozane-vm", safecopy.LIMIT)'),
+        "FAIL make refuses a kozane-vm that is a directory before the keys"),
+    "release-record-copy": (["pins"], lambda t: edit(
+        t, "tools/release.py", "        safecopy.copy_in(walked(a.launcher_record, held), record, RECORD_MAX, depth=0)\n",
+        "        shutil.copyfile(walked(a.launcher_record, held), record)\n"),
+        "FAIL make refuses a record that is a symlink before the keys"),
+    "release-record-size": (["pins"], lambda t: edit(
+        t, "tools/release.py", "record, RECORD_MAX, depth=0)", "record, safecopy.LIMIT, depth=0)"),
+        "FAIL make refuses an oversized record before the keys"),
+    "docker-verified-tools-volume": (["pins"], lambda t: edit(
+        t, "docker/Makefile", "\t&& docker volume create kozane-tools-$(oid) > /dev/null \\\n", ""),
+        "FAIL allow: make verified removes the old container"),
+    "docker-verified-tools-exists": (["pins"], lambda t: edit(
+        t, "docker/Makefile", "grep -Eqx 'kozane-(cargo|tools)-$(oid)'", "grep -Eqx 'kozane-(cargo)-$(oid)'"),
+        "FAIL deny: make verified with the oid's tools volume already there"),
     "own-release-missing": (["pins"], lambda t: remove(t, "tests/fixtures/own/release/release/published.img"),
         "OWN fixture tests/fixtures/own/release/release/published.img"),
     "release-blob-unchecked": (["pins"], lambda t: edit(
@@ -4268,8 +5539,8 @@ CASES = {
         '    if False:\n'),
         'FAIL retire-package keep/deny: no counted rebuild match'),
     "nodehost-retire-match-commit": (["transparency"], lambda t: edit(
-        t, 'tools/nodehost', 'r.get("commit") == current and',
-        ''),
+        t, 'tools/nodehost', 'r.get("commit") == current and r.get("match") == "yes"]',
+        'r.get("match") == "yes"]'),
         'FAIL retire-package keep/deny: a match for another commit only'),
     "nodehost-retire-current": (["transparency"], lambda t: edit(
         t, 'tools/nodehost', 'package_commit(old[1] / "commit") == current:',
@@ -4552,7 +5823,784 @@ CASES = {
     "host-setup-ship-prefix-unit-chars": (["pins"], lambda t: edit(
         t, 'tools/host-setup', '    if not UNIT_PATH.fullmatch(prefix):\n',
         '    if False:\n'),
-        'FAIL install-ship prefix deny: a prefix systemd would read as more than a path'),
+        'FAIL install-ship prefix deny: the unit refuses a prefix systemd would read as more than a path'),
+    # M11 review 9b: S9b-1, one prefix charset for every consumer (the
+    # first suite in pins that meets it is host-setup's).
+    "hostspec-prefix-charset": (["pins"], lambda t: edit(
+        t, 'tools/hostspec.py', '    if not PREFIX_CHARS.fullmatch(prefix):\n', '    if False:\n'),
+        'FAIL install-ship prefix deny: a prefix systemd would read as more than a path (/srv/kozane-rehearsal %h)'),
+    # F-9b-1, F-9b-2: the skip's drop-spool line; a torn generation header.
+    "capture-ship-skip-unfinished-drop": (["pins"], lambda t: edit(
+        t, 'tools/capture-ship', '--to {later[0]}:{first} --reason TEXT', '--to {later[0]}:0 --reason TEXT'),
+        'FAIL skip-generation F-9b-1: an unfinished generation names `failed` at the join'),
+    "host-setup-reseed-torn-header": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', 'GEN_HEADER.fullmatch(head) is not None or torn_header(head, high + 1):',
+        'GEN_HEADER.fullmatch(head) is not None:'),
+        'FAIL reseed-gen: F-9b-2: a console.log torn inside its text is removed'),
+    "host-setup-reseed-torn-gen": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', '        return want.startswith(head)\n', '        return True\n'),
+        "FAIL reseed-gen: F-9b-2 deny: a header prefix with another generation's is refused"),
+    "host-setup-reseed-torn-hex": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', 're.fullmatch(rb"[0-9a-f]{1,32}", head[len(want):])',
+        're.fullmatch(rb"[0-9a-z]{1,32}", head[len(want):])'),
+        'FAIL reseed-gen: F-9b-2 deny: a header prefix with a non-hex nonce byte is refused'),
+    "host-setup-reseed-torn-newline": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', '        return want.startswith(head)\n',
+        '        return want.startswith(head.rstrip(b"\\n"))\n'),
+        'FAIL reseed-gen: F-9b-2 deny: a header prefix with a newline inside it is refused'),
+    # T9b-1: every refusal of the attestation's one reader.
+    "rebuild-att-size": (["pins"], lambda t: edit(
+        t, 'tools/rebuild_attestation.py', '    if len(data) > ATTESTATION_MAX:\n',
+        '    if len(data) > ATTESTATION_MAX + 1:\n'),
+        'FAIL attestation parse deny: 4097 bytes are over the bound'),
+    "rebuild-att-size-edge": (["pins"], lambda t: edit(
+        t, 'tools/rebuild_attestation.py', '    if len(data) > ATTESTATION_MAX:\n',
+        '    if len(data) >= ATTESTATION_MAX:\n'),
+        'FAIL attestation parse deny: 4096 bytes pass the size bound to the line checks'),
+    "rebuild-att-ascii": (["pins"], lambda t: edit(
+        t, 'tools/rebuild_attestation.py', '        text = data.decode("ascii")\n', '        text = data.decode("latin-1")\n'),
+        'FAIL attestation parse deny: non-ASCII'),
+    "rebuild-att-newline": (["pins"], lambda t: edit(
+        t, 'tools/rebuild_attestation.py', '    if not text.endswith("\\n"):\n', '    if False:\n'),
+        'FAIL attestation parse deny: no trailing newline'),
+    "rebuild-att-domain": (["pins"], lambda t: edit(
+        t, 'tools/rebuild_attestation.py', '    if lines[0] != DOMAIN:\n', '    if False:\n'),
+        'FAIL attestation parse deny: another domain line'),
+    "rebuild-att-count": (["pins"], lambda t: edit(
+        t, 'tools/rebuild_attestation.py', '    if len(lines) != 1 + len(KEYS):\n', '    if False:\n'),
+        'FAIL attestation parse deny: a field line missing'),
+    "rebuild-att-key": (["pins"], lambda t: edit(
+        t, 'tools/rebuild_attestation.py', '        if k != key or not eq:\n', '        if not eq:\n'),
+        'FAIL attestation parse deny: commit and result swapped'),
+    "rebuild-att-eq": (["pins"], lambda t: edit(
+        t, 'tools/rebuild_attestation.py', '        if k != key or not eq:\n', '        if k != key:\n'),
+        'FAIL attestation parse deny: a key without ='),
+    "rebuild-att-manifest": (["pins"], lambda t: edit(
+        t, 'tools/rebuild_attestation.py', '"manifest_sha256": re.compile(r"[0-9a-f]{64}"),',
+        '"manifest_sha256": re.compile(r"[0-9a-fA-F]{63,64}"),'),
+        'FAIL attestation parse deny: manifest_sha256 of 63 hex'),
+    "rebuild-att-commit": (["pins"], lambda t: edit(
+        t, 'tools/rebuild_attestation.py', '"commit": re.compile(r"[0-9a-f]{40}"),', '"commit": re.compile(r"[0-9a-f]{40,41}"),'),
+        'FAIL attestation parse deny: commit of 41 hex'),
+    "rebuild-att-image": (["pins"], lambda t: edit(
+        t, 'tools/rebuild_attestation.py', '"image": re.compile(r"sha256:[0-9a-f]{64}"),',
+        '"image": re.compile(r"(sha256:)?[0-9a-f]{64}"),'),
+        'FAIL attestation parse deny: image without sha256:'),
+    "rebuild-att-result": (["pins"], lambda t: edit(
+        t, 'tools/rebuild_attestation.py', 're.compile(rf"match|mismatch:{FIELD}")',
+        're.compile(rf"match|matched|mismatch:{FIELD}")'),
+        'FAIL attestation parse deny: result of another word'),
+    "rebuild-att-field-long": (["pins"], lambda t: edit(
+        t, 'tools/rebuild_attestation.py', 'FIELD = r"[a-z0-9_]{1,64}"', 'FIELD = r"[a-z0-9_]{0,65}"'),
+        'FAIL attestation parse deny: result=mismatch: with a 65-character field'),
+    "rebuild-att-field-max": (["pins"], lambda t: edit(
+        t, 'tools/rebuild_attestation.py', 'FIELD = r"[a-z0-9_]{1,64}"', 'FIELD = r"[a-z0-9_]{1,63}"'),
+        'FAIL attestation allow: result=mismatch: with a 64-character field'),
+    "rebuild-att-field-case": (["pins"], lambda t: edit(
+        t, 'tools/rebuild_attestation.py', 'FIELD = r"[a-z0-9_]{1,64}"', 'FIELD = r"[A-Za-z0-9_]{1,64}"'),
+        'FAIL attestation parse deny: result=mismatch: with a capital'),
+    "rebuild-att-ct": (["pins"], lambda t: edit(
+        t, 'tools/rebuild_attestation.py', '"ct": re.compile(r"pass|fail"),', '"ct": re.compile(r"pass|fail|skip|"),'),
+        'FAIL attestation parse deny: ct of another word'),
+    "rebuild-att-ct-fail": (["pins"], lambda t: edit(
+        t, 'tools/rebuild_attestation.py', '"ct": re.compile(r"pass|fail"),', '"ct": re.compile(r"pass"),'),
+        'FAIL attestation allow: ct=fail parses'),
+    "rebuild-att-render-set": (["pins"], lambda t: edit(
+        t, 'tools/rebuild_attestation.py', '    if set(fields) != set(KEYS):\n', '    if False:\n'),
+        'FAIL attestation render deny: a field missing'),
+    "rebuild-att-render-trip": (["pins"], lambda t: edit(
+        t, 'tools/rebuild_attestation.py', '    if parse(data) != fields:\n', '    if False:\n'),
+        'FAIL attestation render deny: a value that is not a string'),
+    # T9b-2: R a sound point, as sigsum-go requires of a leaf signature.
+    "rebuild-sig-small-order-r": (["pins"], lambda t: edit(
+        t, "tools/release/src/lib.rs",
+        "    let sound_r = sig.first_chunk::<32>().is_some_and(sigsum_wire::key_is_sound);\n",
+        "    let sound_r = sig.first_chunk::<32>().is_some();\n"),
+        "---- tests::a_rebuild_signature_whose_r_is_the_identity_point_is_refused stdout ----"),
+    # T9b-3: the inspect template the worker's isolation check reads.
+    "selftest-worker-inspect-format": (["pins"], lambda t: edit(
+        t, 'tools/selftest-worker', "seen=$(docker inspect -f '{{.HostConfig.Privileged}} caps:",
+        "seen=$(docker inspect -f 'false caps:"),
+        'FAIL allow: a well-formed start checks the commit out and runs its instances in the container'),
+    # T9b-5: the notifier's TLS, against a CA of the test's own.
+    "monitorhost-notify-tls-verify": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', 'ssl.create_default_context()', 'ssl._create_unverified_context()'),
+        'FAIL real path TLS deny: a service whose CA the notifier was not given'),
+    "monitorhost-notify-tls-store": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', 'ssl.create_default_context()', 'ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)'),
+        'FAIL real path TLS: https with an empty path'),
+    "monitorhost-notify-path-slash": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', "{url.path.rstrip('/')}/{token}", "{url.path}/{token}"),
+        'FAIL real path TLS: https with a lone /'),
+    # Review round 10: write-slot's fleet and keys, an equal-time export,
+    # a torn header's long branch and bound, the ship unit's confinement,
+    # the rebuild containers' privileges.
+    "host-setup-write-slot-fleet": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', 'work / "keys-pub", work / "fleet.toml")\n', 'work / "keys-pub")\n'),
+        'FAIL write-slot deny T10-1: a fleet whose node rejects the slot'),
+    "host-setup-write-slot-keys-pub": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', '        copy_in(pathlib.Path(a.keys_pub), work / "keys-pub")\n',
+        '        (work / "keys-pub").mkdir()\n'),
+        'FAIL write-slot deny T10-1: keys-pub under which the slot does not verify'),
+    "host-setup-write-slot-current-no-fleet": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', 'work / "current.bin", work / "keys-pub")\n',
+        'work / "current.bin", work / "keys-pub", work / "fleet.toml")\n'),
+        'FAIL write-slot allow T10-1: the file is verified under --keys-pub and --fleet'),
+    "host-setup-write-slot-equal-time": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', '        if export["time"] == seen:\n', '        if False:\n'),
+        'FAIL write-slot deny S10-4: the export last taken with another file for the slot it wrote'),
+    "host-setup-reseed-torn-long": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', '    return head.startswith(want) and re.fullmatch(', '    return re.fullmatch('),
+        "FAIL reseed-gen: F-9b-2 deny: a header prefix with another generation's past its nonce= (TA10-4)"),
+    "host-setup-reseed-torn-bound": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', 're.fullmatch(rb"[0-9a-f]{1,32}", head[len(want):])',
+        're.fullmatch(rb"[0-9a-f]{1,33}", head[len(want):])'),
+        'FAIL reseed-gen: F-9b-2 deny: a header prefix with 33 nonce digits (TA10-4)'),
+    "host-setup-ship-unit-private-devices": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', 'PrivateDevices=yes\n', ''),
+        "FAIL install-ship unit S10-2: PrivateDevices=yes in production's and the rehearsal's"),
+    "host-setup-ship-unit-kernel-tunables": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', 'ProtectKernelTunables=yes\n', ''),
+        "FAIL install-ship unit S10-2: ProtectKernelTunables=yes in production's and the rehearsal's"),
+    "host-setup-ship-unit-kernel-modules": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', 'ProtectKernelModules=yes\n', ''),
+        "FAIL install-ship unit S10-2: ProtectKernelModules=yes in production's and the rehearsal's"),
+    "host-setup-ship-unit-kernel-logs": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', 'ProtectKernelLogs=yes\n', ''),
+        "FAIL install-ship unit S10-2: ProtectKernelLogs=yes in production's and the rehearsal's"),
+    "host-setup-ship-unit-control-groups": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', 'ProtectControlGroups=yes\n', ''),
+        "FAIL install-ship unit S10-2: ProtectControlGroups=yes in production's and the rehearsal's"),
+    "host-setup-ship-unit-clock": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', 'ProtectClock=yes\n', ''),
+        "FAIL install-ship unit S10-2: ProtectClock=yes in production's and the rehearsal's"),
+    "host-setup-ship-unit-namespaces": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', 'RestrictNamespaces=yes\n', ''),
+        "FAIL install-ship unit S10-2: RestrictNamespaces=yes in production's and the rehearsal's"),
+    "host-setup-ship-unit-suid": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', 'RestrictSUIDSGID=yes\n', ''),
+        "FAIL install-ship unit S10-2: RestrictSUIDSGID=yes in production's and the rehearsal's"),
+    "host-setup-ship-unit-personality": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', 'LockPersonality=yes\n', ''),
+        "FAIL install-ship unit S10-2: LockPersonality=yes in production's and the rehearsal's"),
+    "host-setup-ship-unit-syscall-filter": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', 'SystemCallFilter=@system-service\n', ''),
+        "FAIL install-ship unit S10-2: SystemCallFilter=@system-service in production's and the rehearsal's"),
+    "rebuild-create-cap-drop": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', '"--cap-drop", "ALL", ', ''),
+        'FAIL create fetch S10-3: --cap-drop ALL and --security-opt no-new-privileges'),
+    "rebuild-create-no-new-privileges": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', '"--security-opt", "no-new-privileges"]', ']'),
+        'FAIL create fetch S10-3: --cap-drop ALL and --security-opt no-new-privileges'),
+    "rebuild-inspect-cap-drop": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', '    if host.get("CapDrop") != ["ALL"]:\n', '    if False:\n'),
+        'FAIL inspect fetch S10-3: capabilities kept'),
+    "rebuild-inspect-no-new-privileges": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', '    if host.get("SecurityOpt") != ["no-new-privileges"]:\n', '    if False:\n'),
+        'FAIL inspect fetch S10-3: no no-new-privileges'),
+    # Review round 10: P50 and Dockerfile.monitor, P47's synthetic trees, the WSL
+    # and URL checks, the inbox image, the worker's inspect subject, the
+    # rehearsal's migrate and reprovision clauses.
+    'check-pins-p1-monitor-dockerfile': (['pins'], lambda t: edit(
+        t, 'tools/check-pins', '    check_dockerfile(text, out, MONITOR_DOCKERFILE)\n',
+        ''),
+        'FAIL P1 download without hash check in Dockerfile.monitor'),
+    'check-pins-p50-sigsum-args': (['pins'], lambda t: edit(
+        t, 'tools/check-pins', '        if len(mine) != 1 or len(frozen) != 1 or mine != frozen:',
+        '        if False:'),
+        "FAIL P50 Dockerfile.monitor's sigsum-go archive hash drifted"),
+    'check-pins-p50-go-version': (['pins'], lambda t: edit(
+        t, 'tools/check-pins', '    if len(want) != 1 or got != want:',
+        '    if False:'),
+        'FAIL P50 the monitor accepts another sigsum-go version'),
+    'check-pins-p50-missing': (['pins'], lambda t: edit(
+        t, 'tools/check-pins', '        out.append(f"P50 {MONITOR_DOCKERFILE}: cannot read ({e}); P1 and P2 cannot hold over it")\n',
+        ''),
+        'FAIL P50 Dockerfile.monitor missing'),
+    'check-pins-p47-limits-gone': (['pins'], lambda t: edit(
+        t, 'tools/check-pins', '    elif synthetic_crates(root):',
+        '    else:'),
+        'FAIL P47 crates/limits gone from the real tree'),
+    'check-pins-p47-synthetic-shape': (['pins'], lambda t: edit(
+        t, 'tools/check-pins', '    return crates.is_dir() and sorted(p.name for p in crates.iterdir()) == SYNTHETIC_CRATES',
+        '    return crates.is_dir() and "demo" in {p.name for p in crates.iterdir()}'),
+        'FAIL P47 synthetic crates with a second crate and no crates/limits'),
+    'monitorhost-wsl-c-link': (['pins'], lambda t: edit(
+        t, 'tools/monitorhost', 'problems.append("/mnt/c is a link")',
+        'pass'),
+        'FAIL WSL deny: c-link refuses before anything is written'),
+    'monitorhost-wsl-group': (['pins'], lambda t: edit(
+        t, 'tools/monitorhost', ' or (mode & 0o020 and st.st_gid in gids):',
+        ':'),
+        'FAIL WSL deny: wsl-group refuses before anything is written'),
+    'monitorhost-wsl-group-any': (['pins'], lambda t: edit(
+        t, 'tools/monitorhost', ' or (mode & 0o020 and st.st_gid in gids):',
+        ' or mode & 0o020:'),
+        'FAIL WSL: /mnt/wsl 0775 of a group no kozane-* account has is allowed'),
+    'monitorhost-url-userinfo': (['pins'], lambda t: edit(
+        t, 'tools/monitorhost', ' or u.username or u.password or u.fragment',
+        ' or u.fragment'),
+        'FAIL notify URL deny: user info'),
+    'monitorhost-url-fragment': (['pins'], lambda t: edit(
+        t, 'tools/monitorhost', ' or u.username or u.password or u.fragment',
+        ' or u.username or u.password'),
+        'FAIL notify URL deny: a fragment'),
+    'monitorhost-url-scheme': (['pins'], lambda t: edit(
+        t, 'tools/monitorhost', 'if u.scheme not in ("https", "http") or not host',
+        'if not host'),
+        'FAIL notify URL deny: another scheme'),
+    'monitorhost-url-printable': (['pins'], lambda t: edit(
+        t, 'tools/monitorhost', ' or not all(0x21 <= ord(ch) < 0x7F for ch in url):',
+        ':'),
+        'FAIL notify URL deny: a non-printable character'),
+    'monitorhost-url-port': (['pins'], lambda t: edit(
+        t, 'tools/monitorhost', '        host = u.hostname or ""\n        u.port\n',
+        '        host = u.hostname or ""\n'),
+        'FAIL notify URL deny: a port out of range'),
+    'monitorhost-url-localhost': (['pins'], lambda t: edit(
+        t, 'tools/monitorhost', '    loopback = host == "localhost" or ipaddress',
+        '    loopback = ipaddress'),
+        'FAIL notify URL allow: http to localhost'),
+    'monitorhost-inbox-stale': (['pins'], lambda t: edit(
+        t, 'tools/monitorhost', '    host.remove(staged)\n    if host.rc',
+        '    if host.rc'),
+        'FAIL inbox image: a leftover .new is removed and the image made again, then renamed into place'),
+    'monitorhost-inbox-staged': (['pins'], lambda t: edit(
+        t, 'tools/monitorhost', '    staged = INBOX_IMAGE + ".new"\n',
+        '    staged = INBOX_IMAGE\n'),
+        'FAIL inbox image: a making interrupted before mkfs finished leaves no image; the next run makes it whole'),
+    'monitorhost-inbox-reformat': (['pins'], lambda t: edit(
+        t, 'tools/monitorhost', '    if not os.path.lexists(host.p(INBOX_IMAGE)):\n        host.change(["fallocate"',
+        '    if True:\n        host.change(["fallocate"'),
+        'FAIL inbox image: an existing image is never formatted again, its bytes kept'),
+    'worker-inspect-container': (['pins'], lambda t: edit(
+        t, 'tools/selftest-worker', '{{end}}\' "$container") \\\n',
+        "{{end}}' kozane-other) \\\n"),
+        'FAIL allow: a well-formed start checks the commit out and runs its instances in the container'),
+    'worker-inspect-seccomp-container': (['pins'], lambda t: edit(
+        t, 'tools/selftest-worker', '{{index .HostConfig.SecurityOpt 0}}\' "$container"',
+        "{{index .HostConfig.SecurityOpt 0}}' kozane-other"),
+        'FAIL allow: a well-formed start checks the commit out and runs its instances in the container'),
+    'rehearse-migrate-m10-state': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if f.get("m10_state") != "yes":',
+        '    if False:'),
+        'FAIL deny: migrate: no M10-shaped state'),
+    'rehearse-migrate-run-before-exit': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if f.get("run_before_exit") != "2" or "is M10-shaped',
+        '    if "is M10-shaped'),
+        'FAIL deny: migrate: run before migrate passed'),
+    'rehearse-migrate-run-before-reason': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', ' or "is M10-shaped; run `sigsum-monitor migrate` first" not in f.get("run_before", ""):',
+        ':'),
+        'FAIL deny: migrate: run before migrate refused for another reason'),
+    'rehearse-migrate-exit': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if f.get("migrate_exit") != "0" or f.get("migrated_changed") != "yes":',
+        '    if f.get("migrated_changed") != "yes":'),
+        'FAIL deny: migrate: migrate failed'),
+    'rehearse-migrate-run-after': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if f.get("run_after_exit") not in ("0", "1"):',
+        '    if False:'),
+        'FAIL deny: migrate: run after migrate exited 2'),
+    'rehearse-migrate-floor': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if f.get("floor") != "2":',
+        '    if False:'),
+        'FAIL deny: migrate: floor 3'),
+    'rehearse-reprovision-reason': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if not all(s in f.get("nv_without_delete_keys", "") for s in NV_EXISTS):',
+        '    if False:'),
+        'FAIL deny: reprovision: refused for another reason'),
+    'rehearse-reprovision-with-keys': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if f.get("nv_with_delete_keys_exit") != "0":',
+        '    if False:'),
+        'FAIL deny: reprovision: nv with the delete keys failed'),
+    'rehearse-reprovision-names': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '        if not re.fullmatch(r"000b[0-9a-f]{64}", f.get(k, "")):',
+        '        if False:'),
+        'FAIL deny: reprovision: no NV Names'),
+    "rehearse-migrate-changed": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if f.get("migrate_exit") != "0" or f.get("migrated_changed") != "yes":',
+        '    if f.get("migrate_exit") != "0":'),
+        'FAIL deny: migrate: migrate changed nothing'),
+    "rehearse-reprovision-reset": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if not re.fullmatch(r"\\d+", f.get("reset_at_provision", "")):',
+        '    if False:'),
+        'FAIL deny: reprovision: no reset_at_provision'),
+    # T10-7: the status export read without following a link or blocking.
+    "hostspec-status-nofollow": (["pins"], lambda t: edit(
+        t, 'tools/hostspec.py', 'fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)',
+        'fd = os.open(src, os.O_RDONLY | os.O_NONBLOCK)'),
+        'FAIL write-slot deny T5: an export that is a link'),
+    "hostspec-status-nonblock": (["pins"], lambda t: edit(
+        t, 'tools/hostspec.py', 'fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)',
+        'fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW)'),
+        'FAIL write-slot deny T5: an export signature that is a FIFO'),
+    # Review finding T10-9: test_deploy_doc over selftest-workers.md.
+    "workers-doc-request": (["pins"], lambda t: edit(
+        t, 'tests/tools/test_deploy_doc.py', '    return None if ran.exists() else',
+        '    return None if True else'),
+        'FAIL deny: selftest-workers.md with a worker verb it lacks'),
+    "workers-doc-split-parse": (["pins"], lambda t: edit(
+        t, 'tests/tools/test_deploy_doc.py', '                _, why = parse(w.module("selftest-split"), words[split[0] + 1:])\n',
+        '                why = None\n'),
+        'FAIL deny: selftest-workers.md with a selftest-split subcommand it lacks'),
+    "workers-doc-split-named": (["pins"], lambda t: edit(
+        t, 'tests/tools/test_deploy_doc.py', '            elif "selftest-split" in " ".join(words):\n',
+        '            elif False:\n'),
+        'FAIL deny: selftest-workers.md with a line naming selftest-split that runs none'),
+    "workers-doc-inline-split": (["pins"], lambda t: edit(
+        t, 'tests/tools/test_deploy_doc.py', 'INLINE.update(dict.fromkeys(SPLIT, "selftest-split"))\n',
+        '\n'),
+        'FAIL deny: selftest-workers.md with an inline selftest-split flag it lacks'),
+    "workers-doc-inline-request": (["pins"], lambda t: edit(
+        t, 'tests/tools/test_deploy_doc.py', 'and "<worker>" in span:',
+        'and False:'),
+        'FAIL deny: selftest-workers.md with an inline worker verb it lacks'),
+    "workers-doc-reads": (["pins"], lambda t: edit(
+        t, 'tests/tools/test_deploy_doc.py', 'runs > 0 and requests > 0,',
+        'runs > 0,'),
+        'FAIL deny: selftest-workers.md with no session section to read requests from'),
+    # Review round 11.
+    'host-setup-write-slot-pin-required': (['pins'], lambda t: edit(
+        t, 'tools/host-setup', '        if not a.expect_pin:\n            raise Refused("host-setup: write-slot needs',
+        '        if False:\n            raise Refused("host-setup: write-slot needs'),
+        'FAIL write-slot deny RD-1: no --expect-pin: refused, both slots unchanged, nothing restarted'),
+    'host-setup-write-slot-pin': (['pins'], lambda t: edit(
+        t, 'tools/host-setup', '        check_policy(host, a.expect_pin)\n    gateway = ship_gateway(host, prefix)\n',
+        '    gateway = ship_gateway(host, prefix)\n'),
+        'FAIL write-slot deny RD-1: a policy build pinned to another roster: refused, both slots unchanged, nothing restarted'),
+    'host-setup-teardown-build-commit': (['pins'], lambda t: edit(
+        t, 'tools/host-setup', '        BUILD_COMMIT.unlink(missing_ok=True)\n',
+        '        pass\n'),
+        'FAIL teardown allow RD-1: build/host-setup/commit removed, so production refuses until `host-setup build`'),
+    'host-setup-ship-inaccessible': (['pins'], lambda t: edit(
+        t, 'tools/host-setup', 'InaccessiblePaths=/etc/ssh /etc/shadow /etc/gshadow\n',
+        ''),
+        "FAIL install-ship unit S11-3: InaccessiblePaths=/etc/ssh /etc/shadow /etc/gshadow in production's"),
+    'host-setup-ship-arch': (['pins'], lambda t: edit(
+        t, 'tools/host-setup', 'SystemCallArchitectures=native\n',
+        ''),
+        "FAIL install-ship unit S11-3: SystemCallArchitectures=native in production's and the rehearsal's"),
+    'rehearse-swtpm-data-socket': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if not any(p.endswith("/tpm.sock") for _, p, _ in probes):\n',
+        '    if False:\n'),
+        'FAIL deny: swtpm: no data-socket probe (T11-3)'),
+    'rehearse-drop-spool-forward': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if (m[1], m[2]) == (m[3], m[4]):\n',
+        '    if False:\n'),
+        'FAIL deny: ship-drop-spool: nothing dropped (the read position kept)'),
+    'rehearse-reprovision-nv-index': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'NV_EXISTS = ("provision: NV index ", " already exists; deleting it needs both operators\' delete authorizations")\n',
+        'NV_EXISTS = ("already exists",)\n'),
+        'FAIL deny: reprovision: refused because slot-a.bin already exists (T11-5)'),
+    'rehearse-reprovision-provision-drift': (['pins'], lambda t: edit(
+        t, 'tools/provision', '"it needs both operators\' delete authorizations (--delete-keys)")',
+        '"it needs both delete keys (--delete-keys)")'),
+        "FAIL allow: reprovision: the pinned refusal is tools/provision's own format string, rendered (T11-5)"),
+    'rehearse-reprovision-ctr-name': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    for k in ("nv_ctr_name", "nv_base_name"):',
+        '    for k in ("nv_base_name",):'),
+        'FAIL deny: reprovision: no nv_ctr_name (TA11-6)'),
+    'rehearse-verdict-unrequired': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    for check in [*REQUIRED_CHECKS, *sorted(set(got) - set(REQUIRED_CHECKS))]:\n',
+        '    for check in REQUIRED_CHECKS:\n'),
+        'FAIL deny: verdict with a judged check outside the required ones failed (T11-11)'),
+    'rehearse-kv-twice': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '        if k in out:\n            raise Failed(f"{k} appears twice")',
+        '        if False:\n            raise Failed(f"{k} appears twice")'),
+        'FAIL deny: a transcript key given twice (T11-4)'),
+    'rehearse-write-slot-gate-line': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    for want in (UPGRADE_LINES[0].format(prefix=prefix),\n                 f"host-setup: wrote version',
+        '    for want in (\n                 f"host-setup: wrote version'),
+        'FAIL deny: write-slot: no line of the gate (T11-2)'),
+    'rehearse-write-slot-restart-line': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '{target}", UPGRADE_LINES[2]):',
+        '{target}",):'),
+        'FAIL deny: write-slot: no line of the restart (T11-2)'),
+    'rehearse-migrate-second-exit': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if f.get("second_migrate_exit") != "0" or f.get("second_changed") != "no":',
+        '    if f.get("second_changed") != "no":'),
+        'FAIL deny: migrate: the second migrate failed, the state unchanged (TA11-6)'),
+    'rehearse-n-pins-pkg-old': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '        name = re.sub(r"^node/pkg/", f"node/{pkg}/", name)\n',
+        ''),
+        "FAIL deny: an envelope of N's package set aside, changed, is refused before its install (FB11-1)"),
+    'rehearse-n-pins-unreadable': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'raise Refused(f"rehearse-deploy: N\'s {name}: {e.strerror}; its pin cannot be checked")',
+        'raise Refused("rehearse-deploy: a pin cannot be checked")'),
+        'FAIL deny: a pinned artifact that cannot be read refuses by name'),
+    'rehearse-n-pins-gateway-order': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    judge_n_pins(run)\n    run.judge("pin-firmware"',
+        '    run.judge("pin-firmware"'),
+        "FAIL allow: N's pins judged right before each install of N, after its verification (FB11-1)"),
+    'rehearse-n-pins-below-floor': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    judge_n_pins(run, "pkg.old")\n',
+        ''),
+        "FAIL allow: N's pins judged right before each install of N, after its verification (FB11-1)"),
+    'rehearse-migrate-production': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'def cmd_migrate(a):\n    run = Run(a, a.cmd)\n    refuse_production_active(run)\n',
+        'def cmd_migrate(a):\n    run = Run(a, a.cmd)\n'),
+        'FAIL deny: migrate production active: refused before its first change, nothing stopped (FB11-4)'),
+    'rehearse-migrate-commit': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    HS.check_commit(run.state["commit"])\n    run.begin()\n    work = pathlib.Path(run.state["work"])\n    h = work / "h"\n    # The M10',
+        '    run.begin()\n    work = pathlib.Path(run.state["work"])\n    h = work / "h"\n    # The M10'),
+        'FAIL deny: migrate off X: refused before its first change, nothing stopped (FB11-4)'),
+    'rehearse-rebuild-production': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'def cmd_rebuild(a):\n    run = Run(a, a.cmd)\n    refuse_production_active(run)\n',
+        'def cmd_rebuild(a):\n    run = Run(a, a.cmd)\n'),
+        'FAIL allow: every phase from gateway through seams0 refuses beside production and off X before its first'),
+    'rehearse-stop-after-failure': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if getattr(a, "begun", False) and a.cmd in VM_PHASES:\n',
+        '    if False:\n'),
+        "FAIL allow: migrate failing after its first change stops the rehearsal's unit (FB11-4)"),
+    'rehearse-handover-bounds': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    root_copy(state, dst, gid, total=sm.REPLAY_MAX, depth=sm.REPLAY_DEPTH - 1)\n',
+        '    root_copy(state, dst, gid)\n'),
+        "FAIL deny: a monitor state deeper than a record's holds is refused (RD-2)"),
+    'rehearse-handover-call': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    hand_over(under(run, MONITOR_DIR) / "state", handed, mon[1])\n',
+        '    root_copy(under(run, MONITOR_DIR) / "state", handed, mon[1])\n'),
+        "FAIL allow: loopback hands the legs' monitor state over through hand_over's bounds (RD-2)"),
+    'rehearse-copy-recursion': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    except RecursionError:\n        raise Refused(f"rehearse-deploy: {src} is deeper than a copy walks")\n',
+        ''),
+        "FAIL deny: a tree deeper than the walk's stack is a refusal, not a crash (RD-2)"),
+    'rehearse-dev-marker-check': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if argv[:1] in (["_dev"], ["_standin"]) and (os.environ.get(DEV_MARK) != "1" or "SUDO_UID" in os.environ):\n',
+        '    if False:\n'),
+        "FAIL deny: _standin without dev()'s marker, as through sudo (RD-3)"),
+    'rehearse-dev-marker-set': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '"-w", work, "--env", f"{DEV_MARK}=1", IMAGE,',
+        '"-w", work, IMAGE,'),
+        'FAIL allow: dev() sets the marker on its container (RD-3)'),
+    'rehearse-drop-to-line-start': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    return counter[0], data.rfind(b"\\n") + 1\n',
+        '    return counter[0], len(data)\n'),
+        "FAIL allow: leg 4's drop-spool goes to the start of the line a mid-line end leaves"),
+    "rebuild-inspect-security-opt-exact": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', '    if host.get("SecurityOpt") != ["no-new-privileges"]:\n',
+        '    if "no-new-privileges" not in (host.get("SecurityOpt") or []):\n'),
+        'FAIL inspect build S11-4: no-new-privileges beside an unconfined seccomp profile'),
+    "rebuild-inspect-pid-mode": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', 'for key in ("PidMode", "UsernsMode", "UTSMode"):', 'for key in ("UsernsMode", "UTSMode"):'),
+        "FAIL inspect fetch S11-4: the host's PID namespace"),
+    "rebuild-inspect-userns-mode": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', 'for key in ("PidMode", "UsernsMode", "UTSMode"):', 'for key in ("PidMode", "UTSMode"):'),
+        "FAIL inspect build S11-4: the host's user namespace"),
+    "rebuild-inspect-uts-mode": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', 'for key in ("PidMode", "UsernsMode", "UTSMode"):', 'for key in ("PidMode", "UsernsMode"):'),
+        "FAIL inspect build S11-4: the host's UTS namespace"),
+    "rebuild-inspect-ipc-host": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', 'not in ("", "private", "shareable"):', 'not in ("", "private", "shareable", "host"):'),
+        "FAIL inspect build S11-4: the host's IPC namespace"),
+    "rebuild-inspect-ipc-container": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', 'not in ("", "private", "shareable"):', 'not in ("", "private", "shareable", "container:kozane-dev"):'),
+        "FAIL inspect fetch S11-4: another container's IPC namespace"),
+    "rebuild-inspect-ipc-shareable": (["pins"], lambda t: edit(
+        t, 'tools/rebuild', 'not in ("", "private", "shareable"):', 'not in ("", "private"):'),
+        "FAIL inspect build S11-4: a shareable IPC namespace (docker's older default)"),
+    "release-walked-nofollow": (["pins"], lambda t: edit(
+        t, "tools/release.py", "os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)",
+        "os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=fd)"),
+        "FAIL make refuses a link above the launcher's directory before the keys"),
+    "release-make-default-launcher": (["pins"], lambda t: edit(
+        t, "tools/release.py", '        a.kozane_vm = str(LAUNCHER_DIR / "kozane-vm")\n',
+        '        a.kozane_vm = str(KOZANE_VM_BIN)\n'),
+        "FAIL make takes the launcher and record from LAUNCHER_DIR by default"),
+    "release-make-default-record": (["pins"], lambda t: edit(
+        t, "tools/release.py", '        a.launcher_record = str(LAUNCHER_DIR / "launcher.record")\n',
+        '        a.launcher_record = str(ROOT / "build/host/launcher.record")\n'),
+        "FAIL make takes the launcher and record from LAUNCHER_DIR by default"),
+    "release-record-dir-keep": (["pins"], lambda t: edit(
+        t, "tools/release.py", "    if keep is not None:\n", "    if False:\n"),
+        "FAIL launcher-record --dir writes both, and make from there reaches the keys"),
+    "release-record-dir-new": (["pins"], lambda t: edit(
+        t, "tools/release.py", "            os.mkdir(a.dir, 0o755)\n", "            os.makedirs(a.dir, 0o755, exist_ok=True)\n"),
+        "FAIL launcher-record --dir refuses an existing directory"),
+    "release-record-dir-cleanup": (["pins"], lambda t: edit(
+        t, "tools/release.py", "        if a.dir:\n            shutil.rmtree(a.dir)\n", "        if False:\n            shutil.rmtree(a.dir)\n"),
+        "FAIL launcher-record --dir over a test-seams build leaves no directory"),
+    "make-launcher-record-dir": (["pins"], lambda t: edit(
+        t, "Makefile", "launcher-record --dir $(launcher_dir)", "launcher-record --out $(launcher_dir)"),
+        "FAIL make release builds and runs no launcher"),
+    "make-release-defaults": (["pins"], lambda t: edit(
+        t, "Makefile", "make --keys $(KEYS) --pkg $(PKG) --out $(OUT)\n",
+        "make --keys $(KEYS) --pkg $(PKG) --out $(OUT) --launcher-record $(launcher_dir)/launcher.record\n"),
+        "FAIL make release builds and runs no launcher"),
+    "monitorhost-wsl-c-mode": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '        elif stat.S_IMODE(st.st_mode) & 0o077:', '        elif False:'),
+        'FAIL WSL deny: c-mode refuses before anything is written'),
+    "monitorhost-wsl-c-owner-uid": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '        if st.st_uid in uids or st.st_gid in gids:', '        if st.st_gid in gids:'),
+        'FAIL WSL deny: c-owner-uid refuses before anything is written'),
+    "monitorhost-wsl-c-owner-gid": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '        if st.st_uid in uids or st.st_gid in gids:', '        if st.st_uid in uids:'),
+        'FAIL WSL deny: c-owner-gid refuses before anything is written'),
+    "monitorhost-wsl-owner": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', 'if st.st_uid in uids or mode & 0o002 or', 'if mode & 0o002 or'),
+        'FAIL WSL deny: wsl-owner refuses before anything is written'),
+    "monitorhost-wsl-mode": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', ' or mode & 0o002 or (mode & 0o020', ' or (mode & 0o020'),
+        'FAIL WSL deny: wsl-mode refuses before anything is written'),
+    "monitorhost-url-password": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', ' or u.username or u.password or u.fragment', ' or u.username or u.fragment'),
+        'FAIL notify URL deny: a password alone (TA11-6)'),
+    "deploy-doc-ack-block": (["pins"], lambda t: edit(
+        t, 'docs/operations/peer-policy-runbook.md', "printf 'kozane-release-v1\\0'", "printf 'kozane-release-v1'"),
+        "FAIL allow: peer-policy-runbook.md's ack block signs what sigsum-monitor ack verifies"),
+    "deploy-doc-ack-verify": (["pins"], lambda t: edit(
+        t, 'tests/tools/test_deploy_doc.py', '        return True, v.returncode == 0, ', '        return True, True, '),
+        "FAIL deny: the ack block without the domain's NUL signs a digest that does not verify"),
+    "deploy-doc-image-subject": (["pins"], lambda t: edit(
+        t, 'tools/keyhost-docker', "docker image inspect --format '{{.Id}}' \"kozane-dev:$oid\"",
+        "docker image inspect --format '{{.Id}}' \"kozane-dev:v$oid\""),
+        "FAIL allow: keyhost-docker runs the image by its ID with the oid's volumes (T78)"),
+    "deploy-doc-worker-subject": (["pins"], lambda t: edit(
+        t, 'tools/keyhost-docker', "docker container inspect --format '{{.Name}}' kozane-st",
+        "docker container inspect --format '{{.Name}}' kozane-dev"),
+        "FAIL allow: keyhost-docker runs the image by its ID with the oid's volumes (T78)"),
+    "deploy-doc-inline-release": (["pins"], lambda t: edit(
+        t, 'tests/tools/test_deploy_doc.py', 'for name in ("client-setup", "release.py") for t', 'for name in ("client-setup",) for t'),
+        "FAIL deny: deploy.md inline: a release.py subcommand it lacks"),
+    "deploy-doc-inline-client": (["pins"], lambda t: edit(
+        t, 'tests/tools/test_deploy_doc.py', 'for name in ("client-setup", "release.py") for t', 'for name in ("release.py",) for t'),
+        "FAIL deny: deploy.md inline: a client-setup subcommand it lacks"),
+    "deploy-doc-deploy-span": (["pins"], lambda t: edit(
+        t, 'docs/operations/deploy.md', '(`release.py launcher-record`)', '(`release.py launcher-records`)'),
+        "FAIL allow: deploy.md names `release.py launcher-records`"),
+    "release-make-pair": (["pins"], lambda t: edit(
+        t, "tools/release.py", '    if a.cmd == "make" and bool(a.kozane_vm) != bool(a.launcher_record):\n', "    if False:\n"),
+        "FAIL make refuses --kozane-vm without --launcher-record"),
+    'host-setup-ship-tmpfs': (['pins'], lambda t: edit(
+        t, 'tools/host-setup', 'TemporaryFileSystem={empty}\n',
+        ''),
+        "FAIL install-ship unit S12-1: /etc/kozane and /var/lib/kozane are empty read-only tmpfs in production's"),
+    'host-setup-ship-tmpfs-production-under-prefix': (['pins'], lambda t: edit(
+        t, 'tools/host-setup', 'for p in ("", prefix)',
+        'for p in (prefix,)'),
+        "FAIL install-ship unit S12-1: production's and the prefix's /etc/kozane and /var/lib/kozane are empty read-only tmpfs in the rehearsal's"),
+    'host-setup-ship-bind-etc': (['pins'], lambda t: edit(
+        t, 'tools/host-setup', 'BindReadOnlyPaths={prefixed(prefix, H.SHIP_CONF)} {key_dir}\n',
+        'BindReadOnlyPaths={prefixed(prefix, H.ETC)}\n'),
+        "FAIL install-ship unit S12-1: neither swtpm.key nor a directory above it is bound in production's"),
+    'host-setup-ship-bind-state': (['pins'], lambda t: edit(
+        t, 'tools/host-setup', 'BindPaths={state_dir}\n',
+        'BindPaths={prefixed(prefix, H.VAR)}\n'),
+        "FAIL install-ship unit S12-1: only the state's directory is bound writable in production's"),
+    'host-setup-ship-rw-logs': (['pins'], lambda t: edit(
+        t, 'tools/host-setup', 'ReadWritePaths={prefixed(prefix, H.LOG_DIR)}\n',
+        'ReadWritePaths={prefixed(prefix, H.LOG_DIR)} {prefixed(prefix, H.VAR)}\n'),
+        "FAIL install-ship unit S12-1: only the console logs are ReadWritePaths in production's"),
+    'host-setup-ship-prod-logs': (['pins'], lambda t: edit(
+        t, 'tools/host-setup', '    logs = f"InaccessiblePaths=-{H.LOG_DIR}\\n" if prefix else ""\n',
+        '    logs = ""\n'),
+        "FAIL install-ship unit S12-1: production's console logs are out of the rehearsal's reach"),
+    'host-setup-ship-af-unix': (['pins'], lambda t: edit(
+        t, 'tools/host-setup', 'RestrictAddressFamilies=AF_INET AF_INET6\nRestrictNamespaces=yes\n',
+        'RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6\nRestrictNamespaces=yes\n'),
+        "FAIL install-ship unit S12-1: RestrictAddressFamilies=AF_INET AF_INET6 in production's"),
+    'host-setup-ship-af-unix-line': (['pins'], lambda t: edit(
+        t, 'tools/host-setup', 'RestrictNamespaces=yes\nRestrictSUIDSGID=yes\n',
+        'RestrictAddressFamilies=AF_UNIX\nRestrictNamespaces=yes\nRestrictSUIDSGID=yes\n'),
+        "FAIL install-ship unit S12-1: no AF_UNIX in production's or the rehearsal's (no D-Bus, no docker.sock)"),
+    'rehearse-production-refreshing': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '        if state not in STOPPED:',
+        '        if state in ACTIVE:'),
+        'FAIL deny: the guard with kozane-vm.service refreshing (S12-4)'),
+    'rehearse-production-no-state': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'STOPPED = ("inactive", "failed")\n',
+        'STOPPED = ("inactive", "failed", "")\n'),
+        'FAIL deny: the guard with kozane-vm.service in no state (S12-4)'),
+    'rehearse-production-failed': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'STOPPED = ("inactive", "failed")\n',
+        'STOPPED = ("inactive",)\n'),
+        'FAIL allow: the guard with kozane-vm.service failed (S12-4)'),
+    'rehearse-dev-sudo-uid': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', ' or "SUDO_UID" in os.environ):\n',
+        '):\n'),
+        "FAIL deny: _standin with dev()'s marker but SUDO_UID set, as through a sudo grant that keeps the marker (S12-5)"),
+    'rehearse-stop-keeps-phase-error': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '            try:\n                stop_after_failure(a)\n            except BaseException as e:\n                print(f"rehearse-deploy: stopping {VM_UNIT} after the failure failed too: {e!r}", file=sys.stderr)\n',
+        '            stop_after_failure(a)\n'),
+        "FAIL deny: a stop that fails after a failed phase is reported and the phase's own error is raised (F12-4)"),
+    'rehearse-drop-target-retry': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '        if to > read:\n            return to\n        restart_rotating(run)\n',
+        '        return to\n'),
+        "FAIL deny: leg 4 refuses, naming the cause, when every stop's round reads to the console's last line start (F12-5)"),
+    "release-missing-dir-names-make": (["pins"], lambda t: edit(
+        t, "tools/release.py", 'f"--kozane-vm and --launcher-record, `make launcher-record` makes {LAUNCHER_DIR})")',
+        'f"--kozane-vm and --launcher-record)")'),
+        "FAIL make with no launcher directory names make launcher-record"),
+    'rehearse-ship-gate-start': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if problems:\n        raise Refused(f"rehearse-deploy: {HS.REHEARSAL_SHIP_SERVICE} is not started;',
+        '    if False:\n        raise Refused(f"rehearse-deploy: {HS.REHEARSAL_SHIP_SERVICE} is not started;'),
+        "FAIL deny: S13-1: a link at the prefix's ship.conf refuses the shipper's start before `systemctl start`"),
+    'rehearse-ship-gate-round': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    return start_ship(run), tick(run)',
+        '    return start_unit(run, HS.REHEARSAL_SHIP_SERVICE), tick(run)'),
+        "FAIL deny: S13-1: leg 4's round goes through the gate"),
+    'rehearse-ship-gate-components': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '            problems += H.component_problems(top, "/" + str(source.relative_to(prefix)), seam)',
+        '            problems += []'),
+        "FAIL deny: S13-1: a group-writable prefix's etc/kozane"),
+    'rehearse-ship-gate-climb': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'not in source.parents or ".." in source.parts:',
+        'not in source.parents:'),
+        'FAIL deny: S13-1: a bind source that climbs out of the prefix'),
+    'rehearse-ship-gate-none': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    problems = [] if sources else [f"{HS.REHEARSAL_SHIP_SERVICE} binds nothing in"]',
+        '    problems = []'),
+        'FAIL deny: S13-1: a unit that binds nothing in'),
+    'rehearse-ship-unit-trust': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '        text = H.read_root_only(path, run.seam, "rehearse-deploy").decode()',
+        '        text = path.read_text()'),
+        'FAIL deny: S13-1: an installed unit file others can write'),
+    'rehearse-ship-binds-state': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'SHIP_BINDS = ("BindReadOnlyPaths", "BindPaths", "ReadWritePaths")',
+        'SHIP_BINDS = ("BindReadOnlyPaths", "ReadWritePaths")'),
+        "FAIL deny: S13-1: a link at the prefix's state directory"),
+    'rehearse-ship-binds-etc': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'SHIP_BINDS = ("BindReadOnlyPaths", "BindPaths", "ReadWritePaths")',
+        'SHIP_BINDS = ("BindPaths", "ReadWritePaths")'),
+        "FAIL deny: S13-1: a link at the prefix's ship.conf"),
+    'rehearse-ship-sandbox-present': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if f.get("swtpm_key_present") != "yes":',
+        '    if f.get("swtpm_key_present") == "never":'),
+        'FAIL deny: ship-sandbox: no swtpm.key outside to probe'),
+    'rehearse-ship-sandbox-key': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if f.get("swtpm_key_read") != "1":',
+        '    if f.get("swtpm_key_read") == "never":'),
+        'FAIL deny: ship-sandbox: swtpm.key readable'),
+    'rehearse-ship-sandbox-af-unix': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if f.get("af_unix") != "EAFNOSUPPORT":',
+        '    if f.get("af_unix") == "never":'),
+        'FAIL deny: ship-sandbox: AF_UNIX opened'),
+    'rehearse-ship-sandbox-conf': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if f.get("ship_conf_read") != "0":',
+        '    if f.get("ship_conf_read") == "never":'),
+        'FAIL deny: ship-sandbox: ship.conf unreadable'),
+    'rehearse-ship-sandbox-state': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if f.get("ship_state_write") != "0":',
+        '    if f.get("ship_state_write") == "never":'),
+        'FAIL deny: ship-sandbox: the state directory not writable'),
+    'rehearse-ship-probe-installed': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    argv = ship_probe_argv(installed_ship_unit(run), run.state["prefix"])',
+        '    argv = ship_probe_argv([tuple(s.split("=", 1)) for s in HS.ship_unit(run.state["prefix"]).split("[Service]\\n")[1].splitlines() if s], run.state["prefix"])'),
+        "FAIL deny: ship-sandbox: the probe's settings are read back from the installed file"),
+    'rehearse-ship-probe-exit': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if rc != 0:\n        raise Refused(f"rehearse-deploy: the shipper\'s sandbox probe',
+        '    if False:\n        raise Refused(f"rehearse-deploy: the shipper\'s sandbox probe'),
+        'FAIL deny: ship-sandbox: a probe systemd-run could not run is refused by name'),
+    'rehearse-ship-probe-own': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'SHIP_PROBE_OWN = ("Type", "ExecStart")',
+        'SHIP_PROBE_OWN = ("Type", "ExecStart", "RestrictAddressFamilies")'),
+        'FAIL allow: ship-sandbox: the probe is a waited transient unit'),
+    'rehearse-ship-probe-key-file': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '        present = stat.S_ISREG(run.host.p(pp(run, H.SWTPM_KEY)).lstat().st_mode)',
+        '        present = True'),
+        'FAIL deny: ship-sandbox: with no swtpm.key under the prefix'),
+    "deploy-doc-provision-pin": (["pins"], lambda t: edit(
+        t, 'tests/tools/test_deploy_doc.py', '                module.check_pin(ns, None, None)\n', '                pass\n'),
+        "FAIL deny: peer-policy-runbook.md inline: provision record without --expect-pin"),
+    "deploy-doc-provision-keys-pair": (["pins"], lambda t: edit(
+        t, 'tests/tools/test_deploy_doc.py', '                module.record_keys_file(ns, None)\n', '                pass\n'),
+        "FAIL deny: peer-policy-runbook.md inline: provision nv with --record-keys alone"),
+    "deploy-doc-provision-nv-keys": (["pins"], lambda t: edit(
+        t, 'tests/tools/test_deploy_doc.py', '            if hasattr(ns, "record_keys") and ns.record_keys is None:\n',
+        '            if False:\n'),
+        "FAIL deny: peer-policy-runbook.md inline: provision nv without --record-keys"),
+    "deploy-doc-provision-whole": (["pins"], lambda t: edit(
+        t, 'tests/tools/test_deploy_doc.py', 'WHOLE = ("provision",)\n', 'WHOLE = ()\n'),
+        "FAIL deny: peer-policy-runbook.md inline: --record-keys on provision record"),
+    "deploy-doc-provision-inline": (["pins"], lambda t: edit(
+        t, 'tests/tools/test_deploy_doc.py', 'INLINE.update({"tools/provision": "provision", ', 'INLINE.update({'),
+        "FAIL allow: peer-policy-runbook.md names `tools/provision nv`"),
+    "deploy-doc-policy-flag": (["pins"], lambda t: edit(
+        t, 'tests/tools/test_deploy_doc.py', '        if m and m[1] != command and m[1] not in known:\n', '        if False:\n'),
+        "FAIL deny: peer-policy-runbook.md inline: a policy flag its usage lacks"),
+    "deploy-doc-policy-subcommand": (["pins"], lambda t: edit(
+        t, 'tests/tools/test_deploy_doc.py', '    if command not in usage and not (command == "ledger"',
+        '    if False and not (command == "ledger"'),
+        "FAIL deny: peer-policy-runbook.md inline: a policy subcommand its usage lacks"),
+    "deploy-doc-policy-ledger": (["pins"], lambda t: edit(
+        t, 'tests/tools/test_deploy_doc.py',
+        '    command = " ".join(words[1:3]) if words[1] == "ledger" and len(words) > 2 else words[1]\n',
+        '    command = words[1]\n'),
+        "FAIL deny: peer-policy-runbook.md inline: a policy ledger subcommand its usage lacks"),
+    "deploy-doc-policy-unread": (["pins"], lambda t: edit(
+        t, 'tests/tools/test_deploy_doc.py', '    if not usage:\n        return f"{words[0]}: no usage',
+        '    if False:\n        return f"{words[0]}: no usage'),
+        "FAIL deny: a policy span when policy's usage cannot be read"),
+    "deploy-doc-tools-unknown": (["pins"], lambda t: edit(
+        t, 'tests/tools/test_deploy_doc.py', '(words[0] in INLINE or words[0].startswith("tools/"))', '(words[0] in INLINE)'),
+        "FAIL deny: peer-policy-runbook.md inline: a tools/ command no tool here names"),
+    "deploy-doc-runbook-record-pin": (["pins"], lambda t: edit(
+        t, 'docs/operations/peer-policy-runbook.md', '--node <name> --expect-pin <roster.sha256> --out <name>.record`',
+        '--node <name> --out <name>.record`'),
+        "FAIL allow: peer-policy-runbook.md names `tools/provision record --tcti TCTI --ledger <ledger> --keys-pub <keys> --node <name> --out <name>.record`"),
+    "deploy-doc-runbook-nv-keys": (["pins"], lambda t: edit(
+        t, 'docs/operations/peer-policy-runbook.md',
+        ' --record-keys <file> --record-keys-sha256 <its sha256> --expect-pin <roster.sha256>`', ' --expect-pin <roster.sha256>`'),
+        "FAIL allow: peer-policy-runbook.md names `tools/provision nv --tcti TCTI --ledger <ledger> --keys-pub <keys> --node <name> --record <name>.record --record-sigs SIG SIG --delete-pub delete1.pub.pem delete2.pub.pem --slot-a slot-a.bin --expect-pin <roster.sha256>`"),
+    "deploy-doc-policy-drift": (["pins"], lambda t: edit(
+        t, "tests/tools/test_deploy_doc.py", "    return sorted(f for f in flags if f'\"{f}\"' not in rust)\n",
+        "    return []\n"),
+        "FAIL deny: a flag in policy's usage that its source does not parse"),
+    'rehearse-ship-probe-prod-line': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '              f"/usr/bin/test -r {H.SWTPM_KEY}; echo prod_swtpm_key_read=$?\\n"\n',
+        ''),
+        "FAIL allow: ship-sandbox: the probe asks of the prefix's swtpm.key, production's"),
+    'rehearse-ship-probe-prod-present': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '        production = stat.S_ISREG(run.host.p(H.SWTPM_KEY).lstat().st_mode)',
+        '        production = True'),
+        'FAIL deny: ship-sandbox: with no production swtpm.key on the host'),
+    'rehearse-ship-sandbox-prod-present': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if f.get("prod_swtpm_key_present") != "yes":',
+        '    if f.get("prod_swtpm_key_present") == "never":'),
+        'FAIL deny: ship-sandbox: no production swtpm.key on the host to probe (S14-1)'),
+    'rehearse-ship-sandbox-prod-key': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if f.get("prod_swtpm_key_read") != "1":',
+        '    if f.get("prod_swtpm_key_read") == "never":'),
+        "FAIL deny: ship-sandbox: production's swtpm.key readable (S14-1)"),
+    'rehearse-ship-source-fragment': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if f.get("FragmentPath") != unit:',
+        '    if False:'),
+        'FAIL deny: S14-2: a fragment under /etc'),
+    'rehearse-ship-source-dropin': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if f.get("DropInPaths") != "":',
+        '    if False:'),
+        'FAIL deny: S14-2: a drop-in'),
+    'rehearse-ship-source-reload': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    if f.get("NeedDaemonReload") != "no":',
+        '    if False:'),
+        'FAIL deny: S14-2: a unit file written since its daemon-reload'),
+    'rehearse-ship-source-start': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    problems = ship_source(run) + ship_bind_problems(',
+        '    problems = ship_bind_problems('),
+        'FAIL deny: S14-2: a fragment under /etc'),
+    'rehearse-ship-source-probe': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    problems = ship_source(run)\n    if problems:\n',
+        '    problems = []\n    if problems:\n'),
+        "FAIL deny: ship-sandbox: a drop-in over the shipper's unit refuses the probe"),
+    'rehearse-ship-source-props': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'SHIP_SOURCE = ("FragmentPath", "DropInPaths", "NeedDaemonReload")',
+        'SHIP_SOURCE = ("FragmentPath", "DropInPaths")'),
+        'FAIL allow: before the start the gate asks systemd'),
+    'rehearse-ship-gate-parents': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    problems += H.parent_problems(top, seam)',
+        '    problems += []'),
+        'FAIL deny: S13-1: a group-writable parent of the prefix'),
+    'rehearse-ship-probe-did-not-run': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    try:\n        rc, out = run.host.rc(argv)\n    except Refused as e:\n        raise Refused(f"rehearse-deploy: the shipper\'s sandbox probe did not run: {e}")\n',
+        '    rc, out = run.host.rc(argv)\n'),
+        'FAIL deny: ship-sandbox: a probe without systemd-run is refused by name'),
+    "hostspec-ship-island-name": (["pins"], lambda t: edit(
+        t, 'tools/hostspec.py', '    except ValueError:\n        return None\n',
+        '    except ValueError:\n        return text\n'),
+        'FAIL install-ship deny T14-7: a host name'),
+    "host-setup-ship-island-name": (["pins"], lambda t: edit(
+        t, 'tools/host-setup', '    island = H.ship_island(a.island)\n    if island is None:\n',
+        '    island = H.ship_island(a.island) or a.island\n    if False:\n'),
+        'FAIL install-ship deny T14-7: a host name'),
     "host-setup-rotate-at": (["pins"], lambda t: edit(
         t, 'tools/host-setup', '*rotate, "--",',
         '"--",'),
@@ -4828,8 +6876,8 @@ CASES = {
         ' --untracked-files=all)'),
         'FAIL deny: D18 a checkout with an ignored file'),
     "docker-verified-volume-new": (["pins"], lambda t: edit(
-        t, 'docker/Makefile', "grep -Fqx 'kozane-cargo-$(oid)'",
-        "grep -Fqx 'kozane-cargo-'"),
+        t, 'docker/Makefile', "grep -Eqx 'kozane-(cargo|tools)-$(oid)'",
+        "grep -Eqx 'kozane-(cargo|tools)-'"),
         "FAIL deny: D18 with the oid's cargo volume already there"),
     "docker-verified-no-cache": (["pins"], lambda t: edit(
         t, 'docker/Makefile', 'docker build --no-cache --iidfile',
@@ -4856,13 +6904,13 @@ CASES = {
         'true ||'),
         'FAIL deny: keyhost-docker with KOZANE_TAG_OID unset'),
     "keyhost-docker-by-id": (["pins"], lambda t: edit(
-        t, 'tools/keyhost-docker', '\t"$image" \\\n',
-        '\tkozane-dev \\\n'),
-        "FAIL allow: keyhost-docker runs the image by its ID with the oid's volume"),
+        t, 'tools/keyhost-docker', 'set -- "$image" python3 -B /work/tools/keyhost',
+        'set -- kozane-dev python3 -B /work/tools/keyhost'),
+        "FAIL allow: keyhost-docker runs the image by its ID with the oid's volumes"),
     "keyhost-docker-oid-volume": (["pins"], lambda t: edit(
-        t, 'tools/keyhost-docker', 'src=kozane-cargo-$oid,',
-        'src=kozane-cargo-registry,'),
-        "FAIL allow: keyhost-docker runs the image by its ID with the oid's volume"),
+        t, 'tools/keyhost-docker', '"$checkout" --mount "type=volume,src=$registry,dst=/home/dev/.cargo/registry" \\\n',
+        '"$checkout" --mount "type=volume,src=kozane-cargo-registry,dst=/home/dev/.cargo/registry" \\\n'),
+        "FAIL allow: keyhost-docker runs the image by its ID with the oid's volumes"),
     "check-pins-p47-measure": (["pins"], lambda t: edit(
         t, 'tools/check-pins', '    "tools/measure.py": "27a7a66c877b6f7760a209847e8240511befd9566bf9d2aa984420317bca41f2",\n',
         ''),
@@ -5593,16 +7641,16 @@ CASES = {
         ''),
         "FAIL install-ship: without --prefix the service is production's own text"),
     "host-setup-ship-island": (["pins"], lambda t: edit(
-        t, 'tools/host-setup', '    if island is None:\n',
-        '    if False:\n        island = a.island\n    if False:\n'),
+        t, 'tools/host-setup', '    island = H.ship_island(a.island)\n    if island is None:\n',
+        '    island = H.ship_island(a.island) or a.island\n    if False:\n'),
         'FAIL install-ship deny S8: a scoped address'),
     "host-setup-slot-version": (["pins"], lambda t: edit(
         t, 'tools/host-setup', '        if cur["version"] != last["version"]:\n',
         '        if False:\n'),
         "FAIL write-slot deny T5: a current slot of another version than the export's"),
-    "host-setup-slot-policy-seams": (["pins"], lambda t: edit(
-        t, 'tools/host-setup', '        if info != "SEAMS=0\\n":\n',
-        '        if False:\n'),
+    'host-setup-slot-policy-seams': (['pins'], lambda t: edit(
+        t, 'tools/host-setup', '    if info != "SEAMS=0\\n":\n        raise Refused(f"host-setup: {POLICY_BIN} reports {info.strip()!r}, not SEAMS=0")\n    try:\n',
+        '    if False:\n        raise Refused(f"host-setup: {POLICY_BIN} reports {info.strip()!r}, not SEAMS=0")\n    try:\n'),
         'FAIL write-slot deny T5: a policy tool that reports SEAMS=1'),
     "host-setup-slot-gateway": (["pins"], lambda t: edit(
         t, 'tools/host-setup', '    if not H.GATEWAY_NAME.fullmatch(conf["gateway"]):\n        raise Refused(f"host-setup: {fixed} names no gateway")\n',
@@ -5688,8 +7736,8 @@ CASES = {
         t, 'tools/rehearse-deploy', 'root_copy(work / "testlog/api", under(run, PUB) / "log-api")',
         'root_copy(work / "testlog/api", run.host.p(pp(run, MH.MON_DIR)) / "log-api")'),
         "FAIL deny: root writes nothing under the monitor account's directory"),
-    "rehearse-root-copy-links": (["pins"], lambda t: edit(
-        t, 'tools/rehearse-deploy', 'copy_in(src, new)',
+    'rehearse-root-copy-links': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'copy_in(src, new, total, depth)',
         'shutil.copytree(src, new) if src.is_dir() else shutil.copyfile(src, new)'),
         'FAIL deny: root never copies through a link an account planted'),
     "rehearse-root-copy-group": (["pins"], lambda t: edit(

@@ -32,7 +32,7 @@ a non-root user can write, or a build recorded at another commit, and
 | `provision clear`, `record`, `nv` | the runbook's provisioning on that state (below) |
 | `install-release HANDOFF --package PKG --expect-release-pub-sha256 F` | the launcher, the release keys, the pin, the media and the node's files (below) |
 | `upgrade HANDOFF --package PKG --expect-release-pub-sha256 F` | release N+1 over a running release N: `install-release`'s steps, then a restart ("Upgrade") |
-| `write-slot FILE --status EXPORT --fleet F --keys-pub DIR` | a bundle into the slot the gateway did not last accept, then a restart ("Upgrade") |
+| `write-slot FILE --status EXPORT --fleet F --keys-pub DIR --expect-pin F` | a bundle into the slot the gateway did not last accept, then a restart ("Upgrade") |
 | `install-ship` with its ten flags | the console log's shipper: its key, its two host-key pins, its units ("Capture shipping") |
 | `reseed-gen`, `reseed-gen --as-generation-0` | the console log's generation counter, rebuilt after a refused start ("Running it") |
 
@@ -273,13 +273,17 @@ After every node runs N+1, a bundle whose `min_release` is N+1's
 copy at X:
 
 ```
-host-setup write-slot <slot file> --status <status.json> --fleet <fleet.toml> --keys-pub <keys-pub> --expect-commit X
+host-setup write-slot <slot file> --status <status.json> --fleet <fleet.toml> --keys-pub <keys-pub> --expect-pin <roster.sha256> --expect-commit X
 ```
 
 - `<slot file>` is `keyhost log-bundle`'s `v<n>.slot`. `--fleet` is
   `<NODEDIR>/fleet/fleet.toml`, and `--keys-pub` the fleet's `keys-pub/`
   whose digests were compared at the first deployment (the version 0
   hand-off's), not a copy that arrives with the new bundle.
+- `--expect-pin` is the roster pin file `host-setup build --pin-file`
+  took: write-slot refuses unless the shipped policy build reports
+  `SEAMS=0` and carries that pin (a rehearsal's throwaway roster would
+  otherwise verify the wrong fleet).
 - `--status` is the monitor's `status.json` of a tick that ran after the
   upgrade, with the owner's signature beside it as `<status.json>.sig`:
   `ssh-keygen -Y sign -f <the YubiKey key> -n kozane-evidence <status.json>`.
@@ -304,6 +308,9 @@ host-setup write-slot <slot file> --status <status.json> --fleet <fleet.toml> --
 | `--status <file> is not signed by github.com@jpng.jp under kozane-evidence (…)` | no signature beside it, another key, or another namespace |
 | `--status <file> holds no acceptance for the gateway <name>` | the monitor has verified no acceptance of this gateway yet; wait for a tick |
 | `--status <file> is from <t>, older than the export of <t'> already taken` | a stale export (`/var/lib/kozane/status-seen` records the last one taken); export a newer tick |
+| `--status <file> is no newer than the last one this host took and <slot> does not hold <file>; take a fresh export. Nothing was written` | the export last taken may only retry its own write: the gateway may have accepted the other slot since |
+| `write-slot needs --expect-pin F, the roster pin the shipped policy build must carry` | give the roster pin file |
+| `<policy> pins <pin>, <file> says <pin>` | the shipped policy build carries another roster's pin (after a rehearsal, run `host-setup build --pin-file` again) |
 | `<file> is version <n>, not <v + 1> (the last accepted + 1); nothing was written` | another bundle than the next one |
 | `<node dir>/<slot> holds version <x>, the monitor's last acceptance is version <v>; nothing was written` | the host's slot and the monitor disagree: find out why before anything is written |
 | `<file>'s prev_sha256 is not the body sha256 of <slot>, the slot last accepted; nothing was written` | the bundle does not chain to what the gateway runs |
@@ -514,7 +521,7 @@ systemctl start kozane-vm
 `reseed-gen` decides every repair before it makes one, and prints each:
 `host-setup: reseed-gen: sidecar <g> from its header`, `host-setup:
 reseed-gen: sidecar 0 for release 2's log (nonce 0)`, `host-setup:
-reseed-gen: removing /var/log/kozane/console.log (empty or header only)`,
+reseed-gen: removing /var/log/kozane/console.log (empty, header only or a torn header)`,
 and last `host-setup: reseed-gen: console.gen set to <n>`.
 
 | The start says | `reseed-gen` |
@@ -588,6 +595,16 @@ host-setup install-ship --gateway gw1 --island <ul9c-island address> --island-po
   copy under `/usr/local/lib/kozane/ship`, and
   `kozane-capture-ship.service` with `kozane-capture-ship.timer`, which
   it enables.
+- The service runs as root with no capability, and sees of
+  `/etc/kozane` only `ship.conf` and `ship/`, of `/var/lib/kozane` only
+  `ship/` (its state, writable), and writes nothing else but the console
+  logs; no `/etc/ssh`, no shadow files, and no Unix sockets (no D-Bus, no
+  docker). So `--island` is the island's IP address (IPv4 or unscoped
+  IPv6), never a host name: install-ship refuses a name (`--island '<x>'
+  is not an IP address: give the island's address, not a host name …`),
+  and the shipper refuses a ship.conf that holds one at each run. What it
+  can still read is
+  any other root-owned file outside those trees.
 - It ends with `host-setup: the shipping key for monitorhost: ssh-ed25519
   <base64> (SHA256:<fingerprint>)` and `host-setup: install-ship done`.
   That key and that fingerprint go to `monitorhost install --ship-key` and
@@ -619,6 +636,14 @@ What a run does:
   acknowledged to its end by an earlier run`.
 - `console.log` is sent only as the current generation, the one with the
   highest sidecar, never in place of a closed one that is missing.
+- Under a rehearsal prefix the shipper's own prefix check runs inside
+  its unit, after systemd has bound in `ship.conf`, `ship/` and the state
+  directory and followed any link in their sources: it sees the
+  sandbox's view. `rehearse-deploy` therefore checks every source the
+  installed unit binds in before each start (present, no link at any
+  component, root's, writable by no one else) and refuses the start by
+  name. Production's unit takes no prefix and relies on `/etc/kozane` and
+  `/var/lib/kozane` being root's alone.
 - The shipper checks `ship.conf` again at every run, by the rules
   `install-ship` wrote it under, runs `/usr/bin/ssh`, and keeps 256
   bytes of what the far end answers and of what ssh itself says; the
@@ -661,8 +686,15 @@ tools/capture-ship skip-generation <g> --reason <what happened>
   (<reason>); at generation <n> offset 0. …`, and then what the monitor
   will do:
   - `offset` above 0 and `<n>` is `g+1`: the monitor holds the start of
-    `g`. It reads generation `g+1` after an unfinished `g`, and its run
-    reports what is missing between them.
+    `g`. It reads generation `g+1` after an unfinished `g`: where lines
+    of `g` are lost, its run reports `failed` (audit-verify's `sequence
+    hole` at the join) and waits there until the custodian moves past it
+    on the monitor host with `drop-spool <node> --to <n>:<h> --reason
+    "<text>"`, where `<h>` is the length of generation `<n>`'s header line
+    (the message names the command with it). Inside a boot the run then
+    reports `gap`, and `reanchor` at a later boot recovers
+    ([peer-policy-runbook.md](peer-policy-runbook.md), `drop-spool`,
+    `reanchor`).
   - `offset` 0, or `<n>` past `g+1`: `<n>` continues nothing the monitor
     holds. It refuses the segment as a hole, and every tick alerts
     `receive-failed`, until the custodian gives up the missing bytes on

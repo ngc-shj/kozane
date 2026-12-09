@@ -74,6 +74,7 @@ withheld. --regenerate prints the REAL block to pin instead.
 """
 
 import argparse
+import ast
 import contextlib
 import hashlib
 import importlib.machinery
@@ -126,7 +127,7 @@ REAL = {'attestation': 'kozane-rebuild-v1\n'
  'cut': {'after': ['5a3dfdbc725d2432d745ca8000aab797', 2],
          'before': ['7d1d6f4ed3046463845bd4aead9306af', 1],
          'clear': [0, 'sigsum-monitor: cleared gw1:5a3dfdbc725d2432d745ca8000aab797:6:0\n'],
-         'drop': [0, "sigsum-monitor: gateway gw1's spool is read from 0:2619 (was 0:2619)\n"],
+         'drop': [0, "sigsum-monitor: gateway gw1's spool is read from 0:2727 (was 0:2619)\n"],
          'key': 'gw1:5a3dfdbc725d2432d745ca8000aab797:6:0',
          'run1': [2,
                   "CAUSE unverified-tail gw1:5a3dfdbc725d2432d745ca8000aab797:6:0 gateway gw1: the anchor's boot "
@@ -135,10 +136,13 @@ REAL = {'attestation': 'kozane-rebuild-v1\n'
          'run2': [0,
                   "cleared gw1:5a3dfdbc725d2432d745ca8000aab797:6:0 at 1700003600: rehearsal: the restart's "
                   'unverified tail\n'],
-         'run3': [0,
+         'run3': [2,
                   "cleared gw1:5a3dfdbc725d2432d745ca8000aab797:6:0 at 1700003600: rehearsal: the restart's "
                   'unverified tail\n'
-                  'cleared gw1@0:2619 at 1700003600: rehearsal: drop-spool\n'],
+                  'cleared gw1@0:2727 at 1700003600: rehearsal: drop-spool\n'
+                  "CAUSE unverified-tail gw1:01a268ab87ac3aa9b9f10b0f6c393d70:7:0 gateway gw1: the anchor's boot "
+                  'ended, and no signed checkpoint covers its end; the next boot is '
+                  'gw1:01a268ab87ac3aa9b9f10b0f6c393d70:7:0\n'],
          'standing': ['gw1:5a3dfdbc725d2432d745ca8000aab797:6:0']},
  'enrol_rebuilder': [0,
                      'sigsum-monitor: enrolled rebuilder rehearsal: signing key '
@@ -310,6 +314,17 @@ PIN_OK = f"kozane-vm: pinned firmware {FIRMWARE} from release_seq 2\n"
 CLEAN_OK = "root=/\nok CL-paths\nok CL-prefix\nok CL-units\nok CL-processes\nchecks=4\n"
 
 
+def provision_nv_refusal(index: int) -> str:
+    """tools/provision nv's refusal over an NV index that exists, rendered
+    from its own f-string (the source, as test_deploy_doc reads the
+    monitor's): "" when no such string is there."""
+    for node in ast.walk(ast.parse((ROOT / "tools/provision").read_text())):
+        if isinstance(node, ast.JoinedStr) and any(
+                isinstance(v, ast.Constant) and "delete authorizations" in str(v.value) for v in node.values):
+            return "".join(str(v.value) if isinstance(v, ast.Constant) else f"{index:#x}" for v in node.values)
+    return ""
+
+
 def found(pattern: str, text: str) -> str:
     """The pattern's group in a pinned transcript; "" once its producer
     words the line otherwise, so that the cases built on it fail by name
@@ -458,17 +473,22 @@ def real_monitor(base: pathlib.Path) -> dict:
     gap = c.run()
     re_ = c.monitor("reanchor", "gw1", "--to", at, "--reason", "rehearsal: N booted outside the capture")
     out["reanchor"] = [at, *gap, *re_, *c.run()]
-    # A restart: the cut, the cause it leaves standing, its clear, a drop-spool.
+    # A restart: the cut, the cause it leaves standing, its clear, then
+    # drop-spool past the unsigned lines the next boot follows (FB11-2).
     c, g, dev = M.tail_case(d("cut"))
     before = RD_state(c, base)
-    g.receive(M.boot(g.key, 2, M.AV.RESET_AT_PROVISION + 2, M.group(M.bundles()), tail=0))
+    dev = M.boot(g.key, 2, M.AV.RESET_AT_PROVISION + 2, M.group(M.bundles()), tail=0)
+    g.receive(dev)
     run1 = c.run()
     after = RD_state(c, base)
     key = RD.tail_key(run1[1], "gw1", after["boot"][0])
     clear = c.monitor("clear", key, "--reason", "rehearsal: the restart's unverified tail")
     run2 = c.run()
-    read = RD_state(c, base)["stream"]["read"]
-    drop = c.monitor("drop-spool", "gw1", "--to", f"{read[0]}:{read[1]}", "--reason", "rehearsal: drop-spool")
+    dev.events(2)
+    g.receive(raw=M.AV.capture(raw=dev.lines[-2:]))
+    c.run()
+    drop = c.monitor("drop-spool", "gw1", "--to", f"{g.gen}:{g.offset}", "--reason", "rehearsal: drop-spool")
+    g.receive(M.boot(g.key, 3, M.AV.RESET_AT_PROVISION + 3, M.group(M.bundles()), tail=0))
     out["cut"] = {"before": list(before["boot"]), "after": list(after["boot"]), "standing": after["keys"],
                   "run1": list(run1), "key": key, "clear": list(clear), "run2": list(run2), "drop": list(drop),
                   "run3": list(c.run())}
@@ -830,6 +850,8 @@ def assertion_cases() -> list:
     deny("swtpm: the probe ran as root", "ran as root", RD.assert_swtpm_eacces, PROBE_OK.replace("uid=1000", "uid=0"))
     deny("swtpm: no control-socket probe", "no probe of the control socket", RD.assert_swtpm_eacces,
          "\n".join(PROBE_OK.splitlines()[:2]) + "\n")
+    deny("swtpm: no data-socket probe (T11-3)", "no probe of the data socket", RD.assert_swtpm_eacces,
+         "\n".join(PROBE_OK.splitlines()[2:]) + "\n")
 
     allow("reprovision: refused without the delete keys, done with them (scenario 3)", RD.assert_reprovision,
           REPROVISION_OK)
@@ -837,10 +859,20 @@ def assertion_cases() -> list:
          REPROVISION_OK.replace("nv_without_delete_keys_exit=1", "nv_without_delete_keys_exit=0"))
     deny("reprovision: refused for another reason", "another reason", RD.assert_reprovision,
          REPROVISION_OK.replace("already exists", "is missing"))
+    deny("reprovision: refused because slot-a.bin already exists (T11-5)", "another reason", RD.assert_reprovision,
+         re.sub(r"nv_without_delete_keys=[^\n]*",
+                "nv_without_delete_keys=provision: /w/h/out/slot-a.bin already exists", REPROVISION_OK))
+    deny("reprovision: no nv_ctr_name (TA11-6)", "nv_ctr_name", RD.assert_reprovision,
+         REPROVISION_OK.replace(f"nv_ctr_name={NAME}\n", ""))
+    said_ = found(r"nv_without_delete_keys=([^\n]*)", REPROVISION_OK)
+    out.append(("allow: reprovision: the pinned refusal is tools/provision's own format string, rendered (T11-5)",
+                said_ == provision_nv_refusal(0x1500016), f"{said_!r} vs {provision_nv_refusal(0x1500016)!r}"))
     deny("reprovision: nv with the delete keys failed", "with the delete keys exited", RD.assert_reprovision,
          REPROVISION_OK.replace("nv_with_delete_keys_exit=0", "nv_with_delete_keys_exit=1"))
     deny("reprovision: no NV Names", "nv_base_name", RD.assert_reprovision,
          REPROVISION_OK.replace(f"nv_base_name={NAME}\n", ""))
+    deny("reprovision: no reset_at_provision", "reset_at_provision", RD.assert_reprovision,
+         REPROVISION_OK.replace("reset_at_provision=0\n", ""))
 
     allow("seams0: every step, SEAMS=0, the commit", RD.assert_seams0, SEAMS0_OK, COMMIT)
     for step in ("nodehost_package", "check_image", "verify_package_node", "keyhost_release"):
@@ -980,6 +1012,11 @@ def leg_cases() -> list:
          RD.assert_write_slot, WRITE_SLOT_OK.replace("slot-b.bin", "slot-a.bin"), 0, PREFIX_HS, 5, "slot-b.bin")
     deny("write-slot: another version", "wrote version 4 into", RD.assert_write_slot, WRITE_SLOT_OK, 0, PREFIX_HS, 4,
          "slot-b.bin")
+    for name, line in (("the gate", RD.UPGRADE_LINES[0].format(prefix=PREFIX_HS)),
+                       ("the restart", RD.UPGRADE_LINES[2])):
+        assert line in WRITE_SLOT_OK.splitlines(), line
+        deny(f"write-slot: no line of {name} (T11-2)", f"printed no `{line}` line", RD.assert_write_slot,
+             "".join(x + "\n" for x in WRITE_SLOT_OK.splitlines() if x != line), 0, PREFIX_HS, 5, "slot-b.bin")
 
     allow("migrate: refused before, changed once, a no-op twice, floor 2 (D9)", RD.assert_migrate, MIGRATE_OK)
     for name, old, new, needle in (
@@ -988,7 +1025,10 @@ def leg_cases() -> list:
             ("run before migrate refused for another reason", "is M10-shaped", "is unreadable",
              "run before migrate exited '2'"),
             ("migrate failed", "migrate_exit=0\nmigrated", "migrate_exit=2\nmigrated", "migrate exited '2'"),
+            ("migrate changed nothing", "migrated_changed=yes", "migrated_changed=no", "changed='no'"),
             ("the second migrate changed the state", "second_changed=no", "second_changed=yes", "changed='yes'"),
+            ("the second migrate failed, the state unchanged (TA11-6)", "second_migrate_exit=0",
+             "second_migrate_exit=2", "a second migrate exited '2'"),
             ("run after migrate exited 2", "run_after_exit=0", "run_after_exit=2", "run after migrate exited '2'"),
             ("floor 3", "floor=2", "floor=3", "not the seeded 2")):
         assert old in MIGRATE_OK, old
@@ -1046,6 +1086,7 @@ CLEARED_OK = (f"boot={CUT['after'][0]}\nkey={KEY}\nbefore={TAIL}\nclear_exit={CU
               f"clear={RD.flat(said(CUT['clear'][1]))}\nafter={RD.causes(CUT['run2'][1])}\n")
 DROP_OK = f"drop_exit={CUT['drop'][0]}\ndrop={RD.flat(said(CUT['drop'][1]))}\nafter={RD.causes(CUT['run3'][1])}\n"
 READ = found(r"read from (\d+:\d+) \(was", CUT["drop"][1])
+WAS = found(r"\(was (\d+:\d+)\)", CUT["drop"][1])
 # capture-ship's own line for ssh's changed-host-key words, as cmd_ship takes it from the shipper's journal (F203).
 KNOWN_OK = (f"ship_result=exit-code\nship={RD.ship_refusal(REAL['known'])}\nstate_kept=yes\ninbox_new=0\n"
             "restored_result=success\n")
@@ -1209,14 +1250,19 @@ def later_leg_cases() -> list:
     out.append(("allow: among several standing causes the key is the one of the boot just started (F9)", key == KEY,
                 key))
 
-    allow("ship-drop-spool: the read position set at a line start, the next run without a gap (D5)",
-          RD.assert_drop_spool, DROP_OK, "gw1")
+    allow("ship-drop-spool: the read position moved forward past unread lines to a line start, the next boot "
+          "verified without a gap (D5, FB11-2)", RD.assert_drop_spool, DROP_OK, "gw1")
+    out.append(("allow: ship-drop-spool: the pinned drop moved the read position forward",
+                tuple(map(int, READ.split(":"))) > tuple(map(int, WAS.split(":"))) if READ and WAS else False,
+                CUT["drop"][1]))
     denies("ship-drop-spool", RD.assert_drop_spool, DROP_OK, (
         ("drop-spool refused", "drop_exit=0", "drop_exit=2", "drop-spool exited '2'"),
         ("another gateway's spool", "gateway gw1's spool", "gateway gw2's spool", "drop-spool exited '0'"),
-        ("the read position moved back", f"from {READ} (was {READ})", f"from 0:0 (was {READ})",
+        ("the read position moved back", f"from {READ} (was {WAS})", f"from 0:0 (was {WAS})",
          "moved the read position back"),
-        ("a gap after it", "after=\n", "after=CAUSE gap - gateway gw1\n", "raised gap")), "gw1")
+        ("nothing dropped (the read position kept)", f"from {READ} (was {WAS})", f"from {WAS} (was {WAS})",
+         "it dropped nothing"),
+        ("a gap after it", "\nafter=", "\nafter=CAUSE gap - gateway gw1 / ", "raised gap")), "gw1")
 
     allow("ship-known-hosts: another host key refused, the offset kept, then shipping again (D4)",
           RD.assert_known_hosts, KNOWN_OK)
@@ -1572,6 +1618,60 @@ def pin_cases(base: pathlib.Path) -> list:
     out.append(("deny: a pinned N artifact missing", why is not None and f"{names[1]} is missing" in why, why or "passed"))
     why = fails(RD.assert_pins, {}, {})
     out.append(("deny: nothing pinned", why is not None and "no N artifact is pinned" in why, why or "passed"))
+
+    # FB11-1: the pins judged right before an install, N's envelopes where
+    # upgrade set its package aside.
+    class Judged:
+        def __init__(self, state):
+            self.state, self.results = state, []
+
+        def judge(self, name, fn, *args):
+            self.results.append((name, fails(fn, *args)))
+
+    work = base / "pins-old"
+    env = "node/pkg/node.sec"
+    for name in (names[0], env):
+        (work / name).parent.mkdir(parents=True, exist_ok=True)
+        (work / name).write_bytes(b"SYNTHETIC " + name.encode())
+    pins = RD.sha256s(work, [names[0], env])
+    (work / "node/pkg").rename(work / "node/pkg.old")
+
+    def judged(state, pkg="pkg.old"):
+        run = Judged(state)
+        why = refusal(RD.judge_n_pins, run, pkg)
+        return why or (run.results[0][1] if run.results else "no judgement") or ""
+
+    got = judged({"work": str(work), "n_pins": pins})
+    out.append(("allow: N's pins judged before below-floor's install, its envelopes read from pkg.old", got == "", got))
+    got = judged({"work": str(work), "n_pins": pins}, "pkg")
+    out.append(("deny: N's envelopes judged where upgrade no longer keeps them", f"{env} is missing" in got, got))
+    (work / "node/pkg.old/node.sec").write_bytes(b"SYNTHETIC other")
+    got = judged({"work": str(work), "n_pins": pins})
+    out.append(("deny: an envelope of N's package set aside, changed, is refused before its install (FB11-1)",
+                "node/pkg.old/node.sec has sha256" in got, got))
+    (work / "node/pkg.old/node.sec").unlink()
+    (work / "node/pkg.old").rmdir()
+    (work / "node/pkg.old").write_text("not a directory\n")
+    got = judged({"work": str(work), "n_pins": pins})
+    out.append(("deny: a pinned artifact that cannot be read refuses by name",
+                "N's node/pkg.old/node.sec: Not a directory; its pin cannot be checked" in got, got))
+    # Where the judgement stands: after pin_n and verify_n in gateway, and
+    # right before each install_n.
+    funcs = {n.name: n for n in ast.parse((ROOT / "tools/rehearse-deploy").read_text()).body
+             if isinstance(n, ast.FunctionDef)}
+
+    def order(fn: str) -> list:
+        calls = sorted((c.lineno, c.col_offset, ast.unparse(c.func)) for c in ast.walk(funcs[fn])
+                       if isinstance(c, ast.Call))
+        return [name for _, _, name in calls if name in ("pin_n", "verify_n", "judge_n_pins", "install_n")]
+    got = (order("cmd_gateway"), order("cmd_below_floor"))
+    out.append(("allow: N's pins judged right before each install of N, after its verification (FB11-1)",
+                got == (["pin_n", "verify_n", "judge_n_pins", "install_n"], ["judge_n_pins", "install_n"]), repr(got)))
+    for name, state, needle in (("no pins in state.json", {"work": str(work)}, "holds no pins of N's artifacts"),
+                                ("a pin that is no sha256", {"work": str(work), "n_pins": {names[0]: "x"}},
+                                 f"pin of N's {names[0]} is 'x', not a sha256")):
+        got = judged(state)
+        out.append((f"deny: {name}", needle in got, got))
     return out
 
 
@@ -1991,9 +2091,17 @@ def verdict_cases() -> list:
             ("leg 7 never run", gw.replace("ok tick-onfailure\n", ""), "gateway: tick-onfailure never ran"),
             ("no results", "", "gateway: pin-firmware never ran"),
             ("a failure then a pass", gw + "FAIL console: x\n", "gateway: console failed"),
+            ("a judged check outside the required ones failed (T11-11)", gw + "FAIL console-after-n: x\n",
+             "gateway: console-after-n failed"),
             ("a malformed line", gw + "maybe curl\n", "results line")):
         got = RD.verdict(g)
         out.append((f"deny: verdict with {name}", any(needle in p for p in got), str(got)))
+    got = RD.verdict(gw + "ok console-after-n\n")
+    out.append(("allow: verdict with a check outside the required ones ok", got == [], str(got)))
+    why = fails(RD.kv_lines, "a=1\nb=2\na=3\n")
+    out.append(("deny: a transcript key given twice (T11-4)", why == "a appears twice", why or "passed"))
+    got = RD.kv_lines("a=1\nb=x=y\nno separator\n")
+    out.append(("allow: transcript keys, each once", got == {"a": "1", "b": "x=y"}, repr(got)))
     log = f"... \nREHEARSAL-OK {COMMIT}\n"
     out.append(("allow: REHEARSAL-OK commit", fails(RD.rehearsal_ok_commit, log) is None
                 and RD.rehearsal_ok_commit(log) == COMMIT, log))
@@ -2539,6 +2647,19 @@ def guard_cases(base: pathlib.Path) -> list:
     finally:
         os.environ["PATH"] = path
     out.append(("allow: the guard with production inactive", got == "", got))
+    # S12-4: only a unit plainly down passes.
+    for unit in (RD.PROD_UNIT, RD.PROVISION_UNIT):
+        for state, verdict in (("refreshing", "deny"), ("", "deny"), ("inactive", "allow"), ("failed", "allow")):
+            w.unit(unit, state)
+            os.environ["PATH"] = f"{w.bin}:{path}"
+            try:
+                got = refusal(RD.refuse_production_active, RD.Run(ns(w.root, base / "log-unused"), "prepare"))
+            finally:
+                os.environ["PATH"] = path
+                w.unit(unit, "inactive")
+            said = f"{unit} is {state or 'in no state systemctl reports'}; the rehearsal never runs beside production"
+            out.append((f"{verdict}: the guard with {unit} {state or 'in no state'} (S12-4)",
+                        said in got if verdict == "deny" else got == "", got))
 
     # upgrade and write-slot use `host-setup build`'s seams builds: prepare
     # refuses before anything when they are another commit's.
@@ -2550,6 +2671,185 @@ def guard_cases(base: pathlib.Path) -> list:
     out.append(("deny: prepare without `host-setup build` at X", rc == 1
                 and f"the binaries were built at {'0' * 40}, not {w.commit}" in text
                 and not (base / "log-build").exists() and not (w.root / "opt/kozane-rehearsal").exists(), text))
+    out += later_guard_cases(base, w)
+    return out
+
+
+def phase_guards(src: str) -> dict:
+    """Of each phase prepare does not open, the calls before its first
+    change (run.begin()): {phase: those call names}."""
+    funcs = {n.name: n for n in ast.parse(src).body if isinstance(n, ast.FunctionDef)}
+    out = {}
+    for phase in RD.ORDER[1:]:
+        names = []
+        for stmt in funcs[RD.COMMANDS[phase].__name__].body:
+            calls = [ast.unparse(c.func) for c in ast.walk(stmt) if isinstance(c, ast.Call)]
+            if "run.begin" in calls:
+                break
+            names += calls
+        out[phase] = names
+    return out
+
+
+def later_guard_cases(base: pathlib.Path, w) -> list:
+    """FB11-4: every phase from gateway through seams0 refuses beside
+    production and off X before its first change; one that fails after it
+    stops the rehearsal's unit."""
+    out = []
+    guards = phase_guards((ROOT / "tools/rehearse-deploy").read_text())
+    lacking = [ph for ph in RD.VM_PHASES if not {"refuse_production_active", "HS.check_commit"} <= set(guards[ph])]
+    out.append(("allow: every phase from gateway through seams0 refuses beside production and off X before its first "
+                "change (FB11-4)", lacking == [] and list(RD.VM_PHASES) == list(RD.ORDER[1:RD.ORDER.index("teardown")]),
+                repr(lacking)))
+    spared = [ph for ph in ("teardown", "finish") if "refuse_production_active" in guards[ph]]
+    out.append(("allow: teardown and finish run whatever production does", spared == [], repr(spared)))
+    seam = H.Seam(str(w.root), os.getuid())
+    logs = base / "later-logs"
+    logs.mkdir(mode=0o755)
+
+    def at_migrate(name: str, commit: str) -> pathlib.Path:
+        log = logs / name
+        run = RD.Run(ns(w.root, log), "prepare")
+        run.start(PREFIX, {"prefix": PREFIX, "commit": commit, "work": str(seam.p(f"{PREFIX}/work"))}, {})
+        run.state = {**run.state, "passed": list(RD.ORDER[:RD.ORDER.index("migrate")])}
+        run.state.pop("started")
+        run.save()
+        return log
+
+    for name, unit, commit, needle in (("production active", RD.PROD_UNIT, w.commit, f"{RD.PROD_UNIT} is active"),
+                                       ("off X", None, "0" * 40, "not --expect-commit")):
+        log = at_migrate(name.replace(" ", "-"), commit)
+        before = (log / "state.json").read_bytes()
+        if unit:
+            w.unit(unit, "active")
+        w.log.unlink(missing_ok=True)
+        rc, text = w.rehearse("migrate", "--log", log)
+        if unit:
+            w.unit(unit, "inactive")
+        out.append((f"deny: migrate {name}: refused before its first change, nothing stopped (FB11-4)",
+                    rc == 1 and needle in text and (log / "state.json").read_bytes() == before
+                    and not any(c.startswith("systemctl stop") for c in w.calls()), text))
+    log = at_migrate("fails", w.commit)
+    w.log.unlink(missing_ok=True)
+    rc, text = w.rehearse("migrate", "--log", log)
+    started = json.loads((log / "state.json").read_text()).get("started")
+    out.append(("allow: migrate failing after its first change stops the rehearsal's unit (FB11-4)",
+                rc != 0 and started == "migrate" and f"systemctl stop {RD.VM_UNIT}" in w.calls(),
+                text[-600:] + "\n".join(w.calls())))
+
+    # F12-4: a stop that fails after the phase failed is said beside the
+    # phase's own error, which is the one raised.
+    class PhaseError(Exception):
+        pass
+
+    def phase(a):
+        raise PhaseError("the phase's own")
+
+    def failed_phase(stop) -> tuple:
+        err = io.StringIO()
+        try:
+            with patched(RD, COMMANDS={**RD.COMMANDS, "migrate": phase}, stop_after_failure=stop), \
+                    contextlib.redirect_stderr(err):
+                RD.main(["migrate", "--log", str(log), "--root", str(w.root), "--trusted-uid", str(os.getuid())])
+        except Exception as e:
+            return repr(e), err.getvalue()
+        return "", err.getvalue()
+
+    def stop_fails(a):
+        raise RuntimeError("systemctl stop failed")
+    got = failed_phase(stop_fails)
+    out.append(("deny: a stop that fails after a failed phase is reported and the phase's own error is raised (F12-4)",
+                got[0] == repr(PhaseError("the phase's own"))
+                and f"stopping {RD.VM_UNIT} after the failure failed too: RuntimeError('systemctl stop failed')"
+                in got[1], repr(got)))
+    got = failed_phase(lambda a: None)
+    out.append(("allow: a failed phase whose stop succeeds raises the phase's own error, nothing more said (F12-4)",
+                got == (repr(PhaseError("the phase's own")), ""), repr(got)))
+
+    # RD-2: the legs' monitor state, a tree its account writes, bounded.
+    state = base / "handover/state"
+    (state / "spool/gw1").mkdir(parents=True)
+    (state / "state.json").write_text("{}\n")
+    (state / "spool/gw1/a.seg").write_bytes(b"x" * 64)
+    dst = base / "handover-root/dst"
+    got = refusal(RD.hand_over, state, dst, os.getgid())
+    out.append(("allow: the legs' monitor state handed over within its bounds",
+                got == "" and (dst / "spool/gw1/a.seg").read_bytes() == b"x" * 64, got))
+    deep = state / "/".join("d" * (RD.load("sigsum-monitor").REPLAY_DEPTH - 1))
+    deep.mkdir(parents=True)
+    got = refusal(RD.hand_over, state, dst, os.getgid())
+    src = (ROOT / "tools/rehearse-deploy").read_text()
+    out.append(("allow: loopback hands the legs' monitor state over through hand_over's bounds (RD-2)",
+                src.count("hand_over(under(run, MONITOR_DIR)") == 1 and "root_copy(under(run, MONITOR_DIR)" not in src,
+                ""))
+    out.append(("deny: a monitor state deeper than a record's holds is refused (RD-2)",
+                "is a directory deeper than the tree may go" in got, got))
+    shutil.rmtree(state / "d")
+
+    class Small:
+        REPLAY_MAX, REPLAY_DEPTH = 32, 6
+    with patched(RD, load=lambda name: Small):
+        got = refusal(RD.hand_over, state, dst, os.getgid())
+    out.append(("deny: a monitor state past its byte bound is refused (RD-2)", "passes the 32 bytes" in got, got))
+    chain = base / "handover-deep"
+    fd = os.open(base, os.O_RDONLY)
+    os.mkdir("handover-deep", dir_fd=fd)
+    for _ in range(150):
+        nxt = os.open("handover-deep" if _ == 0 else "c", os.O_RDONLY, dir_fd=fd)
+        os.close(fd)
+        fd = nxt
+        os.mkdir("c", dir_fd=fd)
+    os.close(fd)
+    limit = sys.getrecursionlimit()
+    sys.setrecursionlimit(100)
+    try:
+        got = refusal(RD.copy_in, chain, base / "handover-deep-copy")
+    except RecursionError as e:
+        got = f"RecursionError: {e}"
+    finally:
+        sys.setrecursionlimit(limit)
+    out.append(("deny: a tree deeper than the walk's stack is a refusal, not a crash (RD-2)",
+                "is deeper than a copy walks" in got, got))
+
+    # RD-3: the dev image's steps only from dev()'s container.
+    env = {k: v for k, v in os.environ.items() if k != RD.DEV_MARK}
+    for step, args in (("_dev", ["nosuch", json.dumps({"work": str(base / "dev-work")})]),
+                       ("_standin", [str(base / "entries.json"), str(base / "out"), str(base / "key")])):
+        r = subprocess.run([sys.executable, "-B", str(ROOT / "tools/rehearse-deploy"), step, *args], env=env,
+                           capture_output=True, text=True, input="")
+        out.append((f"deny: {step} without dev()'s marker, as through sudo (RD-3)",
+                    r.returncode == 1 and f"{step} is a dev-image step" in r.stderr
+                    and not (base / "dev-work").exists() and not (base / "out").exists(), r.stdout + r.stderr))
+    env.pop("SUDO_UID", None)
+    # S12-5: sudo always sets SUDO_UID; dev()'s container never carries it.
+    for step, args in (("_dev", ["nosuch", json.dumps({"work": str(base / "dev-work")})]),
+                       ("_standin", [str(base / "entries.json"), str(base / "out"), str(base / "key")])):
+        r = subprocess.run([sys.executable, "-B", str(ROOT / "tools/rehearse-deploy"), step, *args],
+                           env={**env, RD.DEV_MARK: "1", "SUDO_UID": "1000"}, capture_output=True, text=True,
+                           input="")
+        out.append((f"deny: {step} with dev()'s marker but SUDO_UID set, as through a sudo grant that keeps the "
+                    "marker (S12-5)", r.returncode == 1 and f"{step} is a dev-image step" in r.stderr
+                    and not (base / "dev-work").exists() and not (base / "out").exists(), r.stdout + r.stderr))
+    r = subprocess.run([sys.executable, "-B", str(ROOT / "tools/rehearse-deploy"), "_standin",
+                        str(base / "entries.json"), str(base / "out"), str(base / "key")],
+                       env={**env, RD.DEV_MARK: "1"}, capture_output=True, text=True, input="")
+    out.append(("allow: _standin with dev()'s marker and no SUDO_UID, as in dev()'s container, reaches its own "
+                "checks", r.returncode != 0
+                and "dev-image step" not in r.stderr and "_standin: the message is 0 bytes, not 32" in r.stderr,
+                r.stdout + r.stderr))
+    image = []
+
+    class Host:
+        def change(self, argv, **kw):
+            image.extend(map(str, argv))
+
+    class DevRun:
+        host = Host()
+        state = {"work": "/opt/kozane-rehearsal/work"}
+    RD.dev(DevRun(), "prepare", {})
+    at = image.index(RD.IMAGE) if RD.IMAGE in image else 0
+    out.append(("allow: dev() sets the marker on its container (RD-3)",
+                image[at - 2:at] == ["--env", f"{RD.DEV_MARK}=1"], " ".join(image)))
     return out
 
 
@@ -2767,9 +3067,15 @@ def generation_cases(base: pathlib.Path) -> list:
     size = (logs / "console.log").stat().st_size
     out.append(("allow: the next boot begins at the current generation's end when that ends a line (F6)",
                 start(run) == f"0:{size}", start(run)))
+    out.append(("allow: leg 4's drop-spool goes to the current generation's end when that ends a line (FB11-2)",
+                RD.last_line_start(run) == (0, size), repr(RD.last_line_start(run))))
     (logs / "console.log").write_bytes(LAUNCHER_CUT[:-len(RD.cut_marker())])
     out.append(("allow: the next boot begins past the cut marker the launcher adds to a generation that ends mid-line "
                 "(F6)", start(run) == f"0:{len(LAUNCHER_CUT)}", start(run)))
+    partial = LAUNCHER_CUT.index(b"\n") + 1
+    out.append(("allow: leg 4's drop-spool goes to the start of the line a mid-line end leaves, which the next start "
+                "completes with the cut marker (FB11-2)", RD.last_line_start(run) == (0, partial),
+                repr(RD.last_line_start(run))))
     for name, text in (("gen=0 without its seed line", "gen=0\n"),
                        ("a seed line past generation 0", "gen=1\nconsole_log=present\n"),
                        ("a leading zero", "gen=01\n"), ("no final newline", "gen=1"), ("empty", "")):
@@ -3669,6 +3975,43 @@ def custodian_cases(base: pathlib.Path) -> list:
     out.append(("deny: leg 4's wait ends after LOOP_WAIT_S with the boot it began with",
                 got[0] == first and RD.LOOP_WAIT_S < got[2] <= RD.LOOP_WAIT_S + 30, repr(got)))
 
+    # F12-5: leg 4's drop target, on a model of the console and the monitor:
+    # each round reads what the console holds; the stop's round may read
+    # to its end (`caught[n]`: the n-th stop's round does).
+    def target(caught: list) -> tuple:
+        console, read, calls, clock = [(4, 100)], [(4, 40)], [], Clock()
+
+        def ship_round(run_):
+            calls.append("round")
+            if calls.count("stop") and calls[-2] == "stop" and caught[calls.count("stop") - 1]:
+                read.append(console[-1])
+            return "success", {"journal": ""}
+
+        def stop_vm(run_):
+            calls.append("stop")
+
+        def restart_rotating(run_):
+            calls.append("restart")
+            console.append((console[-1][0], console[-1][1] + 60))
+        try:
+            with patched(RD, time=clock, ship_round=ship_round, stop_vm=stop_vm, restart_rotating=restart_rotating,
+                         last_line_start=lambda run_: console[-1], stream=lambda run_: {"read": read[-1]}):
+                return RD.drop_target(run), calls
+        except RD.Refused as e:
+            return str(e), calls
+    got = target([False])
+    out.append(("allow: leg 4 drops to the console's last line start when the stop's round leaves it unread",
+                got == ((4, 100), ["round", "stop", "round"]), repr(got)))
+    got = target([True, False])
+    out.append(("allow: leg 4 runs the launcher again when the stop's round read to the console's last line start, "
+                "and drops past the next line (F12-5)",
+                got == ((4, 160), ["round", "stop", "round", "restart", "round", "stop", "round"]), repr(got)))
+    got = target([True] * RD.DROP_TRIES)
+    out.append(("deny: leg 4 refuses, naming the cause, when every stop's round reads to the console's last line "
+                "start (F12-5)", isinstance(got[0], str) and f"{RD.DROP_TRIES} times the monitor read up to the "
+                "console's last line start" in got[0] and "not a drop-spool defect" in got[0]
+                and got[1].count("stop") == RD.DROP_TRIES, repr(got)))
+
     # Leg 7's clean run on a model of the monitor: a tick alerts while
     # anything stands, and round n's tick raises raised[n].
     told = []
@@ -3706,6 +4049,227 @@ def custodian_cases(base: pathlib.Path) -> list:
     out.append(("deny: each of the custodian's clears before the heartbeat is told what the tick of its round printed: "
                 "the acceptances it reported pending for good (F206)",
                 told == ["the tick of round 1", "the tick of round 2"], repr(told)))
+    return out
+
+
+SANDBOX_OK = ("swtpm_key_present=yes\nprod_swtpm_key_present=yes\nswtpm_key_read=1\nprod_swtpm_key_read=1\n"
+              "af_unix=EAFNOSUPPORT\nship_conf_read=0\nship_state_write=0\n")
+
+
+def ship_sandbox_cases(base: pathlib.Path) -> list:
+    """S13-1 and T13-1 (the rehearsal shipper's unit as installed): every
+    start of it gated outside its sandbox on what it binds in, read back
+    from the installed file; leg 4's probe of that sandbox, its judge and
+    the systemd-run it builds from that file (systemd-run itself cannot
+    run here)."""
+    out = []
+    ship = RD.HS.REHEARSAL_SHIP_SERVICE
+
+    def deny(name, needle, why):
+        out.append((f"deny: {name}", why is not None and needle in why, why or "passed"))
+
+    why = fails(RD.assert_ship_sandbox, SANDBOX_OK)
+    out.append(("allow: ship-sandbox: the prefix's and production's swtpm.key unreadable, no AF_UNIX, ship.conf "
+                "readable, the state directory writable (T13-1, S14-1)", why is None, why or ""))
+    for name, old, new, needle in (
+            ("no swtpm.key outside to probe", "swtpm_key_present=yes", "swtpm_key_present=no",
+             "the prefix's swtpm.key is not a file outside the sandbox ('no')"),
+            ("swtpm.key readable", "swtpm_key_read=1", "swtpm_key_read=0",
+             "test -r of the prefix's swtpm.key gave '0', not 1"),
+            ("swtpm.key probe that never ran", "swtpm_key_read=1\n", "",
+             "test -r of the prefix's swtpm.key gave None, not 1"),
+            ("AF_UNIX opened", "af_unix=EAFNOSUPPORT", "af_unix=open", "socket(AF_UNIX) gave 'open', not EAFNOSUPPORT"),
+            ("AF_UNIX refused for another reason", "af_unix=EAFNOSUPPORT", "af_unix=EPERM",
+             "socket(AF_UNIX) gave 'EPERM', not EAFNOSUPPORT"),
+            ("ship.conf unreadable", "ship_conf_read=0", "ship_conf_read=1", "test -r of ship.conf gave '1', not 0"),
+            ("the state directory not writable", "ship_state_write=0", "ship_state_write=1",
+             "test -w of its state directory gave '1', not 0"),
+            # S14-1: production's key on the shared host.
+            ("no production swtpm.key on the host to probe (S14-1)", "prod_swtpm_key_present=yes",
+             "prod_swtpm_key_present=no", "production's /etc/kozane/swtpm.key is not a file on this host ('no')"),
+            ("production's swtpm.key readable (S14-1)", "prod_swtpm_key_read=1", "prod_swtpm_key_read=0",
+             "test -r of production's /etc/kozane/swtpm.key gave '0', not 1"),
+            ("production's swtpm.key probe that never ran (S14-1)", "prod_swtpm_key_read=1\n", "",
+             "test -r of production's /etc/kozane/swtpm.key gave None, not 1")):
+        # The first occurrence: the prefix's lines come before production's.
+        deny(f"ship-sandbox: {name}", needle, fails(RD.assert_ship_sandbox, SANDBOX_OK.replace(old, new, 1)))
+
+    # A gateway host: the prefix as install-node and install-ship leave it,
+    # the unit installed where host-setup writes it.
+    shown_ok = f"FragmentPath={H.RUNTIME_UNIT_DIR}/{ship}\nDropInPaths=\nNeedDaemonReload=no\n"
+
+    def world(name: str, unit: bytes = None):
+        seam = H.Seam(str(base / name), os.getuid())
+        top = seam.p(PREFIX_)
+        # Production's key beside the prefix, on the shared host (S14-1).
+        seam.p(H.ETC).mkdir(0o755, parents=True)
+        seam.p(H.SWTPM_KEY).write_text("x\n")
+        seam.p(H.SWTPM_KEY).chmod(0o600)
+        for fixed, mode in ((H.ETC, 0o755), (str(pathlib.PurePosixPath(H.SHIP_KEY).parent), 0o700),
+                            (str(pathlib.PurePosixPath(H.SHIP_STATE).parent), 0o700), (H.LOG_DIR, 0o700)):
+            (top / fixed.lstrip("/")).mkdir(mode, parents=True)
+        for fixed in (H.SHIP_CONF, H.SWTPM_KEY):
+            (top / fixed.lstrip("/")).write_text("x\n")
+            (top / fixed.lstrip("/")).chmod(0o600)
+        path = seam.p(f"{H.RUNTIME_UNIT_DIR}/{ship}")
+        path.parent.mkdir(parents=True)
+        path.write_bytes(RD.HS.rehearsal_ship_unit(PREFIX_) if unit is None else unit)
+        path.chmod(0o644)
+        started = []
+        host = type("Host", (), {"p": staticmethod(seam.p),
+                                 "change": lambda self, argv, **kw: started.append(list(argv)),
+                                 "unit_value": lambda self, unit, prop: "success",
+                                 "shown": shown_ok, "shows": [],
+                                 "ro": lambda self, argv, **kw: (self.shows.append(list(argv)), self.shown)[1]})()
+        run = type("Run", (), {"state": {"prefix": PREFIX_}, "host": host, "seam": seam})()
+        return run, top, path, started
+
+    run, top, path, started = world("gate-ok")
+    got = refusal(RD.start_ship, run)
+    out.append(("allow: the shipper's unit starts on the prefix's own tree (S13-1)",
+                got == "" and started == [["systemctl", "start", ship]], f"{got} {started}"))
+    out.append(("allow: before the start the gate asks systemd where the shipper's unit is loaded from (S14-2)",
+                run.host.shows == [["systemctl", "show", "-p", "FragmentPath", "-p", "DropInPaths", "-p",
+                                    "NeedDaemonReload", ship]], repr(run.host.shows)))
+    # S14-2: what systemd would start is the installed file alone.
+    for name, shown, needle in (
+            ("a fragment under /etc", shown_ok.replace(H.RUNTIME_UNIT_DIR, "/etc/systemd/system"),
+             f"systemd loads {ship} from '/etc/systemd/system/{ship}', not {H.RUNTIME_UNIT_DIR}/{ship}"),
+            ("a drop-in", shown_ok.replace("DropInPaths=\n", f"DropInPaths=/etc/systemd/system/{ship}.d/x.conf\n"),
+             f"{ship} has drop-ins over it: '/etc/systemd/system/{ship}.d/x.conf'"),
+            ("no DropInPaths shown", shown_ok.replace("DropInPaths=\n", ""), f"{ship} has drop-ins over it: None"),
+            ("a unit file written since its daemon-reload", shown_ok.replace("NeedDaemonReload=no", "NeedDaemonReload=yes"),
+             f"{H.RUNTIME_UNIT_DIR}/{ship} is not what systemd loaded (NeedDaemonReload='yes')")):
+        run, top, path, started = world("source-" + re.sub(r"\W+", "-", name))
+        run.host.shown = shown
+        got = refusal(RD.start_ship, run)
+        deny(f"S14-2: {name} refuses the shipper's start before `systemctl start`", needle,
+             got if got and not started else None)
+    # T14-4: the prefix's own parents, above what the binds name.
+    run, top, path, started = world("gate-parent")
+    top.parent.chmod(0o775)
+    got = refusal(RD.start_ship, run)
+    deny("S13-1: a group-writable parent of the prefix refuses the shipper's start before `systemctl start` (T14-4)",
+         f"/gate-parent{PREFIX_.rsplit('/', 1)[0]} has mode 0775", got if got and not started else None)
+    for name, plant, needle in (
+            ("a link at the prefix's ship.conf", lambda top: ((top / "etc/kozane/ship.conf").unlink(),
+                                                             (top / "etc/kozane/ship.conf").symlink_to("swtpm.key")),
+             f"{PREFIX_}/etc/kozane/ship.conf is a symbolic link"),
+            ("a link at the prefix's ship/", lambda top: ((top / "etc/kozane/ship").rename(top / "etc/kozane/ship.d"),
+                                                         (top / "etc/kozane/ship").symlink_to("ship.d")),
+             f"{PREFIX_}/etc/kozane/ship is a symbolic link"),
+            ("a group-writable prefix's etc/kozane", lambda top: (top / "etc/kozane").chmod(0o775),
+             f"{PREFIX_}/etc/kozane has mode 0775"),
+            ("a link at the prefix's state directory", lambda top: (
+                (top / "var/lib/kozane/ship").rename(top / "var/lib/kozane/ship.d"),
+                (top / "var/lib/kozane/ship").symlink_to("ship.d")),
+             f"{PREFIX_}/var/lib/kozane/ship is a symbolic link"),
+            ("an absent ship.conf", lambda top: (top / "etc/kozane/ship.conf").unlink(),
+             f"{PREFIX_}/etc/kozane/ship.conf is absent")):
+        run, top, path, started = world("gate-" + re.sub(r"\W+", "-", name))
+        plant(top)
+        got = refusal(RD.start_ship, run)
+        deny(f"S13-1: {name} refuses the shipper's start before `systemctl start`", needle,
+             got if got and not started else None)
+    for name, edit, needle in (
+            ("a bind source outside the prefix", lambda t: t.replace(f"BindPaths={PREFIX_}/var/lib/kozane/ship",
+                                                                     "BindPaths=/var/lib/kozane/ship"),
+             "/var/lib/kozane/ship is not under the prefix /opt/kozane-rehearsal"),
+            ("a bind source that climbs out of the prefix",
+             lambda t: t.replace(f"BindPaths={PREFIX_}/var/lib/kozane/ship", f"BindPaths={PREFIX_}/../etc/kozane"),
+             f"{PREFIX_}/../etc/kozane is not under the prefix"),
+            ("a unit that binds nothing in", lambda t: re.sub(r"(?m)^(BindReadOnlyPaths|BindPaths|ReadWritePaths)=.*\n",
+                                                              "", t), f"{ship} binds nothing in")):
+        text = RD.HS.rehearsal_ship_unit(PREFIX_).decode()
+        assert edit(text) != text, name
+        run, top, path, started = world("unit-" + re.sub(r"\W+", "-", name), edit(text).encode())
+        got = refusal(RD.start_ship, run)
+        deny(f"S13-1: {name} refuses the shipper's start", needle, got if got and not started else None)
+    run, top, path, started = world("unit-writable")
+    path.chmod(0o664)
+    got = refusal(RD.start_ship, run)
+    deny("S13-1: an installed unit file others can write refuses the shipper's start by name",
+         f"the installed {ship} cannot be read", got if got and not started else None)
+    run, top, path, started = world("round")
+    (top / "etc/kozane/ship.conf").unlink()
+    (top / "etc/kozane/ship.conf").symlink_to("swtpm.key")
+    with patched(RD, log_api=lambda run_: None, tick=lambda run_: {}):
+        got = refusal(RD.ship_round, run)
+    deny("S13-1: leg 4's round goes through the gate: a linked ship.conf, no `systemctl start`",
+         "etc/kozane/ship.conf is a symbolic link", got if got and not started else None)
+
+    # T13-1's probe through its runner: systemd-run's argv built from the
+    # installed file, never a copy; its answer stood in for.
+    run, top, path, started = world("probe")
+    unit, asked = path.read_text(), []
+
+    def probed(answer):
+        def rc(self, argv):
+            asked.append([str(x) for x in argv])
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        run.host.rc = rc.__get__(run.host)
+        return refusal(RD.probe_ship_sandbox, run) or RD.probe_ship_sandbox(run)
+    lines = SANDBOX_OK.split("\n", 2)[2]
+    got = probed((0, lines))
+    out.append(("allow: ship-sandbox: the transcript is whether the prefix's and production's swtpm.key are files "
+                "outside, then the probe's own lines", got == SANDBOX_OK, got))
+    argv = asked[-1]
+    service = unit.split("[Service]\n", 1)[1].splitlines()
+    want = [f"--property={line}" for line in service if line and not line.startswith(("Type=", "ExecStart="))]
+    props = [x for x in argv if x.startswith("--property=")]
+    out.append(("allow: ship-sandbox: the probe is a waited transient unit with every [Service] setting of the "
+                "installed unit but Type and ExecStart, in its order (T13-1)",
+                argv[:5] == ["systemd-run", "--wait", "--pipe", "--collect", "--quiet"] and props == want
+                and len(want) > 20 and argv[-4:-1] == ["--", "/bin/sh", "-c"], repr(argv[:-1])))
+    script = argv[-1]
+    out.append(("allow: ship-sandbox: the probe asks of the prefix's swtpm.key, production's, ship.conf and state "
+                "directory",
+                f"/usr/bin/test -r {PREFIX_}/etc/kozane/swtpm.key; echo swtpm_key_read=$?\n" in script
+                and "/usr/bin/test -r /etc/kozane/swtpm.key; echo prod_swtpm_key_read=$?\n" in script
+                and f"/usr/bin/test -r {PREFIX_}/etc/kozane/ship.conf; echo ship_conf_read=$?\n" in script
+                and f"/usr/bin/test -w {PREFIX_}/var/lib/kozane/ship; echo ship_state_write=$?\n" in script, script))
+    # T14-6: run here, the script asks of a prefix under this run's base and
+    # of an absent stand-in for production's key, never of this host's own.
+    here = RD.ship_probe_argv(RD.installed_ship_unit(run), str(base / "probe-here"))[-1]
+    prod = f"/usr/bin/test -r {H.SWTPM_KEY};"
+    r = subprocess.run(["/bin/sh", "-c", here.replace(prod, f"/usr/bin/test -r {base}/probe-here-absent/swtpm.key;")],
+                       capture_output=True, text=True, timeout=60)
+    got = RD.kv_lines(r.stdout)
+    out.append(("allow: ship-sandbox: the probe's script runs under sh and prints each clause once, here (no "
+                "sandbox) with AF_UNIX open and every file it asks of absent under this run's base",
+                here.count(prod) == 1 and r.returncode == 0
+                and got == {"swtpm_key_read": "1", "prod_swtpm_key_read": "1", "af_unix": "open",
+                            "ship_conf_read": "1", "ship_state_write": "1"}, f"{r.returncode} {r.stdout} {r.stderr}"))
+    path.write_text(unit.replace("RestrictAddressFamilies=AF_INET AF_INET6\n", "RestrictAddressFamilies=AF_INET\n"))
+    path.chmod(0o644)
+    probed((0, lines))
+    props = [x for x in asked[-1] if x.startswith("--property=RestrictAddressFamilies=")]
+    deny("ship-sandbox: the probe's settings are read back from the installed file: a setting changed there is "
+         "changed in the probe", "--property=RestrictAddressFamilies=AF_INET",
+         None if props != ["--property=RestrictAddressFamilies=AF_INET"] else "--property=RestrictAddressFamilies=AF_INET")
+    path.write_text(unit)
+    path.chmod(0o644)
+    deny("ship-sandbox: a probe systemd-run could not run is refused by name",
+         "the shipper's sandbox probe (systemd-run) exited 1", probed((1, "")))
+    deny("ship-sandbox: a probe without systemd-run is refused by name", "the shipper's sandbox probe did not run",
+         probed(RD.Refused("host-setup: systemd-run: [Errno 2] No such file or directory")))
+    run.host.shown = shown_ok.replace("DropInPaths=\n", f"DropInPaths=/etc/systemd/system/{ship}.d/x.conf\n")
+    before = len(asked)
+    got = refusal(RD.probe_ship_sandbox, run)
+    deny("ship-sandbox: a drop-in over the shipper's unit refuses the probe before systemd-run (S14-2)",
+         f"the shipper's sandbox probe is not run; it would not ask of the unit systemd starts:\n  {ship} has "
+         "drop-ins over it", got if got and len(asked) == before else None)
+    run.host.shown = shown_ok
+    (top / "etc/kozane/swtpm.key").unlink()
+    deny("ship-sandbox: with no swtpm.key under the prefix the transcript says so and the judge fails",
+         "is not a file outside the sandbox ('no')", fails(RD.assert_ship_sandbox, probed((0, lines))))
+    (top / "etc/kozane/swtpm.key").write_text("x\n")
+    run.host.p(H.SWTPM_KEY).unlink()
+    deny("ship-sandbox: with no production swtpm.key on the host the transcript says so and the judge fails (S14-1)",
+         "production's /etc/kozane/swtpm.key is not a file on this host ('no')",
+         fails(RD.assert_ship_sandbox, probed((0, lines))))
     return out
 
 
@@ -3846,7 +4410,7 @@ def main() -> int:
               dev_step_cases, console_verdict_cases, inventory_cases, manifest_cases, log_cases, order_cases, testlog_cases,
               feed_cases, trust_cases, verdict_cases, evidence_cases, own_cases, guard_cases, swtpm_cases,
               seam_root_cases, teardown_cases, generation_cases, account_file_cases, monitor_user_cases,
-              prerequisite_cases, custodian_cases, notifier_cases, real_cases]
+              prerequisite_cases, custodian_cases, notifier_cases, ship_sandbox_cases, real_cases]
     bad, count, broken = 0, 0, False
     with tempfile.TemporaryDirectory(prefix="rehearse-") as d:
         base = pathlib.Path(d)

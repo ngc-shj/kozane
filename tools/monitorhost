@@ -877,13 +877,20 @@ def cmd_install(host: Host, a):
 
 def install_inbox_fs(host: Host) -> bool:
     """The inbox's own filesystem: a loop image of INBOX_FS bytes, mounted
-    at INBOX before anything is made inside it."""
+    at INBOX before anything is made inside it. The image is made beside
+    its name and renamed into place once formatted: an interrupted making
+    leaves only the .new, removed and made again on the next run; an image
+    under the name is complete and never formatted again."""
+    staged = INBOX_IMAGE + ".new"
+    host.remove(staged)
     if host.rc(["findmnt", "-n", "--mountpoint", host.p(INBOX)]) == 0:
         return False
     if not os.path.lexists(host.p(INBOX_IMAGE)):
-        host.change(["fallocate", "-l", f"{INBOX_FS >> 20}M", host.p(INBOX_IMAGE)])
-        host.change(["chmod", "0600", host.p(INBOX_IMAGE)])
-        host.change(["mkfs.ext4", "-q", "-F", host.p(INBOX_IMAGE)])
+        host.change(["fallocate", "-l", f"{INBOX_FS >> 20}M", host.p(staged)])
+        host.change(["chmod", "0600", host.p(staged)])
+        host.change(["mkfs.ext4", "-q", "-F", host.p(staged)])
+        if not host.dry:
+            os.rename(host.p(staged), host.p(INBOX_IMAGE))
     host.write(f"{H.UNIT_DIR}/{INBOX_MOUNT_UNIT}", unit_files()[INBOX_MOUNT_UNIT].encode(), 0o644)
     host.mkdir(INBOX, 0o755)
     host.change(["systemctl", "daemon-reload"])

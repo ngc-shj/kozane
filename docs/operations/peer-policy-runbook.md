@@ -99,13 +99,14 @@ on distinct devices: every collusion of a pair is residual RM8-7.
    key, `<fleet_id> <ed25519 public key>`, goes into a record-keys file
    outside the checkout (`keyhost record-keys` writes it, with the
    delete keys' public halves beside it, and prints its sha256).
-   `tools/provision record` and `nv` take it as `--record-keys <file>
-   --record-keys-sha256 <its sha256>`, refusing a file inside the node
-   directory or the checkout, or one whose sha256 differs; the sha256 is
-   the one the key host printed, carried across apart from the file. With
-   no line for the fleet, `tools/provision` refuses every record. (Without
-   `--record-keys` it reads the tracked `tools/provision-record-keys`,
-   which names no fleet: do not edit it.)
+   `tools/provision nv` takes it as `--record-keys <file>
+   --record-keys-sha256 <its sha256>` (`record` reads no record keys),
+   refusing a file inside the node directory or the checkout, or one
+   whose sha256 differs; the sha256 is the one the key host printed,
+   carried across apart from the file. With no line for the fleet,
+   `tools/provision nv` refuses every record. (Without `--record-keys` it
+   reads the tracked `tools/provision-record-keys`, which names no fleet:
+   do not edit it.)
 9. Delete keys: each delete operator creates a P-256 key
    (`openssl ecparam -name prime256v1 -genkey -noout -out delete.pem`) and
    hands over `openssl ec -in delete.pem -pubout -out delete.pub.pem`.
@@ -135,7 +136,9 @@ on a `noswap` tmpfs for that step only.
 1. Clear, EK certificate check, SRK:
    `tools/provision --tcti TCTI --ek-root CERT --ek-intermediates CERTS --out srk.pub`.
 2. The record, read from this TPM after the Clear:
-   `tools/provision record --tcti TCTI --ledger <ledger> --keys-pub <keys> --node <name> --out <name>.record`.
+   `tools/provision record --tcti TCTI --ledger <ledger> --keys-pub <keys> --node <name> --expect-pin <roster.sha256> --out <name>.record`.
+   `--expect-pin` names the fleet's `roster.sha256`; the shipped policy
+   build refuses without it.
    It holds `body_sha256`, `fleet_id`, `node`, `reset_at_provision`,
    `srk_name` and `v0`; `v0` and `body_sha256` are the head of a ledger
    `policy verify --ledger` accepts.
@@ -144,7 +147,7 @@ on a `noswap` tmpfs for that step only.
    `tools/provision record-sign --record <name>.record --key record.pem --out <name>.record.sig<N>`.
    Both signers trust the host's TPM read of `srk_name` (RM8-11).
 4. The NV state and slot A:
-   `tools/provision nv --tcti TCTI --ledger <ledger> --keys-pub <keys> --node <name> --record <name>.record --record-sigs SIG SIG --delete-pub delete1.pub.pem delete2.pub.pem --slot-a slot-a.bin`.
+   `tools/provision nv --tcti TCTI --ledger <ledger> --keys-pub <keys> --node <name> --record <name>.record --record-sigs SIG SIG --delete-pub delete1.pub.pem delete2.pub.pem --slot-a slot-a.bin --record-keys <file> --record-keys-sha256 <its sha256> --expect-pin <roster.sha256>`.
    It refuses unless both signatures are by two distinct pinned record keys
    and every field matches this TPM and the ledger head. It defines
    `NV_POLICY_CTR` and `NV_POLICY_BASE` under the platform hierarchy with
@@ -302,6 +305,17 @@ The full first deployment, `peers`, `genesis`, `record-sign` and
 - A `--submitter-key` kept outside the key directory stays where it is:
   `sigsum-submit.toml` names it, and `keyhost-docker` mounts its directory
   read-only into the container. It must not lie inside a checkout.
+- `keyhost-docker` builds nothing where a key is (M11 D18 split): the
+  tools and, for `release`, the launcher are fetched and built in
+  containers of their own, the builds with `--network none` and no key;
+  `release` signs the launcher without running it. `log-bundle` and
+  `log-release` run in three phases: only the middle one reaches the log,
+  and it sees only `public/`, `sigsum-submit.toml` and the submitter key
+  and its `.pub`; the phases before and after it run offline with the
+  whole key directory, for the hand-off checks. Their ledger or release
+  and `--out` lie outside the key directory, and they are run from a
+  directory that neither holds the key directory nor lies in it.
+  deploy.md, "What runs beside the keys", has the whole of it.
 - `add-operators` adds the two record and two delete keys, the fleet ID
   (`public/fleet-id`) and `genesis_pin` in `sigsum-submit.toml`, writing
   no file the key directory already holds. `record-keys` writes the
@@ -389,7 +403,16 @@ After `make release` (Code patches, step 3):
 
 4. The monitor custodian:
    `tools/sigsum-monitor ack --state <dir> <release dir> ack.sig`. Until then
-   the release's log entry is an unaccounted finding.
+   the release's log entry is an unaccounted finding. A manifest is acked
+   once: ack refuses a release whose manifest is acked already under
+   another checksum (`ack: manifest_sha256=<…> is acked already, as
+   release <checksum>; the same manifest signed again is not acked
+   twice`). The log entry of such a re-signed twin stays an `unaccounted`
+   finding; once the owner has confirmed it was the same manifest signed
+   again, and nothing else, `clear` it by its id
+   (`tools/sigsum-monitor clear --state <dir> <id> --reason "<text>"`,
+   "`clear`, `drop-spool`, …" below). Otherwise it is the compromise
+   `unaccounted` names.
 
 ### The monitor
 
@@ -435,6 +458,10 @@ meets a custodian's command still running reports the cause `busy` (or
     acked. Each checksum is recomputed: `migrate: <dir> (checksum …)
     matches no ack` and `migrate: acked checksum(s) … have no --release
     directory` both refuse, and change nothing.
+  - `migrate: acked checksums A and B are one manifest (manifest_sha256=…)
+    signed twice` refuses an M10 state that acked one manifest under two
+    checksums, and changes nothing: `receive-attestation` finds a release
+    by its manifest's sha256.
   - `migrate: M10 captures are held (…)`: the spool cannot place a
     capture, so `drop-capture` each one first, with a reason.
   - Each gateway starts with floor 2 and an empty spool that begins at
@@ -500,7 +527,9 @@ meets a custodian's command still running reports the cause `busy` (or
   It prints `gateway <node>: floor=<n>`, then `last_accepted: boot=<32
   hex digits> seq=<n> version=<v> slot=<A|B> release_seq=<n> receipt=<n>
   group=<…>` (or `last_accepted: none`), then per acked release `release
-  <checksum>: manifest_sha256=<…> match=<yes|no>`. `boot` is the boot's
+  <checksum>: manifest_sha256=<…> match=<yes|no|mismatch>` (`mismatch`
+  while a rebuilder's mismatch stands uncleared, whatever another
+  matched). `boot` is the boot's
   ID, not a count: two boots are told apart by it, and ordered by
   `receipt`. `group` is the verdict on the acceptance's logged root:
   `consistent`, `pending`, `split-view`, or `downgrade` for an acceptance
@@ -552,7 +581,7 @@ Exit codes and what to do:
   | `waiting` | no signed checkpoint verified for more than four checkpoint intervals (4 × 64 minutes) | the gateway is down, or shipping stopped: the gateway host's `capture-ship` journal |
   | `lagging` | fewer lines verified in the last 24 h than half the heartbeat rate | as `waiting`; bytes arrive but too few verify |
   | `unaligned` | a migrated gateway's anchor line is not in its spool yet | it waits for the line; if the line was never shipped, `reanchor` |
-  | `gap` | the spool does not resume at the chain anchor: a boot outside the capture, or a stream that began again past lost bytes (`drop-spool --from-entry`) | `drop-spool` or `reanchor` (below) |
+  | `gap` | the spool does not resume at the chain anchor: a boot outside the capture, or a stream that began again past lost bytes (`drop-spool --from-entry`) | `drop-spool` or `reanchor` (below). Before the node's first anchor (`the first boot after provisioning ...`: that boot was never captured) neither recovers it: no later boot is the record's first. Re-provision the node and `enrol --reprovision` (below) |
   | `failed` | `audit-verify` FAILED the stretch: an edited, deleted or forged line, or a line cut at a rotation | an incident unless the cut is explained; it stays, and everything after it waits. `drop-spool` past it, `reanchor`, or re-provision |
   | `unverified-tail` | standing, key `<node>:<boot>:<reset>:<restart>` of the boot that began: the boot before it ended, and no signed checkpoint covers its end (its last lines, or lines that never arrived) | every restart leaves one, once the new boot's first signed checkpoint is verified. Check that the restart was yours, then `clear` its key. Unexplained, it is RM11-1's shape |
   | `conflict` | two streams differ and neither alone verifies yet; the key is the second stream's id | the run decides it when one verifies; `clear` removes an unverified stream |
@@ -677,8 +706,14 @@ tools/sigsum-monitor ledger --state <dir> <fleet> <ledger copy> --reason "<text>
     <gen>:<offset>: …`: the position is not a boot's seq 0 line, the boot
     is on another TPM, its reset is not above the anchor's, or a line in
     it does not verify. Nothing changed.
-  - `reanchor: gateway <node> has no anchor line yet`: nothing of this
-    node was ever verified; there is no gap to recover.
+  - `reanchor: gateway <node> has no anchor line yet (nothing verified
+    since its record); a gap before the first anchor is recovered by
+    re-provisioning the node and enrol --reprovision`: nothing of this
+    node was ever verified since its record. A `gap` then means the first
+    boot after provisioning is not in the capture, and `drop-spool` does
+    not clear it either: every later boot still is not the record's first.
+    Re-provision the node (`TPM2_Clear`, a new record with two record
+    signatures) and `enrol --reprovision` it.
 - **`drop-segment <entry file>`** takes one inbox entry that `receive`
   will never accept out of the inbox, by its path. Nothing else removes
   an entry: the tick keeps it, and alerts `receive-failed`, until this.
@@ -796,13 +831,42 @@ M10" and "Provisioning a node"):
   judged. The first boot under the new key must be a successor of the
   anchor (the next TPM Reset with Restart 0, or the same Reset with the
   next Restart), and is read from its seq 0;
-- after a re-provisioning (`TPM2_Clear`), once a run has examined every
-  segment received before it (`enrol --reprovision: segments received
-  since the last run are not examined; run first`):
+- after a re-provisioning (`TPM2_Clear`), before the node's first start
+  on the new TPM, once a run has examined every segment received before
+  it (`enrol --reprovision: segments received since the last run are not
+  examined; run first`):
   `tools/sigsum-monitor enrol --state <dir> <node> --pub <audit.pub> --reprovision <node>.record --record-sigs <sig1> <sig2>`.
   It discards the spool, keeps the floor, the last acceptance and the
   standing causes, and records a `discontinuity` finding to review and
   clear (and a `failed-spool` one when the last stretch had FAILED).
+  When the node started first anyway, its first boot reaches the spool
+  and the run says `gap` until the enrol: the enrol then keeps the spool
+  from that boot's first line (seq 0, the record's srk, reset 1, signed
+  under `--pub`), and the next run verifies it from the record. It
+  refuses, discarding nothing: a conflict holding that boot, or one whose
+  stray stream cannot be read from the read position (`… has 2 spool
+  streams, and one cannot be read from the read position …; clear the
+  conflict first`): `clear` the stray stream first — with more than one
+  stream, any stream that cannot be read (a hole or a lost piece file)
+  is refused this way, even with `--discard-spool`; a boot whose seq 0
+  has arrived but no first checkpoint after it yet, signed or unsigned
+  for an auditkey boot error (reason auditkey-core's `CODE_BASE`, 128,
+  and up, read from the checkout's `crates/auditkey-core`; a pending,
+  refused or bad-reply one, reasons 1 to 3, does not count, since the
+  boot may still sign) (`a boot began whose first checkpoint has not
+  arrived (nothing was discarded); if it may be the new TPM's first
+  boot, run again once that checkpoint has; otherwise start the node on
+  the new TPM, receive and run its capture, then enrol again`); a
+  checkout without `crates/auditkey-core/src/lib.rs` (`enrol
+  --reprovision: auditkey-core's CODE_BASE cannot be read (…); nothing
+  was discarded`). An old boot whose checkpoints are all unsigned
+  because its auditkey failed does not block the enrol. A spool of one
+  stream that cannot be read (`the spool cannot be read to find the new
+  TPM's first boot (…)`, a hole, a lost or short spool file) is given up
+  only on purpose, with `--discard-spool --reason '<why>'`, which also
+  gives up any first boot it held: it is discarded as before and the
+  reason kept in the cleared log (`<gw>@reprovision:<srk>`);
+  `--discard-spool` is refused for a spool that can be read.
 
 ### Moving a fleet to M10
 
@@ -886,8 +950,9 @@ each step complete before the next:
    - every KVM host's `/etc/kozane/release-keys/sigsum-submitter.pub`:
      the new key. Only a release logged under it pins from now on.
 3. Each fleet's head version `n`: move the ledger's
-   `proofs/<n, ten digits>.proof` aside (`log-attach` never replaces a
-   proof), log `n` under the new key ("Logging a bundle") and replicate
+   `proofs/<n, ten digits>.proof` out of the ledger (any other file left
+   in `proofs/` is refused by `policy verify`; `log-attach` never
+   replaces a proof), log `n` under the new key ("Logging a bundle") and replicate
    the ledger. Write `policy slot --version <n>` into each node's inactive
    slot. The running image refuses that slot as `Unlogged` and keeps
    serving its active one.
@@ -986,10 +1051,17 @@ deployment, the commands are those of [deploy.md](deploy.md) and
    - Hand `<NODEDIR>/pkg-public` to the key host.
 3. **Release, log, ack** [the key host, then the monitor custodian].
    `keyhost release` and `keyhost log-release` as in deploy.md step 8
-   (on a fleet with separate custodians: `make release KEYS=<dir>
-   PKG=<package> OUT=<dir>`, "Logging a release", then `make
-   release-verify PUB=<dir> REL=<dir>`, which refuses a release without
-   a proof). Then the ack, on the monitor host:
+   (on a fleet with separate custodians: `make launcher-record` in a
+   checkout at X on a host that holds no key; carry its
+   `build/host/launcher/` (its two files, the launcher and its record, no
+   link) to the key holder's checkout at X; there
+   `make release KEYS=<dir> PKG=<package> OUT=<dir>`, with the same
+   `KOZANE_TAG_OID` and `KOZANE_IMAGE` (both unset by default), signs that
+   launcher and record without running the launcher. `make release` builds
+   the release tool itself beside KEYS, so this path is outside the M11
+   D18 split; `tools/keyhost-docker` is the D18 path), "Logging a
+   release", then `make release-verify PUB=<dir> REL=<dir>`, which
+   refuses a release without a proof). Then the ack, on the monitor host:
 
    ```
    tools/sigsum-monitor ack --state <dir> <release dir> <ack.sig>
@@ -997,10 +1069,15 @@ deployment, the commands are those of [deploy.md](deploy.md) and
 
    It prints `sigsum-monitor: acked release checksum <hex>`. Until then
    the release's log entry is an `unaccounted` finding. The ack starts
-   the release's seven days of rebuild grace.
+   the release's seven days of rebuild grace. A release whose manifest is
+   acked already under another checksum (the same manifest signed again)
+   is refused, not acked; its entry's `unaccounted` finding is cleared by
+   its id with `clear <id> --reason "<text>"` once the owner has confirmed
+   it was a re-signing (step 4 of "Logging a release").
 4. **Rebuild** [the rebuilder]: "Rebuilds" below. It can run at any time
    after the ack, but step 6 waits for it: `status` must show the release
-   with `match=yes`.
+   with `match=yes` (not `mismatch`, which another rebuilder's standing
+   mismatch shows).
 5. **Upgrade** [root on the gateway host]: `host-setup upgrade` (host.md,
    "Upgrade"). The gateway restarts into N+1.
    - On the monitor, after the next tick: `status` shows `last_accepted:
@@ -1024,9 +1101,11 @@ deployment, the commands are those of [deploy.md](deploy.md) and
    - It keeps both directories and exits 1 otherwise: `… last accepted
      under release_seq <m>, not this tree's <n>; the package set aside is
      kept`; `… holds no release of commit <commit> with a counted rebuild
-     match; the package set aside is kept`; `--status <file> is not
-     signed by github.com@jpng.jp under kozane-evidence`; or an export
-     older than the last one it took.
+     match; the package set aside is kept`; `… holds a standing rebuild
+     mismatch for release <checksum> of commit <commit>; the package set
+     aside is kept` (clear or resolve the mismatch first); `--status
+     <file> is not signed by github.com@jpng.jp under kozane-evidence`; or
+     an export older than the last one it took.
    - Until then N's package is the only way back to N, and stays.
 7. **Check the refusal** [root on the gateway host]. `kozane-vm
    pin-firmware <N's release directory>` must refuse with `release_seq
@@ -1139,7 +1218,8 @@ tools/sigsum-monitor receive-attestation --state <dir> <attestation> <attestatio
 
 - `sigsum-monitor: attestation <leaf> from rebuilder <name> for release
   <checksum>: counted`, exit 0: `status` now shows the release with
-  `match=yes`.
+  `match=yes`, unless another rebuilder's mismatch for it stands
+  uncleared (`match=mismatch`).
 - `… not counted`, exit 1, with a `mismatch` or a `ct-fail` finding
   (below). Its log entry is accounted for all the same.
 - A refusal is exit 2 and changes nothing; the log entry then stays an

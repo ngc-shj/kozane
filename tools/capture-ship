@@ -451,7 +451,13 @@ def skip(seam: H.Seam, gen: int, reason: str) -> int:
             f"`sigsum-monitor drop-spool GATEWAY --to {later[0]}:0 --from-entry ENTRY --reason TEXT`; its run then "
             "reports `gap`")
     if state["offset"] and later[0] == gen + 1:
-        follows = f"The monitor reads generation {later[0]} after an unfinished {gen}, and its run reports what is missing"
+        # The spool joins the two: a lost line is audit-verify's sequence
+        # hole there, and the read position past it is g+1's first line.
+        first = len(f"kozane-vm: generation gen={later[0]} nonce={sides[later[0]]}\n")
+        follows = (f"The monitor reads generation {later[0]} after an unfinished {gen}: where lines of {gen} are lost "
+                   f"its run reports `failed` (audit-verify's sequence hole at the join) and holds there until its "
+                   f"custodian runs `sigsum-monitor drop-spool GATEWAY --to {later[0]}:{first} --reason TEXT`; "
+                   "inside a boot the run then reports `gap`, which `reanchor` at a later boot recovers")
     elif state["offset"]:
         follows = (f"The monitor holds the start of generation {gen}, but the generations between it and {later[0]} are "
                    f"gone as well: {drop}")

@@ -1870,3 +1870,245 @@ SELFTEST-SPLIT-FIXTURES 38 → 42.
 - Cases monitorhost-ping-fail, monitorhost-ping-uuid and
   rehearse-stub-kind; monitorhost-install-token-shape and
   rehearse-stub-token repointed. MONITORHOST-CASES 221 → 224.
+
+## D18 split: no unreviewed code beside the keys
+
+- **Found before the tag (2026-12-06).** The owner's review of the first
+  X was to be narrowed to the code that reaches a key, and an independent
+  review of that proposal showed the boundary drawn wrongly:
+  `keyhost-docker` ran `make release` in one container with the key
+  directory mounted read-write and the network up, so the launcher
+  (`kozane-vm`, built there from code the owner would not read) was
+  compiled and run (`--build-info`) beside the release keys. No tag was
+  signed; X moves to the commit that carries this split.
+- **The split, with the owner's conditions.** `keyhost-docker` runs each
+  step in a container of its own, the checkout read-only:
+  fetch (network, no key) and build (`--network none`, no key) are
+  separate containers, for the tools into `kozane-tools-<oid>` (which
+  `make verified` now makes beside the registry) and, for `release`, for
+  the launcher into two volumes made for that run and removed after it.
+  `release.py launcher-record` checks the launcher's build info there and
+  records its digest, `seams=0`, the commit, the tag object and the image
+  ID. `keyhost` builds nothing: `release` (`--network none`) copies the
+  launcher and the record once each through safecopy (no link, regular
+  file, bounded), recomputes the digest and checks the record against
+  the copy, the tree and its own environment before tools/release runs
+  at all, and never runs the launcher; `verify` on the gateway host still
+  runs its `--build-info`. `log-bundle` and `log-release` kept the
+  network and saw only `public/`, the config, the submitter key and its
+  `.pub`, and the ack key for `log-release`, read-only (superseded by the
+  three phases below); their inputs and `--out` lie outside KEYDIR. A new build volume is root's; root, in a
+  container that sees that volume alone with no network, hands it to the
+  dev user (`chown`). Giving the image a `/work/build` instead was tried
+  first and refused by P47: docker/Dockerfile is frozen in M11 (F73).
+- **Shown on gx10 with the dev image M11's Dockerfile builds:** `init` and a `release` with
+  a stand-in package ran every stage (the launcher record agreed; the
+  refusal was the package's missing `boot.desc`), `cargo kani --version`
+  and `git` work in the offline read-only key stage, and `log-release`'s
+  container held exactly the six read-only mounts above (the one-container
+  shape, before the review below split it into three phases).
+- **The rehearsal** (`seams0`, `package`) writes its own launcher record
+  before `release.py make`; C8 ran the earlier `make release`, and the
+  rehearsal is not run again for this change: its subject is the
+  gateway's upgrade, and `make` itself is covered by test_release.
+- Cases: release-make-runs-launcher, release-record-{digest, seams,
+  commit, tag-oid, image, shape, copy, size},
+  release-launcher-{before-keys, copy, size, depth},
+  docker-verified-tools-{volume, exists},
+  keyhost-docker-{owned-alone, tools-offline, key-offline, launcher-offline,
+  launcher-keyless, launcher-volumes-go, online-partial, online-inside,
+  online-cwd, launcher-given, volumes-made},
+  keyhost-release-launcher-record; keyhost-docker-outside,
+  keyhost-docker-pin-passed (now judged), docker-verified-volume-new,
+  keyhost-docker-by-id and keyhost-docker-oid-volume repointed.
+  DEPLOY-DOC-CASES 198 → 199.
+- **Review of the split (2026-12-07), four findings, all taken:**
+  - the online steps mounted the current directory whole, so a directory
+    holding KEYDIR showed every key: refused now, as KEYDIR itself or a
+    directory below it already was;
+  - `make release` built and ran the launcher with the keys:
+    `make launcher-record` (where no key is) now does that, and `release`
+    builds nothing of it;
+  - the online `log-release` showed the ack key, and its hand-off checks
+    judged against the part of KEYDIR it saw: `log-bundle` and
+    `log-release` run in three phases (`check`, `submit`, `finish`), each
+    in its own container. Only `submit` reaches the log, seeing the
+    submitter key alone; `check` and `finish` run offline with all of
+    KEYDIR. `check` records every input file's sha256 in --out/checked;
+    `submit` and `finish` refuse inputs that changed since, a phase out of
+    order or an --out holding anything else, and `finish` removes the
+    record before the last hand-off check. A failed `submit` may run
+    again; a failed `finish` or changed inputs start again from `check`;
+  - the tests compared mounts only: each step's other options are now
+    compared whole, so an added `--privileged`, `--pid host`, `--device`,
+    `--cap-add` or `--network host` fails them. The root `chown`
+    container also drops every capability but CHOWN, with
+    `no-new-privileges`.
+  Cases keyhost-docker-{online-holds-keydir, submit-full, phases-merged,
+  phase-given, key-privileged, tools-pid-host, submit-network-host,
+  launcher-device-cap, owned-caps}, keyhost-{phases-in-order,
+  phase-binding, checked-removed}, make-release-builds-no-launcher.
+  RELEASE-FIXTURES 53 → 68, KEYHOST-CASES 59 → 80 in all.
+- **Review round 9 (2026-12-07), the whole release candidate from
+  v0.3.0, three experts; taken:**
+  - `release.py make` needs `--launcher-record`; tests/integration/run.py
+    was not passed it, so `make test` would fail in setup. It now records
+    the launcher first (the fourth missed consumer, after
+    test_sigsum_monitor, test_nodehost's tree copy and test_deploy_doc's
+    T78; the gates had found those three);
+  - nothing that reaches a key may lie in the checkout or hold it:
+    keyhost's own D4 check sees /work inside the container, so a
+    git-ignored KEYDIR or submitter key in the checkout was readable by
+    the launcher's build. keyhost-docker now refuses KEYDIR, the
+    submitter key, every path argument and the current directory inside
+    or holding the checkout, before KEYDIR is made; and `/`, a comma or a
+    newline in a mount source, a submitter key, `public/` or the config
+    that is a link, and `--policy-bin`/`--release-bin`;
+  - the networked `submit` mounted the current directory read-write: it
+    is read-only now, with `--out` alone writable, and the check's record
+    is read on the host before `submit` runs and handed to `submit` and
+    `finish` (KOZANE_CHECKED), which refuse without it or on a mismatch;
+  - `KOZANE_IMAGE` must be `kozane-dev:<oid>`'s ID; every dev container
+    drops every capability with `no-new-privileges`; the launcher's
+    volumes go on SIGINT and SIGTERM too;
+  - log-release attaches the proof to the copy it hands on, so a finish
+    that fails part way leaves the given release as it was, and a failed
+    run of either log command starts again from `check` with a new --out
+    (a second `check` over an --out holding a record says so; the earlier
+    "a failed submit may run again" could not be reached through
+    keyhost-docker). log-bundle's check judges the policy build's pin
+    before anything is logged; `phase_out`'s link check looked at the
+    resolved path and never fired;
+  - tests: the finish side of the binding, the record rewritten with the
+    inputs, the launcher record's writer under real KOZANE_TAG_OID and
+    KOZANE_IMAGE, a failing stage at each step, mounts and paths between
+    the launcher's build and the key stage compared exactly;
+  - a key host is never a self-test worker (selftest-workers.md);
+  - the coverage-gap findings (round 9b) are recorded with their fixes in
+    the review log.
+  Cases keyhost-docker-{keydir-in-repo, holds-repo, key-in-repo,
+  cwd-holds-repo, path-comma, root-cwd, stand-ins, image-bound, key-link,
+  submit-links, out-is-cwd, submit-cwd-ro, checked-passed, checked-left,
+  key-caps, launcher-caps, stage-fails, signal-cleanup, fetch-keyless,
+  launcher-owned}, keyhost-{checked-carried, checked-required,
+  finish-binding, check-again, phase-out-link, bundle-pin-first,
+  release-input-untouched, bundle-checked-removed}, release-record-writer;
+  keyhost-phase-binding, keyhost-docker-oid-volume (now the mount, not the
+  volume check) and the option anchors repointed. RELEASE-FIXTURES 68 →
+  70, KEYHOST-CASES 80 → 109.
+- **Review round 10 (2026-12-08), six experts on round 9's fixes and on
+  what no round had covered; taken (review log, Round 10):**
+  - the check's record goes as a file beside --out (submit sees the cwd
+    read-only), not in the environment, which caps a string at 128 KiB;
+  - the self-test workers were z1mn and mrx33, both holding keys: the
+    owner retired both (2026-12-08). Removing their `command=` lines and
+    `kozane-st` is the owner's step before the tag;
+  - keyhost-docker makes KEYDIR only after every guard; takes the launcher
+    and its record from its volume's root; refuses a config whose key line
+    is not init's, and `public/`, the pin, the config, the key or its .pub
+    that is a link, for every subcommand. log-bundle's check refuses a
+    ledger already holding that version's proof (its finish attaches into
+    the ledger given);
+  - write-slot verifies under the real --fleet and --keys-pub in its
+    stub; an export no newer than the last one taken is accepted only as a
+    retry whose slot already holds the file (narrows D13's equal time);
+    `match=mismatch` while a mismatch stands, and retire-package refuses
+    then; status-seen written durably; the ship unit and the rebuild
+    containers confined further; P50 ties Dockerfile.monitor's sigsum-go
+    to docker/Dockerfile's and the monitor's, and P1/P2 cover it; P47 no
+    longer drops crates/limits in a real tree; the inbox image is made as
+    .new; denies for the custodian refusals, WSL, check_url, sigsum-verify's
+    no verdict, the export as a link or FIFO, the rehearsal's clauses;
+  - every new control has its mutation (keyhost-docker-{checked-copy,
+    carried-gone, checked-link, launcher-root, key-line, pin-link,
+    key-pub-link, path-newline, arg-apart, keydir-late, image-subject,
+    signal-term}, keyhost-ledger-attached and the host, monitor, check-pins,
+    rebuild and rehearse entries under "Review round 10" in
+    tools/check-selftest).
+- **Review round 11 (2026-12-08), six experts; taken (review log, Round
+  11):** keyhost-docker reads only the config lines init and add-operators
+  write and refuses while the worker's container `kozane-st` exists;
+  `make launcher-record` writes the launcher it checked beside its record
+  in a new directory and `make release` takes both from there through no
+  link at any level, the pair otherwise always given together; teardown
+  removes build/host-setup/commit, since the rehearsal leaves the shipped
+  policy pinned to its throwaway roster, and write-slot needs
+  `--expect-pin`; the ship unit is denied /etc/ssh and the shadow files;
+  rebuild's containers are inspected for every namespace and their exact
+  security options; the rehearsal judges N's pins before each install,
+  drops forward in leg 4 and refuses production in every phase from
+  prepare through seams0. The C8 rehearsal is run again at the new X
+  (the owner, 2026-12-08), its ship leg under the confined unit.
+- **Review round 12 (2026-12-08), four reviews; taken (review log, Round
+  12):** the ship unit sees /etc/kozane and /var/lib/kozane as empty
+  read-only tmpfs with only its own files bound back, and no Unix socket;
+  `enrol --reprovision` keeps a new TPM's first boot already received;
+  the monitor's log-side checks gained their deny rows and mutations;
+  `keyhost release` needs the launcher and its record named, as
+  `release.py make` needs both or neither; the rehearsal proceeds only
+  beside a production unit inactive or failed, and its dev steps refuse
+  under sudo; the reader closes every fd an answer carried.
+- **Review round 13 (2026-12-08), four reviews; taken (review log, Round
+  13):** keyhost-docker refuses a checkout that is not at the tag
+  object's commit or has changes (the owner chose this accident guard);
+  the rehearsal checks the ship unit's bind sources outside the sandbox
+  before every start and probes the sandbox from inside in leg 4;
+  re-provisioning gives up an unreadable spool only with
+  `--discard-spool --reason`, and waits for a first boot's checkpoint;
+  migrate refuses two acks of one manifest; test_deploy_doc checks the
+  provision and policy commands the runbook gives.
+- **Review round 14 (2026-12-08), three reviews; taken (review log,
+  Round 14):** re-provisioning ends the wait for a first checkpoint on a
+  signed one or one unsigned for an auditkey boot error (an old boot
+  whose auditkey failed no longer blocks it; a pending one still waits),
+  and any unreadable stream beside another is a conflict; keyhost-docker's
+  checkout guard requires an annotated tag object, refuses ignored files
+  too, and is tested against real git; the rehearsal checks that systemd
+  starts the ship unit from its `/run` file alone and probes production's
+  `swtpm.key` from inside the sandbox; `--island` is an IP address only
+  (production had no `ship.conf`, so nothing installed changes — this
+  closes T13-2); the launcher reader owns every fd it receives. Still to
+  run before the tag (F14-3): keyhost-docker on real docker and git, on
+  a keyless host with a scratch KEYDIR and a local tag object.
+- **Review round 15 (2026-12-08), three reviews; taken (review log,
+  Round 15):** keyhost-docker refuses a checkout whose `.git/config`
+  holds a key a D18 clone does not write, or a non-empty
+  `.git/info/attributes` (the key container's own git reads them), and
+  names a missing git; the re-provisioning boundary is read from
+  auditkey-core's source; a mutation case that could never pass (its
+  needle in a suite after the one its mutant breaks) was removed, and
+  two island cases whose injection was dead now change what host-setup
+  passes on. The guard's `-c core.fsmonitor=false` stays as defence in
+  depth with no mutation: the config check refuses any fsmonitor first.
+- **Review round 16 (2026-12-08), three reviews; taken (review log,
+  Round 16):** keyhost-docker's checkout guard judges status against an
+  index read fresh from HEAD (index marks and cached stats hide no
+  edit), reads objects with replace refs off and refuses any
+  `refs/replace/`, pins the values of the config keys it allows
+  (`core.filemode = true`, `core.bare = false`, …; a macOS clone's
+  `core.ignorecase`/`precomposeunicode` refused, so the key host's D18
+  clone lives on Linux), and refuses a checkout whose git directory is
+  not its own `.git`; a mutation case whose mutant tripped check-pins
+  before its suite ran now uses a reference P48 does not name. The
+  reset of `fresh` before the guard has no mutation: no git call before
+  the fresh index reads an index.
+- **Review round 17 (2026-12-08), three reviews; taken (review log,
+  Round 17):** keyhost-docker judges the checkout's `.git` on the file
+  system first (a directory, no link, no `commondir`), then reads
+  `.git/config` and `info/attributes` as files, each config name whole and
+  each pinned value line by line, before any git opens the repository (a
+  partial clone's git would run its promisor configuration while looking
+  for an object), and runs its git with `GIT_NO_LAZY_FETCH=1`; the fresh
+  index's traps are set before it is made, include a hangup, and are
+  cleared once it is gone, so the later steps' traps work again; the test
+  stub signals only the test's own keyhost-docker child. Round 16's S16-3
+  was only partly resolved; this round completes it.
+- **Review round 18 (2026-12-08), three reviews; review closed.** No
+  Critical or Major; the owner closed the rounds on Minor findings alone
+  and fixed keyhost-docker's checkout guard as an accident guard (plan
+  RM11-8). Round 18's Minor findings stand as recorded in the review
+  log; the gates run once on this tree.
+- **Still open, the owner's:** the files the owner reviews at the new X
+  (recomputed from what the key stage runs), the independent review, and
+  the owner's explicit acceptance of RM11-7 (plan Residuals, audit-map,
+  deploy.md "What runs beside the keys"). No tag until then.

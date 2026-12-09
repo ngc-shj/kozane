@@ -119,7 +119,7 @@ if args[:2] == ["volume", "rm"]:
 if args[0] == "create":
     if variant == "create-fails":
         sys.exit("Error response from daemon: SYNTHETIC: no space left on device")
-    i, name, net, wd, mounts, env = 1, None, None, None, [], []
+    i, name, net, wd, mounts, env, cap_drop, security = 1, None, None, None, [], [], None, None
     while args[i].startswith("-"):
         flag, val = args[i], args[i + 1]
         i += 2
@@ -131,6 +131,10 @@ if args[0] == "create":
             wd = val
         elif flag == "-e":
             env.append(val)
+        elif flag == "--cap-drop":
+            cap_drop = (cap_drop or []) + [val]
+        elif flag == "--security-opt":
+            security = (security or []) + [val]
         elif flag == "--mount":
             parts = val.split(",")
             spec = dict(p.split("=", 1) for p in parts if "=" in p)
@@ -151,7 +155,8 @@ if args[0] == "create":
            "Config": {"Image": args[i], "Env": env + ["PATH=/usr/local/bin:/usr/bin:/bin"], "WorkingDir": wd,
                       "Cmd": args[i + 1:]},
            "HostConfig": {"NetworkMode": net, "Binds": None, "Privileged": False, "CapAdd": None, "Devices": [],
-                          "VolumesFrom": None},
+                          "VolumesFrom": None, "CapDrop": cap_drop, "SecurityOpt": security,
+                          "PidMode": "", "IpcMode": "private", "UTSMode": "", "UsernsMode": ""},
            "State": {"Status": "created", "ExitCode": 0}}
     box(name).write_text(json.dumps(obj))
     (state / "inspected" / f"{role}.json").write_text(json.dumps(obj))
@@ -765,10 +770,47 @@ def shape_cases(fx: Fixture, allow: dict) -> list:
         ("build: a -v bind", "has Binds",
          changed("build", lambda o: o["HostConfig"].update(Binds=["/home/owner/.ssh:/ssh:ro"]))),
         ("build: privileged", "is privileged", changed("build", lambda o: o["HostConfig"].update(Privileged=True))),
+        ("fetch S10-3: capabilities kept", "drops capabilities None, not ['ALL']",
+         changed("fetch", lambda o: o["HostConfig"].update(CapDrop=None))),
+        ("build S10-3: one capability dropped, not all", "drops capabilities ['NET_RAW'], not ['ALL']",
+         changed("build", lambda o: o["HostConfig"].update(CapDrop=["NET_RAW"]))),
+        ("fetch S10-3: no no-new-privileges", "security options are None, not ['no-new-privileges']",
+         changed("fetch", lambda o: o["HostConfig"].update(SecurityOpt=None))),
+        ("build S10-3: another security option only", "security options are ['label=disable'], not",
+         changed("build", lambda o: o["HostConfig"].update(SecurityOpt=["label=disable"]))),
+        ("build S11-4: no-new-privileges beside an unconfined seccomp profile",
+         "security options are ['no-new-privileges', 'seccomp=unconfined'], not",
+         changed("build", lambda o: o["HostConfig"].update(SecurityOpt=["no-new-privileges", "seccomp=unconfined"]))),
+        ("fetch S11-4: the host's PID namespace", "PidMode is 'host', not its own",
+         changed("fetch", lambda o: o["HostConfig"].update(PidMode="host"))),
+        ("build S11-4: the host's user namespace", "UsernsMode is 'host', not its own",
+         changed("build", lambda o: o["HostConfig"].update(UsernsMode="host"))),
+        ("build S11-4: the host's UTS namespace", "UTSMode is 'host', not its own",
+         changed("build", lambda o: o["HostConfig"].update(UTSMode="host"))),
+        ("fetch S11-4: another container's IPC namespace", "IpcMode is 'container:kozane-dev', not its own",
+         changed("fetch", lambda o: o["HostConfig"].update(IpcMode="container:kozane-dev"))),
+        ("build S11-4: the host's IPC namespace", "IpcMode is 'host', not its own",
+         changed("build", lambda o: o["HostConfig"].update(IpcMode="host"))),
+        ("build S11-4: a shareable IPC namespace (docker's older default)", None,
+         changed("build", lambda o: o["HostConfig"].update(IpcMode="shareable"))),
         ("build: another image", "runs sha256:", changed("build", lambda o: o.update(Image="sha256:" + "00" * 32))),
     ]
     return [(f"inspect {name}", (problems == []) if needle is None else any(needle in p for p in problems),
              "\n".join(problems) or "accepted") for name, needle, problems in cases]
+
+
+def argv_cases() -> list:
+    """S10-3: each container is created without capabilities or a way
+    to gain privileges, the inspect's own clauses pinned in shape_cases."""
+    out = []
+    for role, name in (("fetch", "create fetch S10-3: --cap-drop ALL and --security-opt no-new-privileges"),
+                       ("build", "create build S10-3: --cap-drop ALL and --security-opt no-new-privileges")):
+        argv = rb.create_argv("docker", f"kozane-rebuild-{role}-x", rb.shape(role, IMAGE, pathlib.Path("/w"), "v", "c"),
+                              "true")
+        flags = list(zip(argv, argv[1:]))
+        out.append((name,
+                    ("--cap-drop", "ALL") in flags and ("--security-opt", "no-new-privileges") in flags, repr(argv)))
+    return out
 
 
 def verify_cases(fx: Fixture, allow: dict, rel: pathlib.Path) -> list:
@@ -979,6 +1021,78 @@ def script_cases(d: pathlib.Path) -> list:
     return out
 
 
+def attestation_cases() -> list:
+    """T9b-1: rebuild_attestation's every refusal, and a byte-exact round trip."""
+    ra = rebuild_attestation
+    good = {"manifest_sha256": "ab" * 32, "commit": "cd" * 20, "result": "match", "image": "sha256:" + "ef" * 32,
+            "ct": "pass"}
+    text = ("kozane-rebuild-v1\nmanifest_sha256=" + "ab" * 32 + "\ncommit=" + "cd" * 20
+            + "\nresult=match\nimage=sha256:" + "ef" * 32 + "\nct=pass\n").encode()
+
+    def refused(fn, arg) -> str:
+        try:
+            got = fn(arg)
+        except ra.Malformed as e:
+            return str(e)
+        except Exception as e:  # noqa: BLE001  (a check removed: refused, but not as Malformed)
+            return f"accepted: raised {type(e).__name__}: {e}"
+        return f"accepted: {got!r}"
+
+    def with_line(key: str, line: str) -> bytes:
+        return b"".join(line.encode() + b"\n" if ln.startswith(key.encode() + b"=") else ln + b"\n"
+                        for ln in text[:-1].split(b"\n"))
+
+    # Padding inside the one free-form value, result's field name, cannot
+    # reach 4096 bytes: the bound is met with a newline-free tail instead,
+    # which the next check refuses on its own.
+    pad = lambda n: text + b"x" * (n - len(text))  # noqa: E731
+    lines = text.split(b"\n")
+    out = []
+    out.append(("attestation allow: render gives the canonical bytes and parse takes them back exactly",
+                ra.render(good) == text and ra.parse(text) == good, repr(ra.render(good))))
+    for name, data, needle in (
+            ("4096 bytes pass the size bound to the line checks", pad(4096), "does not end in a newline"),
+            ("4097 bytes are over the bound", pad(4097), "more than 4096 bytes"),
+            ("non-ASCII", text.replace(b"match", "mätch".encode()), "not ASCII"),
+            ("no trailing newline", text[:-1], "does not end in a newline"),
+            ("another domain line", text.replace(b"kozane-rebuild-v1", b"kozane-rebuild-v2"), "does not begin with"),
+            ("a field line missing", text.replace(b"ct=pass\n", b""), "has 4 field lines, not 5"),
+            ("a field line added", text + b"extra=1\n", "has 6 field lines, not 5"),
+            ("an unknown key", with_line("ct", "cx=pass"), "names 'cx' where ct belongs"),
+            ("commit and result swapped", b"\n".join(lines[:2] + [lines[3], lines[2]] + lines[4:]),
+             "names 'result' where commit belongs"),
+            ("a key without =", with_line("ct", "ct"), "names 'ct' where ct belongs"),
+            ("manifest_sha256 of 63 hex", with_line("manifest_sha256", "manifest_sha256=" + "a" * 63),
+             "manifest_sha256="),
+            ("manifest_sha256 in capitals", with_line("manifest_sha256", "manifest_sha256=" + "AB" * 32),
+             "manifest_sha256="),
+            ("commit of 41 hex", with_line("commit", "commit=" + "c" * 41), "commit="),
+            ("image without sha256:", with_line("image", "image=" + "ef" * 32), "image="),
+            ("result of another word", with_line("result", "result=matched"), "result="),
+            ("result=mismatch: with no field", with_line("result", "result=mismatch:"), "result="),
+            ("result=mismatch: with a 65-character field", with_line("result", "result=mismatch:" + "f" * 65),
+             "result="),
+            ("result=mismatch: with a capital", with_line("result", "result=mismatch:Kozane_vm"), "result="),
+            ("ct missing its value", with_line("ct", "ct="), "ct=''"),
+            ("ct of another word", with_line("ct", "ct=skip"), "ct=")):
+        got = refused(ra.parse, data)
+        out.append((f"attestation parse deny: {name}", needle in got and not got.startswith("accepted"), got))
+    mismatch = {**good, "result": "mismatch:" + "f" * 64}
+    got = refused(lambda f: ra.parse(ra.render(f)), mismatch)
+    out.append(("attestation allow: result=mismatch: with a 64-character field", got == f"accepted: {mismatch!r}", got))
+    got = refused(ra.parse, with_line("ct", "ct=fail"))
+    out.append(("attestation allow: ct=fail parses", got == f"accepted: {({**good, 'ct': 'fail'})!r}", got))
+    for name, fields, needle in (
+            ("a field missing", {k: v for k, v in good.items() if k != "ct"}, "the attestation's fields are"),
+            ("a field added", {**good, "extra": "1"}, "the attestation's fields are"),
+            ("a value the parser refuses", {**good, "commit": "cd" * 21}, "commit="),
+            ("a value with a newline", {**good, "ct": "pass\nct=pass"}, "field lines"),
+            ("a value that is not a string", {**good, "manifest_sha256": 10 ** 63}, "does not parse back")):
+        got = refused(ra.render, fields)
+        out.append((f"attestation render deny: {name}", needle in got and not got.startswith("accepted"), got))
+    return out
+
+
 def main() -> int:
     os.umask(0o022)
     if not SEAMS_BIN.is_file():
@@ -1007,7 +1121,9 @@ def main() -> int:
                   ("failure_cases", lambda: failure_cases(shared["fx"], shared["rel"])),
                   ("input_cases", lambda: input_cases(shared["fx"], shared["rel"])),
                   ("classification_cases", lambda: classification_cases(shared["fx"])),
-                  ("descriptor_cases", lambda: descriptor_cases(d)), ("script_cases", lambda: script_cases(d))]
+                  ("attestation_cases", attestation_cases), ("argv_cases", argv_cases),
+                  ("descriptor_cases", lambda: descriptor_cases(d)),
+                  ("script_cases", lambda: script_cases(d))]
         # A group that raises, or a fixture step that exits, is its own FAIL
         # line: the groups before and after it still report, and the count
         # line is withheld, so the manifest sees the cases that never ran.
@@ -1015,7 +1131,7 @@ def main() -> int:
             shared["fx"] = Fixture(d)
         except (Exception, SystemExit) as e:  # noqa: BLE001
             print(f"FAIL Fixture: {type(e).__name__}: {str(e).strip()[:2000]}")
-            groups, broken = groups[-2:], True
+            groups, broken = groups[-3:], True
         for name, fn in groups:
             try:
                 results = fn()

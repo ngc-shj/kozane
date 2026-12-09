@@ -1,6 +1,7 @@
 #!/bin/sh
-# The only command a self-test worker host (z1mn, mrx33) runs for the
-# session's key: authorized_keys names it in `command="...",restrict`, so
+# The only command a self-test worker host runs for the session's key; a
+# host that holds any Kozane private key is never one (selftest-workers.md):
+# authorized_keys names it in `command="...",restrict`, so
 # SSH_ORIGINAL_COMMAND carries the request. The owner reviews this file
 # and installs a copy outside any clone; the session can change the clone,
 # never this copy.

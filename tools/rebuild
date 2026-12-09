@@ -381,7 +381,8 @@ def shape(role: str, image: str, work: pathlib.Path, volume: str, channel: str) 
 
 
 def create_argv(docker: str, name: str, want: dict, script: str) -> list:
-    argv = [docker, "create", "--name", name, "--network", want["network"], "-w", want["workdir"]]
+    argv = [docker, "create", "--name", name, "--network", want["network"], "-w", want["workdir"],
+            "--cap-drop", "ALL", "--security-opt", "no-new-privileges"]
     for dst, (kind, source, rw) in want["mounts"].items():
         argv += mount(kind, source, dst, not rw)
     for k, v in want["env"].items():
@@ -393,7 +394,8 @@ def check_container(role: str, inspect: dict, want: dict) -> list:
     """`docker inspect` of a created container against its allowed set:
     every mount is one `want` names, of its type, source and mode, and
     none is missing; no other way in (binds, volumes-from, devices,
-    privilege, capabilities); its network, image, working directory and
+    privilege, capabilities, security options, a shared PID, user, UTS
+    or IPC namespace); its network, image, working directory and
     environment."""
     problems = []
     host, config = inspect.get("HostConfig") or {}, inspect.get("Config") or {}
@@ -404,6 +406,16 @@ def check_container(role: str, inspect: dict, want: dict) -> list:
             problems.append(f"the {role} container has {key} {host.get(key)}")
     if host.get("Privileged"):
         problems.append(f"the {role} container is privileged")
+    if host.get("CapDrop") != ["ALL"]:
+        problems.append(f"the {role} container drops capabilities {host.get('CapDrop')}, not ['ALL']")
+    if host.get("SecurityOpt") != ["no-new-privileges"]:
+        problems.append(f"the {role} container's security options are {host.get('SecurityOpt')}, "
+                        "not ['no-new-privileges']")
+    for key in ("PidMode", "UsernsMode", "UTSMode"):
+        if host.get(key) != "":
+            problems.append(f"the {role} container's {key} is {host.get(key)!r}, not its own")
+    if host.get("IpcMode") not in ("", "private", "shareable"):
+        problems.append(f"the {role} container's IpcMode is {host.get('IpcMode')!r}, not its own")
     if host.get("NetworkMode") != want["network"]:
         problems.append(f"the {role} container's network is {host.get('NetworkMode')!r}, not {want['network']!r}")
     seen = set()

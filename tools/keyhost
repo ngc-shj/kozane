@@ -14,9 +14,9 @@ Usage:
   keyhost genesis KEYDIR --work DIR (--fleet F --peers P [--restart] | --diff-sha256 H)
   keyhost sign KEYDIR --work DIR (--draft D [--restart] | --diff-sha256 H)
   keyhost record-sign KEYDIR --work DIR --record R --out DIR
-  keyhost release KEYDIR --pkg DIR --out DIR
-  keyhost log-bundle KEYDIR --ledger DIR --version N --out DIR
-  keyhost log-release KEYDIR --release DIR --out DIR
+  keyhost release KEYDIR --pkg DIR --out DIR --kozane-vm FILE --launcher-record FILE
+  keyhost log-bundle KEYDIR --ledger DIR --version N --out DIR [--phase check|submit|finish]
+  keyhost log-release KEYDIR --release DIR --out DIR [--phase check|submit|finish]
 
 `init` makes KEYDIR (outside this repository, 0700, new or empty):
   sigsum-submitter(.pub)   the submitter key, unless --submitter-key names one
@@ -60,18 +60,43 @@ same for the next version of --work's ledger, the draft copied from
 `record-sign` signs a provisioning record with both record keys
 (`tools/provision record-sign`), once its v0, body_sha256 and fleet_id are
 --work's ledger head; it writes <record>.sig1 and <record>.sig2.
-`release` runs `make release` over a handed-on package (M10 deploy plan
-D11): the package's `commit` file must hold this checkout's HEAD (40 hex
-digits and LF; a `-dirty` commit is refused) and this checkout must be
+`release` runs tools/release.py make over a handed-on package (M10 deploy
+plan D11): the package's `commit` file must hold this checkout's HEAD (40
+hex digits and LF; a `-dirty` commit is refused) and this checkout must be
 clean (`git status --porcelain` prints nothing). It writes --out/release.
+The launcher is the one built and recorded apart from the keys
+(`release.py launcher-record`; tools/keyhost-docker's launcher stage passes
+--kozane-vm and --launcher-record), which `make` takes in and never runs
+(M11 D18 split); nothing here builds.
 
 `log-bundle` runs after `policy sign`: it logs version N
 (tools/sigsum-submit), attaches the proof (`policy log-attach`) and writes
 v<N>.message, v<N>.proof, v<N>.slot, keys-pub/ and a copy of the ledger
 (ledger/) to --out.
-`log-release` runs after `make release`: it logs the release, attaches the
-proof (`release.py attach-proof`), signs the ack, and writes release/,
-release-pub/, release.proof, ack.sig and ack.allowed-signers to --out.
+`log-release` runs after `make release`: it logs the release, and writes
+to --out a copy of it (release/) with the proof attached (`release.py
+attach-proof`), release-pub/, release.proof, ack.sig (the ack signed over
+that copy) and ack.allowed-signers; the release it was given is left as it
+was.
+Each runs in three phases, all three unless --phase names one
+(tools/keyhost-docker runs each in its own container, M11 D18 split):
+`check` makes --out and checks what goes to the log (log-release: no proof
+yet, and release's hand-off check), with all of KEYDIR to judge against;
+`submit` alone reaches the log and needs only the submitter key; `finish`
+attaches, signs and runs the hand-off check over --out, with all of KEYDIR
+again. `submit` and `finish` take the --out an earlier phase made. `check`
+leaves --out/checked, every file's sha256 of what the log entry is made
+from (the release; the ledger and keys-pub; log-bundle also checks the
+policy build's pin there, before anything is logged). `submit` and
+`finish` are named a copy of that record in KOZANE_CHECKED_FILE
+(tools/keyhost-docker makes it before the networked phase runs) and
+refuse inputs that differ from it or from --out/checked; `finish` removes
+--out/checked before the last hand-off check. A run that failed in any
+phase starts again from `check` with a new --out, and a message logged
+once is logged again as the same entry. log-release leaves the release it
+was given as it was. log-bundle's finish attaches the proof to the ledger
+it was given (`policy log-attach`), so its check refuses a ledger that
+already carries that version's proof.
 `release-pub-sums` prints public/release-pub's `sha256sum` lines and
 nothing else (`> release-pub.sha256`): host-setup install-release's
 --expect-release-pub-sha256, carried apart from the hand-off.
@@ -224,11 +249,17 @@ def known_keydir(a) -> tuple:
     return kd, config
 
 
-def keydir(a) -> tuple:
-    kd, config = known_keydir(a)
+def handed_out(a, kd) -> pathlib.Path:
+    """--out, which is handed on and so lies outside KEYDIR."""
     out = pathlib.Path(a.out).resolve()
     if out == kd or kd in out.parents:
         raise Refused(f"keyhost: --out {out} is inside the key directory; it is handed on")
+    return out
+
+
+def keydir(a) -> tuple:
+    kd, config = known_keydir(a)
+    out = handed_out(a, kd)
     fresh_dir(out, "--out", 0o755)
     return kd, config, out
 
@@ -542,6 +573,9 @@ def record_sign(a) -> None:
 
 
 def release(a) -> None:
+    # An empty name would let release.py take its own default.
+    if not a.kozane_vm or not a.launcher_record:
+        raise Refused("keyhost: release needs --kozane-vm and --launcher-record named, neither empty")
     kd, config, out = keydir(a)
     pkg = pathlib.Path(a.pkg).resolve()
     commit = pkg / "commit"
@@ -556,8 +590,8 @@ def release(a) -> None:
     dirty = run(["git", "-C", ROOT, "status", "--porcelain"], env=env).decode()
     if dirty:
         raise Refused(f"keyhost: this checkout has changes; release from a clean tree (D11):\n{dirty.rstrip()}")
-    run(["make", "-s", "-C", ROOT, "release", f"KEYS={kd / 'release-keys'}", f"PKG={pkg}", f"OUT={out / 'release'}"],
-        capture=False)
+    run([sys.executable, "-B", RELEASE_PY, "make", "--keys", kd / "release-keys", "--pkg", pkg, "--out", out / "release",
+         "--kozane-vm", a.kozane_vm, "--launcher-record", a.launcher_record], capture=False)
     handed_on(out, kd, config, ["release/"])
     print(f"keyhost: release of {head} made; log it with keyhost log-release --release {out / 'release'}")
 
@@ -568,18 +602,96 @@ def submit(a, config: pathlib.Path, proof: pathlib.Path, *what) -> None:
     run([sys.executable, "-B", SUBMIT, *what, "--out", proof, "--config", config, *seams], capture=False)
 
 
+def phase_out(a) -> tuple:
+    """KEYDIR, the config and --out for a phase after `check`, which made
+    --out (what it holds is `phased`'s to judge)."""
+    kd, config = known_keydir(a)
+    out = handed_out(a, kd)
+    # Judged by the name given: handed_out resolves links.
+    if pathlib.Path(a.out).is_symlink() or not out.is_dir():
+        raise Refused(f"keyhost: --out {out} is not the directory the check phase made")
+    return kd, config, out
+
+
+CHECKED = "checked"
+
+
+def binding(*roots) -> str:
+    """Each file under each (label, root), by its sha256 (a link, by its
+    target), in order: what a phase saw of a log entry's inputs."""
+    lines = []
+    for label, root in roots:
+        root = pathlib.Path(root)
+        for p in sorted(root.rglob("*")):
+            rel = p.relative_to(root).as_posix()
+            if p.is_symlink():
+                lines.append(f"{label} link {rel} {os.readlink(p)}")
+            elif p.is_file():
+                lines.append(f"{label} {hashlib.sha256(p.read_bytes()).hexdigest()} {rel}")
+    return "".join(f"{line}\n" for line in lines)
+
+
+def bound(a, out: pathlib.Path, *roots) -> None:
+    """The phases tied to one set of inputs: `check` writes what it saw,
+    `submit` and `finish` refuse inputs that differ from it."""
+    if a.phase is None:
+        return
+    seen = binding(*roots)
+    if a.phase == "check":
+        (out / CHECKED).write_text(seen)
+        return
+    # Carried apart from --out, which the networked phase can write.
+    named = os.environ.get("KOZANE_CHECKED_FILE")
+    if not named or pathlib.Path(named).is_symlink() or not pathlib.Path(named).is_file():
+        raise Refused("keyhost: KOZANE_CHECKED_FILE, the copy of the check phase's record tools/keyhost-docker made, "
+                      "names no file")
+    carried = pathlib.Path(named).read_text()
+    if carried != seen or (out / CHECKED).read_text() != seen:
+        raise Refused(f"keyhost: the inputs differ from what the check phase saw; start again from check with a new "
+                      f"--out")
+
+
+def phased(a, proof: str) -> tuple:
+    """KEYDIR, the config and --out for this phase: `check` (or all three)
+    makes --out; `submit` takes it holding the check's record alone,
+    `finish` that and `proof`."""
+    if a.phase == "check" and os.path.lexists(pathlib.Path(a.out) / CHECKED):
+        raise Refused(f"keyhost: --out {a.out} holds an earlier check's record: a run that failed part way starts "
+                      f"again from check with a new --out")
+    if a.phase in (None, "check"):
+        return keydir(a)
+    kd, config, out = phase_out(a)
+    want = [CHECKED] if a.phase == "submit" else sorted([CHECKED, proof])
+    if sorted(os.listdir(out)) != want:
+        raise Refused(f"keyhost: --out {out} holds {sorted(os.listdir(out))}, not {want}: run the phases in order")
+    return kd, config, out
+
+
 def log_bundle(a) -> None:
-    kd, config, out = keydir(a)
     if not re.fullmatch(r"\d{1,9}", a.version):
         raise Refused(f"keyhost: --version {a.version!r} is not a version number")
-    n, policy, keys = a.version, policy_of(a, kd), kd / "public/keys-pub"
-    ledger = ["--ledger", a.ledger, "--keys-pub", keys, "--version", n]
-    submit(a, config, out / f"v{n}.proof", "--bundle", a.ledger, n, "--keys-pub", keys)
+    n, phase = a.version, a.phase
+    kd, config, out = phased(a, f"v{n}.proof")
+    keys = kd / "public/keys-pub"
+    attached = pathlib.Path(a.ledger) / f"proofs/{int(n):010d}.proof"
+    if phase in (None, "check") and os.path.lexists(attached):
+        raise Refused(f"keyhost: {attached} exists: version {n} was logged and attached; to log it again move that "
+                      f"proof out of {a.ledger} first (policy verify refuses any other file in proofs/)")
+    bound(a, out, ("ledger", a.ledger), ("keys-pub", keys))
+    if phase in (None, "check"):
+        policy_of(a, kd)  # the pin, checked before the entry is made
+    if phase in (None, "submit"):
+        submit(a, config, out / f"v{n}.proof", "--bundle", a.ledger, n, "--keys-pub", keys)
+    if phase not in (None, "finish"):
+        print(f"keyhost: log-bundle {phase} done")
+        return
+    policy, ledger = policy_of(a, kd), ["--ledger", a.ledger, "--keys-pub", keys, "--version", n]
     run([policy, "log-attach", *ledger, "--proof", out / f"v{n}.proof"])
     (out / f"v{n}.message").write_bytes(run([policy, "log-message", *ledger]))
     run([policy, "slot", *ledger, "--out", out / f"v{n}.slot"])
     shutil.copytree(keys, out / "keys-pub")
     shutil.copytree(a.ledger, out / "ledger", symlinks=True)
+    (out / CHECKED).unlink(missing_ok=True)
     handed_on(out, kd, config, [f"v{n}.message", f"v{n}.proof", f"v{n}.slot", "keys-pub/", "ledger/"])
     print(f"keyhost: version {n} logged and attached; hand on {out}")
 
@@ -589,25 +701,35 @@ RELEASE_DIR = ["boot.desc", "kozane-vm", "manifest", "manifest.sig", "published.
 
 
 def log_release(a) -> None:
-    kd, config, out = keydir(a)
+    phase = a.phase
+    kd, config, out = phased(a, "release.proof")
     rel, pub = pathlib.Path(a.release), kd / "public/release-pub"
     # The log entry cannot be taken back: the release passes release's own
     # hand-off check first (the owner's first production release was logged
     # after `keyhost release` had refused to hand it on), and one already
     # carrying a proof was logged before.
-    if os.path.lexists(rel / "manifest.sigsum-proof"):
-        raise Refused(f"keyhost: {rel} already carries a proof: it was logged; log a release once")
-    handed_on(rel, kd, config, RELEASE_DIR)
-    submit(a, config, out / "release.proof", "--release", rel, "--keys-pub", pub)
-    run([sys.executable, "-B", RELEASE_PY, "attach-proof", "--pub", pub, "--release", rel, "--proof", out / "release.proof",
-         *(["--release-bin", a.release_bin] if a.release_bin else [])])
+    if phase in (None, "check"):
+        if os.path.lexists(rel / "manifest.sigsum-proof"):
+            raise Refused(f"keyhost: {rel} already carries a proof: it was logged; log a release once")
+        handed_on(rel, kd, config, RELEASE_DIR)
+    bound(a, out, ("release", rel))
+    if phase in (None, "submit"):
+        submit(a, config, out / "release.proof", "--release", rel, "--keys-pub", pub)
+    if phase not in (None, "finish"):
+        print(f"keyhost: log-release {phase} done")
+        return
+    # Into the copy handed on: the release given stays as it was, so a
+    # finish that fails part way leaves nothing to undo.
     shutil.copytree(rel, out / "release")
+    run([sys.executable, "-B", RELEASE_PY, "attach-proof", "--pub", pub, "--release", out / "release", "--proof",
+         out / "release.proof", *(["--release-bin", a.release_bin] if a.release_bin else [])])
     # The runbook's ack pipeline, over the copy handed on.
     signed = b"kozane-release-v1\0" + (out / "release/manifest").read_bytes() + (out / "release/manifest.sig").read_bytes()
     data = hashlib.sha256(hashlib.sha256(signed).digest()).digest()
     (out / "ack.sig").write_bytes(run(["ssh-keygen", "-Y", "sign", "-f", kd / "ack", "-n", ACK_NAMESPACE], data=data))
     shutil.copytree(pub, out / "release-pub")
     shutil.copyfile(kd / "public/ack.allowed-signers", out / "ack.allowed-signers")
+    (out / CHECKED).unlink(missing_ok=True)
     handed_on(out, kd, config, ["release/", "release-pub/", "release.proof", "ack.sig", "ack.allowed-signers"])
     print(f"keyhost: release logged, attached and acked; hand on {out}")
 
@@ -655,9 +777,15 @@ def main(argv=None) -> int:
     p["record-sign"].add_argument("--work", required=True)
     p["record-sign"].add_argument("--record", required=True)
     p["release"].add_argument("--pkg", required=True)
+    # Named by the launcher stage, never defaulted: a key host holds no
+    # launcher build of its own (M11 D18 split).
+    p["release"].add_argument("--kozane-vm", required=True)
+    p["release"].add_argument("--launcher-record", required=True)
     p["log-bundle"].add_argument("--ledger", required=True)
     p["log-bundle"].add_argument("--version", required=True)
     p["log-release"].add_argument("--release", required=True)
+    for name in ("log-bundle", "log-release"):
+        p[name].add_argument("--phase", choices=("check", "submit", "finish"))
     for name in ("record-keys", "peers", "record-sign", "release", "log-bundle", "log-release"):
         p[name].add_argument("--out", required=True)
     for q in p.values():

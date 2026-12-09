@@ -483,6 +483,13 @@ def retire_package(a) -> None:
     if last["release_seq"] != seq:
         raise Refused(f"nodehost: the status export shows gateway {gateway} last accepted under release_seq "
                       f"{last['release_seq']}, not this tree's {seq}; the package set aside is kept")
+    # One rebuilder's match does not outweigh another's standing mismatch
+    # (S10-5): the monitor exports it as match=mismatch until cleared.
+    disputed = [c for c, r in export["releases"].items()
+                if isinstance(r, dict) and r.get("commit") == current and r.get("match") == "mismatch"]
+    if disputed:
+        raise Refused(f"nodehost: the status export holds a standing rebuild mismatch for release {disputed[0]} of "
+                      f"commit {current}; the package set aside is kept")
     matched = [c for c, r in export["releases"].items()
                if isinstance(r, dict) and r.get("commit") == current and r.get("match") == "yes"]
     if not matched:
@@ -491,10 +498,30 @@ def retire_package(a) -> None:
     for p in old:
         if os.path.lexists(p):
             shutil.rmtree(p)
-    seen.unlink(missing_ok=True)
-    seen.write_text(hostspec.render_kv({"time": export["time"]}))
+    write_durable(seen, hostspec.render_kv({"time": export["time"]}).encode())
     print(f"nodehost: retired {', '.join(RETIRING)}: gateway {gateway} accepted release_seq {seq}, release "
           f"{matched[0]} of {current} rebuilt with a match")
+
+
+def write_durable(target: pathlib.Path, data: bytes) -> None:
+    """`data` at `target`, whole and on disk, or not there (F10-6):
+    sigsum-monitor's write_durable, a leftover of a cut write replaced."""
+    tmp = target.with_name(target.name + ".new")
+    try:
+        tmp.unlink(missing_ok=True)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, target)
+        fd = os.open(target.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError as e:
+        raise Refused(f"nodehost: {target}: {e}")
 
 
 def package_commit(path: pathlib.Path) -> str:

@@ -1,13 +1,8 @@
 #!/bin/sh
 # tools/keyhost on a key host, in the dev image (docker/Makefile's
-# kozane-dev): the repository is mounted at /work as `make -C docker run`
-# does, and the key directory and the current directory at their own
-# paths, so the paths on the command line work unchanged inside. The
-# shipped policy and release tools are built first (a no-op when current).
-# For every subcommand but init, the policy tool is built pinned to
-# KEYDIR/public/roster.sha256 (GENESIS_PIN_FILE, M10 deploy plan D5) and
-# its `--genesis-pin` must print that digest (D6); without the file it
-# refuses.
+# kozane-dev): the repository is mounted read-only at /work, and the key
+# directory and the current directory at their own paths, so the paths on
+# the command line work unchanged inside.
 #
 #   tools/keyhost-docker SUBCOMMAND KEYDIR [ARGS...]   (see tools/keyhost)
 #
@@ -16,8 +11,43 @@
 #
 # Nothing from before the signed-tag check is reused (M11 plan D18): the
 # image is the one docker/Makefile's `verified` built, named by its ID in
-# KOZANE_IMAGE (no default, no tag), and the cargo registry is the volume
-# that step made for the tag object KOZANE_TAG_OID names.
+# KOZANE_IMAGE (no default, no tag), and the volumes are the ones that step
+# made for the tag object KOZANE_TAG_OID names.
+#
+# No code runs where it could reach a key unless the owner reviewed it (M11
+# D18 split). Each step is a container of its own:
+# - fetch: cargo fetches the shipped policy and release tools' crates into
+#   kozane-cargo-<oid>; network, no key;
+# - tools: builds the two tools into kozane-tools-<oid> (mounted at
+#   /work/build) with --network none and no key. For every subcommand but
+#   init the policy tool is built pinned to KEYDIR/public/roster.sha256
+#   (GENESIS_PIN_FILE, M10 deploy plan D5), which alone is mounted, and its
+#   `--genesis-pin` must print that digest (D6); without the file it
+#   refuses;
+# - for `release` only, the launcher, which the owner has not reviewed:
+#   fetched with network and built with --network none, neither with a key
+#   or the tools' volumes, into two volumes made for this run and removed
+#   after it; `release.py launcher-record` checks its build info there;
+# - keyhost itself, with the tools' volume read-only and nothing built,
+#   with --network none and all of KEYDIR; `release` with the launcher's
+#   volume read-only, from which release.py make copies the launcher
+#   without running it. log-bundle and log-release run in three such
+#   containers, one per phase (`--phase`, tools/keyhost): `check` and
+#   `finish` offline with all of KEYDIR, so every hand-off check judges
+#   against every key; between them `submit` alone reaches the Sigsum log
+#   and sees only public/, sigsum-submit.toml and the submitter key and its
+#   .pub, read-only, the current directory read-only and --out alone
+#   writable. What `check` recorded of the inputs (--out/checked) is copied
+#   here before `submit` runs, into the current directory, and named to
+#   `submit` and `finish` (KOZANE_CHECKED_FILE), so the networked phase
+#   cannot rewrite it.
+# Every dev container drops every capability and runs with
+# no-new-privileges; the root container that hands a build volume to the
+# dev user sees that volume alone, with no network and no capability but
+# CHOWN. Neither KEYDIR, the submitter key, a path argument nor the
+# current directory may lie in the checkout or hold it: the launcher's
+# build, which the owner has not reviewed, sees the checkout (M11 D18
+# split review).
 set -eu
 [ $# -ge 2 ] || { echo "usage: tools/keyhost-docker SUBCOMMAND KEYDIR [ARGS...]" >&2; exit 2; }
 image=${KOZANE_IMAGE:-}
@@ -35,22 +65,8 @@ repo=$(cd "$(dirname "$0")/.." && pwd -P)
 cmd=$1
 keydir=$2
 shift 2
-# A bind mount needs its source; init wants it new or empty.
-[ -d "$keydir" ] || mkdir -m 700 "$keydir"
-keydir=$(cd "$keydir" && pwd -P)
-here=$(pwd -P)
-case "$here/" in
-"$repo"/*) echo "keyhost-docker: run it from outside the repository" >&2; exit 2 ;;
-esac
-# Only KEYDIR and the current directory are mounted: a path outside them
-# would name nothing inside the container (deploy code review F3, F7).
-# `--flag=value` would slip the guard below, which reads a flag's value
-# as the next argument; the tools take no abbreviated flags (round 2 N6).
-for arg; do
-	case "$arg" in
-	--*=*) echo "keyhost-docker: $arg: write --flag value, not --flag=value" >&2; exit 2 ;;
-	esac
-done
+online=
+case "$cmd" in log-bundle | log-release) online=1 ;; esac
 # GNU `realpath -m`, portably: a macOS key host's realpath has no -m.
 # The deepest existing ancestor goes through realpath (links resolved);
 # the missing rest is appended as given and may hold no . or .., which
@@ -68,13 +84,62 @@ canon() {
 	p=$(realpath -- "$p") || return 1
 	printf '%s\n' "${p%/}$rest"
 }
+# Neither inside the checkout nor holding it (keyhost's own D4 check sees
+# /work, not the host's path), nor a path docker's --mount would read as
+# more than one field (a comma) or that holds a newline.
+apart() {
+	case "$2" in *,* | *"
+"*) echo "keyhost-docker: $1 $2 holds a comma or a newline; docker's --mount cannot take it" >&2; exit 2 ;; esac
+	case "$2/" in "$repo"/*) echo "keyhost-docker: $1 $2 is inside the repository; keys live outside it (D4)" >&2; exit 2 ;; esac
+	case "$repo/" in "${2%/}"/*) echo "keyhost-docker: $1 $2 holds the repository" >&2; exit 2 ;; esac
+}
+here=$(pwd -P)
+case "$here/" in
+"$repo"/*) echo "keyhost-docker: run it from outside the repository" >&2; exit 2 ;;
+esac
+[ "$here" != / ] || { echo "keyhost-docker: run it from a directory of its own, not /" >&2; exit 2; }
+apart "the current directory" "$here"
+keydir=$(canon "$keydir") || { echo "keyhost-docker: KEYDIR: . or .. below a missing directory" >&2; exit 2; }
+apart KEYDIR "$keydir"
+# The submit phase mounts the current directory whole (read-only): it may
+# neither be KEYDIR or below it, nor hold KEYDIR.
+case "$here/" in
+"$keydir"/*)
+	[ -z "$online" ] \
+		|| { echo "keyhost-docker: $cmd sees only the keys it uses; run it from outside KEYDIR" >&2; exit 2; } ;;
+esac
+case "$keydir/" in
+"$here"/*)
+	[ -z "$online" ] || { echo "keyhost-docker: $cmd sees only the keys it uses; run it from a directory that does" \
+		"not hold KEYDIR" >&2; exit 2; } ;;
+esac
+# Only KEYDIR and the current directory are mounted: a path outside them
+# would name nothing inside the container (deploy code review F3, F7).
+# `--flag=value` would slip the guard below, which reads a flag's value
+# as the next argument; the tools take no abbreviated flags (round 2 N6).
+# The launcher, its record and the log phases are this script's to name.
+for arg; do
+	case "$arg" in
+	--*=*) echo "keyhost-docker: $arg: write --flag value, not --flag=value" >&2; exit 2 ;;
+	--kozane-vm | --launcher-record) echo "keyhost-docker: $arg is the launcher stage's, not given" >&2; exit 2 ;;
+	--policy-bin | --release-bin) echo "keyhost-docker: $arg names a fixture's stand-in, never run beside the keys" >&2
+		exit 2 ;;
+	--phase) echo "keyhost-docker: --phase is this script's: it runs each phase in its own container" >&2; exit 2 ;;
+	esac
+done
+out=
 prev=
 for arg; do
 	case "$prev" in
 	--entry | --rp-pub | --fleet | --work | --peers | --draft | --record | --pkg | --ledger | --release | --out)
 		p=$(canon "$arg") || { echo "keyhost-docker: $prev $arg: . or .. below a missing directory" >&2; exit 2; }
+		apart "$prev" "$p"
+		[ "$prev" != --out ] || out=$p
 		case "$p/" in
-		"$keydir"/* | "$here"/*) ;;
+		"$keydir"/*)
+			[ -z "$online" ] || { echo "keyhost-docker: $cmd sees only the keys it uses: $prev $arg is inside KEYDIR;" \
+				"copy it to the current directory" >&2; exit 2; } ;;
+		"$here"/*) ;;
 		*) echo "keyhost-docker: $prev $arg is outside KEYDIR and the current directory; copy it here" >&2; exit 2 ;;
 		esac ;;
 	esac
@@ -85,38 +150,303 @@ if [ "$cmd" != init ]; then
 	pin=$keydir/public/roster.sha256
 	[ -f "$pin" ] || { echo "keyhost-docker: $pin is missing; the policy build has no pin to take (D6)" >&2; exit 2; }
 fi
-here_mount=
-[ "$here" = "$keydir" ] || here_mount="type=bind,src=$here,dst=$here"
+# The checkout is the one D18 checked out for this tag, unchanged: an
+# accident guard (another clone, a later commit, an edit), not a defence
+# against a hostile checkout, which no check inside it can be (deploy.md,
+# D18). git runs with no system or global configuration, hooks or
+# fsmonitor, as D18's own steps run it, reads objects as they are, not as
+# refs/replace/ would have them (S16-1), and fetches none it lacks (git
+# 2.44 and later; the configuration that would is refused first, below).
+# Once fresh names it, git uses the index there, not the checkout's.
+cleared() {
+	env -i PATH="$PATH" HOME=/nonexistent GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1 \
+		GIT_NO_REPLACE_OBJECTS=1 ${fresh:+"GIT_INDEX_FILE=$fresh/index"} GIT_NO_LAZY_FETCH=1 "$@"
+}
+checked() {
+	cleared git -C "$repo" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.attributesFile=/dev/null "$@"
+}
+# The checkout's .git/config as a file: no repository opened, no object
+# read.
+local_config() {
+	cleared GIT_DIR=/nonexistent git config --file "$repo/.git/config" --no-includes "$@"
+}
+fresh=
+command -v git > /dev/null || { echo "keyhost-docker: git is not on PATH; the checkout guard cannot run" >&2; exit 2; }
+# The clone's own .git directory, judged before any git here opens it: a
+# directory, not a link or a linked worktree's `gitdir:` file, and with no
+# commondir, which would send git to another directory's configuration,
+# objects, refs and info/attributes (S17-1).
+[ -d "$repo/.git" ] && [ ! -L "$repo/.git" ] || { echo "keyhost-docker: this checkout's $repo/.git is a link or no" \
+	"directory (a linked worktree or a gitdir: file); run from the clone D18 made, as it is" >&2; exit 2; }
+[ ! -e "$repo/.git/commondir" ] && [ ! -L "$repo/.git/commondir" ] || { echo "keyhost-docker: this checkout's" \
+	"$repo/.git/commondir names another git directory; a D18 clone has none" >&2; exit 2; }
+# The key container's git (keyhost's, release.py's) runs with this
+# checkout's .git/config and .git/info/attributes, which name programs
+# (core.fsmonitor, filter.*, core.hooksPath, core.sshCommand) and other
+# files and repositories (include.*, core.worktree, a partial clone's
+# promisor remote): only what a D18 clone on Linux writes. Both are read as
+# files, before any git here opens the repository: a partial clone's git
+# fetches an object it lacks from its promisor remote, running what the
+# configuration names (core.sshCommand, remote.*.uploadpack), as soon as
+# it looks for one (S17-2). Each name is judged whole, as git prints it (a
+# subsection may hold `=`), and those values that change what git sees as
+# they are written (core.filemode=false hides a mode change). The clone
+# writes core.ignorecase and core.precomposeunicode only on a
+# case-insensitive or macOS file system, and core.symlinks only as false,
+# where links fail (true is git's default); ignorecase on Linux hides an
+# untracked file whose name differs from a tracked one in case alone, so
+# a D18 clone on macOS is refused by name. extensions.objectformat and
+# refstorage are its object and ref formats where they are not git's
+# first ones; the tag object's id is SHA-1. A value split over lines is
+# none a clone writes.
+names=$(local_config --name-only --list) \
+	|| { echo "keyhost-docker: this checkout's .git/config cannot be read" >&2; exit 2; }
+extra=$(printf '%s\n' "$names" | sort -u | while IFS= read -r k; do
+	[ -n "$k" ] || continue
+	values=$(local_config --get-all "$k" && echo .) || { printf ' %s' "$k (unread)"; continue; }
+	values=${values%.}
+	[ "$(printf '%s' "$values" | grep -c '')" = "$(printf '%s\n' "$names" | grep -Fxc -- "$k")" ] \
+		|| { printf ' %s' "$k (a value over lines)"; continue; }
+	case "$k" in
+	remote.origin.url | remote.origin.fetch | branch.*.remote | branch.*.merge) ;;
+	core.repositoryformatversion | core.filemode | core.bare | core.logallrefupdates | core.symlinks \
+		| extensions.objectformat | extensions.refstorage)
+		printf '%s' "$values" | while IFS= read -r v; do
+			case "$k=$v" in
+			core.repositoryformatversion=[01] | core.filemode=true | core.bare=false | core.logallrefupdates=true \
+				| core.symlinks=true | extensions.objectformat=sha1 | extensions.refstorage=files \
+				| extensions.refstorage=reftable) ;;
+			*) printf ' %s' "$k=$v" ;;
+			esac
+		done ;;
+	*) printf ' %s' "$k" ;;
+	esac
+done)
+[ -z "$extra" ] || { echo "keyhost-docker: this checkout's .git/config holds what a D18 clone does not:$extra;" \
+	"run from the clone D18 made, as it is" >&2; exit 2; }
+[ ! -s "$repo/.git/info/attributes" ] || { echo "keyhost-docker: this checkout's $repo/.git/info/attributes is not" \
+	"empty; a D18 clone writes none" >&2; exit 2; }
+# What git resolved is that directory: not one above the checkout, for a
+# .git git does not take for a repository.
+gitdir=$(checked rev-parse --absolute-git-dir) \
+	|| { echo "keyhost-docker: this checkout's git directory cannot be read" >&2; exit 2; }
+[ "$gitdir" = "$repo/.git" ] || { echo "keyhost-docker: this checkout's git directory is $gitdir, not $repo/.git;" \
+	"run from the clone D18 made, as it is" >&2; exit 2; }
+head=$(checked rev-parse --verify -q HEAD) \
+	|| { echo "keyhost-docker: this checkout's HEAD cannot be read" >&2; exit 2; }
+# An annotated tag, as D18 resolved it: a commit's id peels to itself.
+[ "$(checked cat-file -t "$oid" 2> /dev/null)" = tag ] \
+	|| { echo "keyhost-docker: this checkout holds no tag object $oid; run from the clone D18 made for it" >&2; exit 2; }
+tagged=$(checked rev-parse --verify -q "$oid^{commit}") \
+	|| { echo "keyhost-docker: the tag object $oid names no commit" >&2; exit 2; }
+[ "$head" = "$tagged" ] \
+	|| { echo "keyhost-docker: this checkout is at $head, not $tagged, the commit of the tag object $oid" >&2; exit 2; }
+# Ignored files too, as D18 checked the clone: python reads a stale .pyc
+# even under -B. This script makes only the empty build/, which git does
+# not list. Against an index read fresh from HEAD (S16-2): the checkout's
+# own can mark a file assume-unchanged or skip-worktree, or hold the stat
+# data of an edit that kept its size and times, and status trusts it.
+# Untracked and ignored files are judged against .gitignore, not the
+# index. The fresh index lies in the current directory, which is outside
+# the checkout (above), and goes on every exit: the traps are set before
+# it is made, while fresh is empty and the rm removes nothing.
+trap 'rm -rf "$fresh"' EXIT
+trap 'exit 130' INT
+trap 'exit 129' HUP
+trap 'exit 143' TERM
+fresh=$(mktemp -d "$here/.keyhost-index.XXXXXX") \
+	|| { echo "keyhost-docker: cannot make a fresh index in $here" >&2; exit 2; }
+checked read-tree HEAD \
+	|| { echo "keyhost-docker: this checkout's tree cannot be read" >&2; exit 2; }
+changed=$(checked status --porcelain --untracked-files=all --ignored) \
+	|| { echo "keyhost-docker: this checkout's status cannot be read" >&2; exit 2; }
+[ -z "$changed" ] || { echo "keyhost-docker: this checkout has changes or ignored files; run from the clone D18 made," \
+	"as it is:" >&2
+	printf '%s\n' "$changed" >&2; exit 2; }
+# A replace ref the checkout followed shows as a change above; one it did
+# not still steers the key container's git, which reads refs/replace/. A
+# D18 clone fetches none.
+replaced=$(checked for-each-ref --format='%(refname)' refs/replace/) \
+	|| { echo "keyhost-docker: this checkout's replace refs cannot be read" >&2; exit 2; }
+[ -z "$replaced" ] || { echo "keyhost-docker: this checkout holds replace refs, which a D18 clone does not fetch; run" \
+	"from the clone D18 made, as it is:" >&2
+	printf '%s\n' "$replaced" >&2; exit 2; }
+rm -rf "$fresh"
+fresh=
+# Nothing left to remove: the later steps set their own traps.
+trap - EXIT HUP INT TERM
+verified=$(docker image inspect --format '{{.Id}}' "kozane-dev:$oid") \
+	|| { echo "keyhost-docker: no image kozane-dev:$oid; the signed-source steps (deploy.md, D18) build it" >&2; exit 2; }
+[ "$verified" = "$image" ] || { echo "keyhost-docker: KOZANE_IMAGE is not kozane-dev:$oid ($verified), the image D18" \
+	"built for this tag" >&2; exit 2; }
+# A key host is never a self-test worker (selftest-workers.md): the
+# worker's container runs commits before their review.
+if worker=$(docker container inspect --format '{{.Name}}' kozane-st 2>&1); then
+	echo "keyhost-docker: this host runs the self-test worker's container kozane-st ($worker); a key host is never" \
+		"a worker (selftest-workers.md)" >&2
+	exit 2
+fi
+case "$worker" in
+*"No such container"*) ;;
+*) echo "keyhost-docker: cannot tell whether kozane-st exists: $worker" >&2; exit 2 ;;
+esac
+registry=kozane-cargo-$oid
+tools=kozane-tools-$oid
+volumes=$(docker volume ls -q)
+for v in "$registry" "$tools"; do
+	printf '%s\n' "$volumes" | grep -Fqx "$v" \
+		|| { echo "keyhost-docker: the volume $v is missing; the signed-source steps (deploy.md, D18) make it" >&2; exit 2; }
+done
 # A submitter key kept outside KEYDIR (init's --submitter-key, which the
 # config then names) is mounted read-only from its own directory.
 key=
 if [ "$cmd" = init ]; then
 	prev=
 	for arg; do [ "$prev" = --submitter-key ] && key=$arg; prev=$arg; done
-elif [ -f "$keydir/sigsum-submit.toml" ]; then
-	key=$(sed -n 's/^key = "\(.*\)"$/\1/p' "$keydir/sigsum-submit.toml")
-fi
-key_mount=
-if [ -n "$key" ] && [ -f "$key" ]; then
-	keyhome=$(cd "$(dirname "$key")" && pwd -P)
-	case "$keyhome/" in
-	"$keydir"/* | "$here"/) ;;
-	*) key_mount="type=bind,src=$keyhome,dst=$keyhome,readonly" ;;
-	esac
-fi
-exec docker run --rm -i -w "$here" \
-	--mount "type=bind,src=$repo,dst=/work" \
-	--mount "type=bind,src=$keydir,dst=$keydir" \
-	${here_mount:+--mount "$here_mount"} \
-	${key_mount:+--mount "$key_mount"} \
-	--mount "type=volume,src=kozane-cargo-$oid,dst=/home/dev/.cargo/registry" \
-	"$image" \
-	sh -c 'pin=$1; shift
-if [ -z "$pin" ]; then
-	make -s -C /work policy-tool release-tool >&2 || exit 1
 else
-	GENESIS_PIN_FILE="$pin" make -s -C /work policy-tool release-tool >&2 || exit 1
+	for f in "$keydir/public" "$pin" "$keydir/sigsum-submit.toml"; do
+		[ ! -L "$f" ] || { echo "keyhost-docker: $f is a link; it is mounted by its own name" >&2; exit 2; }
+	done
+	config=$keydir/sigsum-submit.toml
+	if [ -e "$config" ]; then
+		# keyhost reads the config with tomllib, this with sed: only the
+		# lines init and add-operators write, each name once and key
+		# present, so both read one key; anything else (a table, an escape,
+		# another quoting) is refused rather than read two ways.
+		# grep -v: 1 when every line is init's, 0 when one is not, 2 unread.
+		shape=0
+		grep -Evqx '(key|domain|genesis_pin) = "[^"\\]*"' "$config" || shape=$?
+		[ "$shape" = 1 ] && [ "$(grep -c '^key = ' "$config")" = 1 ] && [ "$(grep -c '^domain = ' "$config")" -le 1 ] \
+			&& [ "$(grep -c '^genesis_pin = ' "$config")" -le 1 ] \
+			|| { echo "keyhost-docker: $config is not as init and add-operators write it (key, domain, genesis_pin =" \
+				"\"...\", each once, key present)" >&2; exit 2; }
+		key=$(sed -n 's/^key = "\(.*\)"$/\1/p' "$config")
+	fi
+fi
+if [ -n "$key" ]; then
+	# Mounted by its own name: neither it nor its .pub may be a link that
+	# names more.
+	[ ! -L "$key" ] && [ ! -L "$key.pub" ] \
+		|| { echo "keyhost-docker: the submitter key $key or its .pub is a link" >&2; exit 2; }
+	key=$(canon "$key") || { echo "keyhost-docker: the submitter key: . or .. below a missing directory" >&2; exit 2; }
+	apart "the submitter key" "$key"
+fi
+if [ -n "$online" ]; then
+	# submit sees only what it uses, none of it a link that could name
+	# more; --out is the one place it writes.
+	[ -n "$out" ] || { echo "keyhost-docker: $cmd needs --out" >&2; exit 2; }
+	[ "$out" != "$here" ] || { echo "keyhost-docker: $cmd's --out is a directory below the current one" >&2; exit 2; }
+	[ -d "$keydir/public" ] && [ -f "$keydir/sigsum-submit.toml" ] && [ -n "$key" ] && [ -f "$key" ] \
+		|| { echo "keyhost-docker: $cmd needs public/, sigsum-submit.toml and the submitter key it names" >&2; exit 2; }
+fi
+# A bind mount needs its source; init wants it new or empty.
+[ -d "$keydir" ] || mkdir -m 700 "$keydir"
+keydir=$(cd "$keydir" && pwd -P)
+checkout="type=bind,src=$repo,dst=/work,readonly"
+# The volumes' mount point below the read-only checkout (ignored by git).
+mkdir -p "$repo/build"
+# A build volume is root's when made and the image holds no /work/build to
+# give it the dev user (M11 freezes docker/Dockerfile, F73): root in a
+# container that sees only that volume hands it over.
+owned() {
+	docker run --rm --user 0 --network none --cap-drop ALL --cap-add CHOWN --security-opt no-new-privileges \
+		--mount "type=volume,src=$1,dst=/v" "$image" chown dev:dev /v >&2
+}
+
+# Every dev container: no capability, no setuid gain.
+hard="--cap-drop ALL --security-opt no-new-privileges"
+owned "$tools"
+docker run --rm $hard -w /work --mount "$checkout" --mount "type=volume,src=$registry,dst=/home/dev/.cargo/registry" \
+	"$image" \
+	sh -c 'cargo fetch --locked --manifest-path tools/policy/Cargo.toml &&
+cargo fetch --locked --manifest-path tools/release/Cargo.toml' >&2
+docker run --rm $hard --network none -e CARGO_NET_OFFLINE=true -w /work --mount "$checkout" \
+	--mount "type=volume,src=$registry,dst=/home/dev/.cargo/registry" \
+	--mount "type=volume,src=$tools,dst=/work/build" \
+	${pin:+--mount "type=bind,src=$pin,dst=$pin,readonly"} \
+	"$image" \
+	sh -c 'pin=$1
+if [ -z "$pin" ]; then
+	make -s -C /work policy-tool release-tool || exit 1
+else
+	GENESIS_PIN_FILE="$pin" make -s -C /work policy-tool release-tool || exit 1
 	python3 -B /work/tools/pin.py check /work/build/policy/target/release/policy "$pin" \
 		|| { echo "keyhost-docker: the policy build does not carry the pin in $pin (D6)" >&2; exit 1; }
+fi' keyhost "$pin" >&2
+
+launcher=
+if [ "$cmd" = release ]; then
+	run=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+	lcargo=kozane-launcher-cargo-$oid-$run
+	lbuild=kozane-launcher-build-$oid-$run
+	trap 'docker volume rm -f "$lcargo" "$lbuild" > /dev/null 2>&1 || :' EXIT
+	# EXIT runs on a signal only once the shell exits for it.
+	trap 'exit 129' HUP
+	trap 'exit 130' INT
+	trap 'exit 143' TERM
+	owned "$lbuild"
+	docker run --rm $hard -w /work/host --mount "$checkout" --mount "type=volume,src=$lcargo,dst=/home/dev/.cargo/registry" \
+		"$image" \
+		cargo fetch --locked >&2
+	docker run --rm $hard --network none -e CARGO_NET_OFFLINE=true -e KOZANE_IMAGE="$image" -e KOZANE_TAG_OID="$oid" \
+		-w /work --mount "$checkout" --mount "type=volume,src=$lcargo,dst=/home/dev/.cargo/registry" \
+		--mount "type=volume,src=$lbuild,dst=/work/build" \
+		"$image" \
+		sh -c 'make -s -C /work host-launcher &&
+python3 -B /work/tools/release.py launcher-record --out /work/build/launcher.record &&
+cp /work/build/host/target/release/kozane-vm /work/build/kozane-vm' >&2
+	# At the volume's root: the build wrote every directory below it, and
+	# the key stage's copy refuses a link only in the last component.
+	launcher="type=volume,src=$lbuild,dst=/home/dev/launcher,readonly"
+	set -- "$@" --kozane-vm /home/dev/launcher/kozane-vm --launcher-record /home/dev/launcher/launcher.record
 fi
-exec python3 -B /work/tools/keyhost "$@"' keyhost "$pin" "$cmd" "$keydir" "$@"
+
+# One keyhost container. Built from the end: keyhost's arguments, then the
+# image before them, then this step's mounts before it. `submit` is the
+# log phase: the network, and of KEYDIR only what it uses.
+keyhost() {
+	mode=$1
+	shift
+	set -- "$image" python3 -B /work/tools/keyhost "$cmd" "$keydir" "$@"
+	if [ "$mode" = submit ]; then
+		set -- --mount "type=bind,src=$keydir/public,dst=$keydir/public,readonly" \
+			--mount "type=bind,src=$keydir/sigsum-submit.toml,dst=$keydir/sigsum-submit.toml,readonly" \
+			--mount "type=bind,src=$key,dst=$key,readonly" \
+			"$@"
+		[ ! -f "$key.pub" ] || set -- --mount "type=bind,src=$key.pub,dst=$key.pub,readonly" "$@"
+		set -- --mount "type=bind,src=$here,dst=$here,readonly" --mount "type=bind,src=$out,dst=$out" "$@"
+	else
+		set -- --network none --mount "type=bind,src=$keydir,dst=$keydir" "$@"
+		[ "$here" = "$keydir" ] || set -- --mount "type=bind,src=$here,dst=$here" "$@"
+		if [ -n "$key" ] && [ -f "$key" ]; then
+			keyhome=$(cd "$(dirname "$key")" && pwd -P)
+			case "$keyhome/" in
+			"$keydir"/* | "$here"/) ;;
+			*) set -- --mount "type=bind,src=$keyhome,dst=$keyhome,readonly" "$@" ;;
+			esac
+		fi
+		[ -z "$launcher" ] || set -- --mount "$launcher" "$@"
+	fi
+	docker run --rm -i $hard -e KOZANE_IMAGE="$image" -e KOZANE_TAG_OID="$oid" \
+		${carried:+-e KOZANE_CHECKED_FILE="$carried/checked"} \
+		-w "$here" --mount "$checkout" --mount "type=volume,src=$tools,dst=/work/build,readonly" \
+		"$@"
+}
+carried=
+if [ -n "$online" ]; then
+	keyhost offline "$@" --phase check
+	# What check saw, copied before the networked phase can touch --out,
+	# beside it in the current directory, which that phase sees read-only.
+	[ -f "$out/checked" ] && [ ! -L "$out/checked" ] \
+		|| { echo "keyhost-docker: the check phase left no $out/checked" >&2; exit 1; }
+	carried=$(mktemp -d "$here/.keyhost-checked.XXXXXX")
+	trap 'rm -rf "$carried"' EXIT
+	trap 'exit 130' INT
+	trap 'exit 129' HUP
+	trap 'exit 143' TERM
+	cp "$out/checked" "$carried/checked"
+	keyhost submit "$@" --phase submit
+	keyhost offline "$@" --phase finish
+else
+	keyhost offline "$@"
+fi

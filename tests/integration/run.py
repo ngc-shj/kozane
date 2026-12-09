@@ -9836,7 +9836,14 @@ def release_logged(keys: str, pkg: str, out: str):
     release_tool("keygen", "--dir", keys, "--forbid", ROOT)
     with open(os.path.join(keys, SUBMITTER_PUB), "w") as f:
         f.write(testlog("submitter", "--ssh"))
-    release_py("make", "--keys", keys, "--pkg", pkg, "--out", out, "--allow-dirty", "--release-bin", RELEASE_BIN)
+    # The launcher recorded apart from the keys, as keyhost-docker's
+    # launcher stage does (M11 D18 split); make takes it in, never runs it.
+    launcher = os.path.join(os.path.dirname(out), "launcher")
+    shutil.rmtree(launcher, ignore_errors=True)
+    release_py("launcher-record", "--dir", launcher)
+    release_py("make", "--keys", keys, "--pkg", pkg, "--out", out, "--kozane-vm", os.path.join(launcher, "kozane-vm"),
+               "--launcher-record", os.path.join(launcher, "launcher.record"), "--allow-dirty",
+               "--release-bin", RELEASE_BIN)
     signed = open(os.path.join(out, "manifest"), "rb").read() + open(os.path.join(out, "manifest.sig"), "rb").read()
     message = hashlib.sha256(b"kozane-release-v1\0" + signed).hexdigest()
     proof = os.path.join(os.path.dirname(out), "release.proof")

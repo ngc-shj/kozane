@@ -61,6 +61,18 @@ def load(name: str):
     return module
 
 
+def argv_main(main):
+    """main(argv) for a tool whose main() parses sys.argv (selftest-split)."""
+    def run(argv):
+        saved = sys.argv
+        sys.argv = [saved[0], *argv]
+        try:
+            return main()
+        finally:
+            sys.argv = saved
+    return run
+
+
 class Parsed(Exception):
     def __init__(self, ns):
         self.ns = ns
@@ -133,6 +145,7 @@ def fill(line: str, nodedir: pathlib.Path, keydir: pathlib.Path) -> list:
     line = re.sub(r"\[([^\]]*)\]", r"\1", line)
     line = re.sub(r"<n>", "51820", line)
     line = re.sub(r"<(its sha256|digest it printed)>", "ab" * 32, line)
+    line = re.sub(r"<[^>]* address>", "192.0.2.13", line)
     line = re.sub(r"<([^>]*)>", lambda m: "ph-" + re.sub(r"[^a-z0-9.]+", "-", m.group(1).lower()).strip("-"), line)
     lexer = shlex.shlex(line, posix=True, punctuation_chars="|>")
     lexer.whitespace_split = True
@@ -150,21 +163,77 @@ def fill(line: str, nodedir: pathlib.Path, keydir: pathlib.Path) -> list:
     return [*segments, words]
 
 
+# keyhost-docker's checkout guard reads its checkout's .git/config as a
+# file, then asks git about the checkout (`-C <checkout>`) with a cleared
+# environment. The checkout is one of the test's own beside the stub, as
+# `git init` makes it (a self-test copy of the repository has no .git),
+# holding keyhost-docker: the guard judges its .git for real. The stub
+# answers a clean checkout at the tag; every other git call is the real
+# one.
+CHECKOUT_GIT = r"""#!/bin/sh
+if [ "${1:-}" = -C ] && [ "${2:-}" = "__REPO__" ]; then
+	case " $* " in
+	*" rev-parse --verify -q HEAD "* | *"^{commit} "*) echo c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0 ;;
+	*" cat-file -t "*) echo tag ;;
+	*" read-tree HEAD "* | *" status "* | *" for-each-ref "*) ;;
+	*" --absolute-git-dir "*) echo "__REPO__/.git" ;;
+	*) echo "stub git: $*" >&2; exit 125 ;;
+	esac
+	exit
+fi
+exec __GIT__ "$@"
+"""
+
+
+def checkout_git(bin_dir: pathlib.Path) -> pathlib.Path:
+    """The stub in bin_dir and the checkout it answers for, beside it."""
+    repo = bin_dir.parent / "checkout"
+    (repo / "tools").mkdir(parents=True)
+    shutil.copy2(ROOT / "tools/keyhost-docker", repo / "tools/keyhost-docker")
+    subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True,
+                   env=dict({k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+                            HOME=str(bin_dir.parent), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null"))
+    (bin_dir / "git").write_text(CHECKOUT_GIT.replace("__REPO__", str(repo)).replace("__GIT__", shutil.which("git")))
+    (bin_dir / "git").chmod(0o755)
+    return repo
+
+
 class World:
     def __init__(self, base: pathlib.Path):
         self.here, self.nodedir, self.keydir = base / "here", base / "node", base / "keys"
         for d in (self.here, self.nodedir, self.keydir / "public"):
             d.mkdir(parents=True)
         (self.keydir / "public/roster.sha256").write_text("ab" * 32 + "\n")
+        # The submitter key init's --submitter-key kept outside KEYDIR, as
+        # the config names it: the online commands' submit phase mounts it.
+        submitter = base / "submitter"
+        submitter.write_text("SYNTHETIC\n")
+        pathlib.Path(f"{submitter}.pub").write_text("SYNTHETIC\n")
+        (self.keydir / "sigsum-submit.toml").write_text(f'key = "{submitter}"\n')
         self.shim, self.log = base / "bin", base / "docker.argv"
         self.shim.mkdir()
-        (self.shim / "docker").write_text('#!/bin/sh\nfor a; do printf "%s\\0" "$a"; done > "$DOC_DOCKER_LOG"\n')
+        # `volume ls` lists the two volumes `make verified` made for D18_ENV's
+        # oid, `image inspect` names D18_ENV's image as that oid's image's
+        # Id and fails for any other subject (TA11-9); no kozane-st exists.
+        # The last call's words in DOC_DOCKER_LOG; the last run of a tool
+        # (/work/tools/...) also in DOC_DOCKER_LOG.tool.
+        (self.shim / "docker").write_text('#!/bin/sh\nfor a; do printf "%s\\0" "$a"; done > "$DOC_DOCKER_LOG"\n'
+                                          'case " $* " in *" /work/tools/"*) cp "$DOC_DOCKER_LOG" '
+                                          '"$DOC_DOCKER_LOG.tool" ;; esac\n'
+                                          'case "$1 ${2:-}" in\n'
+                                          '"volume ls") printf "kozane-cargo-%s\\nkozane-tools-%s\\n" '
+                                          '"$KOZANE_TAG_OID" "$KOZANE_TAG_OID" ;;\n'
+                                          + IMAGE_INSPECT_SH.format(image="$KOZANE_IMAGE") + NO_WORKER_SH +
+                                          '"run "*)\n' + CHECKED_SH + ';;\nesac\n')
         (self.shim / "docker").chmod(0o755)
+        self.checkout = checkout_git(self.shim)
         self.modules = {}
 
     def module(self, name: str):
         if name not in self.modules:
             self.modules[name] = load(name)
+            if name in ("selftest-split", "release.py", "provision"):
+                self.modules[name].main = argv_main(self.modules[name].main)
         return self.modules[name]
 
     def wrapper(self, tool: str, argv: list) -> str | None:
@@ -176,7 +245,9 @@ class World:
                 (self.here / arg).write_text("ab" * 32 + "\n")
             prev = arg
         self.log.unlink(missing_ok=True)
-        r = subprocess.run(["sh", str(ROOT / tool), *argv], cwd=self.here, capture_output=True, text=True,
+        pathlib.Path(f"{self.log}.tool").unlink(missing_ok=True)
+        r = subprocess.run(["sh", str((self.checkout if tool == "tools/keyhost-docker" else ROOT) / tool), *argv],
+                           cwd=self.here, capture_output=True, text=True,
                            env=dict(os.environ, **D18_ENV, PATH=f"{self.shim}:{os.environ['PATH']}",
                                     DOC_DOCKER_LOG=str(self.log)))
         if r.returncode == 0 and self.log.exists():
@@ -203,6 +274,13 @@ class World:
             why = self.wrapper(words[0], words[1:])
             if why:
                 return why
+            # What the wrapper hands the tool, the flags it adds included
+            # (keyhost-docker names release's launcher and record).
+            handed = pathlib.Path(f"{self.log}.tool")
+            argv = handed.read_bytes().split(b"\0")[:-1] if handed.exists() else []
+            tool = f"/work/tools/{name}".encode()
+            if tool in argv:
+                words = [words[0], *(a.decode() for a in argv[argv.index(tool) + 1:])]
         module = self.module(name)
         ns, why = parse(module, words[1:])
         if why:
@@ -220,6 +298,19 @@ def cases(w: World) -> list:
     for n, line in commands(DOC.read_text()):
         why = w.check(line)
         out.append((f"allow: deploy.md:{n} {line}", why is None, why))
+    # T11-10: its inline spans naming a tool name that tool's subcommands
+    # and flags, as the operations documents' do; each deny one span of the
+    # doc's own changed.
+    text = DOC.read_text()
+    out += inline_cases(w, "deploy.md", text)
+    for name, old, new, needle in (
+            ("a release.py subcommand it lacks", "`release.py launcher-record`", "`release.py launcher-records`",
+             "release.py has no subcommand launcher-records"),
+            ("a client-setup subcommand it lacks", "`client-setup build`", "`client-setup built`",
+             "client-setup has no subcommand built")):
+        got = [why for _, ok, why in inline_cases(w, "deploy.md", text.replace(old, new)) if not ok]
+        out.append((f"deny: deploy.md inline: {name}", text.count(old) == 1 and len(got) == 1 and needle in got[0],
+                    repr(got)))
     denials = {
         "a path outside NODEDIR and the cwd (F3)": (
             "tools/nodehost-docker package <NODEDIR> --keys-pub <keys-pub> --pin-file <roster.sha256> "
@@ -297,10 +388,22 @@ def cases(w: World) -> list:
 #   ```sh is not parsed, and their number per document is pinned here, so a
 #   new step cannot hide in one.
 # - An inline span that begins with a tool's name names a subcommand that
-#   tool has and only flags that subcommand takes.
+#   tool has and only flags that subcommand takes. tools/provision's
+#   steps are written inline: a span of it giving a flag its parser
+#   requires is a command line, checked whole as a fenced one. `policy`
+#   (Rust, no argparse) is held to the usage in tools/policy/src/main.rs's
+#   header, read from the source; a usage that cannot be read fails each
+#   span by name. A span led by `tools/<name>` that is no tool here fails.
+#   Not checked: `make <target>` (the Makefile's targets, not a parser's),
+#   `mksecrets` and `release` (Rust tools named by a subcommand only, or
+#   their output), a bare `provision <step>` (host-setup's step, named
+#   without it), and the gateway's console lines `policy logged`.
 # - Past its parser, a tool's own rule decides (as host-setup's check_args
-#   does): install-ship's ship_conf, monitorhost's check_url, and
-#   sigsum-monitor's count of positional arguments, read from its source.
+#   does): install-ship's ship_conf, monitorhost's check_url,
+#   provision's check_pin and record_keys_file (record and nv need
+#   --expect-pin unless --policy-bin; nv needs --record-keys with its
+#   sha256, the tracked file naming no fleet), and sigsum-monitor's count
+#   of positional arguments, read from its source.
 #   What sigsum-monitor refuses only once it runs is held in MONITOR_NEEDS,
 #   and a case checks that the tool's own refusals name each flag there.
 #
@@ -313,11 +416,19 @@ OPERATIONS = {"host.md": 2, "peer-policy-runbook.md": 2}
 NOT_COMMANDS = ("text", "toml", "sh")
 TOOLS.update({"monitorhost": "monitorhost", "tools/sigsum-monitor": "sigsum-monitor",
               "tools/capture-ship": "capture-ship", "tools/nodehost": "nodehost", "tools/rebuild": "rebuild",
-              "tools/sigsum-submit": "sigsum-submit"})
+              "tools/sigsum-submit": "sigsum-submit", "tools/provision": "provision"})
 INLINE = {t: name for name in ("host-setup", "host-check", "sigsum-monitor", "monitorhost", "capture-ship", "nodehost",
                                "keyhost", "rebuild", "audit-verify", "sigsum-submit")
           for t in (name, f"tools/{name}")}
 INLINE.update({"tools/keyhost-docker": "keyhost", "tools/nodehost-docker": "nodehost"})
+# T11-10: the tools deploy.md's spans name beside those.
+INLINE.update({t: name for name in ("client-setup", "release.py") for t in (name, f"tools/{name}")})
+# FT13-3: the provisioning steps and the policy tool the runbook names.
+INLINE.update({"tools/provision": "provision", "policy": "policy", "tools/policy": "policy"})
+WHOLE = ("provision",)
+POLICY = ROOT / "tools/policy/src/main.rs"
+# The gateway's console lines, not the tool.
+CONSOLE = ("policy logged",)
 MONITOR = ROOT / "tools/sigsum-monitor"
 MONITOR_NEEDS = {
     "init": ("--release-keys", "--ack-signers", "--record-keys", "--roster-sha256"),
@@ -371,6 +482,13 @@ def shape(name: str, module, ns) -> str | None:
     try:
         if name == "host-setup" and ns.cmd == "install-ship":
             module.ship_conf(ns)
+        if name == "provision" and hasattr(ns, "expect_pin"):
+            if ns.expect_pin is None:
+                module.check_pin(ns, None, None)
+            if hasattr(ns, "record_keys") and (ns.record_keys is None) != (ns.record_keys_sha256 is None):
+                module.record_keys_file(ns, None)
+            if hasattr(ns, "record_keys") and ns.record_keys is None:
+                return "provision nv needs --record-keys and --record-keys-sha256: the tracked record keys name no fleet"
         if name == "monitorhost" and ns.cmd == "install":
             module.check_url(ns.notify_url)
             for gateway, _, _ in ns.ship_key or ():
@@ -471,13 +589,58 @@ def subcommands(parser):
     return None
 
 
+def policy_usage(source: str) -> dict:
+    """{command: its flags} from the `policy ...` usage lines of
+    tools/policy/src/main.rs's header; `ledger`'s commands as `ledger
+    <command>`, a flag-only command (`--genesis-pin`) as itself."""
+    usage = {}
+    for line in source.splitlines():
+        words = line.split()
+        if words[:2] != ["//!", "policy"] or len(words) < 3:
+            continue
+        command = " ".join(words[2:4]) if words[2] == "ledger" else words[2]
+        flags = {m[1] for m in (FLAG.fullmatch(x.strip("[]().,;:'\"")) for x in words[3:]) if m}
+        usage.setdefault(command, set()).update(flags)
+    return usage
+
+
+def policy_unparsed(source: str, rust: str) -> list:
+    """The flags of policy's usage (a flag-only command's own included)
+    that no `"--flag"` literal in its non-test source takes (T14-10)."""
+    usage = policy_usage(source)
+    flags = set().union(*usage.values(), (c for c in usage if c.startswith("--")))
+    return sorted(f for f in flags if f'"{f}"' not in rust)
+
+
+def policy_problem(words: list, source: str) -> str | None:
+    """None when the span's command and flags are in policy's usage, else
+    why not."""
+    usage = policy_usage(source)
+    if not usage:
+        return f"{words[0]}: no usage could be read from {POLICY.relative_to(ROOT)}"
+    command = " ".join(words[1:3]) if words[1] == "ledger" and len(words) > 2 else words[1]
+    if command not in usage and not (command == "ledger" and any(c.startswith("ledger ") for c in usage)):
+        return f"policy has no subcommand {command}"
+    known = set().union(*(f for c, f in usage.items() if c == command or c.startswith(f"{command} ")))
+    for word in words[1:]:
+        m = FLAG.fullmatch(word.strip("[]().,;:'\""))
+        if m and m[1] != command and m[1] not in known:
+            return f"policy {command} takes no {m[1]}"
+    return None
+
+
 def inline_problem(w: World, span: str) -> str | None:
     """None when the span's subcommand and flags are its tool's, else why
     not."""
     words = span.split()
+    if INLINE[words[0]] == "policy":
+        return policy_problem(words, POLICY.read_text())
     parser = parser_of(w.module(INLINE[words[0]]), words[1:2])
     if parser is None:
         return f"{words[0]}'s parser never ran"
+    required = {s for a in parser._actions if a.required for s in a.option_strings}
+    if INLINE[words[0]] in WHOLE and any(word in required for word in words):
+        return w.check(m11_fill(span))
     known, subs = options(parser), subcommands(parser)
     first = words[1] if re.fullmatch(r"[a-z][a-z0-9-]*", words[1]) else None
     if subs is not None and first is not None:
@@ -497,15 +660,67 @@ def inline_cases(w: World, name: str, text: str) -> list:
     out, seen = [], set()
     for n, span in spans(text):
         words = span.split()
-        if len(words) > 1 and words[0] in INLINE and span not in seen:
+        if len(words) > 1 and (words[0] in INLINE or words[0].startswith("tools/")) and span not in seen \
+                and not span.startswith(CONSOLE):
             seen.add(span)
-            why = inline_problem(w, span)
+            why = inline_problem(w, span) if words[0] in INLINE else f"{words[0]} is no tool this check knows"
             out.append((f"allow: {name} names `{span}`", why is None, f"line {n}: {why}"))
     return out
 
 
 def m11_fill(line: str) -> str:
     return line.replace("<gen>:<offset>", "3:4096").replace("<keys>", "<KEYDIR>")
+
+
+def ack_block(text: str) -> str | None:
+    """The runbook's one ```sh block signing a release's ack, as sh reads
+    it, or None."""
+    found = ["\n".join(line for _, line in body) for _, info, body in blocks(text) if info == "sh"]
+    found = [b for b in found if f"-n {load('sigsum-monitor').ACK_NAMESPACE}" in b]
+    return found[0] if len(found) == 1 else None
+
+
+def acked(script: str) -> tuple:
+    """(signed, verified, output): `script` run in a release directory with
+    `<ack key>` a fresh key's path, its ack.sig checked as `sigsum-monitor
+    ack` checks it: ssh-keygen -Y verify under the ack namespace over the
+    checksum sigsum-monitor's release_entry takes (T11-9)."""
+    with tempfile.TemporaryDirectory(prefix="ack-") as d:
+        d = pathlib.Path(d)
+        rel = d / "release"
+        rel.mkdir()
+        manifest, sig = f"SYNTHETIC manifest\ncommit={COMMIT}\n".encode(), bytes(range(256))
+        (rel / "manifest").write_bytes(manifest)
+        (rel / "manifest.sig").write_bytes(sig)
+        monitor = load("sigsum-monitor")
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "owner", "-f", str(d / "ack")], check=True)
+        # The allowed-signers line as keyhost init writes it (`owner <pub>`,
+        # no namespaces= option); the namespace is sigsum-monitor ack's own.
+        (d / "ack.allowed-signers").write_text(f"owner {(d / 'ack.pub').read_text().strip()}\n")
+        r = subprocess.run(["sh", "-c", script.replace("<ack key>", str(d / "ack"))], cwd=rel, capture_output=True)
+        if r.returncode or not (rel / "ack.sig").is_file():
+            return False, False, (r.stdout + r.stderr).decode(errors="replace")
+        data, _ = monitor.release_entry(rel, 0)
+        v = subprocess.run(["ssh-keygen", "-Y", "verify", "-f", str(d / "ack.allowed-signers"), "-I",
+                            monitor.ack_principal(d), "-n", monitor.ACK_NAMESPACE, "-s", str(rel / "ack.sig")],
+                           input=data, capture_output=True)
+        return True, v.returncode == 0, (r.stdout + r.stderr + v.stdout + v.stderr).decode(errors="replace")
+
+
+def ack_cases() -> list:
+    """T11-9: the runbook's ack block run as written, and with its domain's
+    NUL dropped, which signs another digest."""
+    name = "allow: peer-policy-runbook.md's ack block signs what sigsum-monitor ack verifies"
+    script = ack_block((ROOT / "docs/operations/peer-policy-runbook.md").read_text())
+    if script is None:
+        return [(name, False, "not one ```sh block signing under sigsum-monitor's ACK_NAMESPACE")]
+    signed, verified, text = acked(script)
+    out = [(name, signed and verified, text)]
+    dropped = script.replace("kozane-release-v1\\0", "kozane-release-v1")
+    signed, verified, text = acked(dropped)
+    out.append(("deny: the ack block without the domain's NUL signs a digest that does not verify",
+                dropped != script and signed and not verified, text))
+    return out
 
 
 def operations_cases(w: World) -> list:
@@ -520,8 +735,9 @@ def operations_cases(w: World) -> list:
         out += inline_cases(w, name, text)
     drift = monitor_drift()
     out.append(("drift: sigsum-monitor's refusals name every flag this check requires", drift == [], ", ".join(drift)))
+    out += ack_cases()
 
-    ship = ("host-setup install-ship --gateway gw1 --island <i> --island-port <n> --hop-user kozane-hop "
+    ship = ("host-setup install-ship --gateway gw1 --island <island address> --island-port <n> --hop-user kozane-hop "
             "--inbox-user kozane-inbox --inbox-port {port} --island-host-key <k> --island-fingerprint <f> "
             "--monitor-host-key <k> --monitor-fingerprint <f> --expect-commit X")
     install = "monitorhost install --uid-base <n> --notify-url {url} --notify-token <t>{key}"
@@ -571,16 +787,190 @@ def operations_cases(w: World) -> list:
         got = inline_cases(w, "doc.md", text)
         why = got[0][2] if len(got) == 1 and not got[0][1] else f"{len(got)} spans read, none refused"
         out.append((f"deny: inline: {name}", needle in why, why))
+    out += provision_policy_cases(w)
     return out
 
 
-# `docker` for D18: every call logged, one line of \037-ended words; the
-# volumes it lists and makes kept in a file; a build's --iidfile written.
+def provision_policy_cases(w: World) -> list:
+    """FT13-3: each deny one span of the runbook's own changed; the
+    runbook as it is passes (operations_cases)."""
+    out = []
+    text = (ROOT / "docs/operations/peer-policy-runbook.md").read_text()
+    record = "--node <name> --expect-pin <roster.sha256> --out <name>.record`"
+    keys = "--slot-a slot-a.bin --record-keys <file> --record-keys-sha256 <its sha256> --expect-pin <roster.sha256>`"
+    for name, old, new, needle in (
+            ("--record-keys on provision record", record,
+             "--node <name> --expect-pin <roster.sha256> --record-keys <file> --out <name>.record`",
+             "unrecognized arguments: --record-keys"),
+            ("provision record without --expect-pin", record, "--node <name> --out <name>.record`",
+             "needs --expect-pin"),
+            ("provision nv without --expect-pin", keys,
+             "--slot-a slot-a.bin --record-keys <file> --record-keys-sha256 <its sha256>`", "needs --expect-pin"),
+            ("provision nv without --record-keys", keys, "--slot-a slot-a.bin --expect-pin <roster.sha256>`",
+             "nv needs --record-keys and --record-keys-sha256"),
+            ("provision nv with --record-keys alone", keys,
+             "--slot-a slot-a.bin --record-keys <file> --expect-pin <roster.sha256>`", "come together"),
+            ("a policy flag its usage lacks", "`policy diff --ledger <replica> --draft draft.bin`",
+             "`policy diff --ledger <replica> --drafts draft.bin`", "policy diff takes no --drafts"),
+            ("a policy subcommand its usage lacks", "`policy roster-digest roster.toml`",
+             "`policy roster-digests roster.toml`", "policy has no subcommand roster-digests"),
+            ("a policy ledger subcommand its usage lacks", "`policy ledger init --dir",
+             "`policy ledger create --dir", "policy has no subcommand ledger create"),
+            ("a tools/ command no tool here names", "`tools/provision nv --delete-keys`",
+             "`tools/provisions nv --delete-keys`", "tools/provisions is no tool this check knows")):
+        got = [why for _, ok, why in inline_cases(w, "peer-policy-runbook.md", text.replace(old, new)) if not ok]
+        out.append((f"deny: peer-policy-runbook.md inline: {name}", text.count(old) == 1 and len(got) == 1
+                    and needle in got[0], repr(got)))
+    why = policy_problem(["policy", "verify"], "")
+    out.append(("deny: a policy span when policy's usage cannot be read", why is not None
+                and "no usage could be read from tools/policy/src/main.rs" in why, why))
+    # The runbook is held to the usage comment; the comment to the parser.
+    source = POLICY.read_text()
+    rust = "".join(f.read_text() for f in sorted(POLICY.parent.glob("*.rs")) if f.name != "tests.rs")
+    unparsed = policy_unparsed(source, rust)
+    out.append(("allow: every flag in policy's usage is one its source parses", bool(policy_usage(source))
+                and unparsed == [], repr(unparsed)))
+    unparsed = policy_unparsed(source + "//!   policy diff --ledger <dir> --never-parsed\n", rust)
+    out.append(("deny: a flag in policy's usage that its source does not parse", unparsed == ["--never-parsed"],
+                repr(unparsed)))
+    return out
+
+
+# ------------------------------------------------------ review finding T10-9
+#
+# selftest-workers.md against the two tools a run names. Every indented
+# line or inline span that runs tools/selftest-split is held to its parser
+# (a line parsed whole, a span's subcommand and flags as INLINE's are).
+# From "## A run" on, every ssh to `<worker>` is a request to the worker's
+# forced command and goes to the real tools/selftest-worker: a request it
+# takes gets as far as docker, here a stub that marks the call and fails.
+# `C` is the commit.
+
+WORKERS_DOC = ROOT / "docs/operations/selftest-workers.md"
+SPLIT = ("selftest-split", "tools/selftest-split")
+INLINE.update(dict.fromkeys(SPLIT, "selftest-split"))
+SESSION = "## A run"
+
+
+def worker_request(w: World, request: str) -> str | None:
+    """None when tools/selftest-worker takes `request`, else what it said."""
+    base = w.shim.parent / "worker"
+    for d in ("bin", "dir/git", "dir/clone"):
+        (base / d).mkdir(parents=True, exist_ok=True)
+    (base / "dir/git/HEAD").touch()
+    (base / "bin/docker").write_text('#!/bin/sh\n: > "$DOC_WORKER_DOCKER"\nexit 1\n')
+    (base / "bin/docker").chmod(0o755)
+    ran = base / "docker-ran"
+    ran.unlink(missing_ok=True)
+    r = subprocess.run(["sh", str(ROOT / "tools/selftest-worker")], capture_output=True, text=True,
+                       stdin=subprocess.DEVNULL,
+                       env=dict(os.environ, PATH=f"{base / 'bin'}:{os.environ['PATH']}", SSH_ORIGINAL_COMMAND=request,
+                                KOZANE_SELFTEST_DIR=str(base / "dir"), DOC_WORKER_DOCKER=str(ran)))
+    if (base / "dir/lock").is_dir():
+        (base / "dir/lock").rmdir()
+    return None if ran.exists() else (r.stdout + r.stderr).strip() or f"exited {r.returncode}"
+
+
+def request_of(words: list) -> str | None:
+    """The request an ssh command's words send to `<worker>`, `C` made the
+    commit; None for no ssh to `<worker>`."""
+    if words[:1] != ["ssh"] or "ph-worker" not in words:
+        return None
+    sent = words[words.index("ph-worker") + 1:]
+    sent = sent[:sent.index("<")] if "<" in sent else sent
+    return " ".join(COMMIT if word == "C" else word for word in " ".join(sent).split())
+
+
+def workers_doc_cases(w: World, text: str) -> list:
+    out, runs, requests = [], 0, 0
+    session = text.find(f"\n{SESSION}")
+    session_line = text.count("\n", 0, session) + 2 if session >= 0 else None
+    for n, line in enumerate(text.splitlines(), 1):
+        asks = session_line is not None and n >= session_line and "<worker>" in line
+        if not line.startswith("    ") or not ("selftest-split" in line or asks):
+            continue
+        for words in fill(line, w.nodedir, w.keydir):
+            split = [i for i, word in enumerate(words) if word in SPLIT]
+            request = request_of(words) if asks else None
+            if split:
+                runs += 1
+                _, why = parse(w.module("selftest-split"), words[split[0] + 1:])
+                out.append((f"allow: selftest-workers.md {line.strip()}", why is None, f"line {n}: {why}"))
+            elif "selftest-split" in " ".join(words):
+                out.append((f"allow: selftest-workers.md {line.strip()}", False, f"line {n}: names selftest-split, runs none"))
+            if request is not None:
+                requests += 1
+                why = worker_request(w, request)
+                out.append((f"allow: selftest-workers.md asks a worker `{request}`", why is None, f"line {n}: {why}"))
+    for n, span in spans(text):
+        if session_line is not None and n >= session_line and "<worker>" in span:
+            request = request_of(fill(span, w.nodedir, w.keydir)[-1])
+            if request is not None:
+                requests += 1
+                why = worker_request(w, request)
+                out.append((f"allow: selftest-workers.md asks a worker `{request}`", why is None, f"line {n}: {why}"))
+    out += inline_cases(w, "selftest-workers.md", text)
+    out.append(("reads: selftest-workers.md runs selftest-split and asks a worker", runs > 0 and requests > 0,
+                f"{runs} selftest-split lines, {requests} requests"))
+    return out
+
+
+def workers_cases(w: World) -> list:
+    text = WORKERS_DOC.read_text()
+    out = workers_doc_cases(w, text)
+    denials = {
+        "a selftest-split subcommand it lacks": (
+            "selftest-split pack build/st-C/inputs.tar", "selftest-split bundle build/st-C/inputs.tar", "invalid choice"),
+        "a selftest-split flag it lacks": (
+            "selftest-split merge build/", "selftest-split merge --all build/", "unrecognized arguments: --all"),
+        "a line naming selftest-split that runs none": (
+            "tools/selftest-split merge", "tools/selftest-split.py merge", "runs none"),
+        "an inline selftest-split flag it lacks":("--instance 1,...,8", "--only 1,...,8", "takes no --only"),
+        "a worker verb it lacks": ('"status C"', '"state C"', "unknown request"),
+        "a worker start with instances past its count": (
+            '"start C rest 12 9,10,11,12"', '"start C rest 8 9,10,11,12"', "instances must be numbers 1-8"),
+        "a worker log without its count": ('"log C rest 9 12"', '"log C rest 9"', "usage: log"),
+        "an inline worker verb it lacks": ("<worker> stop`", "<worker> halt`", "unknown request"),
+        "no session section to read requests from": (SESSION, "## Run", "0 requests"),
+    }
+    for name, (old, new, needle) in denials.items():
+        if text.count(old) != 1:
+            out.append((f"deny: selftest-workers.md with {name}", False, f"{old!r} is not once in the doc"))
+            continue
+        failed = [(case, why) for case, ok, why in workers_doc_cases(w, text.replace(old, new)) if not ok]
+        out.append((f"deny: selftest-workers.md with {name}", len(failed) == 1 and needle in str(failed[0][1]),
+                    repr(failed)))
+    return out
+
+
+# A `docker run` given `--phase check` leaves --out/checked, as keyhost's
+# check phase does: keyhost-docker hands it to the later phases.
+CHECKED_SH = ('w= o= phase= prev=\n'
+              'for a; do case "$prev" in -w) w=$a ;; --out) o=$a ;; --phase) phase=$a ;; esac; prev=$a; done\n'
+              'if [ "$phase" = check ]; then case "$o" in /*) ;; *) o=$w/$o ;; esac; '
+              'mkdir -p "$o" && echo SYNTHETIC > "$o/checked"; fi\n')
+
+
+# `docker image inspect` answered for the D18 oid's image alone: any other
+# subject or format is no image (TA11-9).
+IMAGE_INSPECT_SH = ('"image inspect") [ "$*" = "image inspect --format {{{{.Id}}}} kozane-dev:$KOZANE_TAG_OID" ] '
+                    '|| {{ echo "Error: No such image" >&2; exit 1; }}; echo "{image}" ;;\n')
+# No self-test worker's container on the key host: keyhost-docker refuses
+# while kozane-st exists (S11-2).
+NO_WORKER_SH = ('"container inspect") [ "$*" = "container inspect --format {{.Name}} kozane-st" ] || exit 1; '
+                'echo "Error: No such container: kozane-st" >&2; exit 1 ;;\n')
+
+
+# `docker` for D18: every call logged, \037-ended words ended by \036 (a
+# word may hold a newline: keyhost-docker's scripts); the volumes it lists
+# and makes kept in a file; a build's --iidfile written.
 D18_DOCKER = r"""#!/bin/sh
-{ for a; do printf '%s\037' "$a"; done; echo; } >> "$D18_DOCKER_LOG"
+{ for a; do printf '%s\037' "$a"; done; printf '\036'; } >> "$D18_DOCKER_LOG"
 case "$1 ${2:-}" in
 "volume ls") [ ! -f "$D18_DOCKER_VOLUMES" ] || cat "$D18_DOCKER_VOLUMES" ;;
 "volume create") echo "$3" >> "$D18_DOCKER_VOLUMES"; echo "$3" ;;
+""" + IMAGE_INSPECT_SH.format(image="$D18_IMAGE") + NO_WORKER_SH + r""""run "*)
+""" + CHECKED_SH + r""";;
 build\ *) [ -z "${D18_BUILD_FAILS:-}" ] || exit 1
 	prev=
 	for a; do [ "$prev" != --iidfile ] || printf %s "$D18_IMAGE" > "$a"; prev=$a; done ;;
@@ -600,6 +990,7 @@ class Source:
             (base / d).mkdir(parents=True)
         (base / "bin/docker").write_text(D18_DOCKER)
         (base / "bin/docker").chmod(0o755)
+        self.checkout = checkout_git(base / "bin")
         self.log, self.volumes = base / "docker.log", base / "docker.volumes"
         self.git_env = {"PATH": os.environ["PATH"], "HOME": str(base / "home"), "GIT_CONFIG_NOSYSTEM": "1",
                         "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.org",
@@ -670,7 +1061,7 @@ class Source:
                         str(self.origin / TAG_LIST)], check=True, capture_output=True)
 
     def calls(self) -> list:
-        return [line.split("\037")[:-1] for line in self.log.read_text().splitlines()] if self.log.exists() else []
+        return [c.split("\037")[:-1] for c in self.log.read_text().split("\036")[:-1]] if self.log.exists() else []
 
     def stubbed(self, argv: list, cwd, env: dict | None = None) -> tuple:
         """(exit status, output, the docker calls made) of argv under the
@@ -704,11 +1095,13 @@ class Source:
 
 
 def built(calls: list, oid: str) -> bool:
-    """`make verified`'s docker calls: the volume looked for, the old
-    container removed, the image built without the cache, the volume made."""
-    return (len(calls) == 4 and calls[0] == ["volume", "ls", "-q"] and calls[1] == ["rm", "-f", "kozane-dev"]
+    """`make verified`'s docker calls: the volumes looked for, the old
+    container removed, the image built without the cache, the registry's
+    and the tools' volumes made."""
+    return (len(calls) == 5 and calls[0] == ["volume", "ls", "-q"] and calls[1] == ["rm", "-f", "kozane-dev"]
             and calls[2][:2] == ["build", "--no-cache"] and "--iidfile" in calls[2]
-            and calls[3] == ["volume", "create", f"kozane-cargo-{oid}"])
+            and calls[3] == ["volume", "create", f"kozane-cargo-{oid}"]
+            and calls[4] == ["volume", "create", f"kozane-tools-{oid}"])
 
 
 def d18_cases(s: Source) -> list:
@@ -765,7 +1158,7 @@ def d18_cases(s: Source) -> list:
     rc, text, clone, calls = s.d18(script, "v1.0.0", s.good, dest=taken)
     out.append(("deny: D18 into a directory that exists", rc == 1 and "gets a new clone" in text and not calls
                 and not any(taken.iterdir()), text))
-    out.append(("deny: D18 into a directory that exists names what a second run needs (F208)",
+    out.append(("deny: a second D18 run's refusal names what it needs (F208)",
                 "give dest a new name (A second run, below)" in text and "**A second run.**" in DOC.read_text(), text))
 
     # F208: what a run leaves in the temporary directory, passed or not.
@@ -821,13 +1214,14 @@ def d18_docker_cases(s: Source, w: World) -> list:
     out.append(("allow: make verified removes the old container, builds --no-cache, makes the oid's volume and "
                 "prints the image ID", rc == 0 and built(calls, oid)
                 and handed == {"KOZANE_IMAGE": IMAGE, "KOZANE_TAG_OID": oid}, text + repr(calls)))
-    rc, text, calls = verified(f"oid={oid}", volumes=(f"kozane-cargo-{oid}",))
-    out.append(("deny: make verified with the oid's volume already there (T92)", rc != 0 and "already exists" in text
-                and calls == [["volume", "ls", "-q"]], text + repr(calls)))
+    for kind, name in (("cargo", "deny: make verified with the oid's cargo volume already there (T92)"),
+                       ("tools", "deny: make verified with the oid's tools volume already there (T92)")):
+        rc, text, calls = verified(f"oid={oid}", volumes=(f"kozane-{kind}-{oid}",))
+        out.append((name, rc != 0 and "already exists" in text and calls == [["volume", "ls", "-q"]], text + repr(calls)))
     out.append(("deny: make verified with the oid's volume already there names the lost image ID's command and what "
                 "a second check needs (F208)",
                 f"docker image inspect --format '{{{{.Id}}}}' kozane-dev:{oid} prints its KOZANE_IMAGE" in text
-                and f"docker volume rm kozane-cargo-{oid} first" in text, text))
+                and f"docker volume rm kozane-cargo-{oid} kozane-tools-{oid} first" in text, text))
     for name, args in (("no oid", ()), ("a tag name for the oid", ("oid=v1.0.0",))):
         rc, text, calls = verified(*args)
         out.append((f"deny: make verified with {name}", rc != 0 and "verified needs oid=" in text and not calls,
@@ -836,19 +1230,21 @@ def d18_docker_cases(s: Source, w: World) -> list:
     def keyhost(**changed):
         """keyhost-docker with what `make verified` printed, but for `changed`."""
         env = {k: v for k, v in {**handed, **changed}.items() if v is not None}
-        rc, text, calls = s.stubbed(["sh", str(ROOT / "tools/keyhost-docker"), "log-bundle", str(w.keydir),
+        s.volumes.write_text(f"kozane-cargo-{oid}\nkozane-tools-{oid}\n")
+        rc, text, calls = s.stubbed(["sh", str(s.checkout / "tools/keyhost-docker"), "log-bundle", str(w.keydir),
                                      "--out", "o"], w.here, env)
-        return rc, text, [c for c in calls if c[:1] == ["run"]]
+        return rc, text, [c for c in calls if c[:1] == ["run"] and "--user" not in c]
 
     rc, text, runs = keyhost()
-    ok = rc == 0 and len(runs) == 1
-    if ok:
-        argv = runs[0]
-        mounts = [argv[i + 1] for i, a in enumerate(argv) if a == "--mount"]
-        ok = (argv[argv.index("sh") - 1] == IMAGE and "kozane-dev:latest" not in argv
-              and [m for m in mounts if m.startswith("type=volume")]
-              == [f"type=volume,src=kozane-cargo-{oid},dst=/home/dev/.cargo/registry"])
-    out.append(("allow: keyhost-docker runs the image by its ID with the oid's volume (T78)", ok, text + repr(runs)))
+    volumes = [[argv[i + 1] for i, a in enumerate(argv) if a == "--mount" and argv[i + 1].startswith("type=volume")]
+               for argv in runs]
+    # fetch, build, then log-bundle's check, submit and finish phases.
+    ok = (rc == 0 and len(runs) == 5 and all(IMAGE in argv and "kozane-dev:latest" not in argv for argv in runs)
+          and volumes == [[f"type=volume,src=kozane-cargo-{oid},dst=/home/dev/.cargo/registry"],
+                          [f"type=volume,src=kozane-cargo-{oid},dst=/home/dev/.cargo/registry",
+                           f"type=volume,src=kozane-tools-{oid},dst=/work/build"],
+                          *[[f"type=volume,src=kozane-tools-{oid},dst=/work/build,readonly"]] * 3])
+    out.append(("allow: keyhost-docker runs the image by its ID with the oid's volumes (T78)", ok, text + repr(runs)))
     denied = {
         "KOZANE_IMAGE unset": ({"KOZANE_IMAGE": None}, "KOZANE_IMAGE must be the ID"),
         "KOZANE_IMAGE kozane-dev:latest": ({"KOZANE_IMAGE": "kozane-dev:latest"}, "KOZANE_IMAGE must be the ID"),
@@ -870,7 +1266,7 @@ def main() -> int:
         source = Source(pathlib.Path(d) / "d18")
         bad, count, broken = 0, 0, False
         for group, args in ((cases, (world,)), (d18_cases, (source,)), (d18_docker_cases, (source, world)),
-                            (operations_cases, (world,))):
+                            (operations_cases, (world,)), (workers_cases, (world,))):
             # A group that raises, or a helper of it that exits, is its own
             # FAIL line: the groups before and after it still report, and
             # the count line is withheld, so the manifest sees the cases

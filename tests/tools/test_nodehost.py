@@ -139,7 +139,7 @@ class World:
         t = self.tree
         for rel in ("tools/nodehost", "tools/handoff.py", "tools/pin.py", "tools/hostspec.py", "config/gateway.toml",
                     "crates/sigsum-wire/policy/sigsum-generic-2025-1.policy", "tools/release.py", "tools/measure.py",
-                    "crates/limits/src/lib.rs", "crates/release-seq/src/lib.rs"):
+                    "tools/safecopy.py", "crates/limits/src/lib.rs", "crates/release-seq/src/lib.rs"):
             (t / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / rel, t / rel)
         (t / "tools/ct_record.py").write_text(CT_RECORD)
@@ -662,6 +662,23 @@ def retire_cases(w: World) -> list:
     deny("no counted rebuild match", nd, root, "with a counted rebuild match")
     GF.export(status, w.owner, releases=matched(OLD_COMMIT))
     deny("a match for another commit only", nd, root, "with a counted rebuild match")
+    # S10-5: one release of the commit matched, another of it disputed.
+    GF.export(status, w.owner, releases={**matched(), "ab" * 32: {"manifest_sha256": "ef" * 32, "commit": NEW_COMMIT,
+                                                                  "time": 1, "match": "mismatch"}})
+    before = GF.snapshot(nd)
+    rc, text = retire(w, nd, root, status)
+    out.append(("retire-package deny S10-5: a standing rebuild mismatch beside a counted match: refused, NODEDIR "
+                "byte-identical", rc == 1 and "a standing rebuild mismatch for release" in text
+                and GF.snapshot(nd) == before, text))
+    # TA11-5: the allow beside it: a mismatch standing for another commit
+    # does not keep the current commit's package from retiring.
+    nd2, root2 = retire_world(w, "r-other")
+    GF.export(status, w.owner, releases={**matched(), "ab" * 32: {"manifest_sha256": "ef" * 32, "commit": OLD_COMMIT,
+                                                                  "time": 1, "match": "mismatch"}})
+    rc, text = retire(w, nd2, root2, status)
+    out.append(("retire-package allow TA11-5: a standing rebuild mismatch for another commit beside a counted match "
+                "for the current one retires", rc == 0 and not (nd2 / "pkg.old").exists()
+                and not (nd2 / "pkg-public.old").exists(), text))
     GF.export(status, w.owner, releases=matched(), namespace="kozane-tags")
     deny("an export signed under another namespace", nd, root, "is not signed by")
     GF.export(status, w.test_signer, releases=matched())
@@ -679,12 +696,22 @@ def retire_cases(w: World) -> list:
         (nd / d).mkdir(exist_ok=True)
     (nd / "pkg-public.old/commit").write_text(OLD_COMMIT + "\n")
 
+    # F10-6: what a write cut before its rename left.
+    (nd / "status-seen.new").write_text("time=")
     rc, text = retire(w, nd, root, status)
     out.append((f"retire-package allow: release_seq {TREE_SEQ} with a counted match removes pkg.old and "
                 "pkg-public.old, keeps N+1's",
                 rc == 0 and not (nd / "pkg.old").exists() and not (nd / "pkg-public.old").exists()
                 and (nd / "pkg/published.img").exists() and (nd / "pkg-public/commit").read_text() == NEW_COMMIT + "\n"
                 and (nd / "status-seen").read_text() == "time=100\n", text))
+    out.append(("retire-package allow F10-6: status-seen is written whole through status-seen.new, a cut write's "
+                "leftover replaced and gone",
+                rc == 0 and (nd / "status-seen").read_text() == "time=100\n" and not (nd / "status-seen.new").exists(),
+                text))
+    (nd / "pkg.old").mkdir()
+    rc, text = retire(w, nd, root, status)
+    out.append(("retire-package allow F10-6: a rerun with the export last taken retires again",
+                rc == 0 and not (nd / "pkg.old").exists() and (nd / "status-seen").read_text() == "time=100\n", text))
     (nd / "pkg.old").mkdir()
     GF.export(status, w.owner, releases=matched(), time=99)
     deny("an export older than the last one taken (T54)", nd, root, "older than the export of 100")

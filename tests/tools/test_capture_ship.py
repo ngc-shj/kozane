@@ -485,8 +485,12 @@ def review_cases(base: pathlib.Path) -> list:
     good = {"gateway": "gw1", "island": "192.0.2.13", "island_port": "22", "hop_user": "kozane-hop",
             "inbox_user": "kozane-inbox", "inbox_port": "3843"}
     for key, value, needle in (
-            ("island", "192.0.2.13;id", "island '192.0.2.13;id' is not an address or host name"),
-            ("island", "fe80::1%eth0", "island 'fe80::1%eth0' is not an address or host name"),
+            ("island", "192.0.2.13;id", "island '192.0.2.13;id' is not an IP address"),
+            ("island", "fe80::1%eth0", "island 'fe80::1%eth0' is not an IP address"),
+            # T14-7: no host name; its sandbox has no AF_UNIX to resolve one.
+            ("island", "ul9c-island.example", "island 'ul9c-island.example' is not an IP address (the shipper's "
+             "sandbox resolves no host name)"),
+            ("island", "", "island: value is empty"),
             ("hop_user", "hop$(id)", "hop_user 'hop$(id)' is not a user name"),
             ("inbox_user", "-oProxyCommand=id", "inbox_user '-oProxyCommand=id' is not a user name"),
             ("island_port", "22;id", "island_port '22;id' is not a port"),
@@ -503,7 +507,7 @@ def review_cases(base: pathlib.Path) -> list:
     h.put("etc/kozane/ship.conf", "".join(f"{k}={v}\n" for k, v in {**good, "island": "2001:db8::13"}.items()).encode())
     rc, text = h.ship()
     argv = " ".join(json.loads((h.base / "ssh-argv.json").read_text())) if (h.base / "ssh-argv.json").exists() else ""
-    out.append(("ship allow S8: an unscoped IPv6 island and a host-name-shaped one reach ssh",
+    out.append(("ship allow S8: an unscoped IPv6 island reaches ssh",
                 rc == 0 and "kozane-hop@2001:db8::13" in argv, text + argv))
 
     # S8: the answer is bounded.
@@ -596,7 +600,12 @@ def review2_cases(base: pathlib.Path) -> list:
     rc, text = h.ship("skip-generation", "3", "--reason", "why")
     out.append(("skip-generation F202: with some of the generation acknowledged the monitor reads on after it",
                 rc == 0 and "The monitor reads generation 4 after an unfinished 3" in text
-                and "drop-spool" not in text, text))
+                and "--from-entry" not in text, text))
+    out.append(("skip-generation F-9b-1: an unfinished generation names `failed` at the join and the read position "
+                "past generation 4's header",
+                "its run reports `failed` (audit-verify's sequence hole at the join)" in text
+                and f"`sigsum-monitor drop-spool GATEWAY --to 4:{len(f'kozane-vm: generation gen=4 nonce={N4}')+1} "
+                    "--reason TEXT`" in text and "`reanchor` at a later boot" in text, text))
     # F303: some of generation 3 acknowledged, generation 4 gone with its sidecar.
     h = Host(base, "skip-two")
     N5 = "5" * 32
@@ -909,6 +918,22 @@ def prefix_cases(base: pathlib.Path) -> list:
         out.append((f"ship prefix deny: {name}: run and status refused, nothing sent, the state untouched",
                     all(rc == 1 and needle in text for rc, text in results) and h.segments() == []
                     and GF.snapshot(h.seam_root) == before, results[0][1] + results[1][1]))
+
+    # S9b-1: the prefix reaches ssh's shell-run ProxyCommand, so hostspec's
+    # gate refuses a shell character before anything under it is read.
+    for prefix in ("/opt/kozane-rehearsal", "/opt/kozane-rehearsal-2"):
+        h = prefix_host(base, f"prefix-chars-{prefix[-1]}", prefix)
+        rc, text = h.ship()
+        out.append((f"ship prefix allow: {prefix} passes the charset",
+                    rc == 0 and [body for _, body in h.segments()] == [b"prefix line\n"], text))
+    for name, prefix in (("a ;", "/opt/kozane-rehearsal;x"), ("a %", "/opt/kozane-rehearsal%x")):
+        h = prefix_host(base, f"prefix-char-{name[-1]}", prefix)
+        before = GF.snapshot(h.seam_root)
+        rc, text = h.ship()
+        out.append((f"ship prefix deny: {name} in the last component: refused before any read or ssh, naming it",
+                    rc == 1 and f"{prefix!r} has a character outside [A-Za-z0-9._/-]" in text
+                    and h.segments() == [] and not (h.base / "ssh-argv.json").exists()
+                    and GF.snapshot(h.seam_root) == before, text))
 
     # The hook is main()'s to arm, from --root/--trusted-uid alone: a seam
     # rooted at a prefix (what --prefix makes as root, and rehearse-deploy's

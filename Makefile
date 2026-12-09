@@ -578,6 +578,7 @@ firmware: $(firmware) $(firmware_measure)
 
 # M5 plan C13: hybrid-signed releases with dev keys (residual RM5-1).
 #   make release-keys KEYS=<new dir outside the repo and cache volumes>
+#   make launcher-record   (where no key is)
 #   make release KEYS=<dir> PKG=<package OUT> OUT=<new dir>
 #   make release-attach PUB=<keys dir> REL=<release dir> PROOF=<sigsum-submit's proof>
 #   make release-verify PUB=<keys dir> REL=<release dir> [ENVELOPE=<file> KIND=key|pq|tls]
@@ -599,7 +600,19 @@ release-seams:
 release-keys: release-tool
 	test -n "$(KEYS)" || { echo "release-keys: set KEYS=<dir>"; exit 1; }
 	$(release_bin) keygen --dir $(KEYS) --forbid $(CURDIR) --forbid $(HOME)/.cargo/registry
-release: release-tool host-launcher
+# M11 D18 split: the launcher is built and run (its build info) only where
+# no key is, by `make launcher-record`; `release`, which holds the keys,
+# builds nothing of it and never runs it: it signs the launcher and record
+# that step left (tools/keyhost-docker runs the two in separate containers).
+# S11-5: launcher-record writes both into the new directory launcher_dir
+# (release.py's LAUNCHER_DIR), and release takes them from there by
+# default, through no link at any level, never from the build's target.
+launcher_dir := $(BUILD)/host/launcher
+.PHONY: launcher-record
+launcher-record: host-launcher
+	rm -rf $(launcher_dir)
+	python3 tools/release.py launcher-record --dir $(launcher_dir)
+release: release-tool
 	test -n "$(KEYS)" -a -n "$(PKG)" -a -n "$(OUT)" || { echo "release: set KEYS= PKG= OUT="; exit 1; }
 	python3 tools/release.py make --keys $(KEYS) --pkg $(PKG) --out $(OUT)
 release-attach: release-tool

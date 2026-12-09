@@ -337,18 +337,27 @@ sys.exit(1 if os.environ.get("HS_VERIFY_FAIL") or (os.environ.get("HS_VERIFY_ENV
 
 # The policy tool: `verify --slot F` over a SYNTHETIC slot file
 # (`version=`, `prev=`, `body=` lines; `refused` anywhere refuses), printing
-# what the real tool prints (M11 plan F69).
+# what the real tool prints (M11 plan F69). A `reject` line in --fleet's
+# file, or a `reject` file in --keys-pub's directory, refuses too; with
+# HS_POLICY_LOG each verify's flags are logged, paths by their basename.
 POLICY_TOOL = r'''#!/usr/bin/env python3
-import sys
+import os, sys
 a = sys.argv[1:]
 if a == ["--build-info"]:
     print(__SEAMS__)
 elif a == ["--genesis-pin"]:
     print(__PIN__)
 elif a[:1] == ["verify"] and "--slot" in a:
+    if os.environ.get("HS_POLICY_LOG"):
+        with open(os.environ["HS_POLICY_LOG"], "a") as f:
+            f.write(" ".join(os.path.basename(x) for x in a) + "\n")
     text = open(a[a.index("--slot") + 1]).read()
     if "refused" in text:
         sys.exit("policy: verify: the slot is refused (as told)")
+    if "--fleet" in a and "reject" in open(a[a.index("--fleet") + 1]).read().splitlines():
+        sys.exit("policy: verify: the fleet's node rejects the slot (as told)")
+    if os.path.exists(os.path.join(a[a.index("--keys-pub") + 1], "reject")):
+        sys.exit("policy: verify: the slot's signatures do not verify under --keys-pub (as told)")
     f = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
     print(f"policy: both signatures verify; version={f['version']} min_release=0 peer_count=1")
     print("policy: the Sigsum proof verifies; log=0 size=1 root=00")
@@ -530,10 +539,16 @@ class World:
         return {**{k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "HS_"))},
                 "PATH": f"{self.bin}:{os.environ['PATH']}", **extra}
 
-    def setup(self, *args, stdin: bytes = None, commit: str = None, **env) -> tuple:
-        r = subprocess.run([sys.executable, "-B", str(self.tree / "tools/host-setup"), *map(str, args),
-                            "--expect-commit", commit or self.commit, "--root", str(self.root),
-                            "--trusted-uid", str(os.getuid())], input=stdin, capture_output=True, env=self.env(**env))
+    def setup(self, *args, stdin: bytes = None, commit: str = None, timeout: float = None, **env) -> tuple:
+        """host-setup's exit and output; past `timeout`, 124 and a note (a
+        read that blocks is a finding, not a hung suite)."""
+        try:
+            r = subprocess.run([sys.executable, "-B", str(self.tree / "tools/host-setup"), *map(str, args),
+                                "--expect-commit", commit or self.commit, "--root", str(self.root),
+                                "--trusted-uid", str(os.getuid())], input=stdin, capture_output=True,
+                               env=self.env(**env), timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return 124, f"host-setup did not finish within {timeout} s"
         return r.returncode, (r.stdout + r.stderr).decode(errors="replace")
 
     def check(self, phase: str, *args) -> tuple:
@@ -915,6 +930,7 @@ def case_teardown(base) -> list:
     out = []
     w = fresh(base, "teardown")
     m = w.base / "m"
+    stamp = w.tree / "build/host-setup/commit"
     for name, text, confirm, needle in (
             ("confirm mismatch", "prefix /srv/kozane-rehearsal\n", "/srv/other", "--confirm says /srv/other"),
             ("prefix /", "prefix /\n", "/", "touches the production path /"),
@@ -928,7 +944,8 @@ def case_teardown(base) -> list:
         m.chmod(0o644)
         (w.root / "srv/kozane-rehearsal").mkdir(parents=True, exist_ok=True)
         rc, got = w.setup("teardown-rehearsal", m, "--confirm", confirm)
-        out.append((f"teardown deny: {name}", rc == 1 and needle in got and (w.root / "srv/kozane-rehearsal").exists(), got))
+        out.append((f"teardown deny: {name}", rc == 1 and needle in got and (w.root / "srv/kozane-rehearsal").exists()
+                    and stamp.exists(), got))
 
     # S1, T8: rehearse-deploy's own manifest (its Manifest class, its unit
     # names: transient units, no unit file) tears down; host-check clean ok.
@@ -948,6 +965,11 @@ def case_teardown(base) -> list:
                 rc == 0 and not prefix.exists() and not (w.tree / "build/rehearsal").exists()
                 and f"systemctl stop {rd.SWTPM_UNIT}" in w.calls() and f"systemctl stop {rd.VM_UNIT}" in w.calls()
                 and rc2 == 0 and "FAIL" not in check, got + check))
+    rc3, prod = w.setup("provision", "clear", w.nodedir, "--expect-pin", w.pin_file)
+    out.append(("teardown allow RD-1: build/host-setup/commit removed, so production refuses until `host-setup build`",
+                rc == 0 and not stamp.exists() and rc3 == 1 and f"{stamp} is missing; run `host-setup build`" in prod,
+                got + prod))
+    stamp.write_text(w.commit + "\n")
 
     # Each deny: nothing stopped or removed; what the item names is intact.
     def staged(name: str, *, add=(), raw: str = "") -> pathlib.Path:
@@ -963,7 +985,7 @@ def case_teardown(base) -> list:
 
     def refused(mf, needle: str, *keep: pathlib.Path) -> tuple:
         rc, got = w.setup("teardown-rehearsal", mf, "--confirm", "/srv/kozane-rehearsal")
-        ok = (rc == 1 and needle in got and prefix.exists() and all(k.exists() for k in keep)
+        ok = (rc == 1 and needle in got and prefix.exists() and all(k.exists() for k in (*keep, stamp))
               and not any(c.startswith("systemctl stop") for c in w.calls()))
         return ok, got
 
@@ -1435,7 +1457,20 @@ def case_generations(base) -> list:
            rows, {k: v for k, v in rows.items() if k != "console.log"}, "removing /var/log/kozane/console.log")
     rows = two_rotations(header(2), 2)
     reseed("row 4: a header-only console.log is removed",
-           rows, {k: v for k, v in rows.items() if k != "console.log"}, "(empty or header only)")
+           rows, {k: v for k, v in rows.items() if k != "console.log"}, "(empty, header only or a torn header)")
+    # F-9b-2: a power cut inside the header's write, before its fsync,
+    # leaves a strict prefix of it without the newline.
+    for name, cut in (("inside its text", 12), ("inside its nonce", 40), ("all but its newline", -1)):
+        rows = two_rotations(header(2)[:cut], 2)
+        reseed(f"F-9b-2: a console.log torn {name} is removed",
+               rows, {k: v for k, v in rows.items() if k != "console.log"}, "a torn header)")
+    for name, log in (("another generation's", header(5)[:30]), ("a non-hex nonce byte", header(2)[:40] + b"x"),
+                      ("a newline inside it", header(2)[:20] + b"\n"),
+                      ("another generation's past its nonce= (TA10-4)", header(5)[:40]),
+                      ("33 nonce digits (TA10-4)", header(2)[:-1] + b"0")):
+        rows = two_rotations(log, 2)
+        reseed(f"F-9b-2 deny: a header prefix with {name} is refused, nothing changed",
+               rows, None, "no header naming generation 2")
     rows = two_rotations(header(2) + b"data\n", 2)
     reseed("row 6: data whose sidecar was deleted gets it from its header; the counter follows",
            rows, {**rows, "console.side.2": side(2), "console.gen": b"gen=3\n"}, "sidecar 2 from its header")
@@ -1851,9 +1886,13 @@ def slot_bytes(w: World, prefix: str = "") -> tuple:
     return tuple(w.p(f"{node}/{n}").read_bytes() for n in H.SLOTS)
 
 
-def write_slot(w: World, file, status, prefix: str = "", **env) -> tuple:
+def write_slot(w: World, file, status, prefix: str = "", timeout: float = None, pin="", **env) -> tuple:
+    """Production's write-slot takes the world's pin file unless `pin` is
+    another one, or None for none."""
+    pin = w.pin_file if pin == "" and not prefix else pin
     return w.setup("write-slot", file, "--status", status, "--fleet", w.base / "fleet.toml", "--keys-pub",
-                   w.base / "keys-pub", *(["--prefix", prefix] if prefix else []), **env)
+                   w.base / "keys-pub", *(["--prefix", prefix] if prefix else []),
+                   *(["--expect-pin", pin] if pin else []), timeout=timeout, **env)
 
 
 def trust_cases(w: World) -> list:
@@ -1917,6 +1956,16 @@ def trust_cases(w: World) -> list:
         GF.export(w.base / "t5.json", w.signer)
         return swapped(w.base / name, lambda p, aside: p.mkdir())
 
+    # T10-7: the export and its signature are opened without following a
+    # link and without blocking on a FIFO.
+    def linked(name: str):
+        GF.export(w.base / "t5.json", w.signer)
+        return swapped(w.base / name, lambda p, aside: p.symlink_to(aside))
+
+    def fifo(name: str):
+        GF.export(w.base / "t5.json", w.signer)
+        return swapped(w.base / name, lambda p, aside: os.mkfifo(p))
+
     current = w.p(f"{H.NODE}/slot-a.bin")
     for name, fault, status, needle in (
             ("a group-writable allowed_signers", lambda: mode(signers, 0o664), None,
@@ -1938,6 +1987,10 @@ def trust_cases(w: World) -> list:
             ("an export signature that is a directory", lambda: not_regular("t5.json.sig"), "t5.json",
              "t5.json.sig is not a regular file"),
             ("an export past STATUS_MAX", big, "t5.json", f"t5.json is larger than {H.STATUS_MAX} bytes"),
+            ("an export that is a link", lambda: linked("t5.json"), "t5.json",
+             "t5.json: Too many levels of symbolic links"),
+            ("an export signature that is a FIFO", lambda: fifo("t5.json.sig"), "t5.json",
+             "t5.json.sig is not a regular file"),
             ("a signed export whose last acceptance names no slot", lambda: exported(slot=None), "t5.json",
              "is not a monitor status export: gateway gw1's last acceptance is malformed"),
             ("a signed export whose version is a string", lambda: exported(version="4"), "t5.json",
@@ -1961,7 +2014,7 @@ def trust_cases(w: World) -> list:
         before = slot_bytes(w)
         w.log.unlink(missing_ok=True)
         try:
-            rc, text = write_slot(w, w.base / "new.bin", w.base / (status or "status.json"))
+            rc, text = write_slot(w, w.base / "new.bin", w.base / (status or "status.json"), timeout=120)
             after = slot_bytes(w)
         finally:
             undo()
@@ -2059,11 +2112,15 @@ def case_write_slot(base) -> list:
     (T54), and refuses every mismatch with both slots unchanged (T73)."""
     out = []
     w = slot_world(base, "ws-a")
-    rc, text = write_slot(w, w.base / "new.bin", w.base / "status.json")
+    rc, text = write_slot(w, w.base / "new.bin", w.base / "status.json", HS_POLICY_LOG=str(w.base / "policy.log"))
     a, b = slot_bytes(w)
     out.append(("write-slot allow: an export showing slot A writes B, then restarts kozane-vm.service",
                 rc == 0 and a == slot(4, "11" * 32, A_BODY) and b == slot(5, A_BODY, "cc" * 32)
                 and f"systemctl restart {H.UNIT}" in w.calls(), text))
+    verified = (w.base / "policy.log").read_text().splitlines() if (w.base / "policy.log").exists() else []
+    out.append(("write-slot allow T10-1: the file is verified under --keys-pub and --fleet, the current slot under "
+                "--keys-pub alone", verified == ["verify --keys-pub keys-pub --slot slot.bin --fleet fleet.toml",
+                                                 "verify --keys-pub keys-pub --slot current.bin"], repr(verified)))
     w = slot_world(base, "ws-b")
     GF.export(w.base / "status.json", w.signer, slot="B", version=3)
     (w.base / "new.bin").write_bytes(slot(4, B_BODY, "dd" * 32))
@@ -2091,9 +2148,56 @@ def case_write_slot(base) -> list:
         out.append((f"write-slot deny: {name}: refused, both slots unchanged, nothing restarted",
                     rc == 1 and needle in text and slot_bytes(w) == before
                     and not any(c.startswith("systemctl restart") for c in w.calls()), text))
+    # T10-1: the file is verified under the operator's --fleet and
+    # --keys-pub, each fault put back after its refusal.
+    before = slot_bytes(w)
+    (w.base / "fleet.toml").write_text("SYNTHETIC fleet\nreject\n")
+    w.log.unlink(missing_ok=True)
+    rc, text = write_slot(w, w.base / "new.bin", w.base / "status.json")
+    (w.base / "fleet.toml").write_text("SYNTHETIC fleet\n")
+    out.append(("write-slot deny T10-1: a fleet whose node rejects the slot: refused, both slots unchanged, "
+                "nothing restarted",
+                rc == 1 and "the fleet's node rejects the slot" in text and slot_bytes(w) == before
+                and not any(c.startswith("systemctl restart") for c in w.calls()), text))
+    (w.base / "keys-pub/reject").write_text("SYNTHETIC\n")
+    w.log.unlink(missing_ok=True)
+    rc, text = write_slot(w, w.base / "new.bin", w.base / "status.json")
+    (w.base / "keys-pub/reject").unlink()
+    out.append(("write-slot deny T10-1: keys-pub under which the slot does not verify: refused, both slots "
+                "unchanged, nothing restarted",
+                rc == 1 and "do not verify under --keys-pub" in text and slot_bytes(w) == before
+                and not any(c.startswith("systemctl restart") for c in w.calls()), text))
+    # RD-1: the shipped policy build carries the fleet's roster pin, not the
+    # throwaway one a rehearsal rebuilt it with.
+    other_pin = w.base / "other-pin"
+    other_pin.write_text("00" * 32 + "\n")
+    for name, pin, needle in (("no --expect-pin", None, "write-slot needs --expect-pin F"),
+                              ("a policy build pinned to another roster", other_pin, f"pins {PIN}, {other_pin} says")):
+        before = slot_bytes(w)
+        w.log.unlink(missing_ok=True)
+        rc, text = write_slot(w, w.base / "new.bin", w.base / "status.json", pin=pin)
+        out.append((f"write-slot deny RD-1: {name}: refused, both slots unchanged, nothing restarted",
+                    rc == 1 and needle in text and slot_bytes(w) == before
+                    and not any(c.startswith("systemctl restart") for c in w.calls()), text))
     out += trust_cases(w)
     rc, text = write_slot(w, w.base / "new.bin", w.base / "status.json")
     out.append(("write-slot allow: the correct write on the same host (the denies' pair)", rc == 0, text))
+    # S10-4: the export last taken again is a retry of that write and
+    # nothing else.
+    w.log.unlink(missing_ok=True)
+    rc, text = write_slot(w, w.base / "new.bin", w.base / "status.json")
+    out.append(("write-slot allow S10-4: a retry with the export last taken, the slot already holding the file, "
+                "writes the same bytes and restarts",
+                rc == 0 and slot_bytes(w)[1] == slot(5, A_BODY, "cc" * 32)
+                and f"systemctl restart {H.UNIT}" in w.calls(), text))
+    (w.base / "other.bin").write_bytes(slot(5, A_BODY, "dd" * 32))
+    before = slot_bytes(w)
+    w.log.unlink(missing_ok=True)
+    rc, text = write_slot(w, w.base / "other.bin", w.base / "status.json")
+    out.append(("write-slot deny S10-4: the export last taken with another file for the slot it wrote: refused, "
+                "both slots unchanged, nothing restarted",
+                rc == 1 and "no newer than the last one this host took" in text and slot_bytes(w) == before
+                and not any(c.startswith("systemctl restart") for c in w.calls()), text))
     GF.export(w.base / "stale.json", w.signer, time=99, version=5, slot="B")
     (w.base / "stale.bin").write_bytes(slot(6, "cc" * 32, "ff" * 32))
     before = slot_bytes(w)
@@ -2230,7 +2334,7 @@ def case_install_ship(base) -> list:
     w = fresh(base, "ship-scoped")
     rc, text = ship(w, address="fe80::1%eth0")
     out.append(("install-ship deny S8: a scoped address (`%` is a ProxyCommand token), nothing written",
-                rc == 1 and "--island 'fe80::1%eth0' is not an address or host name" in text and nothing_written(w), text))
+                rc == 1 and "--island 'fe80::1%eth0' is not an IP address" in text and nothing_written(w), text))
     w = fresh(base, "ship-v6")
     rc, text = ship(w, address="2001:DB8::13")
     out.append(("install-ship allow S8: an unscoped address is written in its canonical form",
@@ -2272,8 +2376,8 @@ def case_install_ship(base) -> list:
 
     # Review 1 T5: each name install-ship writes into ssh's argv.
     for flag, value, needle in (
-            ("--island", "bad_host", "--island 'bad_host' is not an address or host name"),
-            ("--island", "host;id", "--island 'host;id' is not an address or host name"),
+            ("--island", "bad_host", "--island 'bad_host' is not an IP address"),
+            ("--island", "host;id", "--island 'host;id' is not an IP address"),
             ("--hop-user", "Root", "--hop-user 'Root' is not a user name"),
             ("--inbox-user", "9inbox", "--inbox-user '9inbox' is not a user name"),
             ("--island-port", "0", "--island-port '0' is not a port"),
@@ -2288,10 +2392,14 @@ def case_install_ship(base) -> list:
         rc, text = w.setup("install-ship", *(x for kv in args.items() for x in kv))
         out.append((f"install-ship deny T5: {flag} {value}: refused, nothing written",
                     rc == 1 and needle in text and nothing_written(w), text))
-    w = fresh(base, "ship-name-host")
-    rc, text = ship(w, address="ul9c-island.example")
-    out.append(("install-ship allow T5: a host name is written as given",
-                rc == 0 and "island=ul9c-island.example\n" in w.p(H.SHIP_CONF).read_text(), text))
+    # T14-7: the shipper's sandbox has no AF_UNIX, and a resolver may need
+    # one: the island is an address, never a name.
+    for name, address in (("a host name", "ul9c-island.example"), ("an empty --island", "")):
+        w = fresh(base, f"ship-name-{len(out)}")
+        rc, text = ship(w, address=address)
+        out.append((f"install-ship deny T14-7: {name} is refused, naming the address to give; nothing written",
+                    rc == 1 and f"--island {address!r} is not an IP address: give the island's address, not a host "
+                    "name" in text and nothing_written(w), text))
 
     w = fresh(base, "ship-dry")
     snap = snapshot(w.root)
@@ -2346,7 +2454,7 @@ def case_install_ship(base) -> list:
                 "--prefix on the prefix's paths; no timer, nothing enabled or started",
                 rc == 0 and os.listdir(w.p(H.RUNTIME_UNIT_DIR)) == ["kozane-rehearsal-capture-ship.service"]
                 and f"ExecStart=/usr/bin/python3 -I {P}/usr/local/lib/kozane/ship/tools/capture-ship run --prefix {P}\n" in unit
-                and f"ReadWritePaths={P}/var/log/kozane {P}/var/lib/kozane/ship\n" in unit
+                and f"ReadWritePaths={P}/var/log/kozane\n" in unit and f"BindPaths={P}/var/lib/kozane/ship\n" in unit
                 and "ProtectSystem=strict\n" in unit and "CapabilityBoundingSet=\n" in unit
                 and [c for c in w.calls() if c.startswith("systemctl")] == ["systemctl daemon-reload"]
                 and not any("timer" in c for c in w.calls()), unit + "\n".join(w.calls())))
@@ -2368,7 +2476,7 @@ def case_install_ship(base) -> list:
     for name, prefix, needle in (
             ("a prefix no rehearsal makes", "/srv/other", "its last component must start with kozane-rehearsal"),
             ("a prefix systemd would read as more than a path", "/srv/kozane-rehearsal %h",
-             "cannot be written into a unit")):
+             "'/srv/kozane-rehearsal %h' has a character outside [A-Za-z0-9._/-]")):
         w = prefix_world(base, f"ship-prefix-{prefix.split('/')[-1].replace(' ', '-').replace('%', '')}")
         GF.place_launcher(w.root, GF.launcher(), prefix=prefix)
         before = snapshot(w.root)
@@ -2376,6 +2484,14 @@ def case_install_ship(base) -> list:
         out.append((f"install-ship prefix deny: {name} ({prefix}): refused, nothing written",
                     rc == 1 and needle in text and snapshot(w.root) == before
                     and not any(c.startswith(("ssh-keygen", "systemctl")) for c in w.calls()), text))
+    # hostspec's gate refuses that prefix first; the unit's own check
+    # stays for any caller that reaches it past another gate.
+    try:
+        got = host_setup().rehearsal_ship_unit("/srv/kozane-rehearsal %h").decode()
+    except host_setup().Refused as e:
+        got = str(e)
+    out.append(("install-ship prefix deny: the unit refuses a prefix systemd would read as more than a path",
+                "cannot be written into a unit" in got, got))
 
     w = fresh(base, "ship-prod-bytes")
     rc, text = ship(w)
@@ -2384,11 +2500,65 @@ def case_install_ship(base) -> list:
                 rc == 0 and w.p("/etc/systemd/system/kozane-capture-ship.service").read_text() == PRODUCTION_SHIP_UNIT
                 and not w.p(H.RUNTIME_UNIT_DIR).exists() and not w.p(P).exists()
                 and text.rstrip().endswith("host-setup: install-ship done"), text))
+    # S10-2: the sandbox, line by line, in the unit installed and in the
+    # rehearsal's (both are ship_unit's).
+    units = (w.p("/etc/systemd/system/kozane-capture-ship.service").read_text().splitlines(),
+             host_setup().rehearsal_ship_unit(P).decode().splitlines())
+    for name in ("install-ship unit S10-2: PrivateDevices=yes in production's and the rehearsal's",
+                 "install-ship unit S10-2: ProtectKernelTunables=yes in production's and the rehearsal's",
+                 "install-ship unit S10-2: ProtectKernelModules=yes in production's and the rehearsal's",
+                 "install-ship unit S10-2: ProtectKernelLogs=yes in production's and the rehearsal's",
+                 "install-ship unit S10-2: ProtectControlGroups=yes in production's and the rehearsal's",
+                 "install-ship unit S10-2: ProtectClock=yes in production's and the rehearsal's",
+                 "install-ship unit S10-2: RestrictNamespaces=yes in production's and the rehearsal's",
+                 "install-ship unit S10-2: RestrictSUIDSGID=yes in production's and the rehearsal's",
+                 "install-ship unit S10-2: LockPersonality=yes in production's and the rehearsal's",
+                 "install-ship unit S10-2: SystemCallFilter=@system-service in production's and the rehearsal's",
+                 "install-ship unit S11-3: InaccessiblePaths=/etc/ssh /etc/shadow /etc/gshadow in production's and the "
+                 "rehearsal's",
+                 "install-ship unit S11-3: SystemCallArchitectures=native in production's and the rehearsal's"):
+        line = name.split(": ")[1].split(" in production's")[0]
+        out.append((name, all(lines.count(line) == 1 for lines in units), "\n".join(units[1])))
+    # S12-1: uid 0 with no capability still reads every root 0600 file, so
+    # what the shipper sees of Kozane's is an allow-list, in each unit.
+    prod, rehearsal = units
+    for name, want in (
+            ("install-ship unit S12-1: /etc/kozane and /var/lib/kozane are empty read-only tmpfs in production's",
+             (prod, "TemporaryFileSystem=/etc/kozane:ro /var/lib/kozane:ro")),
+            ("install-ship unit S12-1: production's and the prefix's /etc/kozane and /var/lib/kozane are empty "
+             "read-only tmpfs in the rehearsal's",
+             (rehearsal, f"TemporaryFileSystem=/etc/kozane:ro /var/lib/kozane:ro {P}/etc/kozane:ro "
+                         f"{P}/var/lib/kozane:ro")),
+            ("install-ship unit S12-1: only ship.conf and ship/ are bound read-only in production's",
+             (prod, "BindReadOnlyPaths=/etc/kozane/ship.conf /etc/kozane/ship")),
+            ("install-ship unit S12-1: only the prefix's ship.conf and ship/ are bound read-only in the rehearsal's",
+             (rehearsal, f"BindReadOnlyPaths={P}/etc/kozane/ship.conf {P}/etc/kozane/ship")),
+            ("install-ship unit S12-1: only the state's directory is bound writable in production's",
+             (prod, "BindPaths=/var/lib/kozane/ship")),
+            ("install-ship unit S12-1: only the console logs are ReadWritePaths in production's",
+             (prod, "ReadWritePaths=/var/log/kozane")),
+            ("install-ship unit S12-1: production's console logs are out of the rehearsal's reach",
+             (rehearsal, "InaccessiblePaths=-/var/log/kozane")),
+            ("install-ship unit S12-1: RestrictAddressFamilies=AF_INET AF_INET6 in production's",
+             (prod, "RestrictAddressFamilies=AF_INET AF_INET6")),
+            ("install-ship unit S12-1: RestrictAddressFamilies=AF_INET AF_INET6 in the rehearsal's",
+             (rehearsal, "RestrictAddressFamilies=AF_INET AF_INET6"))):
+        lines, line = want
+        out.append((name, lines.count(line) == 1, "\n".join(lines)))
+    out.append(("install-ship unit S12-1: no AF_UNIX in production's or the rehearsal's (no D-Bus, no docker.sock)",
+                not any("AF_UNIX" in line for lines in units for line in lines), "\n".join(units[1])))
+    reach = ("BindReadOnlyPaths=", "BindPaths=", "ReadWritePaths=", "ReadOnlyPaths=")
+    for name, lines, top in (("production's", prod, ""), ("the rehearsal's", rehearsal, P)):
+        key = pathlib.PurePosixPath(f"{top}{H.SWTPM_KEY}")
+        bound = [pathlib.PurePosixPath(w.lstrip("-")) for line in lines if line.startswith(reach)
+                 for w in line.split("=", 1)[1].split()]
+        out.append((f"install-ship unit S12-1: neither swtpm.key nor a directory above it is bound in {name}",
+                    bound != [] and not any(b == key or b in key.parents for b in bound), "\n".join(lines)))
     return out
 
 
-# install-ship's service as M11 slice 1 shipped it, whole: a prefix's
-# variant must never change it.
+# install-ship's service, whole (M11 slice 1, its sandbox widened by
+# review S10-2): a prefix's variant must never change it.
 PRODUCTION_SHIP_UNIT = """[Unit]
 Description=Kozane console log shipper (M11 plan D4)
 Wants=network-online.target
@@ -2398,12 +2568,27 @@ After=network-online.target
 Type=oneshot
 ExecStart=/usr/bin/python3 -I /usr/local/lib/kozane/ship/tools/capture-ship run
 ProtectSystem=strict
-ReadWritePaths=/var/log/kozane /var/lib/kozane/ship
+TemporaryFileSystem=/etc/kozane:ro /var/lib/kozane:ro
+BindReadOnlyPaths=/etc/kozane/ship.conf /etc/kozane/ship
+BindPaths=/var/lib/kozane/ship
+ReadWritePaths=/var/log/kozane
 ProtectHome=yes
+InaccessiblePaths=/etc/ssh /etc/shadow /etc/gshadow
 PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
 NoNewPrivileges=yes
 CapabilityBoundingSet=
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
 MemoryMax=512M
 TimeoutStartSec=1h
 """

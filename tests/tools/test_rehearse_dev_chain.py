@@ -125,7 +125,9 @@ def rehearse_module():
 
 
 def dev(work: pathlib.Path, step: str, **params) -> subprocess.CompletedProcess:
-    return run([sys.executable, "-B", RD, "_dev", step, json.dumps({**params, "work": str(work)})], cwd=work)
+    # dev()'s container sets the marker the dev-image steps require (RD-3).
+    return run(["env", "KOZANE_REHEARSAL_DEV=1", sys.executable, "-B", RD, "_dev", step,
+                json.dumps({**params, "work": str(work)})], cwd=work)
 
 
 def client_entry(work: pathlib.Path):

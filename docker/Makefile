@@ -45,8 +45,9 @@ run: build
 		$(image) sleep inf
 
 # M11 plan D18, after the signed-tag check (docs/operations/deploy.md):
-# nothing from before it is reused. The cargo registry volume is new and
-# named after the tag object (oid=<its id>), so an existing one refuses
+# nothing from before it is reused. The cargo registry volume and the
+# tools' build volume (tools/keyhost-docker's) are new and named after the
+# tag object (oid=<its id>), so an existing one refuses
 # (S65); an earlier tag's container goes; the image is built without the
 # layer cache and named by its ID, which is what the last line hands to
 # tools/keyhost-docker. Its tag is the oid, never one a later build moves.
@@ -55,16 +56,18 @@ verified:
 	@printf '%s\n' '$(oid)' | grep -Eqx '[0-9a-f]{40}' \
 		|| { echo "docker: verified needs oid=<the verified tag object's id>" >&2; exit 2; }
 	@volumes=$$(docker volume ls -q) || exit 1; \
-	if printf '%s\n' "$$volumes" | grep -Fqx 'kozane-cargo-$(oid)'; then \
-		echo "docker: the volume kozane-cargo-$(oid) already exists; D18 reuses none (S65). An earlier check of" \
-			"this tag ended here: docker image inspect --format '{{.Id}}' $(image):$(oid) prints its" \
-			"KOZANE_IMAGE. To check it again, docker volume rm kozane-cargo-$(oid) first" >&2; exit 1; fi
+	if printf '%s\n' "$$volumes" | grep -Eqx 'kozane-(cargo|tools)-$(oid)'; then \
+		echo "docker: the volume kozane-cargo-$(oid) or kozane-tools-$(oid) already exists; D18 reuses none" \
+			"(S65). An earlier check of this tag ended here: docker image inspect --format '{{.Id}}'" \
+			"$(image):$(oid) prints its KOZANE_IMAGE. To check it again, docker volume rm" \
+			"kozane-cargo-$(oid) kozane-tools-$(oid) first" >&2; exit 1; fi
 	docker rm -f $(container)
 	@iid=$$(mktemp) && trap 'rm -f "$$iid"' EXIT && docker build --no-cache --iidfile "$$iid" \
 		--build-arg UID=$(shell id -u) \
 		--build-arg GID=$(shell id -g) \
 		-t $(image):$(oid) . \
 	&& docker volume create kozane-cargo-$(oid) > /dev/null \
+	&& docker volume create kozane-tools-$(oid) > /dev/null \
 	&& echo "KOZANE_IMAGE=$$(cat "$$iid") KOZANE_TAG_OID=$(oid)"
 
 .PHONY: exec

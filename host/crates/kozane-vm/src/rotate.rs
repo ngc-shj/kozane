@@ -40,6 +40,9 @@ const SIDE: &str = "console.side.";
 pub const REQUEST: u8 = b'r';
 pub const GRANTED: u8 = b'y';
 pub const REFUSED: u8 = b'n';
+/// The control message of a reader's SO_PASSPIDFD (Linux 6.5): one pidfd,
+/// installed as SCM_RIGHTS' are; not in the libc crate.
+const SCM_PIDFD: libc::c_int = 0x04;
 /// Below this much free space in the log directory the launcher stops
 /// rotating, and the reader caps the generation where it finds it or is
 /// refused (serial.rs): a gap the monitor sees, never a full disk.
@@ -549,25 +552,41 @@ pub fn request(sock: &OwnedFd) -> Result<Option<File>, String> {
     msg.msg_controllen = space;
     // SAFETY: recvmsg into buffers that outlive the call.
     let n = unsafe { libc::recvmsg(sock.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC) };
+    // Every descriptor the kernel installed is owned here before anything
+    // is judged, so an answer refused below closes them: two fit in the
+    // space for one, and a truncated message keeps those that fit (TR12-4).
+    // SCM_RIGHTS and SCM_PIDFD are the two control messages that install
+    // one; any other kind carries none (F14-4).
+    let (mut fds, mut other): (Vec<OwnedFd>, Vec<Option<OwnedFd>>) = (Vec::new(), Vec::new());
+    if n >= 0 {
+        // SAFETY: CMSG_FIRSTHDR and CMSG_NXTHDR walk the `msg` recvmsg
+        // filled in; each header `c` points into `control`, and its data
+        // holds as many fds as its length says.
+        unsafe {
+            let mut c = libc::CMSG_FIRSTHDR(&msg);
+            while !c.is_null() {
+                let count = ((*c).cmsg_len as usize).saturating_sub(libc::CMSG_LEN(0) as usize)
+                    / std::mem::size_of::<RawFd>();
+                let data = libc::CMSG_DATA(c).cast::<RawFd>();
+                let owned = (0..count).map(|i| OwnedFd::from_raw_fd(std::ptr::read_unaligned(data.add(i))));
+                if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
+                    fds.extend(owned);
+                } else if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == SCM_PIDFD {
+                    other.push(owned.take(1).next());
+                } else {
+                    other.push(None);
+                }
+                c = libc::CMSG_NXTHDR(&msg, c);
+            }
+        }
+    }
     if n != 1 || msg.msg_flags & (libc::MSG_CTRUNC | libc::MSG_TRUNC) != 0 {
         return Err(format!("rotation answer: {n} bytes, flags {:#x}", msg.msg_flags));
     }
-    // SAFETY: CMSG_FIRSTHDR over the `msg` recvmsg filled in.
-    let c = unsafe { libc::CMSG_FIRSTHDR(&msg) };
-    let fd = if c.is_null() {
-        None
-    } else {
-        // SAFETY: `c` points into `control`, as filled in by the kernel.
-        unsafe {
-            if (*c).cmsg_level != libc::SOL_SOCKET
-                || (*c).cmsg_type != libc::SCM_RIGHTS
-                || (*c).cmsg_len != libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as usize
-            {
-                return Err("rotation answer: not one fd".into());
-            }
-            Some(File::from_raw_fd(std::ptr::read_unaligned(libc::CMSG_DATA(c).cast::<RawFd>())))
-        }
-    };
+    if !other.is_empty() || fds.len() > 1 {
+        return Err("rotation answer: not one fd".into());
+    }
+    let fd = fds.pop().map(File::from);
     match (b[0], fd) {
         (GRANTED, Some(f)) => Ok(Some(f)),
         (REFUSED, None) => Ok(None),

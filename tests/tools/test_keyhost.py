@@ -6,7 +6,8 @@ key directory's roster (test-seams), and the seams release build. Then
 the custodian's M10 deployment steps (deploy plan C5) on a copy of that key
 directory: add-operators, record-keys, peers, genesis, record-sign and
 sign, each case asserting what changed on disk, not only the exit;
-`release` in a throwaway repository (its own `git init`, `make` shimmed);
+`release` in a throwaway repository (its own `git init`, tools/release.py
+a stand-in);
 and tools/keyhost-docker under a `docker` stub that records its argv. Each
 --out's handoff check has a deny of its own (a planted file or secret).
 Each deny sits beside the allow it differs from in one respect.
@@ -21,7 +22,9 @@ import hashlib
 import os
 import pathlib
 import re
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -132,14 +135,16 @@ class World:
         """test_release's synthetic package (its image carries the test
         submitter's trust blob), released with the key directory's keys."""
         TR.setup(self.d)
-        rc, out = run(sys.executable, *TR.RELEASE[1:], "make", "--keys", self.kd / "release-keys", "--pkg", self.d / "pkg",
-                      "--out", self.d / "rel", "--kozane-vm", self.d / "kozane-vm", "--allow-dirty",
-                      "--release-bin", TR.SEAMS_BIN)
+        rc, out = TR.launcher_record(self.d)
+        assert rc == 0, out
+        rc, out = TR.run(*TR.RELEASE, "make", "--keys", str(self.kd / "release-keys"), "--pkg", str(self.d / "pkg"),
+                         "--out", str(self.d / "rel"), "--kozane-vm", str(self.d / "kozane-vm"), "--launcher-record",
+                         str(self.d / "kozane-vm.record"), "--allow-dirty", "--release-bin", TR.SEAMS_BIN)
         assert rc == 0, out
         return self.d / "rel"
 
     def env(self, **extra) -> dict:
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("KOZANE_SIGSUM_SUBMIT", "KH_"))}
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("KOZANE_SIGSUM_SUBMIT", "KOZANE_CHECKED", "KH_"))}
         return dict(env, KOZANE_SIGSUM_SUBMIT=str(self.standin), **extra)
 
     def bundle(self, out: pathlib.Path, ledger=None, **extra) -> tuple:
@@ -207,6 +212,18 @@ def case_init_duplicate_approver(d):
 def world_cases(w: World) -> list:
     out = []
     d = w.d
+    # Untouched copies for the phased runs (M11 D18 split), and a key
+    # directory holding only what the submit phase's container shows.
+    phased_ledger, phased_release = d / "ledger-phased", d / "rel-phased"
+    shutil.copytree(w.ledger, phased_ledger)
+    for name in ("ledger-changed", "ledger-late", "ledger-pin", "ledger-attached"):
+        shutil.copytree(w.ledger, d / name)
+    for name in ("rel-phased", "rel-early", "rel-leak2", "rel-changed", "rel-retry", "rel-late", "rel-swap",
+                 "rel-carried", "rel-again", "rel-named"):
+        shutil.copytree(w.release, d / name)
+    part = d / "kd-part"
+    shutil.copytree(w.kd / "public", part / "public")
+    shutil.copyfile(w.kd / "sigsum-submit.toml", part / "sigsum-submit.toml")
 
     rc, text = w.bundle(d / "fail", KH_FAIL="1")
     out.append(("deny: sigsum-submit failing attaches nothing", rc == 1
@@ -251,6 +268,9 @@ def world_cases(w: World) -> list:
         ok = vrc == 0 and ack.returncode == 0 and (r / "release/manifest.sigsum-proof").is_file()
         text += vout + ack.stdout.decode() + ack.stderr.decode()
     out.append(("allow: a release logged, attached, verifying, and acked", ok, text))
+    out.append(("allow: log-release attaches the proof to the copy it hands on and leaves the release it was given as "
+                "it was", rc == 0 and not (w.release / "manifest.sigsum-proof").exists()
+                and sorted(os.listdir(w.release)) == sorted(os.listdir(d / "rel-phased")), text))
     # release-pub-sums' whole stdout is host-setup install-release's anchor
     # (S5), the release-pub log-release handed on (round 2 N5, T17).
     sums = subprocess.run([sys.executable, "-B", str(TOOL), "release-pub-sums", str(w.kd)], capture_output=True,
@@ -271,7 +291,7 @@ def world_cases(w: World) -> list:
 
     # A release `release` would refuse to hand on is never logged.
     unhanded = d / "rel-unhanded"
-    shutil.copytree(w.release, unhanded)
+    shutil.copytree(r / "release", unhanded)
     rc, text = keyhost("log-release", w.kd, "--release", unhanded, "--out", d / "r-again", *w.seams, env=w.env())
     out.append(("deny: log-release of a release already carrying a proof, before anything is logged", rc == 1
                 and "already carries a proof" in text and not (d / "r-again/release.proof").exists(), text))
@@ -285,6 +305,181 @@ def world_cases(w: World) -> list:
                        env=w.env(KH_PLANT=str(w.kd / "release-keys/ed25519.key")))
     out.append(("deny: log-release's --out holding a planted file", rc == 1 and "planted is not admitted" in text,
                 text))
+
+    def carried(o, which, extra) -> dict:
+        """`extra` with KOZANE_CHECKED_FILE as keyhost-docker names it to
+        the phases after `check`: a copy of --out/checked made after the
+        check, beside --out."""
+        o = pathlib.Path(o)
+        if which == "check" or "KOZANE_CHECKED_FILE" in extra or not (o / "checked").is_file():
+            return extra
+        copy = o.parent / f".carried-{o.name}"
+        if not copy.exists():
+            shutil.copyfile(o / "checked", copy)
+        return dict(extra, KOZANE_CHECKED_FILE=str(copy))
+
+    def phases(cmd, args, o, submit_kd=part, **extra):
+        """cmd's check, submit and finish phases; submit with `submit_kd`."""
+        said = []
+        for phase, kd in (("check", w.kd), ("submit", submit_kd), ("finish", w.kd)):
+            if phase == "submit":
+                extra = carried(o, phase, extra)
+            rc, text = keyhost(cmd, kd, *args, "--out", o, "--phase", phase, *w.seams, env=w.env(**extra))
+            said.append(text)
+            if rc:
+                return rc, "".join(said)
+        return 0, "".join(said)
+
+    rc, text = phases("log-release", ["--release", phased_release], d / "rp")
+    out.append(("allow: log-release in three phases, the submit phase with only public/, the config and the "
+                "submitter key", rc == 0 and sorted(p.name for p in (d / "rp").iterdir())
+                == ["ack.allowed-signers", "ack.sig", "release", "release-pub", "release.proof"], text))
+    rc, text = phases("log-bundle", ["--ledger", phased_ledger, "--version", "0"], d / "bp")
+    out.append(("allow: log-bundle in three phases, the submit phase with only public/, the config and the "
+                "submitter key", rc == 0 and sorted(p.name for p in (d / "bp").iterdir())
+                == ["keys-pub", "ledger", "v0.message", "v0.proof", "v0.slot"], text))
+    rc, text = keyhost("log-release", w.kd, "--release", d / "rel-early", "--out", d / "rp-early", "--phase", "check",
+                       *w.seams, env=w.env())
+    rc2, text2 = keyhost("log-release", w.kd, "--release", d / "rel-early", "--out", d / "rp-early", "--phase",
+                         "finish", *w.seams, env=w.env(**carried(d / "rp-early", "finish", {})))
+    out.append(("deny: log-release's finish phase before its submit phase", rc == 0 and rc2 == 1
+                and "run the phases in order" in text2, text + text2))
+
+    def phase(cmd, args, o, which, kd=None, **extra):
+        return keyhost(cmd, kd or w.kd, *args, "--out", o, "--phase", which, *w.seams,
+                       env=w.env(**carried(o, which, extra)))
+
+    rel_args = ["--release", d / "rel-changed"]
+    rc, text = phase("log-release", rel_args, d / "rp-changed", "check")
+    with open(d / "rel-changed/published.img", "ab") as f:
+        f.write(b"\0")
+    rc2, text2 = phase("log-release", rel_args, d / "rp-changed", "submit", part)
+    out.append(("deny: log-release's submit phase over a release changed since the check phase, before anything is "
+                "logged", rc == 0 and rc2 == 1 and "differ from what the check phase saw" in text2
+                and not (d / "rp-changed/release.proof").exists(), text + text2))
+    bundle_args = ["--ledger", d / "ledger-changed", "--version", "0"]
+    rc, text = phase("log-bundle", bundle_args, d / "bp-changed", "check")
+    (d / "ledger-changed/planted").write_text("SYNTHETIC\n")
+    rc2, text2 = phase("log-bundle", bundle_args, d / "bp-changed", "submit", part)
+    out.append(("deny: log-bundle's submit phase over a ledger changed since the check phase, before anything is "
+                "logged", rc == 0 and rc2 == 1 and "differ from what the check phase saw" in text2
+                and not (d / "bp-changed/v0.proof").exists(), text + text2))
+    rel_args = ["--release", d / "rel-retry"]
+    said = [phase("log-release", rel_args, d / "rp-retry", "check"),
+            phase("log-release", rel_args, d / "rp-retry", "submit", part, KH_FAIL="1"),
+            phase("log-release", rel_args, d / "rp-retry", "submit", part),
+            phase("log-release", rel_args, d / "rp-retry", "finish")]
+    out.append(("allow: log-release's submit phase run again after it failed, then finished", [rc for rc, _ in said]
+                == [0, 1, 0, 0] and not (d / "rp-retry/checked").exists()
+                and (d / "rp-retry/ack.sig").is_file(), "".join(t for _, t in said)))
+    leak2 = d / "rel-leak2"
+    rc, text = phases("log-release", ["--release", leak2], d / "rp-leak", KH_PLANT=str(w.d / "submitter"))
+    out.append(("deny: log-release's finish phase over an --out the submit phase planted a file in", rc == 1
+                and "run the phases in order" in text and not (d / "rp-leak/ack.sig").exists(), text))
+
+    # The finish side of the binding: inputs changed after the log entry
+    # was made are neither attached, acked nor handed on.
+    rel_args = ["--release", d / "rel-late"]
+    said = [phase("log-release", rel_args, d / "rp-late", "check"),
+            phase("log-release", rel_args, d / "rp-late", "submit", part)]
+    with open(d / "rel-late/published.img", "ab") as f:
+        f.write(b"\0")
+    said.append(phase("log-release", rel_args, d / "rp-late", "finish"))
+    out.append(("deny: log-release's finish phase over a release changed since the check phase", [rc for rc, _ in said]
+                == [0, 0, 1] and "differ from what the check phase saw" in said[-1][1]
+                and not (d / "rp-late/ack.sig").exists() and not (d / "rp-late/release").exists(),
+                "".join(t for _, t in said)))
+    bundle_args = ["--ledger", d / "ledger-late", "--version", "0"]
+    said = [phase("log-bundle", bundle_args, d / "bp-late", "check"),
+            phase("log-bundle", bundle_args, d / "bp-late", "submit", part)]
+    (d / "ledger-late/planted").write_text("SYNTHETIC\n")
+    said.append(phase("log-bundle", bundle_args, d / "bp-late", "finish"))
+    out.append(("deny: log-bundle's finish phase over a ledger changed since the check phase", [rc for rc, _ in said]
+                == [0, 0, 1] and "differ from what the check phase saw" in said[-1][1]
+                and not (d / "bp-late/ledger").exists() and not (d / "ledger-late/proofs/0000000000.proof").exists(),
+                "".join(t for _, t in said)))
+    # The networked phase may rewrite --out/checked along with the inputs:
+    # finish judges against the record keyhost-docker read before it ran.
+    rel_args = ["--release", d / "rel-swap"]
+    said = [phase("log-release", rel_args, d / "rp-swap", "check")]
+    said.append(phase("log-release", rel_args, d / "rp-swap", "submit", part))
+    with open(d / "rel-swap/published.img", "ab") as f:
+        f.write(b"\0")
+    said.append(phase("log-release", rel_args, d / "rp-swap-2", "check"))
+    shutil.copyfile(d / "rp-swap-2/checked", d / "rp-swap/checked")
+    said.append(phase("log-release", rel_args, d / "rp-swap", "finish"))
+    out.append(("deny: log-release's finish phase over a release and --out/checked both rewritten after the check "
+                "phase, against the record carried apart", [rc for rc, _ in said] == [0, 0, 0, 1]
+                and "differ from what the check phase saw" in said[-1][1] and not (d / "rp-swap/ack.sig").exists(),
+                "".join(t for _, t in said)))
+    rel_args = ["--release", d / "rel-carried"]
+    said = [phase("log-release", rel_args, d / "rp-carried", "check")]
+    rc, text = keyhost("log-release", part, *rel_args, "--out", d / "rp-carried", "--phase", "submit", *w.seams,
+                       env=w.env())
+    out.append(("deny: log-release's submit phase without KOZANE_CHECKED_FILE, before anything is logged",
+                said[0][0] == 0 and rc == 1 and "KOZANE_CHECKED_FILE" in text
+                and not (d / "rp-carried/release.proof").exists(), said[0][1] + text))
+    phase("log-release", ["--release", d / "rel-early"], d / "rp-twice", "check")
+    rc, text = phase("log-release", ["--release", d / "rel-early"], d / "rp-twice", "check")
+    out.append(("deny: log-release's check phase again over an --out an earlier check made: a new --out", rc == 1
+                and "starts again from check with a new --out" in text, text))
+    rel_args = ["--release", d / "rel-again"]
+    said = [phase("log-release", rel_args, d / "rp-again-1", "check"),
+            phase("log-release", rel_args, d / "rp-again-1", "submit", part, KH_FAIL="1"),
+            phase("log-release", rel_args, d / "rp-again-2", "check"),
+            phase("log-release", rel_args, d / "rp-again-2", "submit", part),
+            phase("log-release", rel_args, d / "rp-again-2", "finish")]
+    out.append(("allow: a log-release that failed starts again from the check phase with a new --out",
+                [rc for rc, _ in said] == [1 if i == 1 else 0 for i in range(5)]
+                and (d / "rp-again-2/ack.sig").is_file(), "".join(t for _, t in said)))
+    # A real check's --out, named through a link with its true record
+    # carried: only the link guard stands between it and the log.
+    target = d / "rp-phased-target"
+    rc0, text0 = phase("log-release", ["--release", d / "rel-early"], target, "check")
+    link = d / "rp-link"
+    link.symlink_to(target, target_is_directory=True)
+    rc, text = phase("log-release", ["--release", d / "rel-early"], link, "submit", part,
+                     KOZANE_CHECKED_FILE=carried(target, "submit", {})["KOZANE_CHECKED_FILE"])
+    out.append(("deny: log-release's submit phase over an --out that is a link", rc0 == 0 and rc == 1
+                and "is not the directory the check phase made" in text and os.listdir(target) == ["checked"],
+                text0 + text))
+    # log-bundle's finish attaches into the ledger it is given: a ledger
+    # already holding that version's proof is not logged again.
+    attached = d / "ledger-attached"
+    (attached / "proofs").mkdir(exist_ok=True)
+    (attached / "proofs/0000000000.proof").write_text("SYNTHETIC\n")
+    rc, text = phase("log-bundle", ["--ledger", attached, "--version", "0"], d / "bp-attached", "check")
+    out.append(("deny: log-bundle's check phase over a ledger already carrying the version's proof, before anything "
+                "is logged", rc == 1 and "was logged and attached" in text
+                and not (d / "bp-attached/checked").exists(), text))
+    rc, text = keyhost("log-bundle", w.kd, "--ledger", attached, "--version", "0", "--out", d / "bp-attached-all",
+                       *w.seams, env=w.env())
+    out.append(("deny: log-bundle in one run over a ledger already carrying the version's proof, before anything is "
+                "logged", rc == 1 and "was logged and attached" in text
+                and not (d / "bp-attached-all/v0.proof").exists(), text))
+    # Only that version's proof refuses: the next version over it checks.
+    rc, text = phase("log-bundle", ["--ledger", attached, "--version", "1"], d / "bp-next", "check")
+    out.append(("allow: log-bundle's check phase for version 1 over a ledger carrying version 0's proof", rc == 0
+                and (d / "bp-next/checked").is_file(), text))
+    # KOZANE_CHECKED_FILE names the copy itself: not a link to it, not a
+    # directory.
+    rel_args = ["--release", d / "rel-named"]
+    rc0, text0 = phase("log-release", rel_args, d / "rp-named", "check")
+    copy = pathlib.Path(carried(d / "rp-named", "submit", {})["KOZANE_CHECKED_FILE"])
+    (d / "named-link").symlink_to(copy)
+    (d / "named-dir").mkdir()
+    for named, name in (
+            (d / "named-link", "deny: log-release's submit phase with KOZANE_CHECKED_FILE a link to the record"),
+            (d / "named-dir", "deny: log-release's submit phase with KOZANE_CHECKED_FILE a directory")):
+        rc, text = phase("log-release", rel_args, d / "rp-named", "submit", part, KOZANE_CHECKED_FILE=str(named))
+        out.append((name, rc0 == 0 and rc == 1 and "names no file" in text
+                    and not (d / "rp-named/release.proof").exists(), text0 + text))
+    # log-bundle's check phase judges the policy build's pin before the
+    # entry is made: the shipped build here carries none of this fleet's.
+    rc, text = keyhost("log-bundle", w.kd, "--ledger", d / "ledger-pin", "--version", "0", "--out", d / "bp-pin",
+                       "--phase", "check", env=w.env())
+    out.append(("deny: log-bundle's check phase with a policy build not pinned to the roster, before anything is "
+                "logged", rc == 1 and "(D6)" in text and not (d / "bp-pin/v0.proof").exists(), text))
     return out
 
 
@@ -533,36 +728,40 @@ def operator_cases(w: World) -> list:
     return out
 
 
-RELEASE_MAKE = """#!/bin/sh
-echo "$@" >> "$KH_MAKE_LOG"
-for a; do case "$a" in OUT=*) out=${a#OUT=} ;; esac; done
-mkdir "$out" && printf 'manifest\\n' > "$out/manifest"
-[ -z "$KH_PLANT" ] || cat "$KH_PLANT" >> "$out/manifest"
+# tools/release.py's stand-in: its arguments logged, a manifest made.
+RELEASE_STUB = """import os, sys
+args = sys.argv[1:]
+with open(os.environ["KH_MAKE_LOG"], "a") as f:
+    f.write(" ".join(args) + "\\n")
+out = args[args.index("--out") + 1]
+os.mkdir(out)
+with open(os.path.join(out, "manifest"), "wb") as f:
+    f.write(b"manifest\\n")
+    if os.environ.get("KH_PLANT"):
+        f.write(open(os.environ["KH_PLANT"], "rb").read())
 """
 
 
 def release_cases(w: World) -> list:
     """keyhost release in a throwaway repository (its own `git init`, never
-    the shared .git) holding tools/keyhost and tools/handoff.py, with
-    `make` shimmed: the commit and clean-tree refusals, and the call."""
+    the shared .git) holding tools/keyhost and tools/handoff.py, with a
+    stand-in tools/release.py: the commit and clean-tree refusals, and the
+    call, which builds nothing (M11 D18 split)."""
     out, d = [], w.d / "rel-repo"
     repo = d / "repo"
     (repo / "tools").mkdir(parents=True)
     for f in ("keyhost", "handoff.py", "pin.py"):
         shutil.copyfile(ROOT / "tools" / f, repo / "tools" / f)
+    (repo / "tools/release.py").write_text(RELEASE_STUB)
     (repo / "README").write_text("throwaway\n")
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     vcs = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.org"]
     for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "throwaway"]):
         subprocess.run(vcs + args, env=env, check=True, capture_output=True)
     head = subprocess.run(vcs + ["rev-parse", "HEAD"], env=env, check=True, capture_output=True, text=True).stdout.strip()
-    shim = d / "bin"
-    shim.mkdir()
-    (shim / "make").write_text(RELEASE_MAKE)
-    (shim / "make").chmod(0o755)
     log = d / "make.log"
 
-    def release(name, commit, **extra):
+    def release(name, commit, *args, **extra):
         pkg = d / f"pkg-{name}"
         pkg.mkdir()
         (pkg / "published.img").write_bytes(b"image")
@@ -570,136 +769,1002 @@ def release_cases(w: World) -> list:
             (pkg / "commit").write_text(commit)
         log.write_text("")
         r = subprocess.run([sys.executable, "-B", str(repo / "tools/keyhost"), "release", str(w.kd), "--pkg", str(pkg),
-                            "--out", str(d / f"out-{name}")], capture_output=True, text=True,
-                           env=dict(env, PATH=f"{shim}:{env['PATH']}", KH_MAKE_LOG=str(log), **extra))
+                            "--out", str(d / f"out-{name}"), *args], capture_output=True, text=True,
+                           env=dict(env, KH_MAKE_LOG=str(log), **extra))
         return r.returncode, r.stdout + r.stderr, log.read_text(), pkg
 
-    rc, text, calls, pkg = release("ok", head + "\n")
+    launcher = ["--kozane-vm", "/l/kozane-vm", "--launcher-record", "/l/rec"]
+    rc, text, calls, pkg = release("ok", head + "\n", *launcher)
     o = d / "out-ok"
-    want = f"-s -C {repo} release KEYS={w.kd / 'release-keys'} PKG={pkg} OUT={o / 'release'}\n"
-    out.append(("allow: release runs make release once the package's commit is HEAD and the tree clean",
-                rc == 0 and calls == want and (o / "release/manifest").read_text() == "manifest\n", text + calls))
+    want = (f"make --keys {w.kd / 'release-keys'} --pkg {pkg} --out {o / 'release'} --kozane-vm /l/kozane-vm "
+            f"--launcher-record /l/rec\n")
+    out.append(("allow: release runs release.py make on the built launcher's record once the package's commit is "
+                "HEAD and the tree clean", rc == 0 and calls == want
+                and (o / "release/manifest").read_text() == "manifest\n", text + calls))
+    # Named by the launcher stage, never defaulted (round 12, S12-2).
+    for args, name in (([], "deny: release without --kozane-vm and --launcher-record"),
+                       (launcher[:2], "deny: release with --kozane-vm alone"),
+                       (launcher[2:], "deny: release with --launcher-record alone")):
+        rc, text, calls, _ = release(f"pair-{len(args)}-{(args or ['none'])[0].strip('-')}", head + "\n", *args)
+        out.append((name, rc == 2 and "required" in text and calls == "", text + calls))
+    rc, text, calls, _ = release("pair-empty", head + "\n", "--kozane-vm", "", "--launcher-record", "")
+    out.append(("deny: release with --kozane-vm and --launcher-record empty", rc == 1
+                and "named, neither empty" in text and calls == "" and not (d / "out-pair-empty").exists(), text + calls))
+    for args, slug, name in ((["--kozane-vm", "", *launcher[2:]], "vm", "deny: release with --kozane-vm empty"),
+                             ([*launcher[:2], "--launcher-record", ""], "record",
+                              "deny: release with --launcher-record empty")):
+        rc, text, calls, _ = release(f"empty-{slug}", head + "\n", *args)
+        out.append((name, rc == 1 and "named, neither empty" in text and calls == ""
+                    and not (d / f"out-empty-{slug}").exists(), text + calls))
     for name, commit, needle in (("other", "0" * 40 + "\n", "this checkout is"),
                                  ("dirty-pkg", head + "-dirty\n", "this checkout is"),
                                  ("no-commit", None, "commit is missing")):
-        rc, text, calls, _ = release(name, commit)
+        rc, text, calls, _ = release(name, commit, *launcher)
         out.append((f"deny: release of a package whose commit is {name}", rc == 1 and needle in text and calls == ""
                     and not any((d / f"out-{name}").iterdir()), text))
     (repo / "README").write_text("changed\n")
-    rc, text, calls, _ = release("dirty-tree", head + "\n")
+    rc, text, calls, _ = release("dirty-tree", head + "\n", *launcher)
     out.append(("deny: release from a checkout with changes", rc == 1 and "has changes" in text and calls == "", text))
     (repo / "README").write_text("throwaway\n")
-    rc, text, calls, _ = release("leak", head + "\n", KH_PLANT=str(w.kd / "release-keys/ml-dsa-65.key"))
+    rc, text, calls, _ = release("leak", head + "\n", *launcher, KH_PLANT=str(w.kd / "release-keys/ml-dsa-65.key"))
     out.append(("deny: release's --out holding a key directory secret", rc == 1
                 and "holds a secret's bytes" in text and calls != "", text))
     # The config names the key's path and the domain, which the shipped
     # launcher may hold as strings (the owner's first production release).
-    rc, text, calls, _ = release("config", head + "\n", KH_PLANT=str(w.kd / "sigsum-submit.toml"))
+    rc, text, calls, _ = release("config", head + "\n", *launcher, KH_PLANT=str(w.kd / "sigsum-submit.toml"))
     out.append(("allow: release's --out holding sigsum-submit.toml's text (no secret)", rc == 0, text))
     return out
 
 
+# `docker` for keyhost-docker: every call logged, \037-ended words ended by
+# \036 (a word may hold a newline: the stages' scripts); `volume ls` lists
+# KH_DOCKER_VOLUMES; `image inspect` of kozane-dev:<KOZANE_TAG_OID>, and
+# of nothing else, prints KH_DOCKER_IMAGE_ID (none: it fails); kozane-st
+# is no container unless KH_DOCKER_WORKER is `up` (or another value: the
+# daemon cannot be asked). A `--phase
+# check` run leaves --out/checked, as keyhost's does (KH_DOCKER_NO_CHECKED:
+# it does not; KH_DOCKER_CHECKED_LINK: a link); a run naming
+# KOZANE_CHECKED_FILE appends that file to KH_DOCKER_LOG.carried. The
+# KH_DOCKER_FAIL_AT-th `run` fails; at the KH_DOCKER_SIGNAL_AT-th the script
+# is sent KH_DOCKER_SIGNAL (INT by default).
+DOCKER_STUB = r"""#!/bin/sh
+{ for a; do printf '%s\037' "$a"; done; printf '\036'; } >> "$KH_DOCKER_LOG"
+case "$1 ${2:-}" in
+"volume ls") cat "$KH_DOCKER_VOLUMES" ;;
+"image inspect")
+	[ "$*" = "image inspect --format {{.Id}} kozane-dev:$KOZANE_TAG_OID" ] && [ -n "${KH_DOCKER_IMAGE_ID:-}" ] || exit 1
+	echo "$KH_DOCKER_IMAGE_ID" ;;
+"container inspect")
+	[ "$*" = "container inspect --format {{.Name}} kozane-st" ] || exit 125
+	case "${KH_DOCKER_WORKER:-}" in
+	"") echo "Error: No such container: kozane-st" >&2; exit 1 ;;
+	up) echo /kozane-st ;;
+	*) echo "Cannot connect to the Docker daemon" >&2; exit 1 ;;
+	esac ;;
+"run "*)
+	n=$(($(cat "$KH_DOCKER_LOG.runs" 2>/dev/null || echo 0) + 1))
+	echo "$n" > "$KH_DOCKER_LOG.runs"
+	[ "$n" != "${KH_DOCKER_SIGNAL_AT:-}" ] || { kill -"${KH_DOCKER_SIGNAL:-INT}" "$PPID"; sleep 1; }
+	[ "$n" != "${KH_DOCKER_FAIL_AT:-}" ] || exit 1
+	w= o= phase= prev=
+	for a; do
+		case "$prev" in -w) w=$a ;; --out) o=$a ;; --phase) phase=$a ;; esac
+		case "$a" in KOZANE_CHECKED_FILE=*) cat "${a#KOZANE_CHECKED_FILE=}" >> "$KH_DOCKER_LOG.carried" ;; esac
+		prev=$a
+	done
+	if [ "$phase" = check ] && [ -z "${KH_DOCKER_NO_CHECKED:-}" ]; then
+		case "$o" in /*) ;; *) o=$w/$o ;; esac
+		mkdir -p "$o"
+		if [ -n "${KH_DOCKER_CHECKED_LINK:-}" ]; then
+			echo "release SYNTHETIC published.img" > "$o.elsewhere" && ln -s "$o.elsewhere" "$o/checked"
+		else
+			echo "release SYNTHETIC published.img" > "$o/checked"
+		fi
+	fi ;;
+esac
+"""
+
+
+# keyhost-docker's checkout guard reads its checkout's .git/config as a
+# file, then asks git about the checkout (`-C __REPO__`), with a cleared
+# environment. __REPO__ is a checkout of the test's own, made by `git
+# init`: the guard judges its .git and .git/config for real. The stub reads
+# __CONF__ and answers a clean checkout at the tag, unless its
+# STUB_GIT_HEAD / STUB_GIT_TAGGED (`none`: no answer, and no such tag
+# object), STUB_GIT_CONFIG (`none`: no answer, `values`: none for a
+# value), STUB_GIT_DIR / STUB_GIT_TREE (`none`: no answer),
+# STUB_GIT_STATUS / STUB_GIT_REFS (`none`: no answer, else the answer) say
+# otherwise; with STUB_GIT_SIGNAL the status sends that signal
+# to the keyhost-docker shell that asked, the child of the test
+# (STUB_TEST_PID) it runs in, and to nothing at or above the test. Every
+# other git call is the real one.
+# git_tree_cases runs the guard against real git.
+GIT_STUB = r"""#!/bin/sh
+[ ! -f "__CONF__" ] || . "__CONF__"
+case " $* " in
+*" config --file __REPO__/.git/config "*)
+	[ "${STUB_GIT_CONFIG:-}" != none ] || exit 1
+	case " $* " in *" --get-all "*) [ "${STUB_GIT_CONFIG:-}" != values ] || exit 1 ;; esac ;;
+esac
+if [ "${1:-}" = -C ] && [ "${2:-}" = "__REPO__" ]; then
+	at=c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0
+	case " $* " in
+	*" rev-parse --verify -q HEAD "*) [ "${STUB_GIT_HEAD:-}" != none ] || exit 1; echo "${STUB_GIT_HEAD:-$at}" ;;
+	*" cat-file -t "*) [ "${STUB_GIT_TAGGED:-}" != none ] || exit 1; echo tag ;;
+	*"^{commit} "*) [ "${STUB_GIT_TAGGED:-}" != none ] || exit 1; echo "${STUB_GIT_TAGGED:-$at}" ;;
+	*" --absolute-git-dir "*) [ "${STUB_GIT_DIR:-}" != none ] || exit 1; echo "__REPO__/.git" ;;
+	*" read-tree HEAD "*) [ "${STUB_GIT_TREE:-}" != none ] || exit 1 ;;
+	*" status "*)
+		[ "${STUB_GIT_STATUS:-}" != none ] || exit 1
+		if [ -n "${STUB_GIT_SIGNAL:-}" ]; then
+			# The status runs in a subshell of keyhost-docker, which the test
+			# ran: up from here to the test's child, and only that.
+			p=$PPID
+			while :; do
+				pp=$(sed 's/.*) [^ ]* \([0-9]*\) .*/\1/' "/proc/$p/stat")
+				[ "$pp" != "$STUB_TEST_PID" ] || break
+				[ "$pp" -gt 1 ] || { echo "stub git: no child of the test ($STUB_TEST_PID) above $$" >&2; exit 125; }
+				p=$pp
+			done
+			case "$(tr '\0' ' ' < "/proc/$p/cmdline")" in
+			*tools/keyhost-docker*) kill -"$STUB_GIT_SIGNAL" "$p" ;;
+			*) echo "stub git: the test's child $p runs no tools/keyhost-docker" >&2; exit 125 ;;
+			esac
+		fi
+		printf '%s' "${STUB_GIT_STATUS:-}" ;;
+	*" for-each-ref "*) [ "${STUB_GIT_REFS:-}" != none ] || exit 1; printf '%s' "${STUB_GIT_REFS:-}" ;;
+	*) echo "stub git: $*" >&2; exit 125 ;;
+	esac
+	exit
+fi
+exec __GIT__ "$@"
+"""
+
+
 def docker_cases(w: World) -> list:
-    """tools/keyhost-docker under a `docker` stub that records its argv."""
+    """tools/keyhost-docker under a `docker` stub that records its calls:
+    which container sees what (M11 D18 split), and the path guards."""
     out, d = [], w.d / "docker"
     here = d / "here"
     here.mkdir(parents=True)
     shim = d / "bin"
     shim.mkdir()
-    log = d / "docker.argv"
-    (shim / "docker").write_text('#!/bin/sh\nfor a; do printf "%s\\0" "$a"; done > "$KH_DOCKER_LOG"\n')
+    log, volumes = d / "docker.log", d / "docker.volumes"
+    (shim / "docker").write_text(DOCKER_STUB)
     (shim / "docker").chmod(0o755)
+    git_conf = d / "git-stub.conf"
+    # The checkout keyhost-docker runs from: its own, as `git init` makes
+    # it (a self-test copy of the repository has no .git).
+    repo = d / "checkout"
+    (repo / "tools").mkdir(parents=True)
+    shutil.copy2(ROOT / "tools/keyhost-docker", repo / "tools/keyhost-docker")
+    subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True,
+                   env=dict({k: v for k, v in os.environ.items() if not k.startswith("GIT_")}, HOME=str(d),
+                            GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null"))
+    (shim / "git").write_text(GIT_STUB.replace("__GIT__", shutil.which("git")).replace("__REPO__", str(repo))
+                              .replace("__CONF__", str(git_conf)))
+    (shim / "git").chmod(0o755)
     # M11 plan D18: the image by its ID and the verified tag object's id,
     # as `make -C docker verified` prints them (test_deploy_doc has the
-    # refusals).
+    # refusals), and the two volumes it made.
     image, oid = "sha256:" + "5e" * 32, "7a" * 20
-    env = dict(os.environ, PATH=f"{shim}:{os.environ['PATH']}", KH_DOCKER_LOG=str(log), KOZANE_IMAGE=image,
-               KOZANE_TAG_OID=oid)
-
-    def docker(cwd, *args):
-        log.unlink(missing_ok=True)
-        r = subprocess.run(["sh", str(ROOT / "tools/keyhost-docker"), *map(str, args)], cwd=cwd, capture_output=True,
-                           text=True, env=env)
-        return r.returncode, r.stdout + r.stderr, log.read_text().split("\0")[:-1] if log.exists() else None
-
-    def mounts(argv):
-        return sorted(argv[i + 1] for i, a in enumerate(argv) if a == "--mount")
-
-    sub_home = w.d  # the world's submitter key lives in its temp dir, outside KEYDIR
-    rc, text, argv = docker(here, "log-bundle", w.kd, "--ledger", "l", "--version", "0", "--out", "o")
+    registry, tools = f"kozane-cargo-{oid}", f"kozane-tools-{oid}"
+    env = dict({k: v for k, v in os.environ.items() if not k.startswith(("KH_", "KOZANE_"))},
+               PATH=f"{shim}:{os.environ['PATH']}", KH_DOCKER_LOG=str(log),
+               KH_DOCKER_VOLUMES=str(volumes),
+               KH_DOCKER_IMAGE_ID=image, KOZANE_IMAGE=image, KOZANE_TAG_OID=oid)
+    checkout = f"type=bind,src={repo},dst=/work,readonly"
+    cargo = f"type=volume,src={registry},dst=/home/dev/.cargo/registry"
     pin = w.kd / "public/roster.sha256"
-    want = sorted([f"type=bind,src={ROOT},dst=/work", f"type=bind,src={w.kd},dst={w.kd}",
-                   f"type=bind,src={here},dst={here}", f"type=bind,src={sub_home},dst={sub_home},readonly",
-                   f"type=volume,src=kozane-cargo-{oid},dst=/home/dev/.cargo/registry"])
-    ok = rc == 0 and argv is not None and mounts(argv) == want
-    if ok:
-        i = argv.index("-c")
-        ok = (argv[i - 2] == image and argv[i + 2:i + 5] == ["keyhost", str(pin), "log-bundle"] and 'GENESIS_PIN_FILE="$pin"' in argv[i + 1]
-              and "tools/pin.py check" in argv[i + 1] and argv[-6:] == ["--ledger", "l", "--version", "0", "--out", "o"])
-    out.append(("allow: keyhost-docker mounts the repo, KEYDIR, the cwd and the submitter's directory read-only, "
-                "and pins the build to roster.sha256", ok, text + repr(argv)))
+    key = pathlib.Path(tomllib.loads((w.kd / "sigsum-submit.toml").read_text())["key"])
 
-    rc, text, argv = docker(here, "init", d / "kh-new", "--domain", "example.org")
-    ok = rc == 0 and argv is not None
+    def docker(cwd, *args, listed=(registry, tools), **extra):
+        git_conf.write_text(f"STUB_TEST_PID={os.getpid()}\n"
+                            + "".join(f"{k}={shlex.quote(v)}\n" for k, v in extra.items() if k.startswith("STUB_GIT_")))
+        extra = {k: v for k, v in extra.items() if not k.startswith("STUB_GIT_")}
+        log.unlink(missing_ok=True)
+        pathlib.Path(f"{log}.runs").unlink(missing_ok=True)
+        pathlib.Path(f"{log}.carried").unlink(missing_ok=True)
+        volumes.write_text("".join(f"{v}\n" for v in listed))
+        # A runner started under nohup hands its children SIGHUP ignored,
+        # which no trap of theirs can undo: keyhost-docker gets the default.
+        r = subprocess.run(["sh", str(repo / "tools/keyhost-docker"), *map(str, args)], cwd=cwd, capture_output=True,
+                           text=True, env={k: v for k, v in dict(env, **extra).items() if v is not None},
+                           preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_DFL))
+        calls = [c.split("\037")[:-1] for c in log.read_text().split("\036")[:-1]] if log.exists() else []
+        # The runs that hand a build volume to the dev user are judged by
+        # owned(); the others are the steps.
+        return (r.returncode, r.stdout + r.stderr, [c for c in calls if c[:1] == ["run"] and "--user" not in c],
+                calls)
+
+    def owned(calls) -> list:
+        """The volumes handed to the dev user, each by root in a container
+        that sees that volume alone, with no network; None if any differs."""
+        names = []
+        for c in calls:
+            if c[:1] == ["run"] and "--user" in c:
+                m = re.fullmatch(r"type=volume,src=([^,]+),dst=/v", c[c.index("--mount") + 1])
+                if not (c[1:13] == ["--rm", "--user", "0", "--network", "none", "--cap-drop", "ALL", "--cap-add",
+                                    "CHOWN", "--security-opt", "no-new-privileges", "--mount"] and m
+                        and c[14:] == [image, "chown", "dev:dev", "/v"]):
+                    return None
+                names.append(m[1])
+        return names
+
+    def split(run):
+        """(its options but the mounts, in order; the mounts, sorted; the
+        command after the image) of a `docker run`."""
+        i = run.index(image)
+        opts, plain, mounts, j = run[1:i], [], [], 0
+        while j < len(opts):
+            if opts[j] == "--mount" and j + 1 < len(opts):
+                mounts.append(opts[j + 1])
+                j += 2
+            else:
+                plain.append(opts[j])
+                j += 1
+        return plain, sorted(mounts), run[i + 1:]
+
+    # Each step's options but its mounts, whole and in order: nothing else
+    # (no --privileged, --pid, --device, --cap-add, --network host) passes.
+    # Every dev container drops every capability, with no-new-privileges.
+    env_pins = ["-e", f"KOZANE_IMAGE={image}", "-e", f"KOZANE_TAG_OID={oid}"]
+    HARD = ["--cap-drop", "ALL", "--security-opt", "no-new-privileges"]
+    FETCH = ["--rm", *HARD, "-w", "/work"]
+    TOOLS = ["--rm", *HARD, "--network", "none", "-e", "CARGO_NET_OFFLINE=true", "-w", "/work"]
+    LFETCH = ["--rm", *HARD, "-w", "/work/host"]
+    LBUILD = ["--rm", *HARD, "--network", "none", "-e", "CARGO_NET_OFFLINE=true", *env_pins, "-w", "/work"]
+    KEY = ["--rm", "-i", *HARD, *env_pins, "-w", str(here), "--network", "none"]
+    # After the check phase, a copy of its record beside --out is named
+    # (KOZANE_CHECKED_FILE, its directory's name random: matched apart).
+    CARRIED = ["--rm", "-i", *HARD, *env_pins, "-e", "KOZANE_CHECKED_FILE=<copy>", "-w", str(here)]
+    SUBMIT, FINISH = CARRIED, [*CARRIED, "--network", "none"]
+
+    def carried_opts(opts):
+        """opts with the copy's path, if it is one keyhost-docker makes in
+        the cwd, as <copy>."""
+        return [re.sub(rf"^KOZANE_CHECKED_FILE={re.escape(str(here))}/\.keyhost-checked\.[A-Za-z0-9]{{6}}/checked$",
+                       "KOZANE_CHECKED_FILE=<copy>", o) for o in opts]
+
+    def fetch_and_tools(runs, with_pin=True):
+        """The first two runs: the tools' crates fetched with network and no
+        key, then built with --network none, no key, only the pin."""
+        if len(runs) < 2:
+            return False
+        (fo, fm, fc), (to, tm, tc) = split(runs[0]), split(runs[1])
+        want = sorted([checkout, cargo, f"type=volume,src={tools},dst=/work/build"]
+                      + ([f"type=bind,src={pin},dst={pin},readonly"] if with_pin else []))
+        return (fo == FETCH and fm == sorted([checkout, cargo]) and "cargo fetch --locked" in fc[-1]
+                and to == TOOLS and tm == want and "make -s -C /work policy-tool release-tool" in tc[2]
+                and 'GENESIS_PIN_FILE="$pin" make' in tc[2] and "tools/pin.py check" in tc[2]
+                and tc[4] == (str(pin) if with_pin else ""))
+
+    tools_ro = f"type=volume,src={tools},dst=/work/build,readonly"
+    rc, text, runs, calls = docker(here, "record-keys", w.kd, "--out", "o")
+    ok = (rc == 0 and len(runs) == 3 and fetch_and_tools(runs) and owned(calls) == [tools]
+          and ["image", "inspect", "--format", "{{.Id}}", f"kozane-dev:{oid}"] in calls)
     if ok:
-        i = argv.index("-c")
-        ok = argv[i + 2:i + 4] == ["keyhost", ""] and str(d / "kh-new") in argv
-    out.append(("allow: keyhost-docker init builds without a pin", ok, text + repr(argv)))
+        opts, mounts, cmd = split(runs[2])
+        ok = (opts == KEY and mounts == sorted([checkout, tools_ro, f"type=bind,src={w.kd},dst={w.kd}",
+                                                  f"type=bind,src={here},dst={here}",
+                                                  f"type=bind,src={key.parent},dst={key.parent},readonly"])
+              and cmd == ["python3", "-B", "/work/tools/keyhost", "record-keys", str(w.kd), "--out", "o"])
+    out.append(("allow: keyhost-docker fetches with network and no key, builds with neither, then runs keyhost "
+                "offline with KEYDIR, the cwd, the submitter's directory read-only and the tools read-only",
+                ok, text + repr(runs)))
+
+    rc, text, runs, _ = docker(here, "init", d / "kh-new", "--domain", "example.org")
+    out.append(("allow: keyhost-docker init builds without a pin", rc == 0 and len(runs) == 3
+                and fetch_and_tools(runs, with_pin=False) and str(d / "kh-new") in runs[2], text + repr(runs)))
+
+    rc, text, runs, calls = docker(here, "release", w.kd, "--pkg", "p", "--out", "o")
+    ok = rc == 0 and len(runs) == 5 and fetch_and_tools(runs)
+    if ok:
+        (fo, fm, fc), (bo, bm, bc), (ko, km, kc) = split(runs[2]), split(runs[3]), split(runs[4])
+        lcargo = re.fullmatch(f"type=volume,src=(kozane-launcher-cargo-{oid}-[0-9a-f]{{16}}),"
+                              r"dst=/home/dev/\.cargo/registry", fm[1] if len(fm) == 2 else "")
+        lbuild = [m for m in bm if m.startswith(f"type=volume,src=kozane-launcher-build-{oid}-")]
+        ok = bool(lcargo) and len(lbuild) == 1 \
+            and owned(calls) == [tools, lbuild[0].split(",")[1].removeprefix("src=")]
+    if ok:
+        lbuild_name = lbuild[0].split(",")[1].removeprefix("src=")
+        # What the build stage writes under /work/build is what the key
+        # stage names under /home/dev/launcher.
+        ok = (fo == LFETCH and fm == sorted([checkout, lcargo[0]]) and fc == ["cargo", "fetch", "--locked"]
+              and bo == LBUILD and bm == sorted([checkout, lcargo[0], f"type=volume,src={lbuild_name},dst=/work/build"])
+              and "make -s -C /work host-launcher &&" in bc[-1]
+              and "release.py launcher-record --out /work/build/launcher.record &&" in bc[-1]
+              and "cp /work/build/host/target/release/kozane-vm /work/build/kozane-vm" in bc[-1]
+              and ko == KEY and km == sorted([checkout, tools_ro, f"type=bind,src={w.kd},dst={w.kd}",
+                                              f"type=bind,src={here},dst={here}",
+                                              f"type=bind,src={key.parent},dst={key.parent},readonly",
+                                              f"type=volume,src={lbuild_name},dst=/home/dev/launcher,readonly"])
+              and kc[-4:] == ["--kozane-vm", "/home/dev/launcher/kozane-vm",
+                              "--launcher-record", "/home/dev/launcher/launcher.record"]
+              and calls[-1] == ["volume", "rm", "-f", lcargo[1], lbuild_name])
+    out.append(("allow: keyhost-docker release builds the launcher apart, with no key, no tools and --network none, "
+                "into this run's volumes, which the offline keyhost sees read-only and which go after", ok,
+                text + repr(calls)))
+    if ok:
+        rc, text, runs2, _ = docker(here, "release", w.kd, "--pkg", "p", "--out", "o")
+        out.append(("allow: keyhost-docker release makes new launcher volumes each run", rc == 0 and len(runs2) == 5
+                    and split(runs2[3])[1] != split(runs[3])[1], text))
+
+    full = sorted([checkout, tools_ro, f"type=bind,src={w.kd},dst={w.kd}", f"type=bind,src={here},dst={here}",
+                   f"type=bind,src={key.parent},dst={key.parent},readonly"])
+    for cmd, extra, name in (
+            ("log-bundle", ["--ledger", "l", "--version", "0"],
+             "allow: keyhost-docker log-bundle checks and finishes offline with all of KEYDIR, and reaches the log "
+             "seeing only public/, the config and the submitter key and its .pub, the cwd read-only and --out alone "
+             "writable, the check's record carried to submit and finish"),
+            ("log-release", ["--release", "r"],
+             "allow: keyhost-docker log-release checks and finishes offline with all of KEYDIR, and reaches the log "
+             "seeing only public/, the config and the submitter key and its .pub, the cwd read-only and --out alone "
+             "writable, the check's record carried to submit and finish")):
+        shutil.rmtree(here / "o", ignore_errors=True)
+        rc, text, runs, _ = docker(here, cmd, w.kd, *extra, "--out", "o")
+        ok = rc == 0 and len(runs) == 5 and fetch_and_tools(runs)
+        if ok:
+            (co, cm, cc), (so, sm, sc), (eo, em, ec) = split(runs[2]), split(runs[3]), split(runs[4])
+            ro = [w.kd / "public", w.kd / "sigsum-submit.toml", key, pathlib.Path(f"{key}.pub"), here]
+            carried = pathlib.Path(f"{log}.carried")
+            ok = (co == KEY and cm == full and cc[-2:] == ["--phase", "check"]
+                  and carried_opts(so) == SUBMIT
+                  and sm == sorted([checkout, tools_ro, f"type=bind,src={here / 'o'},dst={here / 'o'}",
+                                    *(f"type=bind,src={p},dst={p},readonly" for p in ro)])
+                  and sc[3:5] == [cmd, str(w.kd)] and sc[-2:] == ["--phase", "submit"]
+                  and carried_opts(eo) == FINISH and em == full and ec[-2:] == ["--phase", "finish"]
+                  # Both phases read what check left, and the copy goes.
+                  and carried.is_file() and carried.read_text() == 2 * (here / "o/checked").read_text()
+                  and not list(here.glob(".keyhost-checked.*")))
+        out.append((name, ok, text + repr(runs)))
+    # The record keyhost-docker hands on is the one check left, read before
+    # submit runs; a check that left none stops the run there.
+    shutil.rmtree(here / "o", ignore_errors=True)
+    rc, text, runs, _ = docker(here, "log-release", w.kd, "--release", "r", "--out", "o", KH_DOCKER_NO_CHECKED="1")
+    out.append(("deny: keyhost-docker log-release whose check phase left no record: no submit", rc == 1
+                and "left no" in text and len(runs) == 3, text + repr(runs)))
+    shutil.rmtree(here / "o", ignore_errors=True)
+    rc, text, runs, _ = docker(here, "log-release", w.kd, "--release", "r", "--out", "o", KH_DOCKER_CHECKED_LINK="1")
+    out.append(("deny: keyhost-docker log-release whose check record is a link: no submit", rc == 1
+                and "left no" in text and len(runs) == 3, text + repr(runs)))
+    shutil.rmtree(here / "o", ignore_errors=True)
+    # Whatever is mounted by its own name is no link, for every subcommand.
+    for f, cmd, name in (
+            ("public", "log-release", "deny: keyhost-docker log-release with public/ a link"),
+            ("sigsum-submit.toml", "log-release", "deny: keyhost-docker log-release with sigsum-submit.toml a link"),
+            ("public", "record-keys", "deny: keyhost-docker record-keys with public/ a link"),
+            ("public/roster.sha256", "record-keys", "deny: keyhost-docker record-keys with the roster pin a link")):
+        linked = d / f"kd-link-{cmd}-{f.replace('/', '-')}"
+        shutil.copytree(w.kd, linked, symlinks=True)
+        target = linked / f"{f.replace('/', '-')}.real"
+        (linked / f).rename(target)
+        (linked / f).symlink_to(target)
+        args = ["--release", "r"] if cmd == "log-release" else []
+        rc, text, runs, _ = docker(here, cmd, linked, *args, "--out", "o")
+        out.append((name, rc == 2 and "is a link; it is mounted by its own name" in text and runs == [], text))
+    # keyhost reads the config with tomllib, keyhost-docker with sed: only
+    # init's and add-operators' lines, each name once, are read at all.
+    for slug, change, name in (
+            ("quoted", lambda t: re.sub(r'(?m)^key = "(.*)"$', r"key = '\1'", t),
+             "deny: keyhost-docker with the config's key line not as init writes it"),
+            ("table", lambda t: t + '[t]\nkey = "/elsewhere"\n', "deny: keyhost-docker with a table in the config"),
+            ("escape", lambda t: re.sub(r'(?m)^key = "(.*)"$', r'key = "\1\\x"', t),
+             "deny: keyhost-docker with an escape in the config's key"),
+            ("triple", lambda t: re.sub(r'(?m)^key = "(.*)"$', r'key = """\1"""', t),
+             "deny: keyhost-docker with a triple-quoted key in the config"),
+            ("twice", lambda t: t + re.search(r'(?m)^key = ".*"$', t)[0] + "\n",
+             "deny: keyhost-docker with the config's key given twice"),
+            ("domain-twice", lambda t: t + 'domain = "example.net"\n',
+             "deny: keyhost-docker with the config's domain given twice"),
+            ("pin-twice", lambda t: t + 2 * f'genesis_pin = "{"ab" * 32}"\n',
+             "deny: keyhost-docker with the config's genesis_pin given twice")):
+        shaped = d / f"kd-config-{slug}"
+        shutil.copytree(w.kd, shaped)
+        toml = shaped / "sigsum-submit.toml"
+        toml.write_text(change(toml.read_text()))
+        rc, text, runs, _ = docker(here, "record-keys", shaped, "--out", "o")
+        out.append((name, rc == 2 and "is not as init and add-operators write it" in text and runs == [], text))
+    # The config as `keyhost add-operators` leaves it, with genesis_pin: what
+    # every later command of the ceremony runs over.
+    pinned = d / "kd-config-pinned"
+    shutil.copytree(w.kd, pinned)
+    toml = pinned / "sigsum-submit.toml"
+    toml.write_text(toml.read_text() + f'genesis_pin = "{"ab" * 32}"\n')
+    for cmd, args, name in (("record-keys", [], "allow: keyhost-docker record-keys over a config with its genesis_pin"),
+                            ("log-release", ["--release", "r"],
+                             "allow: keyhost-docker log-release over a config with its genesis_pin")):
+        shutil.rmtree(here / "o", ignore_errors=True)
+        rc, text, runs, _ = docker(here, cmd, pinned, *args, "--out", "o")
+        out.append((name, rc == 0 and len(runs) == (3 if cmd == "record-keys" else 5), text + repr(runs)))
+    shutil.rmtree(here / "o", ignore_errors=True)
+    unread = d / "kd-config-dir"
+    shutil.copytree(w.kd, unread)
+    (unread / "sigsum-submit.toml").unlink()
+    (unread / "sigsum-submit.toml").mkdir()
+    rc, text, runs, _ = docker(here, "record-keys", unread, "--out", "o")
+    out.append(("deny: keyhost-docker with a config it cannot read", rc == 2
+                and "is not as init and add-operators write it" in text and runs == [], text))
+    # S11-2: a key host is never a self-test worker.
+    for state, name, needle in (("up", "deny: keyhost-docker on a host running the self-test worker's container",
+                                 "a key host is never a worker"),
+                                ("down", "deny: keyhost-docker when docker cannot say whether kozane-st exists",
+                                 "cannot tell whether kozane-st exists")):
+        rc, text, runs, _ = docker(here, "record-keys", w.kd, "--out", "o", KH_DOCKER_WORKER=state)
+        out.append((name, rc == 2 and needle in text and runs == [], text))
+    for value, name in (("a,b", "deny: keyhost-docker --out whose name holds a comma"),
+                        ("a\nb", "deny: keyhost-docker --out whose name holds a newline")):
+        rc, text, runs, _ = docker(here, "log-release", w.kd, "--release", "r", "--out", value)
+        out.append((name, rc == 2 and "holds a comma or a newline" in text and runs == [], text))
+    # What the networked phase is shown must be there, and --out named.
+    rc, text, runs, _ = docker(here, "log-release", w.kd, "--release", "r")
+    out.append(("deny: keyhost-docker log-release without --out", rc == 2 and "log-release needs --out" in text
+                and runs == [], text))
+    absent = d / "kd-config-absent"
+    shutil.copytree(w.kd, absent)
+    (absent / "sigsum-submit.toml").unlink()
+    keyless = d / "kd-key-absent"
+    shutil.copytree(w.kd, keyless)
+    toml = keyless / "sigsum-submit.toml"
+    toml.write_text(re.sub(r'(?m)^key = ".*"$', f'key = "{d / "no-such-submitter"}"', toml.read_text()))
+    for kd, name in ((absent, "deny: keyhost-docker log-bundle without sigsum-submit.toml"),
+                     (keyless, "deny: keyhost-docker log-bundle whose config names a submitter key that is absent")):
+        rc, text, runs, _ = docker(here, "log-bundle", kd, "--ledger", "l", "--version", "0", "--out", "o")
+        out.append((name, rc == 2 and "log-bundle needs public/, sigsum-submit.toml and the submitter key it names" in text
+                    and runs == [], text))
+    rc, text, runs, _ = docker(here, "log-release", w.kd, "--release", "r", "--out", ".")
+    out.append(("deny: keyhost-docker log-release with --out the current directory", rc == 2
+                and "below the current one" in text and runs == [], text))
+    # A directory of its own holding a KEYDIR: the one holding w.kd holds
+    # the checkout too.
+    holder = d / "holder"
+    shutil.copytree(w.kd, holder / "kh")
+    rc, text, runs, _ = docker(holder, "log-release", holder / "kh", "--release", "r", "--out", "o")
+    out.append(("deny: keyhost-docker log-release run from the directory holding KEYDIR", rc == 2
+                and "run it from a directory that does not hold KEYDIR" in text and runs == [], text))
+    rc, text, runs, _ = docker(here, "log-release", w.kd, "--release", "r", "--out", "o", "--phase", "submit")
+    out.append(("deny: keyhost-docker log-release given --phase", rc == 2 and "--phase is this script's" in text
+                and runs == [], text))
+    rc, text, runs, _ = docker(here, "log-bundle", w.kd, "--ledger", w.kd / "w/ledger", "--version", "0", "--out", "o")
+    out.append(("deny: keyhost-docker log-bundle with its ledger inside KEYDIR", rc == 2
+                and "sees only the keys it uses" in text and runs == [], text))
+    rc, text, runs, _ = docker(w.kd, "log-release", w.kd, "--release", "r", "--out", "o")
+    out.append(("deny: keyhost-docker log-release run from KEYDIR", rc == 2 and "run it from outside KEYDIR" in text
+                and runs == [], text))
+    rc, text, runs, _ = docker(w.kd, "genesis", w.kd, "--work", "w")
+    out.append(("allow: keyhost-docker genesis run from KEYDIR (offline)", rc == 0 and len(runs) == 3, text))
+    for flag, name in (("--kozane-vm", "deny: keyhost-docker release given --kozane-vm"),
+                       ("--launcher-record", "deny: keyhost-docker release given --launcher-record")):
+        rc, text, runs, _ = docker(here, "release", w.kd, "--pkg", "p", "--out", "o", flag, "x")
+        out.append((name, rc == 2 and "the launcher stage's, not given" in text and runs == [], text))
+    for flag, name in (("--policy-bin", "deny: keyhost-docker given --policy-bin"),
+                       ("--release-bin", "deny: keyhost-docker given --release-bin")):
+        rc, text, runs, _ = docker(here, "log-release", w.kd, "--release", "r", "--out", "o", flag, "x")
+        out.append((name, rc == 2 and "names a fixture's stand-in" in text and runs == [], text))
+    # The hints name the signed-source steps, not a bare `make verified`,
+    # which skips them (FS13-4).
+    steps = "the signed-source steps (deploy.md, D18)"
+    for got, name, needle in (
+            ("sha256:" + "6f" * 32, "deny: keyhost-docker with KOZANE_IMAGE not the oid's verified image",
+             f"KOZANE_IMAGE is not kozane-dev:{oid}"),
+            (None, "deny: keyhost-docker with no image kozane-dev:<oid>", f"no image kozane-dev:{oid}; {steps} build it")):
+        rc, text, runs, _ = docker(here, "record-keys", w.kd, "--out", "o", KH_DOCKER_IMAGE_ID=got)
+        out.append((name, rc == 2 and needle in text and runs == [], text))
+    rc, text, runs, _ = docker(here, "init", d / "kh-noimage", "--domain", "example.org", KH_DOCKER_IMAGE_ID=None)
+    out.append(("deny: keyhost-docker init with no image kozane-dev:<oid>, before KEYDIR is made", rc == 2
+                and f"{steps} build it" in text and runs == [] and not (d / "kh-noimage").exists(), text))
+    rc, text, runs, _ = docker(here, "init", d / "kh-novolume", "--domain", "example.org", listed=[registry])
+    out.append(("deny: keyhost-docker init without the tools volume, before KEYDIR is made", rc == 2
+                and f"{steps} make it" in text and runs == [] and not (d / "kh-novolume").exists(), text))
+    # The checkout is the tag's, unchanged (FS13-5, an accident guard).
+    for extra, name, needle in (
+            ({"STUB_GIT_HEAD": "d1" * 20}, "deny: keyhost-docker in a checkout at another commit than the tag's",
+             "not c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0, the commit of the tag object"),
+            ({"STUB_GIT_TAGGED": "none"}, "deny: keyhost-docker in a checkout that holds no such tag object",
+             "holds no tag object"),
+            ({"STUB_GIT_CONFIG": "none"}, "deny: keyhost-docker in a checkout whose .git/config cannot be read",
+             "this checkout's .git/config cannot be read"),
+            ({"STUB_GIT_CONFIG": "values"}, "deny: keyhost-docker in a checkout whose .git/config values cannot be "
+             "read", "holds what a D18 clone does not: core.bare (unread) core.filemode (unread)"),
+            ({"STUB_GIT_DIR": "none"}, "deny: keyhost-docker in a checkout whose git directory cannot be read",
+             "this checkout's git directory cannot be read"),
+            ({"STUB_GIT_STATUS": " M tools/keyhost\n"}, "deny: keyhost-docker in a checkout with changes",
+             "this checkout has changes"),
+            ({"STUB_GIT_STATUS": "none"}, "deny: keyhost-docker in a checkout whose status cannot be read",
+             "this checkout's status cannot be read"),
+            ({"STUB_GIT_TREE": "none"}, "deny: keyhost-docker in a checkout whose tree cannot be read into a fresh "
+             "index", "this checkout's tree cannot be read"),
+            ({"STUB_GIT_REFS": "none"}, "deny: keyhost-docker in a checkout whose replace refs cannot be read",
+             "this checkout's replace refs cannot be read")):
+        rc, text, runs, calls = docker(here, "record-keys", w.kd, "--out", "o", **extra)
+        out.append((name, rc == 2 and needle in text and calls == [] and not list(here.glob(".keyhost-index.*")),
+                    text + repr(calls)))
+    nomktemp = d / "no-mktemp"
+    nomktemp.mkdir()
+    (nomktemp / "mktemp").write_text("#!/bin/sh\nexit 1\n")
+    (nomktemp / "mktemp").chmod(0o755)
+    rc, text, runs, calls = docker(here, "record-keys", w.kd, "--out", "o", PATH=f"{nomktemp}:{env['PATH']}")
+    out.append(("deny: keyhost-docker where no fresh index can be made", rc == 2
+                and f"cannot make a fresh index in {here}" in text and calls == [], text + repr(calls)))
+    # The fresh index goes on a signal too.
+    for sig, code in (("INT", 130), ("TERM", 143), ("HUP", 129)):
+        rc, text, runs, calls = docker(here, "record-keys", w.kd, "--out", "o", STUB_GIT_SIGNAL=sig)
+        out.append((f"deny: keyhost-docker after SIG{sig} during the checkout's status: no container, the fresh "
+                    "index gone", rc == code and calls == [] and not list(here.glob(".keyhost-index.*")), text))
+    # A stage that fails stops every later one; the launcher's volumes go
+    # on failure and on Ctrl-C too.
+    rc, text, runs, calls = docker(here, "log-release", w.kd, "--release", "r", "--out", "o", KH_DOCKER_FAIL_AT="4")
+    out.append(("deny: keyhost-docker log-release whose check container fails runs no submit or finish", rc != 0
+                and len(runs) == 3, text + repr(runs)))
+    shutil.rmtree(here / "o", ignore_errors=True)
+    rc, text, runs, calls = docker(here, "log-release", w.kd, "--release", "r", "--out", "o", KH_DOCKER_FAIL_AT="5")
+    out.append(("deny: keyhost-docker log-release whose submit container fails runs no finish", rc != 0
+                and len(runs) == 4 and not list(here.glob(".keyhost-checked.*")), text + repr(runs)))
+    shutil.rmtree(here / "o", ignore_errors=True)
+    for sig, code, name in (("INT", 130, "deny: keyhost-docker log-release after SIGINT during submit: no finish, the "
+                                         "copy of the record gone"),
+                            ("TERM", 143, "deny: keyhost-docker log-release after SIGTERM during submit: no finish, the "
+                                          "copy of the record gone"),
+                            ("HUP", 129, "deny: keyhost-docker log-release after SIGHUP during submit: no finish, the "
+                                         "copy of the record gone")):
+        rc, text, runs, calls = docker(here, "log-release", w.kd, "--release", "r", "--out", "o",
+                                       KH_DOCKER_SIGNAL_AT="5", KH_DOCKER_SIGNAL=sig)
+        out.append((name, rc == code and len(runs) == 4 and not list(here.glob(".keyhost-checked.*")),
+                    text + repr(runs)))
+        shutil.rmtree(here / "o", ignore_errors=True)
+    # The runs, the ownership ones counted: 1 tools chown, 2 fetch, 3 tools
+    # build, 4 launcher chown, 5 launcher fetch, 6 launcher build.
+    for at, name, extra in (
+            ("3", "deny: keyhost-docker release after a failed tools build: no key container, the launcher volumes "
+             "removed", {"KH_DOCKER_FAIL_AT": "3"}),
+            ("6", "deny: keyhost-docker release after a failed launcher build: no key container, the launcher volumes "
+             "removed", {"KH_DOCKER_FAIL_AT": "6"}),
+            ("6", "deny: keyhost-docker release after SIGINT during the launcher build: no key container, the launcher "
+             "volumes removed", {"KH_DOCKER_SIGNAL_AT": "6"}),
+            ("6", "deny: keyhost-docker release after SIGTERM during the launcher build: no key container, the "
+             "launcher volumes removed", {"KH_DOCKER_SIGNAL_AT": "6", "KH_DOCKER_SIGNAL": "TERM"}),
+            ("6", "deny: keyhost-docker release after SIGHUP during the launcher build: no key container, the "
+             "launcher volumes removed", {"KH_DOCKER_SIGNAL_AT": "6", "KH_DOCKER_SIGNAL": "HUP"})):
+        rc, text, runs, calls = docker(here, "release", w.kd, "--pkg", "p", "--out", "o", **extra)
+        made = [c for c in calls if c[:1] == ["run"] and "--user" in c]
+        gone = calls[-1][:3] == ["volume", "rm", "-f"] and len(calls[-1]) == 5 if calls else False
+        keyed = [c for c in runs if split(c)[2][:4] == ["python3", "-B", "/work/tools/keyhost", "release"]]
+        ok = rc != 0 and keyed == []
+        ok = ok and (len(runs) == 2 and len(made) == 1 if at == "3" else gone and len(made) == 2 and len(runs) == 4)
+        out.append((name, ok, text + repr(calls)))
+    for volume, name in ((registry, "deny: keyhost-docker without the cargo volume"),
+                         (tools, "deny: keyhost-docker without the tools volume")):
+        rc, text, runs, _ = docker(here, "record-keys", w.kd, "--out", "o",
+                                   listed=[v for v in (registry, tools) if v != volume])
+        out.append((name, rc == 2 and f"the volume {volume} is missing; {steps} make it" in text and runs == [], text))
 
     for name, path in (("an absolute path", d / "elsewhere"), ("a path climbing out", "../elsewhere")):
-        rc, text, argv = docker(here, "log-bundle", w.kd, "--ledger", "l", "--version", "0", "--out", path)
+        rc, text, runs, _ = docker(here, "log-bundle", w.kd, "--ledger", "l", "--version", "0", "--out", path)
         out.append((f"deny: keyhost-docker --out outside KEYDIR and the cwd, {name}", rc == 2
-                    and "outside KEYDIR and the current directory" in text and argv is None, text))
-    rc, text, argv = docker(here, "genesis", w.kd, "--work", w.kd / "w")
-    out.append(("allow: keyhost-docker --work inside KEYDIR", rc == 0 and argv is not None, text))
+                    and "outside KEYDIR and the current directory" in text and runs == [], text))
+    rc, text, runs, _ = docker(here, "genesis", w.kd, "--work", w.kd / "w")
+    out.append(("allow: keyhost-docker --work inside KEYDIR", rc == 0 and len(runs) == 3, text))
     # A macOS key host: its realpath has no -m (the owner's z1mn).
     (shim / "realpath").write_text('#!/bin/sh\n[ "$1" = -m ] && { echo "realpath: illegal option -- m" >&2; exit 64; }\n'
                                    f'exec {shutil.which("realpath")} "$@"\n')
     (shim / "realpath").chmod(0o755)
-    rc, text, argv = docker(here, "record-keys", w.kd, "--out", "record-keys")
-    out.append(("allow: keyhost-docker on a realpath without -m (macOS)", rc == 0 and argv is not None
-                and argv[-2:] == ["--out", "record-keys"], text))
-    rc, text, argv = docker(here, "record-keys", w.kd, "--out", "new/../../elsewhere")
+    rc, text, runs, _ = docker(here, "record-keys", w.kd, "--out", "record-keys")
+    out.append(("allow: keyhost-docker on a realpath without -m (macOS)", rc == 0 and len(runs) == 3
+                and runs[2][-2:] == ["--out", "record-keys"], text))
+    rc, text, runs, _ = docker(here, "record-keys", w.kd, "--out", "new/../../elsewhere")
     out.append(("deny: keyhost-docker --out climbing out below a missing directory", rc == 2
-                and ". or .. below a missing directory" in text and argv is None, text))
+                and ". or .. below a missing directory" in text and runs == [], text))
     (shim / "realpath").unlink()
     # Round 2 N6: `--flag=value` would slip the guard; refused outright.
-    rc, text, argv = docker(here, "record-keys", w.kd, f"--out={d / 'elsewhere'}")
+    rc, text, runs, _ = docker(here, "record-keys", w.kd, f"--out={d / 'elsewhere'}")
     out.append(("deny: keyhost-docker --out=VALUE", rc == 2 and "write --flag value, not --flag=value" in text
-                and argv is None, text))
+                and runs == [], text))
 
     nopin = d / "kh-nopin"
     shutil.copytree(w.kd, nopin)
     (nopin / "public/roster.sha256").unlink()
-    rc, text, argv = docker(here, "genesis", nopin, "--work", "w")
+    rc, text, runs, _ = docker(here, "genesis", nopin, "--work", "w")
     out.append(("deny: keyhost-docker without KEYDIR's roster.sha256", rc == 2 and "roster.sha256 is missing" in text
-                and argv is None, text))
+                and runs == [], text))
+
+    # Nothing that reaches a key lies in the checkout or holds it: the
+    # launcher's build sees the checkout (M11 D18 split review).
+    in_repo = repo / "build/keyhost/kd-inside"
+    shutil.rmtree(in_repo, ignore_errors=True)
+    rc, text, runs, _ = docker(here, "init", in_repo, "--domain", "example.org")
+    out.append(("deny: keyhost-docker init with KEYDIR inside the repository, before it is made", rc == 2
+                and "is inside the repository" in text and runs == [] and not in_repo.exists(), text))
+    # A checkout of its own below d (the real one may sit at / in a
+    # container): d holds it.
+    tree = d / "tree"
+    (tree / "tools").mkdir(parents=True)
+    shutil.copy2(ROOT / "tools/keyhost-docker", tree / "tools/keyhost-docker")
+
+    def docker_in(tree_cwd, *args):
+        log.unlink(missing_ok=True)
+        r = subprocess.run(["sh", str(tree / "tools/keyhost-docker"), *map(str, args)], cwd=tree_cwd,
+                           capture_output=True, text=True, env=env)
+        return r.returncode, r.stdout + r.stderr, log.exists()
+
+    rc, text, called = docker_in(here, "init", d, "--domain", "example.org")
+    out.append(("deny: keyhost-docker with KEYDIR holding the repository", rc == 2 and "holds the repository" in text
+                and not called, text))
+    rc, text, runs, _ = docker(here, "init", d / "kh-sub", "--domain", "example.org", "--submitter-key",
+                               repo / "build/keyhost/submitter")
+    out.append(("deny: keyhost-docker init with the submitter key inside the repository", rc == 2
+                and "is inside the repository" in text and runs == [] and not (d / "kh-sub").exists(), text))
+    # init's own layout: the submitter key inside KEYDIR, which submit
+    # sees as that one file and its .pub.
+    inside = d / "kh-default"
+    shutil.copytree(w.kd, inside)
+    shutil.copyfile(key, inside / "sigsum-submitter")
+    shutil.copyfile(f"{key}.pub", inside / "sigsum-submitter.pub")
+    toml = inside / "sigsum-submit.toml"
+    toml.write_text(re.sub(r'(?m)^key = ".*"$', f'key = "{inside / "sigsum-submitter"}"', toml.read_text()))
+    shutil.rmtree(here / "o", ignore_errors=True)
+    rc, text, runs, _ = docker(here, "log-release", inside, "--release", "r", "--out", "o")
+    ok = rc == 0 and len(runs) == 5
+    if ok:
+        ro = [inside / "public", inside / "sigsum-submit.toml", inside / "sigsum-submitter",
+              inside / "sigsum-submitter.pub", here]
+        ok = split(runs[3])[1] == sorted([checkout, tools_ro, f"type=bind,src={here / 'o'},dst={here / 'o'}",
+                                          *(f"type=bind,src={p},dst={p},readonly" for p in ro)])
+    out.append(("allow: keyhost-docker log-release with the submitter key in KEYDIR, as init makes it: submit sees "
+                "that key and its .pub alone", ok, text + repr(runs)))
+    shutil.rmtree(here / "o", ignore_errors=True)
+    inkey = d / "kh-inkey"
+    shutil.copytree(w.kd, inkey)
+    toml = inkey / "sigsum-submit.toml"
+    toml.write_text(re.sub(r'(?m)^key = ".*"$', f'key = "{repo}/build/keyhost/submitter"', toml.read_text()))
+    rc, text, runs, _ = docker(here, "record-keys", inkey, "--out", "o")
+    out.append(("deny: keyhost-docker with the config's submitter key inside the repository", rc == 2
+                and "is inside the repository" in text and runs == [], text))
+    rc, text, called = docker_in(d, "record-keys", w.kd, "--out", "o")
+    out.append(("deny: keyhost-docker run from a directory holding the repository", rc == 2
+                and "holds the repository" in text and not called, text))
+    rc, text, runs, _ = docker("/", "record-keys", w.kd, "--out", w.d / "o")
+    out.append(("deny: keyhost-docker run from /", rc == 2 and "not /" in text and runs == [], text))
+    comma = d / "a,src=x"
+    comma.mkdir()
+    rc, text, runs, _ = docker(comma, "record-keys", w.kd, "--out", "o")
+    out.append(("deny: keyhost-docker run from a directory whose name holds a comma", rc == 2
+                and "holds a comma or a newline" in text and runs == [], text))
+    keylink = d / "kh-keylink"
+    shutil.copytree(w.kd, keylink)
+    (d / "submitter-link").symlink_to(key)
+    toml = keylink / "sigsum-submit.toml"
+    toml.write_text(re.sub(r'(?m)^key = ".*"$', f'key = "{d / "submitter-link"}"', toml.read_text()))
+    rc, text, runs, _ = docker(here, "record-keys", keylink, "--out", "o")
+    out.append(("deny: keyhost-docker with the config's submitter key a link", rc == 2
+                and "or its .pub is a link" in text and runs == [], text))
+    publink = d / "kh-publink"
+    shutil.copytree(w.kd, publink)
+    (d / "submitter-pub-real").mkdir()
+    shutil.copyfile(key, d / "submitter-pub-real/submitter")
+    shutil.copyfile(f"{key}.pub", d / "submitter-pub-real/submitter.pub.real")
+    (d / "submitter-pub-real/submitter.pub").symlink_to(d / "submitter-pub-real/submitter.pub.real")
+    toml = publink / "sigsum-submit.toml"
+    toml.write_text(re.sub(r'(?m)^key = ".*"$', f'key = "{d / "submitter-pub-real/submitter"}"', toml.read_text()))
+    rc, text, runs, _ = docker(here, "record-keys", publink, "--out", "o")
+    out.append(("deny: keyhost-docker with the submitter key's .pub a link", rc == 2
+                and "or its .pub is a link" in text and runs == [], text))
 
     # Its own directory under build/, removed again: build/keyhost also
     # holds the persistent pinned policy target.
-    inside = ROOT / "build/keyhost/docker-cwd"
+    inside = repo / "build/keyhost/docker-cwd"
     shutil.rmtree(inside, ignore_errors=True)
     inside.mkdir(parents=True)
     try:
-        rc, text, argv = docker(inside, "log-bundle", w.kd, "--out", "o")
+        rc, text, runs, _ = docker(inside, "log-bundle", w.kd, "--out", "o")
         out.append(("deny: keyhost-docker run from inside the repository", rc == 2 and "outside the repository" in text
-                    and argv is None and not any(inside.iterdir()), text))
+                    and runs == [] and not any(inside.iterdir()), text))
         # R47: a link outside the repository into it is judged where it leads,
         # not by its spelling ($PWD is what a shell's logical pwd reports).
         alias = w.d / "alias-into-repo"
         alias.symlink_to(inside)
         log.unlink(missing_ok=True)
-        r = subprocess.run(["sh", str(ROOT / "tools/keyhost-docker"), "log-bundle", str(w.kd), "--out", "o"], cwd=alias,
+        r = subprocess.run(["sh", str(repo / "tools/keyhost-docker"), "log-bundle", str(w.kd), "--out", "o"], cwd=alias,
                            capture_output=True, text=True, env=dict(env, PWD=str(alias)))
         out.append(("deny: keyhost-docker run through a link into the repository", r.returncode == 2
                     and "outside the repository" in r.stdout + r.stderr and not log.exists()
                     and not any(inside.iterdir()), r.stdout + r.stderr))
     finally:
         shutil.rmtree(inside, ignore_errors=True)
+    # Every run above, the log phases' and release's with their own EXIT
+    # traps among them, removed its fresh index.
+    out.append(("allow: keyhost-docker leaves no fresh index in the directory it ran from",
+                not list(here.glob(".keyhost-index.*")), repr(list(here.glob(".keyhost-index.*")))))
+    return out
+
+
+def git_tree_cases(w: World) -> list:
+    """keyhost-docker's checkout guard against real git (T14-1), in a
+    throwaway repository (its own `git init`, never the shared .git) that
+    holds tools/keyhost-docker and the repository's .gitignore at an
+    annotated tag, under the docker stub alone."""
+    out, d = [], w.d / "git-tree"
+    repo, other, here, shim, bare = d / "repo", d / "other", d / "here", d / "bin", d / "bare"
+    for p in (repo / "tools", here, shim, bare, d / "home"):
+        p.mkdir(parents=True)
+    shutil.copy2(ROOT / "tools/keyhost-docker", repo / "tools/keyhost-docker")
+    shutil.copyfile(ROOT / ".gitignore", repo / ".gitignore")
+    (repo / "README").write_text("throwaway\n")
+    clean = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "KH_", "KOZANE_"))}
+    # The fixture's own git reads none of the runner's configuration
+    # (T15-4): what it writes in .git/config is git's alone.
+    git_env = dict(clean, HOME=str(d / "home"), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null",
+                   GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.org", GIT_COMMITTER_NAME="t",
+                   GIT_COMMITTER_EMAIL="t@example.org")
+
+    def git(*args, at=repo) -> str:
+        return subprocess.run(["git", "-C", str(at), *args], env=git_env, check=True, capture_output=True,
+                              text=True).stdout.strip()
+
+    for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "throwaway"], ["tag", "-a", "-m", "t", "t"],
+                 ["tag", "-a", "-m", "tree", "tree", "HEAD^{tree}"]):
+        git(*args)
+    oid, tagged, tree_tag = git("rev-parse", "refs/tags/t"), git("rev-parse", "HEAD"), git("rev-parse", "refs/tags/tree")
+    # A second repository at the tag's commit, for an exported GIT_DIR.
+    subprocess.run(["git", "clone", "-q", str(repo), str(other)], env=git_env, check=True, capture_output=True)
+    # A clone made as deploy.md's D18 steps make it: no checkout, then the
+    # tag's commit, detached.
+    d18 = d / "d18"
+    git("clone", "--quiet", "--no-checkout", "--", str(repo), str(d18), at=d)
+    git("-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false", "-c", "core.attributesFile=/dev/null",
+        "checkout", "--quiet", "--detach", tagged, at=d18)
+    (shim / "docker").write_text(DOCKER_STUB)
+    (shim / "docker").chmod(0o755)
+    # Every command on PATH but git.
+    for p in os.environ["PATH"].split(":"):
+        for f in sorted(os.listdir(p)) if os.path.isdir(p) else ():
+            if f not in ("git", "docker") and not os.path.lexists(bare / f):
+                (bare / f).symlink_to(os.path.join(p, f))
+    log, volumes = d / "docker.log", d / "docker.volumes"
+    volumes.write_text(f"kozane-cargo-{oid}\nkozane-tools-{oid}\n")
+    image = "sha256:" + "5e" * 32
+    env = dict(clean, PATH=f"{shim}:{os.environ['PATH']}", KH_DOCKER_LOG=str(log), KH_DOCKER_VOLUMES=str(volumes),
+               KH_DOCKER_IMAGE_ID=image, KOZANE_IMAGE=image, KOZANE_TAG_OID=oid)
+
+    def run(at=repo, **extra):
+        """(rc, output, whether a container ran)."""
+        log.unlink(missing_ok=True)
+        r = subprocess.run(["sh", str(at / "tools/keyhost-docker"), "record-keys", str(w.kd), "--out", "o"], cwd=here,
+                           capture_output=True, text=True, env=dict(env, **extra))
+        calls = [c.split("\037")[:-1] for c in log.read_text().split("\036")[:-1]] if log.exists() else []
+        return r.returncode, r.stdout + r.stderr, any(c[:1] == ["run"] for c in calls), calls
+
+    rc, text, ran, _ = run()
+    out.append(("allow: keyhost-docker in a clean checkout at the tag, under real git", rc == 0 and ran, text))
+    rc, text, ran, _ = run()
+    out.append(("allow: keyhost-docker again, with the empty build/ it made", rc == 0 and ran
+                and (repo / "build").is_dir(), text))
+    rc, text, ran, _ = run(at=d18)
+    out.append(("allow: keyhost-docker in a clone made as D18 makes it, at the tag, under real git", rc == 0 and ran,
+                text))
+    # A commondir sends git to another directory's configuration, objects
+    # and info/attributes (S17-1): there `* text` hides a CRLF edit from
+    # status, while .git/info/attributes stays empty.
+    redirected, common = d / "commondir", d / "common.git"
+    shutil.copytree(repo, redirected, symlinks=True)
+    shutil.copytree(repo / ".git", common, symlinks=True)
+    (common / "info/attributes").write_text("* text\n")
+    (redirected / ".git/commondir").write_text(f"{common}\n")
+    (redirected / "README").write_bytes(b"throwaway\r\n")
+    rc, text, ran, calls = run(at=redirected)
+    out.append(("deny: keyhost-docker in a checkout whose .git has a commondir", rc == 2
+                and f"{redirected.resolve()}/.git/commondir names another git directory" in text and calls == [], text))
+    # A partial clone fetches an object it lacks from its promisor remote,
+    # running what the configuration names (S17-2): the tag object gone
+    # from the store, the guard's own git would fetch it.
+    partial, marker = d / "partial", d / "lazy-fetch-ran"
+    shutil.copytree(repo, partial, symlinks=True)
+    (d / "ssh").write_text(f"#!/bin/sh\n: > {shlex.quote(str(marker))}\nexit 1\n")
+    (d / "ssh").chmod(0o755)
+    for key, value in (("core.repositoryformatversion", "1"), ("extensions.partialclone", "origin"),
+                       ("remote.origin.url", "ssh://example.invalid/kozane"), ("remote.origin.promisor", "true"),
+                       ("core.sshCommand", str(d / "ssh"))):
+        git("config", key, value, at=partial)
+    (partial / ".git/objects" / oid[:2] / oid[2:]).unlink()
+    rc, text, ran, calls = run(at=partial)
+    out.append(("deny: keyhost-docker in a partial clone, naming its promisor configuration", rc == 2
+                and all(f" {k}" in text for k in ("extensions.partialclone", "remote.origin.promisor", "core.sshcommand"))
+                and calls == [], text))
+    out.append(("deny: keyhost-docker in a partial clone that lacks the tag object fetches nothing", rc == 2
+                and not marker.exists() and calls == [], text))
+    # A .git that is a link, or that git does not take for a repository
+    # (then it finds the one above).
+    (repo / ".git").rename(d / "real.git")
+    (repo / ".git").symlink_to(d / "real.git")
+    rc, text, ran, calls = run()
+    out.append(("deny: keyhost-docker in a checkout whose .git is a link", rc == 2
+                and f"{repo.resolve()}/.git is a link or no directory" in text and calls == [], text))
+    (repo / ".git").unlink()
+    (d / "real.git").rename(repo / ".git")
+    outer = d / "outer"
+    inner = outer / "inner"
+    (inner / "tools").mkdir(parents=True)
+    shutil.copy2(ROOT / "tools/keyhost-docker", inner / "tools/keyhost-docker")
+    git("init", "-q", str(outer), at=d)
+    (inner / ".git").mkdir()
+    shutil.copyfile(repo / ".git/config", inner / ".git/config")
+    rc, text, ran, calls = run(at=inner)
+    out.append(("deny: keyhost-docker in a checkout whose .git is no repository, below another", rc == 2
+                and f"git directory is {outer.resolve()}/.git, not {inner.resolve()}/.git" in text and calls == [],
+                text))
+    # Each name judged whole (F17-1): a subsection may hold `=`. Values a
+    # Linux D18 clone does not write, and one split over lines (T17-4).
+    config = (repo / ".git/config").read_text()
+    for change, said, name in (
+            ('[remote "origin.url=x"]\n\tuploadpack = /p\n', "remote.origin.url=x.uploadpack",
+             "deny: keyhost-docker in a checkout whose .git/config has a subsection holding ="),
+            ("[core]\n\tsymlinks = false\n", "core.symlinks=false",
+             "deny: keyhost-docker in a checkout whose .git/config sets core.symlinks false"),
+            ("[core]\n\tlogallrefupdates = false\n", "core.logallrefupdates=false",
+             "deny: keyhost-docker in a checkout whose .git/config sets core.logallrefupdates false"),
+            ("[core]\n\trepositoryformatversion = 2\n", "core.repositoryformatversion=2",
+             "deny: keyhost-docker in a checkout whose .git/config sets core.repositoryformatversion 2"),
+            ('[remote "origin"]\n\turl = "x\\ncore.fsmonitor=/p"\n', "remote.origin.url (a value over lines)",
+             "deny: keyhost-docker in a checkout whose .git/config holds a value over lines")):
+        (repo / ".git/config").write_text(config + change)
+        rc, text, ran, calls = run()
+        out.append((name, rc == 2 and f"holds what a D18 clone does not: {said};" in text and calls == [], text))
+    (repo / ".git/config").write_text(config)
+    for rel, name in (("tools/__pycache__/x.pyc", "deny: keyhost-docker in a checkout with an ignored .pyc under tools/"),
+                      ("build/stale", "deny: keyhost-docker in a checkout with an ignored file in build/"),
+                      ("extra", "deny: keyhost-docker in a checkout with an untracked file")):
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text("x\n")
+        rc, text, ran, calls = run()
+        out.append((name, rc == 2 and "this checkout has changes or ignored files" in text and f" {rel}\n" in text
+                    and calls == [], text))
+        (repo / rel).unlink()
+    shutil.rmtree(repo / "tools/__pycache__")
+    (repo / "README").write_text("changed\n")
+    rc, text, ran, calls = run()
+    out.append(("deny: keyhost-docker in a checkout with a modified tracked file", rc == 2
+                and " M README\n" in text and calls == [], text))
+    (repo / "README").write_text("throwaway\n")
+    # The checkout's own index can hide an edit from status (S16-2): the
+    # guard reads a fresh one.
+    for flag, name in (("--skip-worktree", "deny: keyhost-docker in a checkout with a skip-worktree edit"),
+                       ("--assume-unchanged", "deny: keyhost-docker in a checkout with an assume-unchanged edit")):
+        git("update-index", flag, "README")
+        (repo / "README").write_text("changed\n")
+        hidden = git("status", "--porcelain") == ""
+        index = (repo / ".git/index").read_bytes()
+        rc, text, ran, calls = run()
+        # The checkout's own index is read by nothing and left as it was.
+        out.append((name, hidden and rc == 2 and " M README\n" in text and calls == []
+                    and (repo / ".git/index").read_bytes() == index, text))
+        (repo / "README").write_text("throwaway\n")
+        git("update-index", flag.replace("--", "--no-", 1), "README")
+    # An edit of the same size with the times put back, within the second
+    # of the index's stat data (git compares whole seconds of ctime): the
+    # index's cached stat hides it. Tried until it does.
+    for _ in range(5):
+        then = (repo / "README").stat().st_mtime_ns - 100 * 10 ** 9
+        os.utime(repo / "README", ns=(then, then))
+        git("update-index", "-q", "--refresh")
+        (repo / "README").write_text("throwawaz\n")
+        os.utime(repo / "README", ns=(then, then))
+        hidden = git("status", "--porcelain") == ""
+        if hidden:
+            break
+        (repo / "README").write_text("throwaway\n")
+    rc, text, ran, calls = run()
+    out.append(("deny: keyhost-docker in a checkout with an edit that kept its size and times", hidden and rc == 2
+                and " M README\n" in text and calls == [], text))
+    (repo / "README").write_text("throwaway\n")
+    git("update-index", "-q", "--refresh")
+    # refs/replace/ (S16-1): HEAD names the tag's commit while git reads
+    # another in its place. One whose files the checkout followed is a
+    # change against the tag's own tree; one with the same files is refused
+    # by name.
+    branch = git("symbolic-ref", "HEAD")
+    git("checkout", "-q", "-b", "alt")
+    (repo / "README").write_text("replaced\n")
+    git("commit", "-qam", "replaced")
+    alt = git("rev-parse", "HEAD")
+    git("checkout", "-q", branch.removeprefix("refs/heads/"))
+    git("branch", "-q", "-D", "alt")
+    git("replace", tagged, alt)
+    git("reset", "-q", "--hard")
+    followed = git("status", "--porcelain") == "" and (repo / "README").read_text() == "replaced\n"
+    rc, text, ran, calls = run()
+    out.append(("deny: keyhost-docker in a checkout that follows a replace ref of the tag's commit", followed
+                and rc == 2 and "this checkout has changes" in text and " M README\n" in text and calls == [], text))
+    git("replace", "-d", tagged)
+    git("reset", "-q", "--hard")
+    same = git("commit-tree", "-p", tagged, "-m", "same files", f"{tagged}^{{tree}}")
+    git("replace", tagged, same)
+    rc, text, ran, calls = run()
+    out.append(("deny: keyhost-docker in a checkout that holds a replace ref", rc == 2
+                and f"holds replace refs, which a D18 clone does not fetch; run from the clone D18 made, as it is:\n"
+                    f"refs/replace/{tagged}\n" in text and calls == [], text))
+    git("replace", "-d", tagged)
+    for got, name, needle in (
+            ("0" * 40, "deny: keyhost-docker with KOZANE_TAG_OID naming no object", f"holds no tag object {'0' * 40}"),
+            (tagged, "deny: keyhost-docker with KOZANE_TAG_OID a commit's id", f"holds no tag object {tagged}"),
+            (tree_tag, "deny: keyhost-docker with KOZANE_TAG_OID a tag object of no commit",
+             f"the tag object {tree_tag} names no commit")):
+        rc, text, ran, calls = run(KOZANE_TAG_OID=got)
+        out.append((name, rc == 2 and needle in text and calls == [], text))
+    # The key container's git runs with the checkout's .git/config and
+    # info/attributes (S15-1): a program they name would run beside the
+    # keys, and the guard's own status would run an fsmonitor on the host.
+    marker = d / "fsmonitor-ran"
+    (d / "fsmonitor").write_text(f"#!/bin/sh\n: > {shlex.quote(str(marker))}\nexit 1\n")
+    (d / "fsmonitor").chmod(0o755)
+    git("config", "core.fsmonitor", str(d / "fsmonitor"))
+    rc, text, ran, calls = run()
+    out.append(("deny: keyhost-docker refuses a repo-local core.fsmonitor and runs it nowhere", rc == 2
+                and " core.fsmonitor;" in text and calls == [] and not marker.exists(), text))
+    git("config", "--unset", "core.fsmonitor")
+    (d / "included").write_text("[core]\n\tfsmonitor = true\n")
+    for key, value, name in (("filter.x.clean", "false", "deny: keyhost-docker in a checkout whose .git/config "
+                                                         "defines a filter"),
+                             ("include.path", str(d / "included"), "deny: keyhost-docker in a checkout whose "
+                                                                  ".git/config includes another file")):
+        git("config", key, value)
+        rc, text, ran, calls = run()
+        out.append((name, rc == 2 and f"holds what a D18 clone does not: {key};" in text and calls == [], text))
+        git("config", "--unset", key)
+    # Values a Linux D18 clone does not write (F16-1): the name alone is not
+    # enough.
+    for key, value, said, name in (
+            ("core.filemode", "false", "core.filemode=false", "deny: keyhost-docker in a checkout whose .git/config "
+                                                              "sets core.filemode false"),
+            ("core.bare", "true", "core.bare=true", "deny: keyhost-docker in a checkout whose .git/config sets "
+                                                    "core.bare true"),
+            ("core.ignorecase", "true", "core.ignorecase", "deny: keyhost-docker in a checkout whose .git/config sets "
+                                                          "core.ignorecase")):
+        before = git("config", "--local", "--get", key) if key != "core.ignorecase" else None
+        git("config", key, value)
+        rc, text, ran, calls = run()
+        out.append((name, rc == 2 and f"holds what a D18 clone does not: {said};" in text and calls == [], text))
+        if before is None:
+            git("config", "--unset", key)
+        else:
+            git("config", key, before)
+    (repo / ".git/info/attributes").write_text("* filter=x\n")
+    rc, text, ran, calls = run()
+    out.append(("deny: keyhost-docker in a checkout with a non-empty .git/info/attributes", rc == 2
+                and "info/attributes is not empty" in text and calls == [], text))
+    (repo / ".git/info/attributes").unlink()
+    branch = git("symbolic-ref", "HEAD")
+    git("symbolic-ref", "HEAD", "refs/heads/unborn")
+    rc, text, ran, calls = run()
+    out.append(("deny: keyhost-docker in a checkout whose HEAD names no commit", rc == 2
+                and "this checkout's HEAD cannot be read" in text and calls == [], text))
+    git("symbolic-ref", "HEAD", branch)
+    rc, text, ran, calls = run(PATH=f"{shim}:{bare}")
+    out.append(("deny: keyhost-docker without git refuses, never passes", rc == 2
+                and "git is not on PATH; the checkout guard cannot run" in text and calls == [], text))
+    git("commit", "-q", "--allow-empty", "-m", "past")
+    past = git("rev-parse", "HEAD")
+    rc, text, ran, calls = run()
+    out.append(("deny: keyhost-docker in a checkout one commit past the tag", rc == 2
+                and f"this checkout is at {past}, not {tagged}" in text and calls == [], text))
+    rc, text, ran, calls = run(GIT_DIR=str(other / ".git"))
+    out.append(("deny: keyhost-docker past the tag with GIT_DIR naming a repository at it", rc == 2
+                and f"this checkout is at {past}, not {tagged}" in text and calls == [], text))
+    # A linked worktree at the tag: its .git is a `gitdir:` file, and the
+    # key container would read another directory's configuration (S16-3).
+    wt = d / "worktree"
+    git("worktree", "add", "-q", "--detach", str(wt), tagged)
+    rc, text, ran, calls = run(at=wt)
+    out.append(("deny: keyhost-docker in a linked worktree at the tag", rc == 2
+                and f"{wt.resolve()}/.git is a link or no directory (a linked worktree" in text and calls == [], text))
+    git("worktree", "remove", "--force", str(wt))
     return out
 
 
 def main() -> int:
+    # A runner started in the background by a non-interactive shell hands
+    # its children SIGINT ignored, which no trap of theirs can undo; the
+    # signal rows need keyhost-docker's traps (T17-2).
+    if signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
     results = []
     for case in (case_init_layout, case_init_inside_repo, case_init_not_empty, case_init_existing_submitter,
                  case_init_duplicate_approver):
@@ -712,6 +1777,7 @@ def main() -> int:
         results += operator_cases(w)
         results += release_cases(w)
         results += docker_cases(w)
+        results += git_tree_cases(w)
     bad = 0
     for name, ok, text in results:
         bad += not ok

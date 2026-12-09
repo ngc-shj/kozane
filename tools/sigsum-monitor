@@ -14,7 +14,8 @@ Usage:
                        (--from-provisioning RECORD --record-sigs SIG SIG
                           [--from-anchor LINE]
                         | --rotate
-                        | --reprovision RECORD --record-sigs SIG SIG)
+                        | --reprovision RECORD --record-sigs SIG SIG
+                          [--discard-spool --reason TEXT])
   sigsum-monitor receive --state DIR GATEWAY SEGMENT_FILE
   sigsum-monitor run --state DIR [--record NEW_DIR]
   sigsum-monitor replay --state NEW_DIR RECORD
@@ -131,7 +132,19 @@ after a TPM2_Clear, the record signed by two of its fleet's record keys in
 state (tools/provision's `verify_record`), for this fleet and node, a new
 SRK and reset 0, once every segment received has been run: a fresh
 anchor, the spool discarded, with a discontinuity finding (and a
-failed-spool one when the last run's cut FAILED).
+failed-spool one when the last run's cut FAILED). When the spool already
+holds the record's first boot past its read position (seq 0, a signed
+checkpoint under AUDIT_PUB with the record's srk, reset 1 and restart 0;
+received and run before the enrol, which said `gap`), it is kept from
+that boot's first line, the bytes below it discarded. Refused, nothing
+discarded: a conflict holding that boot, or one whose stream cannot be
+read from the read position (`clear` it first); a boot whose seq 0 has
+arrived but no signed checkpoint after it yet, nor an unsigned one for
+auditkey's boot error (run again once it has, or start the node on the
+new TPM, receive and run its capture, and enrol again); and a spool of
+one stream that cannot be read, unless `--discard-spool --reason TEXT`
+gives it up, the reason kept in the cleared log (refused for a spool that
+can be read).
 
 `drop-spool GATEWAY --to GEN:OFFSET` moves the gateway's read position
 forward to a line start it holds. With `--from-entry INBOX_ENTRY_FILE` it
@@ -189,7 +202,9 @@ and ACK_SIG is the owner ack key's `ssh-keygen -Y sign -n
 kozane-release-ack` signature over the release's checksum (32 bytes),
 checked against the allowed-signers file in state. The checksum joins the
 ack list with its manifest's sha256, commit and the ack time, and its
-findings go, in one write.
+findings go, in one write. A manifest acked already under another
+checksum (signed again) is refused: `receive-attestation` finds the
+release by its manifest's sha256.
 
 Rebuilds (M11 plan D17; detection only, SC64). `enrol-rebuilder NAME`
 enrols a rebuilder's two keys, its signing key and its own Sigsum submitter
@@ -300,6 +315,10 @@ HEARTBEAT_S = H.audit_const("HEARTBEAT_S")
 CHECKPOINT_EVERY = H.audit_const("CHECKPOINT_EVERY")
 WAIT_CHECKPOINTS = 4
 WAIT = WAIT_CHECKPOINTS * HEARTBEAT_S * CHECKPOINT_EVERY
+# An unsigned checkpoint's reason from auditkey_core::CODE_BASE up is
+# auditkey's boot error: that boot signs nothing. Below it (pending,
+# refused, a bad reply) a signed checkpoint may still follow.
+AUDITKEY_SRC = ROOT / "crates/auditkey-core/src/lib.rs"
 LAG_WINDOW = 24 * 3600
 # The spool (M11 plan D5): a gateway's held bytes, and its streams (the
 # first copy and the first conflicting one).
@@ -352,6 +371,8 @@ RELEASE_FILES = ("manifest", "manifest.sig", "manifest.sigsum-proof", "published
 # first counted match.
 REBUILD_DOMAIN = b"kozane-rebuild-v1\0"
 REBUILD_GRACE = 7 * 24 * 3600
+# `release check-rebuild-sig`'s refusal of a signature under the key given.
+REBUILD_SIG_REFUSED = "release: the attestation signature does not verify under the rebuilder key"
 PROOF_MAX = 64 << 10
 # The first release whose `policy` PD requires a proof (M10): every
 # gateway's floor starts there (M11 plan D9).
@@ -1330,11 +1351,15 @@ def unrebuilt(state: dict, now: int) -> list:
 
 def status_of(state: dict, now: int) -> dict:
     """D8: each gateway's floor and last acceptance, and each acked
-    release's manifest sha256 and whether a counted rebuild matched it."""
+    release's manifest sha256 and whether a counted rebuild matched it:
+    `mismatch` while a rebuilder's mismatch finding stands uncleared,
+    whatever another rebuilder matched (S10-5), else `yes` or `no`."""
+    disputed = {f["release"] for f in state["findings"] if f["kind"] == "mismatch"}
     return {"time": now,
             "gateways": {gw: {"floor": g["floor"], "last_accepted": g["last_accepted"]}
                          for gw, g in sorted(state["gateways"].items())},
-            "releases": {c: {**state["releases"][c], "match": "yes" if matched(state, c) else "no"} for c in state["acks"]}}
+            "releases": {c: {**state["releases"][c], "match": "mismatch" if c in disputed
+                             else "yes" if matched(state, c) else "no"} for c in state["acks"]}}
 
 
 def report(state: dict, causes: list) -> int:
@@ -2192,12 +2217,20 @@ def cmd_init(a, d: pathlib.Path) -> int:
     except gpin.PinError as e:
         raise Unexaminable(f"--roster-sha256: {e}")
     check_pin(a, pin)
-    logs = {}
+    logs, policy = {}, parse_policy(a.policy_text)
     for item in a.checkpoint:
         log_hex, _, rest = item.partition("=")
         size, _, root = rest.partition(":")
+        # A log the policy does not name is never examined: its checkpoint
+        # would sit in state unread.
+        if log_hex not in policy["logs"]:
+            raise Unexaminable(f"--checkpoint: log {log_hex} is not a log of the trust policy")
+        if log_hex in logs:
+            raise Unexaminable(f"--checkpoint: log {log_hex} is given twice")
         logs[log_hex] = {"size": decimal(size, "--checkpoint size"), "root": hex_field(root, 32, "--checkpoint root").hex(),
                          "frontier": None, "cosigs": {}}
+        if logs[log_hex]["size"] == 0 and logs[log_hex]["root"] != sha256().hex():
+            raise Unexaminable(f"--checkpoint: log {log_hex}: size 0 is the empty tree, whose root is {sha256().hex()}")
     try:
         tmp.mkdir(mode=0o700)
         shutil.copytree(a.release_keys, tmp / "release-keys")
@@ -2214,9 +2247,13 @@ def cmd_init(a, d: pathlib.Path) -> int:
     try:
         watched_keys(tmp, state)
         ack_principal(tmp)
-        for f in ("ed25519.pub", "ml-dsa-65.pub"):
+        for f in ("ed25519.pub", "ml-dsa-65.pub", SUBMITTER_FILE):
             if not (tmp / "release-keys" / f).is_file():
                 raise Unexaminable(f"--release-keys has no {f}")
+        # Without its current submitter key a fleet's leaves go unwatched.
+        for name, keys, _ in a.fleet:
+            if not (tmp / "fleets" / name / "keys-pub" / SUBMITTER_FILE).is_file():
+                raise Unexaminable(f"--fleet {name}: {keys} has no {SUBMITTER_FILE}")
     except Unexaminable:
         shutil.rmtree(tmp, ignore_errors=True)
         raise
@@ -2356,6 +2393,13 @@ def cmd_ack(a, d: pathlib.Path) -> int:
     if r.returncode != 0:
         raise Unexaminable(f"ack: the ack signature is not the owner ack key's over this release's checksum "
                            f"({(r.stderr or r.stdout).decode(errors='replace').strip()})")
+    # One checksum per manifest: receive-attestation finds the release by
+    # its manifest's sha256 (FB12-4).
+    twin = [c for c in state["acks"] if c != checksum.hex()
+            and state["releases"][c]["manifest_sha256"] == entry["manifest_sha256"]]
+    if twin:
+        raise Unexaminable(f"ack: manifest_sha256={entry['manifest_sha256']} is acked already, as release {twin[0]}; "
+                           "the same manifest signed again is not acked twice")
     if checksum.hex() not in state["acks"]:
         state["acks"].append(checksum.hex())
         state["releases"][checksum.hex()] = entry
@@ -2461,11 +2505,17 @@ def rebuilder_of(a, s: pathlib.Path, state: dict) -> str:
     for name, r in sorted(state["rebuilders"].items()):
         (s / "rebuilder.pub").write_text(r["pub"] + "\n")
         try:
-            run_tool(a.release_bin_path, ["check-rebuild-sig", "--pub", str(s / "rebuilder.pub"),
-                                          "--attestation", str(s / "attestation"), "--sig", str(s / "attestation.sig")])
-        except Unexaminable:
-            continue
-        return name
+            p = subprocess.run([a.release_bin_path, "check-rebuild-sig", "--pub", str(s / "rebuilder.pub"), "--attestation",
+                                str(s / "attestation"), "--sig", str(s / "attestation.sig")], capture_output=True, text=True,
+                               timeout=TOOL_TIMEOUT)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise Unexaminable(f"receive-attestation: check-rebuild-sig did not examine the attestation ({e})")
+        if p.returncode == 0:
+            return name
+        # Any other end examined nothing: never a key that does not verify.
+        if p.returncode != 1 or p.stderr.strip() != REBUILD_SIG_REFUSED:
+            raise Unexaminable(f"receive-attestation: check-rebuild-sig did not examine the attestation (exit "
+                               f"{p.returncode}: {(p.stderr or p.stdout).strip()})")
     raise Unexaminable("receive-attestation: the attestation's signature verifies under no enrolled rebuilder's "
                        "signing key")
 
@@ -2561,6 +2611,76 @@ def reprovision(a, d: pathlib.Path, gw: str, g: dict, prov) -> tuple:
     return record, fields, found
 
 
+def auditkey_code_base() -> int:
+    """auditkey_core::CODE_BASE, read from the source, not a copy of it;
+    only enrol --reprovision needs it."""
+    try:
+        m = re.findall(r"^pub const CODE_BASE: u32 = (0x[0-9a-f]+|\d+);$", AUDITKEY_SRC.read_text(), re.M)
+    except (OSError, UnicodeDecodeError) as e:
+        raise Unexaminable(f"enrol --reprovision: auditkey-core's CODE_BASE cannot be read ({e}); nothing was "
+                           "discarded")
+    if len(m) != 1:
+        raise Unexaminable(f"enrol --reprovision: {AUDITKEY_SRC}: no single u32 CODE_BASE; nothing was discarded")
+    return int(m[0], 0)
+
+
+def first_boot_kept(d: pathlib.Path, gw: str, g: dict, fields: dict, pub: str, discard: bool) -> tuple:
+    """FB12-1: (the stream to keep, read from the line start of the record's
+    first boot (seq 0; a signed checkpoint under `pub` with the record's
+    srk, reset_at_provision + 1 and restart 0), when the spool already
+    holds that boot past its read position, or None, and the spool goes;
+    why the spool cannot be read, when `discard` gives it up, or None).
+    Refused, nothing discarded: a conflict with that boot in either stream
+    or a stream unreadable from its read position, a boot whose first
+    checkpoint (signed, or unsigned for an auditkey boot error) has not
+    arrived (it may be that boot), and a spool that cannot be read without
+    `discard`."""
+    av, key = audit_module(), Ed25519PublicKey.from_public_bytes(bytes.fromhex(pub))
+    boot_error = auditkey_code_base()
+    want = (fields["srk_name"], int(fields["reset_at_provision"]) + 1, 0)
+    streams, kept = g["spool"]["streams"], []
+    for s in streams:
+        try:
+            data, marks = reassemble(d, gw, s, s["read"])
+        except Unexaminable as e:
+            # With a conflict, a stream that cannot be read (a candidate
+            # begun behind the read position, a lost piece) is the
+            # conflict's to settle, never --discard-spool's (F13-2, F14-2).
+            if len(streams) > 1:
+                raise Unexaminable(f"enrol --reprovision: gateway {gw} has {len(streams)} spool streams, and one "
+                                   f"cannot be read from the read position ({e}); clear the conflict first (nothing "
+                                   "was discarded)")
+            if not discard:
+                raise Unexaminable(f"enrol --reprovision: the spool cannot be read to find the new TPM's first boot ({e}); "
+                                   "nothing was discarded (--discard-spool --reason TEXT gives it up)")
+            return None, str(e)
+        start, waiting = None, False
+        for at, _, text in lines_of(data, 0):
+            t = av.TRAILER.match(text)
+            if t and t["seq"] == b"0":
+                start, waiting = at, True
+            cp, u = av.parse_signed(text), t and av.UNSIGNED.match(t["body"])
+            if cp or (u and int(u["reason"]) >= boot_error):
+                waiting = False
+            if start is not None and cp and (cp.srk.hex(), cp.reset, cp.restart) == want and cp.verifies(key):
+                read = position(marks, start, s["read"])
+                kept.append({**s, "read": read, "gens": [e for e in s["gens"] if e["gen"] >= read[0]], "fork": None,
+                             "behind": False, "verified": False})
+                break
+        else:
+            # Which TPM a boot is on, its first signed checkpoint says
+            # (F13-3); one whose auditkey cannot sign never will (F14-1).
+            if waiting:
+                raise Unexaminable(f"enrol --reprovision: gateway {gw}: a boot began whose first checkpoint has not "
+                                   "arrived (nothing was discarded); if it may be the new TPM's first boot, run again "
+                                   "once that checkpoint has; otherwise start the node on the new TPM, receive and run "
+                                   "its capture, then enrol again")
+    if kept and len(streams) > 1:
+        raise Unexaminable(f"enrol --reprovision: gateway {gw} has {len(streams)} spool streams, and one "
+                           "holds the new TPM's first boot; clear the conflict first (nothing was discarded)")
+    return (kept[0] if kept else None), None
+
+
 def signed_past_anchor(d: pathlib.Path, gw: str, g: dict) -> bool:
     """Whether the spool holds a signed checkpoint line past the anchor."""
     av = audit_module()
@@ -2581,6 +2701,10 @@ def cmd_enrol(a, d: pathlib.Path) -> int:
         raise Unexaminable("enrol needs --pub and one of --from-provisioning, --rotate, --reprovision")
     if a.from_anchor is not None and not a.from_provisioning:
         raise Unexaminable("enrol --from-anchor goes with --from-provisioning (the node's record)")
+    if a.discard_spool and not a.reprovision:
+        raise Unexaminable("enrol --discard-spool goes with --reprovision")
+    if a.discard_spool and not (a.reason or "").strip():
+        raise Unexaminable("enrol --discard-spool needs a non-empty --reason")
     pub, g, found, discarded = audit_pub(a.pub), state["gateways"].get(gw), [], set()
     now = int(time.time()) if a.now is None else a.now
     if a.from_provisioning:
@@ -2604,12 +2728,24 @@ def cmd_enrol(a, d: pathlib.Path) -> int:
         g = {**g, "pub": pub, "anchor_pub": g["anchor_pub"] or g["pub"]}
     else:
         record, fields, found = reprovision(a, d, gw, g, provision_module())
-        discarded = referenced(g)
+        # The new TPM's first boot, when a run has read it already (and said
+        # gap), is kept: the next run verifies it from the record.
+        (kept, unread), before = first_boot_kept(d, gw, g, fields, pub, a.discard_spool), referenced(g)
+        if a.discard_spool and unread is None:
+            raise Unexaminable("enrol --reprovision --discard-spool: the spool can be read; it is not given up by hand "
+                               "(nothing was discarded)")
+        if unread is not None:
+            state["cleared"] += [{"id": f"{gw}@reprovision:{fields['srk_name']}", "time": now,
+                                  "reason": a.reason.strip(),
+                                  "discard-spool": {"gateway": gw, "unreadable": unread,
+                                                    "streams": [{"id": s["id"], "read": s["read"]}
+                                                                for s in g["spool"]["streams"]]}}]
         # The old TPM's undecided acceptances stay to be judged or cleared,
         # and the floor, the standing causes and the clock go on.
         fresh = fresh_gateway(pub, fields, record, now)
         g = {**g, **{k: fresh[k] for k in ("pub", "anchor_pub", "anchor", "record", "align")},
-             "spool": empty_spool(g["receipts"])}
+             "spool": {**empty_spool(g["receipts"]), "streams": [kept] if kept else []}}
+        discarded = before - referenced(g)
     state["gateways"][gw] = g
     add_findings(state, found)
     save_state(d, state)
@@ -2850,8 +2986,12 @@ def cmd_reanchor(a, d: pathlib.Path) -> int:
     g = state["gateways"].get(gw)
     if g is None:
         raise Unexaminable(f"reanchor: gateway {gw} is not enrolled")
+    # The record names the first boot after provisioning; no later boot
+    # stands in for it, so a gap before the first anchor is past reanchor
+    # and drop-spool.
     if g["anchor"] is None:
-        raise Unexaminable(f"reanchor: gateway {gw} has no anchor line yet (nothing verified since its record)")
+        raise Unexaminable(f"reanchor: gateway {gw} has no anchor line yet (nothing verified since its record); a gap "
+                           "before the first anchor is recovered by re-provisioning the node and enrol --reprovision")
     s, to = spool_position(d, gw, g, a.to, "reanchor")
     data, marks = reassemble(d, gw, s, to)
     span = cut(audit_module(), data, 0, False)
@@ -2997,6 +3137,15 @@ def cmd_migrate(a, d: pathlib.Path) -> int:
     missing = [c for c in state["acks"] if c not in releases]
     if missing:
         raise Unexaminable(f"migrate: acked checksum(s) {', '.join(missing)} have no --release directory")
+    # One checksum per manifest, as ack keeps it: receive-attestation finds
+    # the release by its manifest's sha256 (S13-2).
+    by_manifest = {}
+    for c in state["acks"]:
+        m = releases[c]["manifest_sha256"]
+        if m in by_manifest:
+            raise Unexaminable(f"migrate: acked checksums {by_manifest[m]} and {c} are one manifest "
+                               f"(manifest_sha256={m}) signed twice; one manifest is not acked twice")
+        by_manifest[m] = c
     gateways = {}
     for gw, g in sorted(state["gateways"].items()):
         new = {k: v for k, v in g.items() if k not in ("captures", "last_received")}
@@ -3070,6 +3219,7 @@ def main(argv=None) -> int:
     ap.add_argument("--from-anchor")
     ap.add_argument("--rotate", action="store_true")
     ap.add_argument("--reprovision")
+    ap.add_argument("--discard-spool", action="store_true")
     ap.add_argument("--record-sigs", nargs="+")
     ap.add_argument("--reason")
     ap.add_argument("--to")

@@ -132,21 +132,21 @@ SHIP_PERIOD_S = 60
 # reads: install-ship checks them when it writes the file and the shipper
 # again each time it reads it, by the same expressions.
 SHIP_USER = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
-SHIP_HOST = re.compile(r"[A-Za-z0-9]([A-Za-z0-9-]{0,62})(\.[A-Za-z0-9]([A-Za-z0-9-]{0,62}))*")
 SHIP_PORT = re.compile(r"[1-9][0-9]{0,4}")
 SSH = "/usr/bin/ssh"
 
 
 def ship_island(text: str) -> str | None:
-    """The island as ship.conf holds it: an address in its canonical form
-    or a host name, else None. A scoped address is none: `%` is a token in
-    a ProxyCommand."""
+    """The island as ship.conf holds it: an IP address in its canonical
+    form, else None. Never a host name (T14-7): the shipper's sandbox has
+    no AF_UNIX, and a resolver may need one (nss-resolve over varlink). A
+    scoped address is none: `%` is a token in a ProxyCommand."""
     if "%" in text:
         return None
     try:
         return str(ipaddress.ip_address(text))
     except ValueError:
-        return text if SHIP_HOST.fullmatch(text) else None
+        return None
 
 
 def ship_conf_problem(conf: dict) -> str | None:
@@ -154,7 +154,7 @@ def ship_conf_problem(conf: dict) -> str | None:
     if not GATEWAY_NAME.fullmatch(conf["gateway"]):
         return f"gateway {conf['gateway']!r} is not a gateway name"
     if ship_island(conf["island"]) is None:
-        return f"island {conf['island']!r} is not an address or host name"
+        return f"island {conf['island']!r} is not an IP address (the shipper's sandbox resolves no host name)"
     for key in ("hop_user", "inbox_user"):
         if not SHIP_USER.fullmatch(conf[key]):
             return f"{key} {conf[key]!r} is not a user name"
@@ -329,6 +329,7 @@ def parse_sha256sums(text: str, names: tuple) -> dict:
 # removal walk for both.
 
 REHEARSAL_PREFIX_NAME = "kozane-rehearsal"
+PREFIX_CHARS = re.compile(r"[A-Za-z0-9._/-]+")
 REHEARSAL_UNIT = re.compile(r"kozane-rehearsal-[A-Za-z0-9_.@-]+\.service")
 # The loopback's accounts (M11 plan C8 legs 4, 5, 7): the only accounts a
 # manifest names and teardown deletes. Its units' files live where a reboot
@@ -350,6 +351,10 @@ def rehearsal_prefix_problem(prefix: str, also=()) -> str | None:
     p = pathlib.PurePosixPath(prefix)
     if not p.is_absolute() or ".." in p.parts or str(p) != prefix or len(p.parts) < 3:
         return f"{prefix!r} is not a plain absolute path two levels deep"
+    # Consumers put the prefix into a shell-run ProxyCommand, forced
+    # commands and ExecStart= unquoted: one set refused for all of them.
+    if not PREFIX_CHARS.fullmatch(prefix):
+        return f"{prefix!r} has a character outside [A-Za-z0-9._/-]"
     if not p.name.startswith(REHEARSAL_PREFIX_NAME):
         return f"{prefix}: its last component must start with {REHEARSAL_PREFIX_NAME}"
     hit = touches_production(prefix)

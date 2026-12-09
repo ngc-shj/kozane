@@ -13,7 +13,7 @@ Usage (every subcommand also takes --expect-commit X and --dry-run):
              --record-sigs DIR --record-keys F --record-keys-sha256 H [--delete-keys-stdin]
   host-setup install-release HANDOFF_DIR --package PKG --expect-release-pub-sha256 F
   host-setup upgrade HANDOFF_DIR --package PKG --expect-release-pub-sha256 F [--prefix P]
-  host-setup write-slot FILE --status EXPORT --fleet F --keys-pub DIR [--prefix P]
+  host-setup write-slot FILE --status EXPORT --fleet F --keys-pub DIR (--expect-pin F | --prefix P)
   host-setup reseed-gen [--as-generation-0]
   host-setup install-ship --gateway NAME --island ADDR --island-port N --hop-user U --inbox-user U
              --inbox-port N --island-host-key F --island-fingerprint SHA256:B64
@@ -97,8 +97,10 @@ monitor's last accepted one, read from the owner-signed status export
 names, no older than the last export write-slot took); FILE's version is
 that acceptance's + 1, its prev_sha256 the accepted slot's body sha256
 (both printed by `policy verify`, hostspec.slot_fields), and it verifies against --fleet
-and --keys-pub; then the restart. With --prefix, the gate first (over the
-prefix's allowed_signers and ship.conf too) and the seams policy tool.
+and --keys-pub; then the restart. The shipped policy tool must be SEAMS=0
+and pinned to --expect-pin, as provision's. With --prefix, the gate first
+(over the prefix's allowed_signers and ship.conf too) and the seams policy
+tool, no pin.
 reseed-gen (the
 owner's recovery for a start kozane-vm refuses, with kozane-vm stopped):
 a generation file without its sidecar gets one from its header, an empty
@@ -1557,6 +1559,17 @@ def reseed_as_generation_0(host: Host, names: list, sides: dict, renamed: dict):
     print(f"host-setup: reseed-gen: console.gen seeded with console_log={'present' if present else 'absent'}")
 
 
+def torn_header(head: bytes, gen: int) -> bool:
+    """`head` is a strict prefix of generation `gen`'s header line, without
+    its newline: a power cut inside kozane-vm's write of it before its
+    fsync. The reader is handed the file only after that fsync, so no
+    guest byte follows a torn header."""
+    want = f"kozane-vm: generation gen={gen} nonce=".encode()
+    if len(head) <= len(want):
+        return want.startswith(head)
+    return head.startswith(want) and re.fullmatch(rb"[0-9a-f]{1,32}", head[len(want):]) is not None
+
+
 def cmd_reseed_gen(host: Host, a):
     """C1's recovery column: every repair decided first, then made."""
     state = host.unit_value(H.UNIT, "ActiveState")
@@ -1607,7 +1620,7 @@ def cmd_reseed_gen(host: Host, a):
     # which never got its sidecar.
     if os.path.lexists(log_dir / "console.log") and high in renamed:
         head = read_head(log_dir / "console.log", 4097)
-        if head == b"" or GEN_HEADER.fullmatch(head) is not None:
+        if head == b"" or GEN_HEADER.fullmatch(head) is not None or torn_header(head, high + 1):
             removes.append(GEN_LOG)
         else:
             from_header("console.log", high + 1)
@@ -1616,7 +1629,7 @@ def cmd_reseed_gen(host: Host, a):
         print(f"host-setup: reseed-gen: sidecar {g} " + ("from its header" if g else "for release 2's log (nonce 0)"))
         host.write(f"{H.LOG_DIR}/console.side.{g}", data, 0o600)
     for fixed in removes:
-        print(f"host-setup: reseed-gen: removing {fixed} (empty or header only)")
+        print(f"host-setup: reseed-gen: removing {fixed} (empty, header only or a torn header)")
         host.remove(fixed)
     host.write(GEN_COUNTER, f"gen={high + 1}\n".encode(), 0o600)
     print(f"host-setup: reseed-gen: console.gen set to {high + 1}")
@@ -1667,13 +1680,16 @@ def cmd_write_slot(host: Host, a, commit: str):
     check_build(commit)
     policy = seams_policy(host) if prefix else POLICY_BIN
     if not prefix:
-        info = host.ro([POLICY_BIN, "--build-info"])
-        if info != "SEAMS=0\n":
-            raise Refused(f"host-setup: {POLICY_BIN} reports {info.strip()!r}, not SEAMS=0")
+        # A rehearsal leaves the shipped build pinned to its throwaway
+        # roster (RD-1): SEAMS=0 alone does not tell the two apart.
+        if not a.expect_pin:
+            raise Refused("host-setup: write-slot needs --expect-pin F, the roster pin the shipped policy build "
+                          "must carry")
+        check_policy(host, a.expect_pin)
     gateway = ship_gateway(host, prefix)
     signers = H.read_root_only(host.p(prefixed(prefix, H.ALLOWED_SIGNERS)), host.seam, "host-setup")
-    seen = host.p(prefixed(prefix, STATUS_SEEN))
-    export = H.verified_status(pathlib.Path(a.status), signers, gateway, H.read_seen(seen, "host-setup"), "host-setup")
+    seen = H.read_seen(host.p(prefixed(prefix, STATUS_SEEN)), "host-setup")
+    export = H.verified_status(pathlib.Path(a.status), signers, gateway, seen, "host-setup")
     last = export["last_accepted"]
     current, target = ("slot-a.bin", "slot-b.bin") if last["slot"] == "A" else ("slot-b.bin", "slot-a.bin")
     node = prefixed(prefix, H.NODE)
@@ -1696,6 +1712,14 @@ def cmd_write_slot(host: Host, a, commit: str):
         if new["prev_sha256"] != cur["body_sha256"]:
             raise Refused(f"host-setup: {a.file}'s prev_sha256 is not the body sha256 of {node}/{current}, the slot "
                           "last accepted; nothing was written")
+        # The export last taken again is a retry of its write, and only
+        # that: by now the gateway may have accepted the slot it calls the
+        # other one (S10-4).
+        if export["time"] == seen:
+            copy_in(host.p(f"{node}/{target}"), work / "target.bin")
+            if (work / "target.bin").read_bytes() != (work / "slot.bin").read_bytes():
+                raise Refused(f"host-setup: --status {a.status} is no newer than the last one this host took and "
+                              f"{node}/{target} does not hold {a.file}; take a fresh export. Nothing was written")
         host.write(f"{node}/{target}", (work / "slot.bin").read_bytes(), 0o644)
         host.write(prefixed(prefix, STATUS_SEEN), H.render_kv({"time": export["time"]}).encode(), 0o600)
         print(f"host-setup: wrote version {new['version']} into {node}/{target}")
@@ -1814,8 +1838,22 @@ SHIP_TIMER = "kozane-capture-ship.timer"
 
 def ship_unit(prefix: str = "") -> str:
     """The shipper's service; under a rehearsal prefix the same service on
-    the prefix's copy and paths (rehearsal_ship_unit)."""
+    the prefix's copy and paths (rehearsal_ship_unit). It runs as uid 0
+    with no capability, and uid 0 still owns every root 0600 file
+    (swtpm.key among them): what it sees of Kozane's is an allow-list.
+    /etc/kozane and /var/lib/kozane are empty read-only tmpfs but for
+    ship.conf and ship/ (the key and both pins), read-only, and the
+    state's ship/, writable; the console logs are its other writable
+    path. Under a prefix production's two are empty too, and production's
+    console logs are out of reach. /etc/ssh and the shadow files are out
+    of its reach: its ssh reads none of them (-F /dev/null,
+    GlobalKnownHostsFile=/dev/null; capture-ship's ssh_argv). No AF_UNIX
+    (no D-Bus, no docker.sock): ssh's ProxyCommand talks over pipes."""
     at = f" --prefix {prefix}" if prefix else ""
+    empty = " ".join(f"{d}:ro" for d in dict.fromkeys(prefixed(p, d) for p in ("", prefix) for d in (H.ETC, H.VAR)))
+    key_dir = pathlib.PurePosixPath(prefixed(prefix, H.SHIP_KEY)).parent
+    state_dir = pathlib.PurePosixPath(prefixed(prefix, H.SHIP_STATE)).parent
+    logs = f"InaccessiblePaths=-{H.LOG_DIR}\n" if prefix else ""
     return f"""[Unit]
 Description=Kozane console log shipper (M11 plan D4)
 Wants=network-online.target
@@ -1825,12 +1863,27 @@ After=network-online.target
 Type=oneshot
 ExecStart=/usr/bin/python3 -I {prefixed(prefix, SHIP_LIB)}/tools/capture-ship run{at}
 ProtectSystem=strict
-ReadWritePaths={prefixed(prefix, H.LOG_DIR)} {pathlib.PurePosixPath(prefixed(prefix, H.SHIP_STATE)).parent}
+TemporaryFileSystem={empty}
+BindReadOnlyPaths={prefixed(prefix, H.SHIP_CONF)} {key_dir}
+BindPaths={state_dir}
+ReadWritePaths={prefixed(prefix, H.LOG_DIR)}
 ProtectHome=yes
-PrivateTmp=yes
+InaccessiblePaths=/etc/ssh /etc/shadow /etc/gshadow
+{logs}PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
 NoNewPrivileges=yes
 CapabilityBoundingSet=
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
 MemoryMax={SHIP_MEMORY_MAX}
 TimeoutStartSec=1h
 """
@@ -1899,8 +1952,8 @@ def ship_conf(a) -> bytes:
         raise Refused(f"host-setup: --gateway {a.gateway!r} is not a gateway name")
     island = H.ship_island(a.island)
     if island is None:
-        raise Refused(f"host-setup: --island {a.island!r} is not an address or host name (a scoped address, "
-                      "`%`, is none)")
+        raise Refused(f"host-setup: --island {a.island!r} is not an IP address: give the island's address, not a "
+                      "host name (the shipper's sandbox has no AF_UNIX to resolve one; a scoped address, `%`, is none)")
     for flag, user in (("--hop-user", a.hop_user), ("--inbox-user", a.inbox_user)):
         if not H.SHIP_USER.fullmatch(user):
             raise Refused(f"host-setup: {flag} {user!r} is not a user name")
@@ -2040,7 +2093,15 @@ def cmd_teardown(host: Host, a):
             remove_at(host.seam.root, p.parts[1:], str(p))
     if m["units"]:
         host.change(["systemctl", "daemon-reload"])
-    print(f"host-setup: removed the rehearsal under {m['prefix']}")
+    # The rehearsal rebuilt the shipped policy build pinned to its
+    # throwaway roster: production refuses until `host-setup build` runs
+    # again (RD-1).
+    if host.dry:
+        print(f"dry-run: would remove {BUILD_COMMIT}")
+    else:
+        BUILD_COMMIT.unlink(missing_ok=True)
+    print(f"host-setup: removed the rehearsal under {m['prefix']}; {BUILD_COMMIT} removed, run `host-setup build` "
+          "before any production step")
 
 
 # ---------------------------------------------------------------- main
@@ -2083,6 +2144,7 @@ def main(argv=None) -> int:
     ws.add_argument("file")
     for flag in ("--status", "--fleet", "--keys-pub"):
         ws.add_argument(flag, required=True)
+    ws.add_argument("--expect-pin")
     rg = sub.add_parser("reseed-gen")
     rg.add_argument("--as-generation-0", action="store_true")
     sh = sub.add_parser("install-ship")
