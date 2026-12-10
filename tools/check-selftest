@@ -366,6 +366,8 @@ CASES_FOR_GATE = {
              "rehearse-ship-source-props",
              "rehearse-ship-gate-parents",
              "rehearse-ship-probe-did-not-run",
+             "rehearse-tick-journal-second",
+             "rehearse-journal-microsecond",
              "hostspec-ship-island-name",
              "host-setup-ship-island-name",
              "deploy-doc-policy-drift",
@@ -6569,6 +6571,15 @@ CASES = {
         t, 'tools/rehearse-deploy', '    if f.get("DropInPaths") != "":',
         '    if False:'),
         'FAIL deny: S14-2: a drop-in'),
+    # C8 at 555a4ff: journalctl --since to the whole second read the tick
+    # before's causes.
+    'rehearse-tick-journal-second': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', '    since, n = time.time(), len(deliveries(run))\n',
+        '    since, n = int(time.time()), len(deliveries(run))\n'),
+        "FAIL deny: a tick reads its unit's journal from its own start"),
+    'rehearse-journal-microsecond': (['pins'], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'f"--since=@{since:.6f}"', 'f"--since=@{int(since)}"'),
+        'FAIL deny: journal asks journalctl from the microsecond it is given'),
     'rehearse-ship-source-reload': (['pins'], lambda t: edit(
         t, 'tools/rehearse-deploy', '    if f.get("NeedDaemonReload") != "no":',
         '    if False:'),

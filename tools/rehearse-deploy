@@ -3002,9 +3002,11 @@ def start_unit(run: Run, unit: str) -> str:
     return run.host.unit_value(unit, "Result")
 
 
-def journal(run: Run, unit: str, since: int) -> str:
+def journal(run: Run, unit: str, since: float) -> str:
+    # To the microsecond: a whole second let a tick read the lines of the
+    # tick before it in the same second (C8 at 555a4ff, ship-cleared).
     run.host.change(["journalctl", "--sync"])
-    return run.host.ro(["journalctl", "-u", unit, "-o", "cat", "--no-pager", f"--since=@{since}"])
+    return run.host.ro(["journalctl", "-u", unit, "-o", "cat", "--no-pager", f"--since=@{since:.6f}"])
 
 
 def stub_records(text: str, token: str) -> list:
@@ -3051,7 +3053,7 @@ def tick(run: Run) -> dict:
     count. `alert_unit` is then that unit's Result, or says that 300 s
     brought no alert."""
     host, failed = run.host, MH.REHEARSAL_FAILED_UNIT
-    since, n = int(time.time()), len(deliveries(run))
+    since, n = time.time(), len(deliveries(run))
     result = start_unit(run, MH.REHEARSAL_TICK_UNIT)
     alert = ""
     if result != "success":
@@ -3419,7 +3421,7 @@ def cmd_loopback(a):
     mon_gateway(run)
     write_tick_args(run)
     host.mkdir(prefix + STUB_DIR, 0o755)
-    run.state["stub_since"] = int(time.time())
+    run.state["stub_since"] = time.time()
     run.save()
     host.change(["systemd-run", f"--unit={STUB_UNIT}", "--collect", "--quiet", "--property=DynamicUser=yes", "--",
                  "/usr/bin/python3", "-I", "-c", STUB, STUB_PORT, host.p(prefix + STUB_DIR) / "fail", MH.PAYLOAD_MAX])
@@ -3503,7 +3505,7 @@ def cmd_ship(a):
     # Two rotations, each generation shipped to its end and removed. The
     # first follows the start at once (generation 0 is past the threshold),
     # and is the generation 1 a first start does not make (F6).
-    before, since = sidecars(run), int(time.time())
+    before, since = sidecars(run), time.time()
     restart_rotating(run)
     wait_for(f"the console did not rotate twice past its sidecars {before}",
              lambda: len(sidecars(run)) >= len(before) + 2, CONSOLE_WAIT_S)
@@ -3570,7 +3572,7 @@ def cmd_ship(a):
     try:
         # The unit fails only once the console holds a line to send.
         for _ in range(10):
-            since = int(time.time())
+            since = time.time()
             result = start_ship(run)
             if result != "success":
                 break

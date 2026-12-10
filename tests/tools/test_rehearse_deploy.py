@@ -4396,6 +4396,22 @@ def notifier_cases(base: pathlib.Path) -> list:
                 "left before that unit has run (F204)", [len(first["new"]), first["alert_unit"]] == [2, "exit-code"]
                 and [len(second["new"]), second["alert_unit"], second["result"]] == [1, "", "success"],
                 f"{first} {second}"))
+
+    # C8 at 555a4ff: a tick that started in the second the tick before it
+    # logged in read that tick's causes as its own.
+    model, clock, asked = Loopback(fail, 6), Clock(), []
+    clock.tick, clock.now = model.step, 0.25
+    run = type("Run", (), {"host": model, "state": {"prefix": PREFIX_}})()
+    with patched(RD, time=clock, deliveries=model.deliveries,
+                 journal=lambda run, unit, since: asked.append(since) or ""):
+        RD.tick(run)
+    out.append(("deny: a tick reads its unit's journal from its own start, not from the whole second the tick before "
+                "it logged in (C8 ship-cleared)", asked == [1_700_000_000.25], f"{asked}"))
+    argv = []
+    host = type("Host", (), {"change": lambda self, a: None, "ro": lambda self, a: argv.extend(a) or ""})()
+    RD.journal(type("Run", (), {"host": host})(), "u", 1_796_902_934.454263)
+    out.append(("deny: journal asks journalctl from the microsecond it is given (C8 ship-cleared)",
+                "--since=@1796902934.454263" in argv, f"{argv}"))
     return out
 
 
