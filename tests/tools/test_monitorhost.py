@@ -829,6 +829,24 @@ def case_receive(base) -> list:
     out.append(("receive deny: key A (gw1) shipping a segment naming gateway B is refused, no file, counted",
                 rc == 1 and "names gateway gw2" in se and w.entries() == []
                 and w.p("/var/spool/kozane/inbox/state/refused").read_text() == "1\n" and so == "", se))
+    # C8: the shipper hung up before the refusal was written. Run in a
+    # wrapper, so an exception that escapes main is seen, not just exit 1.
+    hung = World(base, "receive-hangup")
+    wrap = ("import os, runpy, sys\nsys.argv = sys.argv[1:]\nsys.path.insert(0, os.path.dirname(sys.argv[0]))\n"
+            "try:\n    runpy.run_path(sys.argv[0], run_name='__main__')\n"
+            "except SystemExit as e:\n    print(f'exit={e.code}')\n"
+            "except BaseException as e:\n    print(f'raised={type(e).__name__}')\n")
+    r, closed = os.pipe()
+    os.close(r)
+    try:
+        p = subprocess.run([sys.executable, "-B", "-c", wrap, str(hung.tree / "tools/monitorhost"), "receive", "gw1",
+                            *hung.seam()], input=b"", stdout=subprocess.PIPE, stderr=closed, timeout=120,
+                           env={**os.environ, "FAKE_MON": str(hung.mon_conf)})
+    finally:
+        os.close(closed)
+    out.append(("receive deny: a shipper that hung up before the refusal: exit 1, refused and counted, no exception "
+                "escapes (C8 crash report)", p.stdout == b"exit=1\n"
+                and hung.p("/var/spool/kozane/inbox/state/refused").read_text() == "1\n", repr(p.stdout)))
     rc, so, se = w.receive(seg)
     out.append(("receive: key A naming A is stored and acknowledged with exactly `stored <sha256>`",
                 rc == 0 and so == f"stored {hashlib.sha256(seg).hexdigest()}\n"

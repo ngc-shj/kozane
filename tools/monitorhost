@@ -1663,7 +1663,13 @@ def main(argv=None) -> int:
         a.adapter_timeout = a.adapter_timeout or ADAPTER_TIMEOUT
         return cmd_notify(a)
     except Refused as e:
-        print(e, file=sys.stderr)
+        try:
+            print(e, file=sys.stderr, flush=True)
+        except BrokenPipeError:
+            # A shipper that hung up first (C8's pty probe) reads no
+            # reason; the refusal stands, and a traceback would file a
+            # crash report for each such connection.
+            pass
         return 1
 
 

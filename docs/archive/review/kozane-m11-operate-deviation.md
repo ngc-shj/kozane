@@ -2108,6 +2108,18 @@ SELFTEST-SPLIT-FIXTURES 38 → 42.
   and fixed keyhost-docker's checkout guard as an accident guard (plan
   RM11-8). Round 18's Minor findings stand as recorded in the review
   log; the gates run once on this tree.
+- **C8 at the review's X (2026-12-10).** The first run, at 555a4ff,
+  failed `ship-cleared`: the rehearsal read a tick's journal from the
+  whole second the tick started in, which also held the cause the tick
+  before it reported; the monitor had dropped it. Every journal read now
+  starts at the microsecond taken (2de7988), and C8 at 2de7988 printed
+  `REHEARSAL-OK` (`/root/kozane-rehearsal-11`). The first run also left
+  a crash report: its pty probe hung up before `monitorhost receive`
+  wrote its refusal, and the `BrokenPipeError` escaped `main`, so the
+  host's apport filed a report the shipping key could repeat. The
+  refusal is now written as far as the shipper reads it. Swept: no other
+  tool is a forced command a remote peer starts (the self-test worker's
+  is a shell script whose output its own caller reads).
 - **Still open, the owner's:** the files the owner reviews at the new X
   (recomputed from what the key stage runs), the independent review, and
   the owner's explicit acceptance of RM11-7 (plan Residuals, audit-map,

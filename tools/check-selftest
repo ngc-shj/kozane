@@ -336,6 +336,7 @@ CASES_FOR_GATE = {
              "monitorhost-url-printable",
              "monitorhost-url-port",
              "monitorhost-url-localhost",
+             "monitorhost-receive-hangup",
              "monitorhost-inbox-stale",
              "monitorhost-inbox-staged",
              "monitorhost-inbox-reformat",
@@ -6059,6 +6060,12 @@ CASES = {
         t, 'tools/monitorhost', '        host = u.hostname or ""\n        u.port\n',
         '        host = u.hostname or ""\n'),
         'FAIL notify URL deny: a port out of range'),
+    # C8 at 555a4ff: a refusal written to a shipper that had hung up
+    # escaped main as BrokenPipeError (apport filed it).
+    'monitorhost-receive-hangup': (['pins'], lambda t: edit(
+        t, 'tools/monitorhost', '        except BrokenPipeError:\n            # A shipper that hung up first',
+        '        except ZeroDivisionError:\n            # A shipper that hung up first'),
+        'FAIL receive deny: a shipper that hung up before the refusal'),
     'monitorhost-url-localhost': (['pins'], lambda t: edit(
         t, 'tools/monitorhost', '    loopback = host == "localhost" or ipaddress',
         '    loopback = ipaddress'),
