@@ -2120,6 +2120,18 @@ SELFTEST-SPLIT-FIXTURES 38 → 42.
   refusal is now written as far as the shipper reads it. Swept: no other
   tool is a forced command a remote peer starts (the self-test worker's
   is a shell script whose output its own caller reads).
+- **F14-3 at 0b1e8a0 (2026-12-12).** keyhost-docker ran on gx10, a
+  host without the owner's keys, on real docker and git: a local
+  annotated tag object at 0b1e8a0, the D18 clone steps as written but
+  for the two signature checks (no owner key there), `make verified`,
+  then `init`, `add-operators` and `record-keys` with a scratch KEYDIR,
+  removed after. A checkout with an untracked file, with a tracked file
+  changed, and another tag object's id were each refused by name, and
+  `record-keys` passed again once they were undone. It found one error
+  in deploy.md: `make -C` prints its `Leaving directory` line after the
+  `KOZANE_IMAGE=... KOZANE_TAG_OID=...` line the D18 section called the
+  last; corrected. `make verified` over gx10's default docker bridge
+  failed once on GitHub's TLS and passed when run again.
 - **Still open, the owner's:** the files the owner reviews at the new X
   (recomputed from what the key stage runs), the independent review, and
   the owner's explicit acceptance of RM11-7 (plan Residuals, audit-map,

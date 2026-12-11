@@ -133,7 +133,8 @@ What it holds to:
   script's own temporary directory is removed when it ends, passed or
   refused.
 
-Its last line prints `KOZANE_IMAGE=sha256:... KOZANE_TAG_OID=...`. Export
+It prints one line `KOZANE_IMAGE=sha256:... KOZANE_TAG_OID=...`, the
+last but one: make's `Leaving directory` line follows it. Export
 both: `tools/keyhost-docker` runs that image by its ID, with those
 volumes, and refuses without them or with a tag such as `:latest`.
 `dest` is the checkout every later step on this host uses. Keep the
@@ -249,7 +250,7 @@ second run for the same tag meets two refusals:
   exists; D18 reuses none (S65). …`. Those volumes are made last, by
   `make verified`: they show it ran for this tag on this host, not that
   the signed-source steps before it passed. If you ran those steps and
-  only the last line was lost, nothing needs to run again: `KOZANE_TAG_OID` is the `<oid>` in
+  only that line was lost, nothing needs to run again: `KOZANE_TAG_OID` is the `<oid>` in
   the volumes' names, and
   `docker image inspect --format '{{.Id}}' kozane-dev:<oid>` prints
   `KOZANE_IMAGE`. To check the tag again all the same, remove the volumes
