@@ -288,11 +288,19 @@ def taken_launcher(a, staging: pathlib.Path, commit: str) -> str:
     return digest
 
 
+# Kani's version as the dev image's recipe pins it: make runs beside the
+# keys, so it reads the version and never runs cargo-kani (whose last word
+# was CBMC's version, not Kani's). dev_image fixes the recipe.
+KANI_PIN = re.compile(r"ARG KANI_VERSION=([0-9]+\.[0-9]+\.[0-9]+)\n")
+
+
 def versions() -> dict:
     verus = (pathlib.Path("/opt/verus/SOURCE").read_text().strip() if pathlib.Path("/opt/verus/SOURCE").exists()
              else "absent")
-    kani = subprocess.run(["cargo", "kani", "--version"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
-    return {"verus": verus, "kani": kani.split()[-1] if kani else "absent"}
+    pins = KANI_PIN.findall((ROOT / "docker/Dockerfile").read_text())
+    if len(pins) != 1:
+        raise Refused(f"docker/Dockerfile pins Kani {len(pins)} times, not once (ARG KANI_VERSION=x.y.z)")
+    return {"verus": verus, "kani": pins[0]}
 
 
 def make(a) -> None:

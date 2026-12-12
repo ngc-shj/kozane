@@ -1290,6 +1290,15 @@ Notifier config, tokens and ping URLs are stripped from every artifact
   someone who writes the key host's `.git` on purpose: that person
   already reaches the key host. Findings of that kind after review round
   18 are out of scope.
+- **RM11-9 (Codex review at 1894980): the image and the tools' volume
+  are bound to the tag by name.** keyhost-docker runs the image whose ID
+  is `kozane-dev:<oid>`'s and the volumes named for the oid; nothing
+  proves they were built from the D18 clone of that tag. `make verified`
+  run from another checkout, or volumes made and filled beforehand, would
+  pass. The first is an operator's mistake the D18 steps do not make
+  (they run `make` in the clone); the second needs docker on the key
+  host, which is root there (RM11-8's class). Accepted by the owner
+  before the tag, or the tag is not signed.
 
 ## User operation scenarios
 

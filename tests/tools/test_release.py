@@ -277,6 +277,42 @@ def case_make_never_runs_launcher(d):
         and (d / "rel/kozane-vm").read_bytes() == (d / "kozane-vm-marks").read_bytes(), out
 
 
+def case_make_runs_no_kani(d):
+    """Codex review at 1894980: make, beside the keys, never runs
+    cargo-kani; the manifest's kani is the version the dev image's recipe
+    pins (cargo kani --version's last word was CBMC's)."""
+    mark, bin_dir = d / "ran", d / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "cargo").write_text(f"#!/bin/sh\n: > {mark}\necho cargo-kani 9.9.9\n")
+    (bin_dir / "cargo").chmod(0o755)
+    env = {k: v for k, v in os.environ.items() if k not in ("KOZANE_TAG_OID", "KOZANE_IMAGE")}
+    env["PATH"] = f"{bin_dir}:{env['PATH']}"
+    rc, out = launcher_record(d)
+    if rc == 0:
+        rc, more = run(*make_args(d), env=env)
+        out += more
+    pin = re.search(r"\nARG KANI_VERSION=(\S+)\n", (ROOT / "docker/Dockerfile").read_text())[1]
+    signed = (d / "rel/manifest").read_text().splitlines() if rc == 0 else []
+    return rc == 0 and not mark.exists() and f"kani={pin}" in signed, out
+
+
+def case_kani_pinned_once(d):
+    """A recipe that pins Kani twice, or not at all, gives no version."""
+    real = release_py.ROOT
+    got = []
+    for text in ("ARG KANI_VERSION=0.1.0\nARG KANI_VERSION=0.2.0\n", "FROM x\n", "ARG KANI_VERSION=0.1.0\n"):
+        (d / "docker").mkdir(exist_ok=True)
+        (d / "docker/Dockerfile").write_text(text)
+        release_py.ROOT = d
+        try:
+            got.append(release_py.versions()["kani"])
+        except release_py.Refused as e:
+            got.append(str(e))
+        finally:
+            release_py.ROOT = real
+    return got[2] == "0.1.0" and all("pins Kani" in g and "not once" in g for g in got[:2]), repr(got)
+
+
 # A tools/release that logs each subcommand it is given before running it:
 # whether make reached the keys (`sign`) shows in the log.
 LOGGING_BIN = """#!/bin/sh
@@ -994,6 +1030,8 @@ def case_rebuild_proof_placeholder(d):
 CASES = [
     ("a release made and verified with its own key", case_allow),
     ("--envelope runs the built mksecrets, never cargo", case_envelope_shipped_mksecrets),
+    ("make runs no cargo-kani beside the keys; kani is the recipe's pin", case_make_runs_no_kani),
+    ("a recipe pinning Kani other than once is refused", case_kani_pinned_once),
     ("paths relative to the caller's directory", case_relative_paths),
     ("a published image changed after signing is refused", case_image),
     ("a boot descriptor changed after signing is refused", case_desc),

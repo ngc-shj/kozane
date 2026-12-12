@@ -2132,6 +2132,16 @@ SELFTEST-SPLIT-FIXTURES 38 → 42.
   `KOZANE_IMAGE=... KOZANE_TAG_OID=...` line the D18 section called the
   last; corrected. `make verified` over gx10's default docker bridge
   failed once on GitHub's TLS and passed when run again.
+- **Codex review of the key-reaching diff at 1894980 (2026-12-12).**
+  Two findings. Taken: `release.py make`, beside the keys, ran
+  `cargo kani --version` (a crates.io binary in the image) to fill the
+  manifest's `kani`, and recorded its last word, CBMC's version; it now
+  reads the version `docker/Dockerfile` pins, which `dev_image` already
+  fixes, and runs no cargo. Swept: the other programs make runs are the
+  release tool built from the tag and git, and `finish` runs sigsum-go's
+  verifier, each the step's own function. Recorded as RM11-9: the image
+  and the tools' volume are bound to the tag by name, not by how they
+  were built.
 - **Still open, the owner's:** the files the owner reviews at the new X
   (recomputed from what the key stage runs), the independent review, and
   the owner's explicit acceptance of RM11-7 (plan Residuals, audit-map,

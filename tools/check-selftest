@@ -426,6 +426,8 @@ CASES_FOR_GATE = {
              "rebuild-inspect-ipc-shareable",
              "release-walked-nofollow",
              "release-make-default-launcher",
+             "release-make-runs-kani",
+             "release-kani-pin-once",
              "release-make-default-record",
              "release-record-dir-keep",
              "release-record-dir-new",
@@ -6311,6 +6313,15 @@ CASES = {
         t, "tools/release.py", "os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)",
         "os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=fd)"),
         "FAIL make refuses a link above the launcher's directory before the keys"),
+    # Codex review at 1894980: make ran cargo-kani beside the keys.
+    "release-make-runs-kani": (["pins"], lambda t: edit(
+        t, "tools/release.py", '    return {"verus": verus, "kani": pins[0]}\n',
+        '    return {"verus": verus, "kani": subprocess.run(["cargo", "kani", "--version"], cwd=ROOT, '
+        'capture_output=True, text=True).stdout.split()[-1]}\n'),
+        "FAIL make runs no cargo-kani beside the keys"),
+    "release-kani-pin-once": (["pins"], lambda t: edit(
+        t, "tools/release.py", "    if len(pins) != 1:\n", "    if not pins:\n"),
+        "FAIL a recipe pinning Kani other than once is refused"),
     "release-make-default-launcher": (["pins"], lambda t: edit(
         t, "tools/release.py", '        a.kozane_vm = str(LAUNCHER_DIR / "kozane-vm")\n',
         '        a.kozane_vm = str(KOZANE_VM_BIN)\n'),
