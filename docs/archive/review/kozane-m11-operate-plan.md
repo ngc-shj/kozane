@@ -169,7 +169,8 @@ Finding IDs (F*, S*, T*) cite it.
     writable) and finish (offline), bound by the check's record of the
     inputs, carried on the host. The owner's review at X covers the code
     that runs with a key reachable and what builds it; the launcher is
-    signed without it (RM11-7).
+    signed without it (RM11-7). The image and the two volumes are bound
+    to the tag by its oid, not by how they were made (RM11-9).
   - `/etc/kozane/allowed_signers` is written by the owner from the
     compared fingerprint, root-owned, outside any checkout.
   - The steps are written in deploy.md as shell, not as a repo tool,
@@ -1282,7 +1283,8 @@ Notifier config, tokens and ping URLs are stripped from every artifact
   checks consistency, not origin. A launcher build that escapes its
   container reaches the key host as the dev user, who can read the keys.
   Mitigated: the release is logged and rebuilt (D15, RM11-2). Accepted
-  by the owner before the tag, or the tag is not signed.
+  by the owner before the tag, or the tag is not signed: accepted by the
+  owner, 2026-12-13.
 - **RM11-8 (owner, 2026-12-08): keyhost-docker's checkout guard is an
   accident guard.** It refuses a checkout D18 did not leave as it is: not
   at the tag's commit, edited, ignored or untracked files, a `.git` or
@@ -1290,15 +1292,25 @@ Notifier config, tokens and ping URLs are stripped from every artifact
   someone who writes the key host's `.git` on purpose: that person
   already reaches the key host. Findings of that kind after review round
   18 are out of scope.
-- **RM11-9 (Codex review at 1894980): the image and the tools' volume
-  are bound to the tag by name.** keyhost-docker runs the image whose ID
-  is `kozane-dev:<oid>`'s and the volumes named for the oid; nothing
-  proves they were built from the D18 clone of that tag. `make verified`
-  run from another checkout, or volumes made and filled beforehand, would
-  pass. The first is an operator's mistake the D18 steps do not make
-  (they run `make` in the clone); the second needs docker on the key
-  host, which is root there (RM11-8's class). Accepted by the owner
-  before the tag, or the tag is not signed.
+- **RM11-9 (Codex review at 1894980; widened at the owner's review of
+  4f93c93): the image, the cargo registry volume and the tools' build
+  volume are bound to the tag by its oid, not by how they were made.**
+  keyhost-docker runs the image whose ID is `kozane-dev:<oid>`'s, mounts
+  `kozane-cargo-<oid>` in the containers that fetch and build the policy
+  and release tools, and runs the tools built into `kozane-tools-<oid>`
+  beside the keys. It checks the image's ID and the volumes' names;
+  nothing proves the image or what either volume holds came from the D18
+  clone of that tag. (The launcher is fetched and built into volumes
+  made for each run, `kozane-launcher-cargo-<oid>-<run>` among them, and
+  removed after it; its build is RM11-7's.) `make verified` run from
+  another checkout, or volumes made and filled beforehand, would pass.
+  The first is an operator's mistake the D18 steps do not make (they run
+  `make` in the clone); the second needs docker on the key host, which
+  is root there (RM11-8's class). Accepted by the owner before the tag,
+  or the tag is not signed: accepted by the owner, 2026-12-13, for the
+  dev image, the policy and release tools' cargo registry volume and the
+  tools' build volume used beside the keys, each bound by a name or ID
+  that carries the oid without its making being checked.
 
 ## User operation scenarios
 

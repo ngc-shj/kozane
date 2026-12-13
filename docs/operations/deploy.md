@@ -137,11 +137,17 @@ It prints one line `KOZANE_IMAGE=sha256:... KOZANE_TAG_OID=...`, the
 last but one: make's `Leaving directory` line follows it. Export
 both: `tools/keyhost-docker` runs that image by its ID, with those
 volumes, and refuses without them or with a tag such as `:latest`.
+It checks the image's ID and the volumes' names, not how they were made
+(residual RM11-9): run `make verified` only as above, in `dest`, and make
+no `kozane-cargo-<oid>` or `kozane-tools-<oid>` volume by hand.
 `dest` is the checkout every later step on this host uses. Keep the
 transcript.
 
 **What runs beside the keys.** `keyhost-docker` runs each step in a
-container of its own, with the checkout read-only (M11 D18 split):
+container of its own, with the checkout read-only (M11 D18 split). The
+owner's review at the tag covers what runs with a key reachable and what
+builds it; the launcher is built from the tag and signed without that
+review (residual RM11-7):
 
 - the shipped policy and release tools' crates are fetched with network
   and no key, then built with `--network none` and no key, into

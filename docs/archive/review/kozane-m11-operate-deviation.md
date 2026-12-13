@@ -2141,8 +2141,25 @@ SELFTEST-SPLIT-FIXTURES 38 → 42.
   release tool built from the tag and git, and `finish` runs sigsum-go's
   verifier, each the step's own function. Recorded as RM11-9: the image
   and the tools' volume are bound to the tag by name, not by how they
-  were built.
-- **Still open, the owner's:** the files the owner reviews at the new X
-  (recomputed from what the key stage runs), the independent review, and
-  the owner's explicit acceptance of RM11-7 (plan Residuals, audit-map,
-  deploy.md "What runs beside the keys"). No tag until then.
+  were built. Gates green; C8 passed at the new X, 4f93c93
+  (`/root/kozane-rehearsal-13`); F14-3 stands (keyhost-docker unchanged).
+- **The owner's review of 4f93c93 (2026-12-13).** No Critical or Major in
+  the code: the key and keyless stages' split, `make release` without the
+  launcher build, the log steps' stages and the Kani fix. One Major in the
+  release record: RM11-9 named the image and the tools' volume, but the
+  cargo registry volume, mounted where the policy and release tools are
+  fetched and built, is bound to the tag by name too; and the audit map,
+  PLAN, deploy.md and this log stopped at RM11-7. RM11-9 now names all
+  three, and RM11-8 and RM11-9 are in the audit map, PLAN, deploy.md and
+  the plan. Docs only: C8 and F14-3 at 4f93c93 stand.
+- **The owner's review of that docs diff (2026-12-13).** No Critical or
+  Major; one Minor: the plan, the audit map and this log read as if the
+  launcher's fetch and build used `kozane-cargo-<oid>`, where they use
+  volumes made for each run (`kozane-launcher-cargo-<oid>-<run>`);
+  corrected. The owner accepted RM11-7, and RM11-9 for the dev image, the
+  policy and release tools' cargo registry volume and the tools' build
+  volume used beside the keys, each bound by a name or ID carrying the
+  oid without its making being checked; recorded in the plan and the
+  audit map.
+- **Still open, the owner's:** at the final X, the gates' result, its
+  commit OID and that its change is docs only. No tag until then.
