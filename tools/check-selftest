@@ -515,8 +515,10 @@ CASES_FOR_GATE = {
              "deploy-doc-d18-env-clean", "deploy-doc-d18-build-head", "deploy-doc-d18-head-commit", "deploy-doc-d18-dest-new",
              "deploy-doc-d18-annotated", "deploy-doc-d18-verify-tag", "deploy-doc-d18-tag-header", "deploy-doc-d18-reviewed-commit",
              "deploy-doc-d18-list-verify", "deploy-doc-d18-list-namespace", "deploy-doc-d18-status-clean", "deploy-doc-d18-status-untracked",
-             "deploy-doc-d18-status-ignored", "docker-verified-volume-new", "docker-verified-prune", "docker-verified-retry",
-             "docker-verified-retry-bound", "docker-verified-rm-container",
+             "deploy-doc-d18-status-ignored", "docker-verified-volume-new", "docker-verified-prune", "docker-verified-cache-left",
+             "docker-verified-buildx-build", "docker-verified-load", "docker-verified-builder-build",
+             "docker-verified-builder-prune", "docker-verified-builder-named",
+             "docker-verified-retry", "docker-verified-retry-bound", "docker-verified-rm-container",
              "docker-verified-oid-shape", "keyhost-docker-image-id", "keyhost-docker-image-prefix", "keyhost-docker-oid",
              "keyhost-docker-by-id", "keyhost-docker-oid-volume", "check-pins-p47-measure", "check-pins-p47-digest",
              "check-pins-p47-added", "check-pins-p47-missing", "check-pins-p48-strict-host-key", "check-pins-p48-known-hosts",
@@ -6910,8 +6912,29 @@ CASES = {
         "grep -Eqx 'kozane-(cargo|tools)-'"),
         "FAIL deny: D18 with the oid's cargo volume already there"),
     "docker-verified-prune": (["pins"], lambda t: edit(
-        t, 'docker/Makefile', '\tdocker builder prune -af > /dev/null\n', ''),
+        t, 'docker/Makefile', '\tdocker buildx prune --builder "$$b" -af > /dev/null || exit 1; \\\n', ''),
         "FAIL allow: D18 on the owner's signed tag"),
+    # The owner's review of 2f5443d: a record the prune leaves is a running build's.
+    "docker-verified-cache-left": (["pins"], lambda t: edit(
+        t, 'docker/Makefile', '[ -z "$$left" ] \\\n', 'true \\\n'),
+        "FAIL deny: make verified with a build cache record the prune left"),
+    # The owner's review of the buildx du fix: under DOCKER_BUILDKIT=0,
+    # `docker build` and `docker builder prune` go to the legacy builder.
+    "docker-verified-buildx-build": (["pins"], lambda t: edit(
+        t, 'docker/Makefile', 'docker buildx build --builder "$$b" --load', 'docker build'),
+        "FAIL allow: make verified under DOCKER_BUILDKIT=0"),
+    "docker-verified-load": (["pins"], lambda t: edit(
+        t, 'docker/Makefile', '--builder "$$b" --load --iidfile', '--builder "$$b" --iidfile'),
+        "FAIL allow: make verified under DOCKER_BUILDKIT=0"),
+    "docker-verified-builder-build": (["pins"], lambda t: edit(
+        t, 'docker/Makefile', 'build --builder "$$b" --load', 'build --load'),
+        "FAIL allow: make verified under DOCKER_BUILDKIT=0"),
+    "docker-verified-builder-prune": (["pins"], lambda t: edit(
+        t, 'docker/Makefile', 'prune --builder "$$b" -af', 'prune -af'),
+        "FAIL allow: make verified under DOCKER_BUILDKIT=0"),
+    "docker-verified-builder-named": (["pins"], lambda t: edit(
+        t, 'docker/Makefile', '[ -n "$$b" ] \\\n', 'true \\\n'),
+        "FAIL deny: make verified with no builder buildx names"),
     # D18 at v0.4.0-rc.1: a network that drops some fetches fails the build.
     "docker-verified-retry": (["pins"], lambda t: edit(
         t, 'docker/Makefile', '[ $$n -lt $(tries) ] ||', 'false ||'),
@@ -6920,8 +6943,8 @@ CASES = {
         t, 'docker/Makefile', '[ $$n -lt $(tries) ] ||', 'true ||'),
         "FAIL deny: make verified whose build failed ten times"),
     "docker-verified-rm-container": (["pins"], lambda t: edit(
-        t, 'docker/Makefile', '\tdocker rm -f $(container)\n\tdocker builder prune',
-        '\tdocker builder prune'),
+        t, 'docker/Makefile', '\tdocker rm -f $(container)\n\t@b=',
+        '\t@b='),
         "FAIL allow: D18 on the owner's signed tag"),
     "docker-verified-oid-shape": (["pins"], lambda t: edit(
         t, 'docker/Makefile', "grep -Eqx '[0-9a-f]{40}'",

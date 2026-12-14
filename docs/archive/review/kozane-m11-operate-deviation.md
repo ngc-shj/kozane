@@ -2175,13 +2175,39 @@ SELFTEST-SPLIT-FIXTURES 38 → 42.
   none. The image takes some forty fetches, GitHub's over IPv4 only, so
   nearly every whole build meets one, and z1mn's pass was luck. The
   recipe's fetches have no retry and the Dockerfile is frozen (F73), so
-  `make verified` now empties the build cache first (`docker builder
-  prune -af`, every project's on the host), builds, and runs a failed
-  build again, ten tries in all, each going on from the layers this
-  run made: nothing older is reused, as before with `--no-cache`. That an
-  image is not taken from an existing one after the prune was checked on
-  the monitor host (a `RUN` built anew, not CACHED). A connection that
-  stalls ends in Linux's retransmission timeout, some fifteen minutes,
-  before the try fails; a slow D18, not a stuck one. `--network host`
+  `make verified` now prunes the build cache first (`docker builder
+  prune -af`, every project's unused cache on the builder), builds, and
+  runs a failed build again, ten tries in all, each going on from the
+  layers the earlier tries made. That an image is not taken from an
+  existing one after the prune was checked on the monitor host (a `RUN`
+  built anew, not CACHED). A connection that stalls has ended in Linux's
+  retransmission timeout, some fifteen minutes, before the try failed;
+  that is what was seen, not a bound. `--network host`
   passed once on the monitor host, by reaching IPv6, and was not taken:
   GitHub and the rebuilder's VM have IPv4 only.
+- **The owner's review of 2f5443d (2026-12-14).** No Critical; one
+  Major: `docker builder prune -af` removes the builder's unused cache
+  only, so a build running at the prune, one started after it, or a
+  second `make verified` could leave or add layers a retry would take;
+  "emptied" and "this run's layers only" said more than holds. The prune
+  is now followed by `docker buildx du`, and a record left refuses
+  (fixture and self-test case docker-verified-cache-left); a build
+  started after the check is residual RM11-10, and deploy.md has D18 run
+  with no other build on that docker. The fifteen minutes a stalled try
+  took is recorded as seen, not as a bound, with how to start again
+  after stopping D18 by hand. C8 stands; `make verified` is to be run
+  again on real docker, with no key, at the new X (F14-3's part that
+  changed).
+- **The owner's review of the fix above (2026-12-14).** Under
+  `DOCKER_BUILDKIT=0`, `docker builder prune` and `docker build` go to
+  the legacy builder while `docker buildx du` reads the buildx one, so
+  the check could pass on a cache the build never used. `make verified`
+  now names the selected buildx builder once (`docker buildx inspect`)
+  and sends the prune, the listing and the build to it with
+  `--builder`, all through buildx, the image `--load`ed into the local
+  store whatever the driver; no builder named refuses. Fixture cases
+  under `DOCKER_BUILDKIT=0` and with no builder; self-test cases
+  docker-verified-buildx-build, -load, -builder-build, -builder-prune
+  and -builder-named. The gates run on the earlier fix were not taken.
+  Before D18 on a host, `docker buildx du --help` is to list `--format`
+  there (z1mn, ul9c; mrx33 before its next D18).

@@ -30,7 +30,7 @@ The rebuild (D14, D15):
      tools/package may differ, F62, F63); the commit must be an ancestor
      of X or of a tag object listed in X's pre-M11 list (F53, T60).
   3. --image must be the dev image ID D18 built from X (`make verified`,
-     on an emptied build cache), never a tag.
+     on a pruned, empty build cache), never a tag.
   4. The commit's tree goes out by `git archive` into WORK/src, X's tools
      (X_TOOLS) into WORK/x, --inputs (image.toml and the files beside it,
      D15) into WORK/out/inputs. Neither container sees a `.git`, X's

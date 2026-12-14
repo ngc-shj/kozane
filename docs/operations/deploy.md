@@ -127,15 +127,32 @@ What it holds to:
   variables. `PATH` is fixed; a host whose git lives elsewhere changes
   that one value.
 - **Nothing reused.** The clone is new. `make verified` removes the
-  `kozane-dev` container, empties the host's build cache
-  (`docker builder prune -af`, every project's), builds the dev image
-  and makes the cargo registry volume `kozane-cargo-<oid>` and the tools'
-  build volume `kozane-tools-<oid>`; it refuses when either exists. A
-  build that fails is run again, ten tries in all, each going on from
-  the layers the earlier ones made: a network that drops a few
-  connections fails nearly every whole build, and the recipe's fetches
-  have no retry of their own. The script's own temporary directory is
-  removed when it ends, passed or refused.
+  `kozane-dev` container, names the selected buildx builder once and
+  sends every step to it with `--builder`, through buildx even under
+  `DOCKER_BUILDKIT=0`: it prunes that builder's build cache
+  (`docker buildx prune -af`: every project's unused cache on it) and
+  refuses if a record is left, one a running build holds; then it
+  builds the dev image (`docker buildx build --load`, into the local
+  image store whatever the builder's driver) and makes the cargo registry volume
+  `kozane-cargo-<oid>` and the tools' build volume `kozane-tools-<oid>`;
+  it refuses when either exists. A build that fails is run again, ten
+  tries in all, each going on from the layers the earlier ones made: a
+  network that drops a few connections fails nearly every whole build,
+  and the recipe's fetches have no retry of their own. The script's own
+  temporary directory is removed when it ends, passed or refused.
+- **No other build on this docker while it runs.** A build another
+  client starts on the same builder after the prune can add layers a
+  later try would take; `make verified` cannot see it (residual
+  RM11-10). Run D18 alone: no `docker build`, compose build or second
+  D18 on the host until it ends.
+- **A try that stalls** waits for the connection to fail, which has
+  taken some fifteen minutes on Linux; nothing bounds it. A D18 stopped
+  by hand (Ctrl-C) made no volume: remove `dest` and run D18 again, and
+  its prune starts the build anew.
+- **A buildx whose `du` takes `--format`.** Before the first D18 on a
+  host, `docker buildx version` and
+  `docker buildx du --help | grep -F -- '--format'`; on one without it
+  the listing fails and `make verified` refuses before it builds.
 
 It prints one line `KOZANE_IMAGE=sha256:... KOZANE_TAG_OID=...`, the
 last but one: make's `Leaving directory` line follows it. Export

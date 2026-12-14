@@ -48,14 +48,20 @@ run: build
 # nothing from before it is reused. The cargo registry volume and the
 # tools' build volume (tools/keyhost-docker's) are new and named after the
 # tag object (oid=<its id>), so an existing one refuses
-# (S65); an earlier tag's container goes; the build cache is emptied
-# first, and the image is named by its ID, which is what the last line
-# hands to tools/keyhost-docker. Its tag is the oid, never one a later
-# build moves. A failed build is run again, up to `tries` in all: each try
-# goes on from the layers this run's earlier tries made, the only ones
-# the emptied cache holds. The recipe's fetches have no retry of their
-# own (the Dockerfile is frozen, M11 plan F73), and a network that drops
-# some connections fails nearly every whole build (D18 at v0.4.0-rc.1).
+# (S65); an earlier tag's container goes; the selected buildx builder is
+# named once and every step below goes to it by --builder, through buildx
+# itself, so DOCKER_BUILDKIT=0 cannot send one to the legacy builder; its
+# build cache is pruned, and a record the prune leaves (one a running
+# build holds) refuses; --load puts the image in the local store whatever
+# the builder's driver; the image is named by its ID, which is what the last
+# line hands to tools/keyhost-docker. Its tag is the oid, never one a
+# later build moves. A failed build is run again, up to `tries` in all,
+# each try going on from the layers the earlier ones made. The recipe's
+# fetches have no retry of their own (the Dockerfile is frozen, M11 plan
+# F73), and a network that drops some connections fails nearly every
+# whole build (D18 at v0.4.0-rc.1). A build another client starts on the
+# same builder after the check can add to the cache: D18 runs with no
+# other build on this docker (RM11-10).
 tries := 10
 
 .PHONY: verified
@@ -69,9 +75,14 @@ verified:
 			"$(image):$(oid) prints its KOZANE_IMAGE. To check it again, docker volume rm" \
 			"kozane-cargo-$(oid) kozane-tools-$(oid) first" >&2; exit 1; fi
 	docker rm -f $(container)
-	docker builder prune -af > /dev/null
-	@iid=$$(mktemp) && trap 'rm -f "$$iid"' EXIT && n=1 \
-	&& until docker build --iidfile "$$iid" \
+	@b=$$(docker buildx inspect | sed -n '1s/^Name: *//p'); [ -n "$$b" ] \
+		|| { echo "docker: buildx names no selected builder; D18 builds nothing" >&2; exit 1; }; \
+	docker buildx prune --builder "$$b" -af > /dev/null || exit 1; \
+	left=$$(docker buildx du --builder "$$b" --format '{{.ID}}') || exit 1; [ -z "$$left" ] \
+		|| { echo "docker: the build cache holds records the prune left, a running build's; D18 reuses none:" \
+			"run it with no other build on this docker (RM11-10)" >&2; exit 1; }; \
+	iid=$$(mktemp) && trap 'rm -f "$$iid"' EXIT && n=1 \
+	&& until docker buildx build --builder "$$b" --load --iidfile "$$iid" \
 		--build-arg UID=$(shell id -u) \
 		--build-arg GID=$(shell id -g) \
 		-t $(image):$(oid) .; do \
