@@ -963,7 +963,8 @@ NO_WORKER_SH = ('"container inspect") [ "$*" = "container inspect --format {{.Na
 
 # `docker` for D18: every call logged, \037-ended words ended by \036 (a
 # word may hold a newline: keyhost-docker's scripts); the volumes it lists
-# and makes kept in a file; a build's --iidfile written.
+# and makes kept in a file; a build's --iidfile written, but for the first
+# D18_BUILD_FAILS builds, which fail.
 D18_DOCKER = r"""#!/bin/sh
 { for a; do printf '%s\037' "$a"; done; printf '\036'; } >> "$D18_DOCKER_LOG"
 case "$1 ${2:-}" in
@@ -971,7 +972,9 @@ case "$1 ${2:-}" in
 "volume create") echo "$3" >> "$D18_DOCKER_VOLUMES"; echo "$3" ;;
 """ + IMAGE_INSPECT_SH.format(image="$D18_IMAGE") + NO_WORKER_SH + r""""run "*)
 """ + CHECKED_SH + r""";;
-build\ *) [ -z "${D18_BUILD_FAILS:-}" ] || exit 1
+"builder prune") ;;
+build\ *) n=$(cat "$D18_DOCKER_LOG.builds" 2>/dev/null || echo 0); echo $((n + 1)) > "$D18_DOCKER_LOG.builds"
+	[ "$n" -ge "${D18_BUILD_FAILS:-0}" ] || exit 1
 	prev=
 	for a; do [ "$prev" != --iidfile ] || printf %s "$D18_IMAGE" > "$a"; prev=$a; done ;;
 esac
@@ -1067,6 +1070,7 @@ class Source:
         """(exit status, output, the docker calls made) of argv under the
         stub, with D18's two variables only as `env` gives them."""
         self.log.unlink(missing_ok=True)
+        pathlib.Path(f"{self.log}.builds").unlink(missing_ok=True)
         inherited = {k: v for k, v in os.environ.items() if k not in D18_ENV}
         r = subprocess.run(argv, cwd=cwd, capture_output=True, text=True,
                            env={**inherited, "PATH": f"{self.base / 'bin'}:{os.environ['PATH']}", "D18_IMAGE": IMAGE,
@@ -1094,14 +1098,19 @@ class Source:
         return self.git(clone, "rev-parse", "HEAD")
 
 
-def built(calls: list, oid: str) -> bool:
+def built(calls: list, oid: str, tries: int = 1) -> bool:
     """`make verified`'s docker calls: the volumes looked for, the old
-    container removed, the image built without the cache, the registry's
-    and the tools' volumes made."""
-    return (len(calls) == 5 and calls[0] == ["volume", "ls", "-q"] and calls[1] == ["rm", "-f", "kozane-dev"]
-            and calls[2][:2] == ["build", "--no-cache"] and "--iidfile" in calls[2]
-            and calls[3] == ["volume", "create", f"kozane-cargo-{oid}"]
-            and calls[4] == ["volume", "create", f"kozane-tools-{oid}"])
+    container removed, the build cache emptied, the image built in `tries`
+    tries, the registry's and the tools' volumes made."""
+    return (len(calls) == 5 + tries and calls[0] == ["volume", "ls", "-q"] and calls[1] == ["rm", "-f", "kozane-dev"]
+            and calls[2] == ["builder", "prune", "-af"] and builds(calls[3:3 + tries])
+            and calls[3 + tries] == ["volume", "create", f"kozane-cargo-{oid}"]
+            and calls[4 + tries] == ["volume", "create", f"kozane-tools-{oid}"])
+
+
+def builds(calls: list) -> bool:
+    """Each call a build of the image, its ID to an --iidfile."""
+    return all(c[:1] == ["build"] and "--iidfile" in c for c in calls)
 
 
 def d18_cases(s: Source) -> list:
@@ -1114,7 +1123,7 @@ def d18_cases(s: Source) -> list:
 
     rc, text, clone, calls = s.d18(script, "v1.0.0", s.good)
     ok = rc == 0 and built(calls, oid) and handed in text.splitlines()
-    out.append(("allow: D18 on the owner's signed tag: checked out, the image built --no-cache, the oid's volume made",
+    out.append(("allow: D18 on the owner's signed tag: checked out, the image built on an emptied cache, the oid's volume made",
                 ok, text + repr(calls)))
     ok = ok and s.head_of(clone) == s.good != s.head and (clone / "README").read_text() == "one\n"
     out.append(("allow: D18 checks out the tag's commit, not the clone's default branch (S49)", ok, text))
@@ -1165,8 +1174,8 @@ def d18_cases(s: Source) -> list:
     for n, (name, tag, env, ended) in enumerate((
             ("that passed", "v1.0.0", {}, lambda rc, calls: rc == 0 and built(calls, oid)),
             ("that was refused", "v1.0.1", {}, lambda rc, calls: rc == 1 and not calls),
-            ("whose image build failed", "v1.0.0", {"D18_BUILD_FAILS": "1"},
-             lambda rc, calls: rc != 0 and len(calls) == 3 and calls[2][:2] == ["build", "--no-cache"]))):
+            ("whose image build failed", "v1.0.0", {"D18_BUILD_FAILS": "10"},
+             lambda rc, calls: rc != 0 and len(calls) == 13 and builds(calls[3:])))):
         scratch = s.base / f"tmp-{n}"
         scratch.mkdir()
         rc, text, clone, calls = s.d18(script, tag, s.good, env={"TMPDIR": str(scratch), **env})
@@ -1204,16 +1213,24 @@ def d18_docker_cases(s: Source, w: World) -> list:
     oid = "3c" * 20
     make = ["make", "-s", "-C", str(ROOT / "docker"), "verified"]
 
-    def verified(*args, volumes=()):
+    def verified(*args, volumes=(), env=None):
         s.volumes.write_text("".join(f"{v}\n" for v in volumes))
-        return s.stubbed([*make, *args], s.base / "cwd")
+        return s.stubbed([*make, *args], s.base / "cwd", env)
 
     # Another tag's volume is no reason to refuse.
     rc, text, calls = verified(f"oid={oid}", volumes=(f"kozane-cargo-{'4d' * 20}", "kozane-cargo-registry"))
     handed = dict(word.split("=", 1) for word in text.split()) if rc == 0 else {}
-    out.append(("allow: make verified removes the old container, builds --no-cache, makes the oid's volume and "
-                "prints the image ID", rc == 0 and built(calls, oid)
+    out.append(("allow: make verified removes the old container, empties the build cache, builds, makes the oid's "
+                "volume and prints the image ID", rc == 0 and built(calls, oid)
                 and handed == {"KOZANE_IMAGE": IMAGE, "KOZANE_TAG_OID": oid}, text + repr(calls)))
+    rc, text, calls = verified(f"oid={oid}", env={"D18_BUILD_FAILS": "9"})
+    out.append(("allow: make verified builds again after a failed build, ten tries in all, the cache emptied once",
+                rc == 0 and built(calls, oid, tries=10) and "try 10 of 10 goes on from this run's layers" in text
+                and f"KOZANE_IMAGE={IMAGE} KOZANE_TAG_OID={oid}" in text, text + repr(calls)))
+    rc, text, calls = verified(f"oid={oid}", env={"D18_BUILD_FAILS": "10"})
+    out.append(("deny: make verified whose build failed ten times makes no volume and prints no image ID",
+                rc != 0 and len(calls) == 13 and builds(calls[3:]) and "failed 10 times; no volume made" in text
+                and "KOZANE_IMAGE=" not in text, text + repr(calls)))
     for kind, name in (("cargo", "deny: make verified with the oid's cargo volume already there (T92)"),
                        ("tools", "deny: make verified with the oid's tools volume already there (T92)")):
         rc, text, calls = verified(f"oid={oid}", volumes=(f"kozane-{kind}-{oid}",))

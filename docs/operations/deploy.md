@@ -127,11 +127,15 @@ What it holds to:
   variables. `PATH` is fixed; a host whose git lives elsewhere changes
   that one value.
 - **Nothing reused.** The clone is new. `make verified` removes the
-  `kozane-dev` container, builds the dev image with `--no-cache`, and
-  makes the cargo registry volume `kozane-cargo-<oid>` and the tools'
-  build volume `kozane-tools-<oid>`; it refuses when either exists. The
-  script's own temporary directory is removed when it ends, passed or
-  refused.
+  `kozane-dev` container, empties the host's build cache
+  (`docker builder prune -af`, every project's), builds the dev image
+  and makes the cargo registry volume `kozane-cargo-<oid>` and the tools'
+  build volume `kozane-tools-<oid>`; it refuses when either exists. A
+  build that fails is run again, ten tries in all, each going on from
+  the layers the earlier ones made: a network that drops a few
+  connections fails nearly every whole build, and the recipe's fetches
+  have no retry of their own. The script's own temporary directory is
+  removed when it ends, passed or refused.
 
 It prints one line `KOZANE_IMAGE=sha256:... KOZANE_TAG_OID=...`, the
 last but one: make's `Leaving directory` line follows it. Export

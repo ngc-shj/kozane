@@ -48,9 +48,16 @@ run: build
 # nothing from before it is reused. The cargo registry volume and the
 # tools' build volume (tools/keyhost-docker's) are new and named after the
 # tag object (oid=<its id>), so an existing one refuses
-# (S65); an earlier tag's container goes; the image is built without the
-# layer cache and named by its ID, which is what the last line hands to
-# tools/keyhost-docker. Its tag is the oid, never one a later build moves.
+# (S65); an earlier tag's container goes; the build cache is emptied
+# first, and the image is named by its ID, which is what the last line
+# hands to tools/keyhost-docker. Its tag is the oid, never one a later
+# build moves. A failed build is run again, up to `tries` in all: each try
+# goes on from the layers this run's earlier tries made, the only ones
+# the emptied cache holds. The recipe's fetches have no retry of their
+# own (the Dockerfile is frozen, M11 plan F73), and a network that drops
+# some connections fails nearly every whole build (D18 at v0.4.0-rc.1).
+tries := 10
+
 .PHONY: verified
 verified:
 	@printf '%s\n' '$(oid)' | grep -Eqx '[0-9a-f]{40}' \
@@ -62,10 +69,15 @@ verified:
 			"$(image):$(oid) prints its KOZANE_IMAGE. To check it again, docker volume rm" \
 			"kozane-cargo-$(oid) kozane-tools-$(oid) first" >&2; exit 1; fi
 	docker rm -f $(container)
-	@iid=$$(mktemp) && trap 'rm -f "$$iid"' EXIT && docker build --no-cache --iidfile "$$iid" \
+	docker builder prune -af > /dev/null
+	@iid=$$(mktemp) && trap 'rm -f "$$iid"' EXIT && n=1 \
+	&& until docker build --iidfile "$$iid" \
 		--build-arg UID=$(shell id -u) \
 		--build-arg GID=$(shell id -g) \
-		-t $(image):$(oid) . \
+		-t $(image):$(oid) .; do \
+		[ $$n -lt $(tries) ] || { echo "docker: the image build failed $(tries) times; no volume made" >&2; exit 1; }; \
+		n=$$((n + 1)); echo "docker: the image build failed; try $$n of $(tries) goes on from this run's layers" >&2; \
+	done \
 	&& docker volume create kozane-cargo-$(oid) > /dev/null \
 	&& docker volume create kozane-tools-$(oid) > /dev/null \
 	&& echo "KOZANE_IMAGE=$$(cat "$$iid") KOZANE_TAG_OID=$(oid)"

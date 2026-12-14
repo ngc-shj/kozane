@@ -515,7 +515,8 @@ CASES_FOR_GATE = {
              "deploy-doc-d18-env-clean", "deploy-doc-d18-build-head", "deploy-doc-d18-head-commit", "deploy-doc-d18-dest-new",
              "deploy-doc-d18-annotated", "deploy-doc-d18-verify-tag", "deploy-doc-d18-tag-header", "deploy-doc-d18-reviewed-commit",
              "deploy-doc-d18-list-verify", "deploy-doc-d18-list-namespace", "deploy-doc-d18-status-clean", "deploy-doc-d18-status-untracked",
-             "deploy-doc-d18-status-ignored", "docker-verified-volume-new", "docker-verified-no-cache", "docker-verified-rm-container",
+             "deploy-doc-d18-status-ignored", "docker-verified-volume-new", "docker-verified-prune", "docker-verified-retry",
+             "docker-verified-retry-bound", "docker-verified-rm-container",
              "docker-verified-oid-shape", "keyhost-docker-image-id", "keyhost-docker-image-prefix", "keyhost-docker-oid",
              "keyhost-docker-by-id", "keyhost-docker-oid-volume", "check-pins-p47-measure", "check-pins-p47-digest",
              "check-pins-p47-added", "check-pins-p47-missing", "check-pins-p48-strict-host-key", "check-pins-p48-known-hosts",
@@ -6908,13 +6909,19 @@ CASES = {
         t, 'docker/Makefile', "grep -Eqx 'kozane-(cargo|tools)-$(oid)'",
         "grep -Eqx 'kozane-(cargo|tools)-'"),
         "FAIL deny: D18 with the oid's cargo volume already there"),
-    "docker-verified-no-cache": (["pins"], lambda t: edit(
-        t, 'docker/Makefile', 'docker build --no-cache --iidfile',
-        'docker build --iidfile'),
+    "docker-verified-prune": (["pins"], lambda t: edit(
+        t, 'docker/Makefile', '\tdocker builder prune -af > /dev/null\n', ''),
         "FAIL allow: D18 on the owner's signed tag"),
+    # D18 at v0.4.0-rc.1: a network that drops some fetches fails the build.
+    "docker-verified-retry": (["pins"], lambda t: edit(
+        t, 'docker/Makefile', '[ $$n -lt $(tries) ] ||', 'false ||'),
+        "FAIL allow: make verified builds again after a failed build"),
+    "docker-verified-retry-bound": (["pins"], lambda t: edit(
+        t, 'docker/Makefile', '[ $$n -lt $(tries) ] ||', 'true ||'),
+        "FAIL deny: make verified whose build failed ten times"),
     "docker-verified-rm-container": (["pins"], lambda t: edit(
-        t, 'docker/Makefile', '\tdocker rm -f $(container)\n\t@iid=',
-        '\t@iid='),
+        t, 'docker/Makefile', '\tdocker rm -f $(container)\n\tdocker builder prune',
+        '\tdocker builder prune'),
         "FAIL allow: D18 on the owner's signed tag"),
     "docker-verified-oid-shape": (["pins"], lambda t: edit(
         t, 'docker/Makefile', "grep -Eqx '[0-9a-f]{40}'",

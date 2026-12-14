@@ -144,15 +144,16 @@ Finding IDs (F*, S*, T*) cite it.
     - the clone above, new for each verified tag;
     - `docker rm -f kozane-dev` first, to remove any container left from
       an earlier tag;
-    - the dev image built with `docker build --no-cache` from that tree,
-      and run by image ID (`KOZANE_IMAGE=<sha256 id>`), never by
-      `:latest`;
+    - the dev image built from that tree on a build cache emptied first
+      (`docker builder prune -af`; a failed build is run again, ten tries
+      in all, on the layers this run made: v0.4.0-rc.1's D18), and run by
+      image ID (`KOZANE_IMAGE=<sha256 id>`), never by `:latest`;
     - a cargo registry volume named after the oid; the step refuses if
       that volume already exists (S65);
     - tools/keyhost-docker and docker/Makefile gain the D18 path: the
       volume name is taken from the oid; `KOZANE_IMAGE` has no default
-      (no `:latest`) and is required; and an image-ID run with
-      `--no-cache` builds;
+      (no `:latest`) and is required; and the image is built on an
+      emptied cache and run by its ID;
     - no `build/`, `target/` or `__pycache__` carried over.
   - **No unreviewed code beside the keys (the D18 split, 2026-12-06;
     deviation log "D18 split").** tools/keyhost-docker runs each step in
@@ -621,7 +622,8 @@ Finding IDs (F*, S*, T*) cite it.
 
       The identity rule above keeps the tree's cargo and rustup config
       equal to X's;
-    - a fresh volume and `--no-cache` for each rebuild;
+    - a fresh volume for each rebuild, and D18's image, built on an
+      emptied cache;
     - the reference manifest and artifacts are not visible to it.
     - X's tools read the output directory only as data. pcrs are
       computed with X's measure.py.
@@ -1215,7 +1217,7 @@ Notifier config, tokens and ping URLs are stripped from every artifact
 | rebuild: per-field match; absent on both sides; unclassified field; dirty tree; Dockerfile; unreachable commit; descriptor-only equality; tool-equality set; container mounts | pins |
 | rebuild domain and proof tools against the oracle; `--rebuild` signature check; distinct-domain law (sigsum-wire unit tests) (T64) | transparency, unit |
 | D18's shell, extracted from deploy.md by test_deploy_doc and run in a throwaway repo: good tag allowed; another signer, a lightweight tag, a header different from the ref, another commit, a clone whose default branch differs from X (a build-HEAD mutant is red), a dirty checkout (a modified tracked file, and an untracked file) (T94), a pre-M11 list with one byte changed, a list signed under another namespace, an existing oid volume — all refused by failure text (T55, T67, T80, S49, S65); a hostile caller environment (exported `GIT_DIR` to another repo, `GIT_CONFIG_GLOBAL` with a marker-writing hook and `url.insteadOf`) still checks out the verified commit, with no marker, and a mutant without `env -i` is red (T106) | pins |
-| keyhost-docker and docker/Makefile D18 path: unset `KOZANE_IMAGE` refused, `:latest` refused, volume name equal to the oid-derived one, the build carrying `--no-cache`, an existing oid volume refused; each paired with the image-ID run (T78, T92) | pins |
+| keyhost-docker and docker/Makefile D18 path: unset `KOZANE_IMAGE` refused, `:latest` refused, volume name equal to the oid-derived one, the build cache emptied before the build, a failed build tried again up to ten tries and no volume after the tenth, an existing oid volume refused; each paired with the image-ID run (T78, T92) | pins |
 | the frozen files: `git diff --quiet 6d2deba HEAD` over measure.py, crates/limits, the Dockerfile, `.cargo/config.toml`, `rust-toolchain.toml` (F73) | pins |
 | upgrade: tree and seq refusals; counter seeding; retire-package's signed status | pins |
 | write-slot: other slot, version + 1, prev, policy verify, export verification | pins |

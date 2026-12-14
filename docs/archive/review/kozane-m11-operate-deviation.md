@@ -2161,5 +2161,27 @@ SELFTEST-SPLIT-FIXTURES 38 → 42.
   volume used beside the keys, each bound by a name or ID carrying the
   oid without its making being checked; recorded in the plan and the
   audit map.
-- **Still open, the owner's:** at the final X, the gates' result, its
-  commit OID and that its change is docs only. No tag until then.
+- **v0.4.0-rc.1's D18 (2026-12-13/14).** The owner reviewed the final X,
+  3ea8998, and signed v0.4.0-rc.1 on it with the FIDO key; main and the
+  tag are on GitHub. A first signature, made where the repository's git
+  configuration named another key, failed D18's check ("no principal
+  matched") and was replaced before the push. D18 passed on z1mn. On the
+  monitor host (WSL) and the rebuilder (a Mac, docker under colima)
+  `make verified` failed in every run, on the usual network and on a
+  phone's: fetches timed out, or TLS closed mid-handshake. The owner
+  measured the cause: on the site's IPv4 path (a DS-Lite tunnel) a few
+  percent of new TCP connections, 3 to 8 in 100 to static.rust-lang.org
+  from every host on it, are answered by nothing once made; IPv6 lost
+  none. The image takes some forty fetches, GitHub's over IPv4 only, so
+  nearly every whole build meets one, and z1mn's pass was luck. The
+  recipe's fetches have no retry and the Dockerfile is frozen (F73), so
+  `make verified` now empties the build cache first (`docker builder
+  prune -af`, every project's on the host), builds, and runs a failed
+  build again, ten tries in all, each going on from the layers this
+  run made: nothing older is reused, as before with `--no-cache`. That an
+  image is not taken from an existing one after the prune was checked on
+  the monitor host (a `RUN` built anew, not CACHED). A connection that
+  stalls ends in Linux's retransmission timeout, some fifteen minutes,
+  before the try fails; a slow D18, not a stuck one. `--network host`
+  passed once on the monitor host, by reaching IPv6, and was not taken:
+  GitHub and the rebuilder's VM have IPv4 only.
