@@ -144,12 +144,14 @@ Finding IDs (F*, S*, T*) cite it.
     - the clone above, new for each verified tag;
     - `docker rm -f kozane-dev` first, to remove any container left from
       an earlier tag;
-    - the dev image built from that tree after the selected builder's
-      cache is pruned and found empty (`docker buildx prune -af`, then
-      `docker buildx du`; a record left refuses), every step through
-      buildx on that one builder, named once (`--builder`; the image
-      `--load`ed), so `DOCKER_BUILDKIT=0` sends none to the legacy
-      builder; a failed build is run
+    - the dev image built from that tree on a builder of the run's own,
+      `kozane-d18-<oid>` (docker-container driver, the BuildKit image
+      pinned by digest), made new and found empty (`docker buildx du`;
+      a record refuses) and removed at the end, every step through
+      buildx on it (`--builder`; the image `--load`ed), so
+      `DOCKER_BUILDKIT=0` sends none to the legacy builder (the docker
+      driver's builder shares the daemon's records, which a prune leaves
+      while images hold them: gx10 at b22c119); a failed build is run
       again, ten tries in all, on the layers the earlier tries made
       (v0.4.0-rc.1's D18), with no other build on that docker meanwhile
       (RM11-10); and run by
@@ -158,8 +160,8 @@ Finding IDs (F*, S*, T*) cite it.
       that volume already exists (S65);
     - tools/keyhost-docker and docker/Makefile gain the D18 path: the
       volume name is taken from the oid; `KOZANE_IMAGE` has no default
-      (no `:latest`) and is required; and the image is built on a pruned,
-      empty cache and run by its ID;
+      (no `:latest`) and is required; and the image is built on a new,
+      empty builder and run by its ID;
     - no `build/`, `target/` or `__pycache__` carried over.
   - **No unreviewed code beside the keys (the D18 split, 2026-12-06;
     deviation log "D18 split").** tools/keyhost-docker runs each step in
@@ -629,7 +631,7 @@ Finding IDs (F*, S*, T*) cite it.
       The identity rule above keeps the tree's cargo and rustup config
       equal to X's;
     - a fresh volume for each rebuild, and D18's image, built on a
-      pruned, empty cache;
+      new, empty builder;
     - the reference manifest and artifacts are not visible to it.
     - X's tools read the output directory only as data. pcrs are
       computed with X's measure.py.
@@ -1223,7 +1225,7 @@ Notifier config, tokens and ping URLs are stripped from every artifact
 | rebuild: per-field match; absent on both sides; unclassified field; dirty tree; Dockerfile; unreachable commit; descriptor-only equality; tool-equality set; container mounts | pins |
 | rebuild domain and proof tools against the oracle; `--rebuild` signature check; distinct-domain law (sigsum-wire unit tests) (T64) | transparency, unit |
 | D18's shell, extracted from deploy.md by test_deploy_doc and run in a throwaway repo: good tag allowed; another signer, a lightweight tag, a header different from the ref, another commit, a clone whose default branch differs from X (a build-HEAD mutant is red), a dirty checkout (a modified tracked file, and an untracked file) (T94), a pre-M11 list with one byte changed, a list signed under another namespace, an existing oid volume — all refused by failure text (T55, T67, T80, S49, S65); a hostile caller environment (exported `GIT_DIR` to another repo, `GIT_CONFIG_GLOBAL` with a marker-writing hook and `url.insteadOf`) still checks out the verified commit, with no marker, and a mutant without `env -i` is red (T106) | pins |
-| keyhost-docker and docker/Makefile D18 path: unset `KOZANE_IMAGE` refused, `:latest` refused, volume name equal to the oid-derived one, the build cache pruned and found empty before the build (a record left refused), prune, listing and build through buildx on one named builder, the image loaded, under `DOCKER_BUILDKIT=0` too (no builder named refused), a failed build tried again up to ten tries and no volume after the tenth, an existing oid volume refused; each paired with the image-ID run (T78, T92) | pins |
+| keyhost-docker and docker/Makefile D18 path: unset `KOZANE_IMAGE` refused, `:latest` refused, volume name equal to the oid-derived one, the image built on a new builder of the run's own from the pinned BuildKit image, found empty (a record, or a builder of that name left, refused), its start and the build each tried again up to ten tries, every step through buildx on it, the image loaded, under `DOCKER_BUILDKIT=0` too, the builder removed at the end, a failed build tried again up to ten tries and no volume after the tenth, an existing oid volume refused; each paired with the image-ID run (T78, T92) | pins |
 | the frozen files: `git diff --quiet 6d2deba HEAD` over measure.py, crates/limits, the Dockerfile, `.cargo/config.toml`, `rust-toolchain.toml` (F73) | pins |
 | upgrade: tree and seq refusals; counter seeding; retire-package's signed status | pins |
 | write-slot: other slot, version + 1, prev, policy verify, export verification | pins |
@@ -1320,12 +1322,13 @@ Notifier config, tokens and ping URLs are stripped from every artifact
   tools' build volume used beside the keys, each bound by a name or ID
   that carries the oid without its making being checked.
 - **RM11-10 (the owner's review of 2f5443d): `make verified` reuses no
-  cache from before its prune only while nothing else builds.** It
-  prunes the selected builder's cache and refuses if a record is left
-  (one a running build holds), so nothing from before the check is
-  reused; a failed try is run again on the layers the earlier tries
-  made. A build another client starts on the same builder after the
-  prune, a second D18 among them, can add layers a later try would take,
+  cache from before it only while nothing else builds on its builder.**
+  It builds on a builder of its own, `kozane-d18-<oid>`, made from the
+  pinned BuildKit image, refused if one of that name exists or its cache
+  holds a record, and removed at the end, so nothing from before the
+  run is reused; a failed try is run again on the layers the earlier
+  tries made. A build another client sends to that builder by name can
+  add layers a later try would take,
   and nothing in `make verified` sees it. D18 is run with no other build
   on that docker (deploy.md). For the owner's acceptance before the tag,
   or the tag is not signed.

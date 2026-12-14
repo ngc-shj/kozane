@@ -127,35 +127,40 @@ What it holds to:
   variables. `PATH` is fixed; a host whose git lives elsewhere changes
   that one value.
 - **Nothing reused.** The clone is new. `make verified` removes the
-  `kozane-dev` container, names the selected buildx builder once and
-  sends every step to it with `--builder`, through buildx even under
-  `DOCKER_BUILDKIT=0`: it prunes that builder's build cache
-  (`docker buildx prune -af`: every project's unused cache on it) and
-  refuses if a record is left, one a running build holds; then it
-  builds the dev image (`docker buildx build --load`, into the local
-  image store whatever the builder's driver) and makes the cargo registry volume
+  `kozane-dev` container and makes a builder of the run's own,
+  `kozane-d18-<oid>`, from the BuildKit image
+  the Makefile pins by digest; every step goes to it with `--builder`,
+  through buildx even under `DOCKER_BUILDKIT=0`, and it is removed when
+  `make verified` ends. Its cache starts empty, and a record in it
+  refuses; the host's other images and build cache have no part (the
+  docker driver's builder shares the daemon's records, and a prune
+  leaves every one an image holds). Then it builds the dev image
+  (`docker buildx build --load`, into the local image store) and makes
+  the cargo registry volume
   `kozane-cargo-<oid>` and the tools' build volume `kozane-tools-<oid>`;
-  it refuses when either exists. A build that fails is run again, ten
-  tries in all, each going on from the layers the earlier ones made: a
+  it refuses when either exists. A start of the builder (the BuildKit
+  image's pull) or a build that fails is run again, ten tries in all, each going on from the layers the earlier ones made: a
   network that drops a few connections fails nearly every whole build,
   and the recipe's fetches have no retry of their own. The script's own
   temporary directory is removed when it ends, passed or refused.
 - **No other build on this docker while it runs.** A build another
-  client starts on the same builder after the prune can add layers a
-  later try would take; `make verified` cannot see it (residual
-  RM11-10). Run D18 alone: no `docker build`, compose build or second
-  D18 on the host until it ends.
+  client sends to the run's builder by its name can add layers a later
+  try would take; `make verified` cannot see it (residual RM11-10). Run
+  D18 alone: no build on that builder, and no second D18 of the tag, on
+  the host until it ends.
 - **A try that stalls** waits for the connection to fail, which has
   taken some fifteen minutes on Linux; nothing bounds it. A D18 stopped
-  by hand (Ctrl-C) made no volume: remove `dest` and run D18 again, and
-  its prune starts the build anew.
-- **A buildx whose `du` takes `--format`.** Before the first D18 on a
-  host, `docker buildx version` and
+  by hand (Ctrl-C) made no volume and may leave its builder:
+  `docker buildx rm kozane-d18-<oid>` (`make verified` refuses while it
+  is there), remove `dest` and run D18 again, on a new, empty builder.
+- **A buildx whose `du` takes `--format`, and the docker-container
+  driver.** Before the first D18 on a host, `docker buildx version` and
   `docker buildx du --help | grep -F -- '--format'`; on one without it
   the listing fails and `make verified` refuses before it builds.
 
 It prints one line `KOZANE_IMAGE=sha256:... KOZANE_TAG_OID=...`, the
-last but one: make's `Leaving directory` line follows it. Export
+last but two: buildx's `kozane-d18-<oid> removed` and make's
+`Leaving directory` lines follow it. Export
 both: `tools/keyhost-docker` runs that image by its ID, with those
 volumes, and refuses without them or with a tag such as `:latest`.
 It checks the image's ID and the volumes' names, not how they were made

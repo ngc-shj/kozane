@@ -2211,3 +2211,27 @@ SELFTEST-SPLIT-FIXTURES 38 → 42.
   and -builder-named. The gates run on the earlier fix were not taken.
   Before D18 on a host, `docker buildx du --help` is to list `--format`
   there (z1mn, ul9c; mrx33 before its next D18).
+- **F14-3's `make verified` at b22c119 (gx10, 2026-12-15).** Refused
+  before it built: after `docker buildx prune -af` the docker driver's
+  builder still listed seven records, none a running build's. Each was
+  held by an image on the host: debian:trixie's pull, an earlier tools
+  image's go and sigsum layers, and an earlier build's context. That
+  driver shares the daemon's records, and a prune leaves every one an
+  image holds, so the check would refuse on any host with such an image
+  (z1mn and ul9c keep rc.1's). The fix11 gates had passed on the stub.
+  `make verified` now builds on a builder of the run's own,
+  `kozane-d18-<oid>` (docker-container driver; moby/buildkit v0.27.1,
+  pinned by its multi-arch index digest). It is made new, and its start
+  is tried up to ten times, since the image pull crosses the same IPv4.
+  It refuses if a builder of that name exists or the new cache holds a
+  record, and it is removed at the end. RM11-10 narrows to a build sent
+  to that builder by name. Before writing this, a throwaway builder of
+  the same kind was tried on gx10: its cache listed nothing after
+  `--bootstrap`, and it built the dev image from X's tree under
+  `DOCKER_BUILDKIT=0` with `--load`, in four tries.
+  The new `make verified` was then run on gx10, on b22c119's tree with
+  this Makefile, a local unsigned tag object and a throwaway
+  `container=`. It passed in five tries and about 13.5 minutes, each try
+  failing on a fetch over IPv4. The iidfile's ID was the loaded image's,
+  and both volumes were made. The builder was gone afterwards. buildx's
+  `removed` line now follows the KOZANE line; deploy.md says so.

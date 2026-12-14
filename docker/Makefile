@@ -48,21 +48,25 @@ run: build
 # nothing from before it is reused. The cargo registry volume and the
 # tools' build volume (tools/keyhost-docker's) are new and named after the
 # tag object (oid=<its id>), so an existing one refuses
-# (S65); an earlier tag's container goes; the selected buildx builder is
-# named once and every step below goes to it by --builder, through buildx
-# itself, so DOCKER_BUILDKIT=0 cannot send one to the legacy builder; its
-# build cache is pruned, and a record the prune leaves (one a running
-# build holds) refuses; --load puts the image in the local store whatever
-# the builder's driver; the image is named by its ID, which is what the last
+# (S65); an earlier tag's container goes; the image is built on a builder
+# of its own, kozane-d18-<oid>, made for this run from the pinned BuildKit
+# image and removed at its end, every step going to it by --builder through
+# buildx (DOCKER_BUILDKIT=0 sends none to the legacy builder). The docker
+# driver's builder shares the daemon's records: a prune leaves every one
+# an image holds, and D18 at b22c119 found seven on gx10. A builder left
+# by an earlier run refuses, and so does a record in the new one's cache;
+# --load puts the image in the local store; the image is named by its ID, which is what the last
 # line hands to tools/keyhost-docker. Its tag is the oid, never one a
 # later build moves. A failed build is run again, up to `tries` in all,
 # each try going on from the layers the earlier ones made. The recipe's
 # fetches have no retry of their own (the Dockerfile is frozen, M11 plan
 # F73), and a network that drops some connections fails nearly every
-# whole build (D18 at v0.4.0-rc.1). A build another client starts on the
-# same builder after the check can add to the cache: D18 runs with no
-# other build on this docker (RM11-10).
+# whole build (D18 at v0.4.0-rc.1); the BuildKit image's pull is tried
+# as often. A build another client sends to this run's builder by name
+# can add to its cache: D18 runs with no other build on this docker
+# (RM11-10).
 tries := 10
+buildkit := moby/buildkit:v0.27.1@sha256:1e110c71d389d6d24f67b9438e2f7b8da749a6ff407b22a1631e025c95599368
 
 .PHONY: verified
 verified:
@@ -75,13 +79,19 @@ verified:
 			"$(image):$(oid) prints its KOZANE_IMAGE. To check it again, docker volume rm" \
 			"kozane-cargo-$(oid) kozane-tools-$(oid) first" >&2; exit 1; fi
 	docker rm -f $(container)
-	@b=$$(docker buildx inspect | sed -n '1s/^Name: *//p'); [ -n "$$b" ] \
-		|| { echo "docker: buildx names no selected builder; D18 builds nothing" >&2; exit 1; }; \
-	docker buildx prune --builder "$$b" -af > /dev/null || exit 1; \
-	left=$$(docker buildx du --builder "$$b" --format '{{.ID}}') || exit 1; [ -z "$$left" ] \
-		|| { echo "docker: the build cache holds records the prune left, a running build's; D18 reuses none:" \
-			"run it with no other build on this docker (RM11-10)" >&2; exit 1; }; \
-	iid=$$(mktemp) && trap 'rm -f "$$iid"' EXIT && n=1 \
+	@b=kozane-d18-$(oid); \
+	docker buildx create --name "$$b" --driver docker-container --driver-opt image=$(buildkit) > /dev/null \
+		|| { echo "docker: the builder $$b was not made; one left by an earlier run goes first:" \
+			"docker buildx rm $$b" >&2; exit 1; }; \
+	iid=$$(mktemp) && trap 'rm -f "$$iid"; docker buildx rm "$$b" > /dev/null' EXIT && n=1 \
+	&& until docker buildx inspect --builder "$$b" --bootstrap > /dev/null; do \
+		[ $$n -lt $(tries) ] || { echo "docker: the builder did not start $(tries) times; no volume made" >&2; exit 1; }; \
+		n=$$((n + 1)); echo "docker: the builder did not start; try $$n of $(tries)" >&2; \
+	done \
+	&& left=$$(docker buildx du --builder "$$b" --format '{{.ID}}') && { [ -z "$$left" ] \
+		|| { echo "docker: the new builder $$b holds build cache records; D18 reuses none:" \
+			"run it with no other build on this docker (RM11-10)" >&2; exit 1; }; } \
+	&& n=1 \
 	&& until docker buildx build --builder "$$b" --load --iidfile "$$iid" \
 		--build-arg UID=$(shell id -u) \
 		--build-arg GID=$(shell id -g) \

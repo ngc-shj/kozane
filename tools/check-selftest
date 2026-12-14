@@ -515,9 +515,11 @@ CASES_FOR_GATE = {
              "deploy-doc-d18-env-clean", "deploy-doc-d18-build-head", "deploy-doc-d18-head-commit", "deploy-doc-d18-dest-new",
              "deploy-doc-d18-annotated", "deploy-doc-d18-verify-tag", "deploy-doc-d18-tag-header", "deploy-doc-d18-reviewed-commit",
              "deploy-doc-d18-list-verify", "deploy-doc-d18-list-namespace", "deploy-doc-d18-status-clean", "deploy-doc-d18-status-untracked",
-             "deploy-doc-d18-status-ignored", "docker-verified-volume-new", "docker-verified-prune", "docker-verified-cache-left",
+             "deploy-doc-d18-status-ignored", "docker-verified-volume-new", "docker-verified-cache-left",
              "docker-verified-buildx-build", "docker-verified-load", "docker-verified-builder-build",
-             "docker-verified-builder-prune", "docker-verified-builder-named",
+             "docker-verified-builder-du", "docker-verified-builder-rm", "docker-verified-builder-pinned",
+             "docker-verified-builder-digest",
+             "docker-verified-boot-retry", "docker-verified-boot-bound",
              "docker-verified-retry", "docker-verified-retry-bound", "docker-verified-rm-container",
              "docker-verified-oid-shape", "keyhost-docker-image-id", "keyhost-docker-image-prefix", "keyhost-docker-oid",
              "keyhost-docker-by-id", "keyhost-docker-oid-volume", "check-pins-p47-measure", "check-pins-p47-digest",
@@ -6911,13 +6913,10 @@ CASES = {
         t, 'docker/Makefile', "grep -Eqx 'kozane-(cargo|tools)-$(oid)'",
         "grep -Eqx 'kozane-(cargo|tools)-'"),
         "FAIL deny: D18 with the oid's cargo volume already there"),
-    "docker-verified-prune": (["pins"], lambda t: edit(
-        t, 'docker/Makefile', '\tdocker buildx prune --builder "$$b" -af > /dev/null || exit 1; \\\n', ''),
-        "FAIL allow: D18 on the owner's signed tag"),
-    # The owner's review of 2f5443d: a record the prune leaves is a running build's.
+    # The owner's review of 2f5443d: no record from before the run.
     "docker-verified-cache-left": (["pins"], lambda t: edit(
         t, 'docker/Makefile', '[ -z "$$left" ] \\\n', 'true \\\n'),
-        "FAIL deny: make verified with a build cache record the prune left"),
+        "FAIL deny: make verified whose new builder holds a build cache record"),
     # The owner's review of the buildx du fix: under DOCKER_BUILDKIT=0,
     # `docker build` and `docker builder prune` go to the legacy builder.
     "docker-verified-buildx-build": (["pins"], lambda t: edit(
@@ -6929,18 +6928,36 @@ CASES = {
     "docker-verified-builder-build": (["pins"], lambda t: edit(
         t, 'docker/Makefile', 'build --builder "$$b" --load', 'build --load'),
         "FAIL allow: make verified under DOCKER_BUILDKIT=0"),
-    "docker-verified-builder-prune": (["pins"], lambda t: edit(
-        t, 'docker/Makefile', 'prune --builder "$$b" -af', 'prune -af'),
+    "docker-verified-builder-du": (["pins"], lambda t: edit(
+        t, 'docker/Makefile', 'du --builder "$$b" --format', 'du --format'),
         "FAIL allow: make verified under DOCKER_BUILDKIT=0"),
-    "docker-verified-builder-named": (["pins"], lambda t: edit(
-        t, 'docker/Makefile', '[ -n "$$b" ] \\\n', 'true \\\n'),
-        "FAIL deny: make verified with no builder buildx names"),
+    # gx10 at b22c119: the docker driver's prune leaves the records images
+    # hold, so the image is built on a builder of the run's own.
+    "docker-verified-builder-rm": (["pins"], lambda t: edit(
+        t, 'docker/Makefile', '; docker buildx rm "$$b" > /dev/null\' EXIT', "' EXIT"),
+        "FAIL allow: D18 on the owner's signed tag"),
+    "docker-verified-builder-pinned": (["pins"], lambda t: edit(
+        t, 'docker/Makefile', ' --driver-opt image=$(buildkit)', ''),
+        "FAIL allow: D18 on the owner's signed tag"),
+    "docker-verified-builder-digest": (["pins"], lambda t: edit(
+        t, 'docker/Makefile', 'buildkit := moby/buildkit:v0.27.1@sha256:', 'buildkit := moby/buildkit:v0.27.1#'),
+        "FAIL allow: make verified's BuildKit image is pinned by its digest"),
+    "docker-verified-boot-retry": (["pins"], lambda t: edit(
+        t, 'docker/Makefile', '[ $$n -lt $(tries) ] || { echo "docker: the builder did not start',
+        'false || { echo "docker: the builder did not start'),
+        "FAIL allow: make verified starts its builder again"),
+    "docker-verified-boot-bound": (["pins"], lambda t: edit(
+        t, 'docker/Makefile', '[ $$n -lt $(tries) ] || { echo "docker: the builder did not start',
+        'true || { echo "docker: the builder did not start'),
+        "FAIL deny: make verified whose builder did not start ten times"),
     # D18 at v0.4.0-rc.1: a network that drops some fetches fails the build.
     "docker-verified-retry": (["pins"], lambda t: edit(
-        t, 'docker/Makefile', '[ $$n -lt $(tries) ] ||', 'false ||'),
+        t, 'docker/Makefile', '[ $$n -lt $(tries) ] || { echo "docker: the image build failed',
+        'false || { echo "docker: the image build failed'),
         "FAIL allow: make verified builds again after a failed build"),
     "docker-verified-retry-bound": (["pins"], lambda t: edit(
-        t, 'docker/Makefile', '[ $$n -lt $(tries) ] ||', 'true ||'),
+        t, 'docker/Makefile', '[ $$n -lt $(tries) ] || { echo "docker: the image build failed',
+        'true || { echo "docker: the image build failed'),
         "FAIL deny: make verified whose build failed ten times"),
     "docker-verified-rm-container": (["pins"], lambda t: edit(
         t, 'docker/Makefile', '\tdocker rm -f $(container)\n\t@b=',
@@ -8365,8 +8382,7 @@ CASES = {
         ''),
         'FAIL allow: a D18 run that passed leaves nothing in the temporary directory'),
     "docker-verified-iid-removed": (["pins"], lambda t: edit(
-        t, 'docker/Makefile', 'trap \'rm -f "$$iid"\' EXIT && ',
-        ''),
+        t, 'docker/Makefile', 'trap \'rm -f "$$iid"; ', 'trap \''),
         'FAIL allow: a D18 run that passed leaves nothing in the temporary directory'),
     "check-pins-p48-host-key-case": (["pins"], lambda t: edit(
         t, 'tools/check-pins', 'r"(?i)StrictHostKeyChecking',

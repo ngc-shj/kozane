@@ -961,14 +961,15 @@ NO_WORKER_SH = ('"container inspect") [ "$*" = "container inspect --format {{.Na
                 'echo "Error: No such container: kozane-st" >&2; exit 1 ;;\n')
 
 
-BUILDER = "kozane-stub"
+BUILDKIT = re.search(r"^buildkit := (\S+)$", (ROOT / "docker/Makefile").read_text(), re.M).group(1)
 
 # `docker` for D18: every call logged, \037-ended words ended by \036 (a
 # word may hold a newline: keyhost-docker's scripts); the volumes it lists
-# and makes kept in a file; the selected builder D18_BUILDER (unset:
-# BUILDER); the build cache records `buildx du` lists are D18_CACHE_LEFT's;
-# a build's --iidfile written, but for the first D18_BUILD_FAILS builds,
-# which fail.
+# and makes kept in a file; `buildx create` fails when D18_BUILDER_LEFT
+# is set (a builder of that name exists); the first D18_BOOT_FAILS starts
+# of the builder fail; the build cache records `buildx du` lists are
+# D18_CACHE_LEFT's; a build's --iidfile written, but for the first
+# D18_BUILD_FAILS builds, which fail.
 D18_DOCKER = r"""#!/bin/sh
 { for a; do printf '%s\037' "$a"; done; printf '\036'; } >> "$D18_DOCKER_LOG"
 case "$1 ${2:-}" in
@@ -976,8 +977,10 @@ case "$1 ${2:-}" in
 "volume create") echo "$3" >> "$D18_DOCKER_VOLUMES"; echo "$3" ;;
 """ + IMAGE_INSPECT_SH.format(image="$D18_IMAGE") + NO_WORKER_SH + r""""run "*)
 """ + CHECKED_SH + r""";;
-"buildx inspect") echo "Name:          ${D18_BUILDER-""" + BUILDER + r"""}"; echo "Driver:        docker" ;;
-"buildx prune") ;;
+"buildx create") [ -z "${D18_BUILDER_LEFT:-}" ] || exit 1 ;;
+"buildx inspect") n=$(cat "$D18_DOCKER_LOG.boots" 2>/dev/null || echo 0); echo $((n + 1)) > "$D18_DOCKER_LOG.boots"
+	[ "$n" -ge "${D18_BOOT_FAILS:-0}" ] || exit 1 ;;
+"buildx rm") ;;
 "buildx du") [ -z "${D18_CACHE_LEFT:-}" ] || echo "$D18_CACHE_LEFT" ;;
 "buildx build") n=$(cat "$D18_DOCKER_LOG.builds" 2>/dev/null || echo 0); echo $((n + 1)) > "$D18_DOCKER_LOG.builds"
 	[ "$n" -ge "${D18_BUILD_FAILS:-0}" ] || exit 1
@@ -1076,7 +1079,8 @@ class Source:
         """(exit status, output, the docker calls made) of argv under the
         stub, with D18's two variables only as `env` gives them."""
         self.log.unlink(missing_ok=True)
-        pathlib.Path(f"{self.log}.builds").unlink(missing_ok=True)
+        for counter in ("builds", "boots"):
+            pathlib.Path(f"{self.log}.{counter}").unlink(missing_ok=True)
         inherited = {k: v for k, v in os.environ.items() if k not in D18_ENV}
         r = subprocess.run(argv, cwd=cwd, capture_output=True, text=True,
                            env={**inherited, "PATH": f"{self.base / 'bin'}:{os.environ['PATH']}", "D18_IMAGE": IMAGE,
@@ -1106,23 +1110,33 @@ class Source:
 
 def built(calls: list, oid: str, tries: int = 1) -> bool:
     """`make verified`'s docker calls: the volumes looked for, the old
-    container removed, the builder named, its build cache pruned and found
-    empty, the image built in `tries` tries, the registry's and the tools'
-    volumes made."""
-    return (len(calls) == 7 + tries and calls[0] == ["volume", "ls", "-q"] and calls[1] == ["rm", "-f", "kozane-dev"]
-            and calls[2:5] == PRUNED and builds(calls[5:5 + tries])
+    container removed, the run's own builder made, started and found
+    empty, the image built on it in `tries` tries, the registry's and the
+    tools' volumes made, the builder removed."""
+    return (len(calls) == 8 + tries and calls[0] == ["volume", "ls", "-q"] and calls[1] == ["rm", "-f", "kozane-dev"]
+            and calls[2:5] == started(oid) and builds(calls[5:5 + tries], oid)
             and calls[5 + tries] == ["volume", "create", f"kozane-cargo-{oid}"]
-            and calls[6 + tries] == ["volume", "create", f"kozane-tools-{oid}"])
+            and calls[6 + tries] == ["volume", "create", f"kozane-tools-{oid}"]
+            and calls[7 + tries] == removed(oid))
 
 
-PRUNED = [["buildx", "inspect"], ["buildx", "prune", "--builder", BUILDER, "-af"],
-          ["buildx", "du", "--builder", BUILDER, "--format", "{{.ID}}"]]
+def started(oid: str, boots: int = 1) -> list:
+    """The run's builder made from the pinned BuildKit image, started in
+    `boots` tries, its build cache listed."""
+    b = f"kozane-d18-{oid}"
+    return ([["buildx", "create", "--name", b, "--driver", "docker-container", "--driver-opt", f"image={BUILDKIT}"]]
+            + [["buildx", "inspect", "--builder", b, "--bootstrap"]] * boots
+            + [["buildx", "du", "--builder", b, "--format", "{{.ID}}"]])
 
 
-def builds(calls: list) -> bool:
-    """Each call a buildx build of the image on the named builder, loaded
+def removed(oid: str) -> list:
+    return ["buildx", "rm", f"kozane-d18-{oid}"]
+
+
+def builds(calls: list, oid: str) -> bool:
+    """Each call a buildx build of the image on the run's builder, loaded
     into the local image store, its ID to an --iidfile."""
-    return all(c[:4] == ["buildx", "build", "--builder", BUILDER] and "--load" in c and "--iidfile" in c
+    return all(c[:4] == ["buildx", "build", "--builder", f"kozane-d18-{oid}"] and "--load" in c and "--iidfile" in c
                for c in calls)
 
 
@@ -1136,7 +1150,8 @@ def d18_cases(s: Source) -> list:
 
     rc, text, clone, calls = s.d18(script, "v1.0.0", s.good)
     ok = rc == 0 and built(calls, oid) and handed in text.splitlines()
-    out.append(("allow: D18 on the owner's signed tag: checked out, the image built on a pruned, empty cache, the oid's volume made",
+    out.append(("allow: D18 on the owner's signed tag: checked out, the image built on a new, empty builder of its own, "
+                "the oid's volume made",
                 ok, text + repr(calls)))
     ok = ok and s.head_of(clone) == s.good != s.head and (clone / "README").read_text() == "one\n"
     out.append(("allow: D18 checks out the tag's commit, not the clone's default branch (S49)", ok, text))
@@ -1188,7 +1203,8 @@ def d18_cases(s: Source) -> list:
             ("that passed", "v1.0.0", {}, lambda rc, calls: rc == 0 and built(calls, oid)),
             ("that was refused", "v1.0.1", {}, lambda rc, calls: rc == 1 and not calls),
             ("whose image build failed", "v1.0.0", {"D18_BUILD_FAILS": "10"},
-             lambda rc, calls: rc != 0 and len(calls) == 15 and builds(calls[5:])))):
+             lambda rc, calls: rc != 0 and len(calls) == 16 and builds(calls[5:15], oid)
+             and calls[15] == removed(oid)))):
         scratch = s.base / f"tmp-{n}"
         scratch.mkdir()
         rc, text, clone, calls = s.d18(script, tag, s.good, env={"TMPDIR": str(scratch), **env})
@@ -1233,29 +1249,41 @@ def d18_docker_cases(s: Source, w: World) -> list:
     # Another tag's volume is no reason to refuse.
     rc, text, calls = verified(f"oid={oid}", volumes=(f"kozane-cargo-{'4d' * 20}", "kozane-cargo-registry"))
     handed = dict(word.split("=", 1) for word in text.split()) if rc == 0 else {}
-    out.append(("allow: make verified removes the old container, prunes the build cache and finds it empty, builds, "
+    out.append(("allow: make verified removes the old container, builds on a new, empty builder of its own, removes it, "
                 "makes the oid's volume and prints the image ID", rc == 0 and built(calls, oid)
                 and handed == {"KOZANE_IMAGE": IMAGE, "KOZANE_TAG_OID": oid}, text + repr(calls)))
     rc, text, calls = verified(f"oid={oid}", env={"D18_BUILD_FAILS": "9"})
-    out.append(("allow: make verified builds again after a failed build, ten tries in all, the cache pruned once",
+    out.append(("allow: make verified builds again after a failed build, ten tries in all, on one builder",
                 rc == 0 and built(calls, oid, tries=10) and "try 10 of 10 goes on from this run's layers" in text
                 and f"KOZANE_IMAGE={IMAGE} KOZANE_TAG_OID={oid}" in text, text + repr(calls)))
     rc, text, calls = verified(f"oid={oid}", env={"D18_BUILD_FAILS": "10"})
     out.append(("deny: make verified whose build failed ten times makes no volume and prints no image ID",
-                rc != 0 and len(calls) == 15 and builds(calls[5:]) and "failed 10 times; no volume made" in text
-                and "KOZANE_IMAGE=" not in text, text + repr(calls)))
+                rc != 0 and len(calls) == 16 and builds(calls[5:15], oid) and calls[15] == removed(oid)
+                and "failed 10 times; no volume made" in text and "KOZANE_IMAGE=" not in text, text + repr(calls)))
     rc, text, calls = verified(f"oid={oid}", env={"D18_CACHE_LEFT": "nbwazld6plw3383wqsmp4zusy"})
-    out.append(("deny: make verified with a build cache record the prune left builds nothing (RM11-10)",
-                rc != 0 and calls[2:] == PRUNED and "records the prune left" in text, text + repr(calls)))
+    out.append(("deny: make verified whose new builder holds a build cache record builds nothing and removes it "
+                "(RM11-10)", rc != 0 and calls[2:] == [*started(oid), removed(oid)]
+                and "holds build cache records" in text, text + repr(calls)))
     # The owner's review of the buildx du fix: DOCKER_BUILDKIT=0 sends
     # `docker build` and `docker builder prune` to the legacy builder.
     rc, text, calls = verified(f"oid={oid}", env={"DOCKER_BUILDKIT": "0"})
-    out.append(("allow: make verified under DOCKER_BUILDKIT=0 prunes, lists and builds through buildx, all on one "
-                "builder, the image loaded", rc == 0 and built(calls, oid), text + repr(calls)))
-    rc, text, calls = verified(f"oid={oid}", env={"D18_BUILDER": ""})
-    out.append(("deny: make verified with no builder buildx names prunes and builds nothing",
-                rc != 0 and calls[2:] == [["buildx", "inspect"]] and "names no selected builder" in text,
+    out.append(("allow: make verified under DOCKER_BUILDKIT=0 makes, lists and builds through buildx, all on the "
+                "run's own builder, the image loaded", rc == 0 and built(calls, oid), text + repr(calls)))
+    # gx10 at b22c119: the docker driver's prune leaves the records images hold.
+    out.append(("allow: make verified's BuildKit image is pinned by its digest",
+                re.fullmatch(r"moby/buildkit:v[0-9.]+@sha256:[0-9a-f]{64}", BUILDKIT) is not None, BUILDKIT))
+    rc, text, calls = verified(f"oid={oid}", env={"D18_BUILDER_LEFT": "1"})
+    out.append(("deny: make verified with a builder of the run's name left builds nothing and names its removal",
+                rc != 0 and calls[2:] == started(oid)[:1] and f"docker buildx rm kozane-d18-{oid}" in text,
                 text + repr(calls)))
+    rc, text, calls = verified(f"oid={oid}", env={"D18_BOOT_FAILS": "9"})
+    out.append(("allow: make verified starts its builder again after a failed start, ten tries in all",
+                rc == 0 and calls[2:14] == started(oid, boots=10) and "try 10 of 10" in text
+                and f"KOZANE_IMAGE={IMAGE} KOZANE_TAG_OID={oid}" in text, text + repr(calls)))
+    rc, text, calls = verified(f"oid={oid}", env={"D18_BOOT_FAILS": "10"})
+    out.append(("deny: make verified whose builder did not start ten times builds nothing and removes it",
+                rc != 0 and calls[2:] == [*started(oid, boots=10)[:11], removed(oid)]
+                and "did not start 10 times; no volume made" in text, text + repr(calls)))
     for kind, name in (("cargo", "deny: make verified with the oid's cargo volume already there (T92)"),
                        ("tools", "deny: make verified with the oid's tools volume already there (T92)")):
         rc, text, calls = verified(f"oid={oid}", volumes=(f"kozane-{kind}-{oid}",))
