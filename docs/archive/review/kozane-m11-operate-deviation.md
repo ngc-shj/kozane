@@ -2235,3 +2235,22 @@ SELFTEST-SPLIT-FIXTURES 38 → 42.
   failing on a fetch over IPv4. The iidfile's ID was the loaded image's,
   and both volumes were made. The builder was gone afterwards. buildx's
   `removed` line now follows the KOZANE line; deploy.md says so.
+- **The owner's review of 64422b88321b3dbaa13f0af29590c94f8684e885
+  (2026-12-15).** No Critical or Major. The owner checked X against
+  HEAD and its parents down to rc.1's 3ea8998, the key-reaching diff
+  (docker/Makefile only, +38/-5), fix12's gates and the fourteen
+  red-proof records, and, on gx10's docker, what F14-3 left: the image's
+  ID, one volume of each kind, no `kozane-d18-*` builder, and the local
+  BuildKit RepoDigest equal to the Makefile's. Two acceptances:
+  RM11-10, as the risk that during D18 another client names the
+  predictable `kozane-d18-<oid>` in a build and a later try takes its
+  layers, met by running no other build and no second D18 on that
+  docker meanwhile; and, apart from RM11-10, an external TCB:
+  `moby/buildkit:v0.27.1@sha256:1e110c71d389d6d24f67b9438e2f7b8da749a6ff407b22a1631e025c95599368`
+  itself. The docker-container driver runs BuildKit in its own
+  container, which buildx creates with `Privileged: true`, so the image
+  is trusted as a whole. The digest fixes the bytes run; it proves
+  neither their origin nor that they are harmless, and another digest
+  is not covered. C8 and F14-3 are not run again. The buildx checks on
+  z1mn and ul9c stay a condition of their D18; `make verified` refuses
+  before it builds if they fail.

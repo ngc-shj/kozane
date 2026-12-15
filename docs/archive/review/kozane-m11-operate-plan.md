@@ -1330,8 +1330,20 @@ Notifier config, tokens and ping URLs are stripped from every artifact
   tries made. A build another client sends to that builder by name can
   add layers a later try would take,
   and nothing in `make verified` sees it. D18 is run with no other build
-  on that docker (deploy.md). For the owner's acceptance before the tag,
-  or the tag is not signed.
+  on that docker (deploy.md). Accepted by the owner, 2026-12-15, at
+  64422b88321b3dbaa13f0af29590c94f8684e885: the risk that, during D18,
+  another client names the predictable `kozane-d18-<oid>` in a build and
+  a later try takes its layers; met by running no other build and no
+  second D18 on that docker meanwhile.
+- **D18's external TCB: the pinned BuildKit image (the owner's review of
+  64422b88321b3dbaa13f0af29590c94f8684e885).** The docker-container
+  driver runs BuildKit in a container of its own, which buildx makes
+  privileged, so the image is trusted as a whole, not only as a cache.
+  Accepted by the owner, 2026-12-15:
+  `moby/buildkit:v0.27.1@sha256:1e110c71d389d6d24f67b9438e2f7b8da749a6ff407b22a1631e025c95599368`
+  itself is trusted as D18's external TCB. The digest fixes the bytes
+  run; it proves neither where they came from nor that they are
+  harmless. Another digest is not covered and needs its own acceptance.
 
 ## User operation scenarios
 
