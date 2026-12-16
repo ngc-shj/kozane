@@ -1141,6 +1141,85 @@ listed in the evidence table.
    version under 3.
 8. **24 hours** of hourly heartbeats, starting from a tick that sent one.
 
+### C9a — rc.3: what the production run found (2026-12-16)
+
+C9 steps 1 and 2 and two of step 3's alarms ran at v0.4.0-rc.2. They
+found defects that C8 could not see, because a tool wrote there what the
+owner writes by hand here, or because the environment differed. A
+desk-run of steps 3 to 8 found more of the same kinds. The owner chose
+(2026-12-16) to fix them in rc.3 before step 4, and to make every
+remaining step a command the owner pastes, with no `<...>` left to fill.
+
+The kinds, and the sweep each one gets:
+
+- **K1. A dropped connection is final.** ginkgo drops 10-15 % of TLS
+  handshakes (measured from gx10 and ul9c; seasalp none), and ul9c's
+  path drops a Healthchecks POST now and then. Each one alerted. Swept:
+  every unattended network call (tools/).
+- **K2. A tool the docs run directly is not executable.** tools/monitorhost
+  and tools/sigsum-monitor are 100644. Swept: every shebang file.
+- **K3. A hand-written file lacks what its tool-written twin has.** The
+  hop's `Match` block lacked `AllowTcpForwarding local` (an `-R` forward
+  opened on the island); gx10's `allowed_signers` lacked
+  `kozane-evidence`, which `retire-package` and `write-slot` verify
+  under. Swept: every file the docs have the owner write, against what
+  tools/rehearse-deploy writes in its place.
+- **K4. An environment the docs do not state.** WSL registers WSLInterop
+  despite `[interop] enabled=false`; `/mnt/wsl` is 1777; a path MTU below
+  eth0's blackholes large TLS records; M10's state records paths inside
+  its container (`/in/ledger`); the kozane-mon account cannot read
+  /home. Swept: every host the remaining steps use (mrx33 included).
+- **K5. A step the docs give only as prose.** The rebuild's `--inputs`
+  (whose obvious copy, the node directory, would carry its four secret
+  blobs off gx10), the floor bundle's draft, status.json's export and
+  signature, the ledger's replication to the monitor, the deliberate
+  `conflict`, the heartbeat export, RM11-4's token scopes. Swept: every
+  remaining step, command by command.
+- **K6. An input destroyed before its consumer succeeded.** Release 2's
+  rebuild inputs are rewritten by release 3's `package`. Swept with K5.
+
+The changes:
+
+- **R1 (K1).** `sigsum-monitor fetch` asks an http(s) log again on an
+  `OSError` (not an HTTP status, a body cut short, or `file://`), up to
+  FETCH_TRIES times FETCH_WAIT apart, within ACCOUNT_DEADLINE.
+  `monitorhost deliver_http` makes a connection the service's end dropped
+  again (SSLEOFError, ConnectionResetError and kin; not a refusal, a
+  certificate or a status), up to NOTIFY_TRIES times within
+  ADAPTER_TIMEOUT. Each with its cases and red-proofs (nine mutants).
+- **R2 (K2).** Both tools become 100755.
+- **R3 (K3, K4).** deploy.md and host.md: the `allowed_signers` line's
+  three namespaces; the hop's whole `Match` block, as monitorhost writes
+  the rehearsal's; WSL's two units and the MTU check; the custodian's
+  commands as `sudo -u kozane-mon`; M10's container paths.
+- **R4 (K5, secrets).** `nodehost rebuild-inputs NODEDIR --out DIR`: the
+  release's image.toml with the node directory's prefix stripped and the
+  files it names, and nothing else (rehearse-deploy's rebuild_inputs, made
+  a command). Run before each `package`, which closes K6.
+- **R5 (K5).** `keyhost render KEYDIR --work DIR --peers FILE --fleet FILE
+  --min-release N --out DRAFT`: the floor's draft rendered by the policy
+  build pinned to the roster, in keyhost-docker's offline container
+  (rehearse-deploy's dev_floor's first half). keyhost is key-reaching:
+  the owner's formal review covers it.
+- **R6, R7: replaced (2026-12-17).** The owner judged a pasted runbook
+  still too much manual work and chose machines carrying signed
+  artifacts: kozane-m11-ops-automation-plan.md. The text below is kept
+  as what was first planned.
+- **R6 (K5).** The remaining steps as commands in deploy.md and the
+  runbook. Every host-specific value is a variable from one site file,
+  `docs/operations/kozane-site.env` (sh, for Linux and macOS) and its
+  twin `kozane-site.ps1` (PowerShell, for the island), with documentation
+  values (RFC 5737 addresses); the owner's copies hold the real ones. No
+  private address enters the repository.
+- **R7.** The owner's runbook for this deployment, every value filled in,
+  lives outside the repository (`~/kozane-ops/` on gx10).
+
+Order: R1-R6 in slices with their cases; one review round per the risk
+tiers (R5 and R4 at the key-reaching tier); gates once; X; the owner's
+formal review; v0.4.0-rc.3. Then C9 resumes: D18 at rc.3 on gx10, z1mn,
+ul9c and mrx33; `monitorhost install` and `install-ship` from the new
+checkout; step 3's remaining alarms; steps 4-8.
+
 ### C10 — OWN fixtures and gates
 
 - Into tests/fixtures/own:
