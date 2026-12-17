@@ -676,3 +676,6 @@ then:
   owner (INVENTORY_LIVE); every other production path keeps the full
   comparison. Cases: allow a rewritten ship state, deny its mode;
   mutants `rehearse-inventory-live-off` and `rehearse-inventory-live-mode`.
+- The next run (7a25cbc) reached gx10-node's first put, which runs as the
+  invoking user and could not read root's new `c15/user/src`: setup now
+  hands the user directory to that user before the puts, not after.

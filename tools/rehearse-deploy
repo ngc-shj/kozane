@@ -4417,13 +4417,14 @@ class C15:
             text = re.sub(r'(?m)^key = ".*"$', f'key = "{u / "src" / key}"', toml.read_text())
             (u / "src" / kd / "sigsum-submit.toml").write_text(text)
             os.chown(u / "src" / kd / "sigsum-submit.toml", *self.ids)
+        # Theirs before their first put reads it.
+        sh(["chown", "-R", "-h", f"{self.ids[0]}:{self.ids[1]}", u])
         for kind, ident, d in (("pkg-public", self.run.state["commit"], "pkg-public"),
                                ("inputs", self.run.state["commit"], "inputs")):
             r = c15_runner(self.run, "put", ROOT, self.ids, key=str(u / "keys/gx10-node"), kind=kind, id=ident,
                            dir=str(u / "src" / d))
             if r.returncode != 0:
                 raise Refused(f"rehearse-deploy: gx10-node's put {kind}/{ident}: {flat(r)}")
-        sh(["chown", "-R", "-h", f"{self.ids[0]}:{self.ids[1]}", u])
 
     # ------------------------------------------------------------ state
 
