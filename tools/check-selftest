@@ -756,7 +756,8 @@ CASES_FOR_GATE = {
              "host-setup-held-boots", "host-setup-held-anywhere", "host-setup-held-every-gen", "host-setup-held-max", "host-setup-held-discard", "host-setup-status-written", "host-setup-status-check", "host-setup-note-only", "host-setup-log-dir-mode", "host-setup-log-dir-uid", "host-setup-log-mount", "host-setup-log-listdir", "host-setup-console-isreg", "host-setup-console-uid", "host-setup-console-nonblock", "host-setup-console-nofollow", "host-setup-twin-boot-id", "host-setup-twin-signed", "host-setup-twin-old-grammar", "host-setup-twin-held", "host-setup-twin-marker-max", "gateway-ops-status-before-value", "gateway-ops-status-before-none", "gateway-ops-retire-status-before", "gateway-ops-retire-status-tie", "gateway-ops-retire-status-e2e", "gateway-ops-retire-held", "gateway-ops-upgrade-flag-name", "rehearse-upgrade-argv-flags", "gateway-ops-prepare-third", "rehearse-upgrade-boot", "rehearse-upgrade-boot-absent", "rehearse-c15-tag-order", "rehearse-c15-prepared-seq", "rehearse-c15-runner-run-tool", "rehearse-c15-runner-later", "rehearse-c15-leg1-argv", "rehearse-c15-console-twin",
              "host-setup-held-bound-early", "host-setup-skipped-rest", "host-setup-skipped-carry", "host-setup-skipped-tail-first", "host-setup-skipped-tail-next", "host-setup-skipped-middle", "host-setup-status-boot-held", "host-setup-status-boot-check", "host-setup-status-boot-search", "host-setup-log-dir-isdir", "host-setup-status-before-option", "host-setup-status-boot-option", "gateway-ops-status-boot-value", "gateway-ops-status-boot-shape", "gateway-ops-status-boot-e2e", "rehearse-upgrade-argv-status-boot", "rehearse-c15-leg1-status-boot",
              "rehearse-inventory-live-off", "rehearse-inventory-live-mode",
-             "rehearse-dropper-close-only"},
+             "rehearse-dropper-close-only",
+             "monitorhost-outbox-dir-umask", "monitorhost-outbox-file-umask"},
     "lint": {"lint"},
     "audit": {"audit"},
     "lint-pds": {"lint-pds", "tls-audit-names"},
@@ -11088,6 +11089,15 @@ CASES = {
         t, 'tools/rehearse-deploy', '        try:\n            self.sock.shutdown(socket.SHUT_RDWR)\n        except OSError:\n            pass\n        self.sock.close()\n        for t in self.threads:\n            t.join()\n',
         '        self.sock.close()\n'),
         'FAIL c15 allow: a second dropper binds the port the first one left'),
+    # C15 real run: the link reads the outbox by group past the tick's UMask
+    "monitorhost-outbox-dir-umask": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '                os.fchmod(sub, 0o750)\n',
+        '                pass\n'),
+        'FAIL status signing: under UMask=0077, outbox/<time>/ is 0750 and its files 0640'),
+    "monitorhost-outbox-file-umask": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '                    os.fchmod(out, 0o640)\n',
+        ''),
+        'FAIL status signing: under UMask=0077, outbox/<time>/ is 0750 and its files 0640'),
     "suite-exit-monitorhost": (["pins"], lambda t: edit(
         t, 'tests/tools/test_monitorhost.py', 'def case_units(base) -> list:\n',
         'def case_units(base) -> list:\n    raise SystemExit("planted")\n'),

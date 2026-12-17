@@ -335,7 +335,7 @@ LINK_DROPIN = "/etc/ssh/sshd_config.d/60-kozane-link.conf"
 # would be the prefix's path, not a rehearsal name).
 REHEARSAL_LINK = "kozane-rehearsal-link"
 REHEARSAL_LINK_FS_UNIT = "kozane-rehearsal-link-fs.service"
-LOOPBACK_LINK_FS_MIB = 32
+LOOPBACK_LINK_FS_MIB = 128
 # The monitor's own status signature (C8, control class DA): its key, made
 # at install-link, and the namespace keyhost-ops verifies it under.
 STATUS_KEY = f"{MON_DIR}/status-key"
@@ -2118,8 +2118,12 @@ def sign_status(a):
             os.mkdir(temp, 0o750, dir_fd=fd)
             sub = os.open(temp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             try:
+                # The link reads them by the outbox's group: modes set past
+                # the tick's UMask=0077.
+                os.fchmod(sub, 0o750)
                 for name, body in (("status.json", data), ("status.json.monitor-sig", r.stdout)):
                     out = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640, dir_fd=sub)
+                    os.fchmod(out, 0o640)
                     with os.fdopen(out, "wb") as f:
                         f.write(body)
                         f.flush()

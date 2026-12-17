@@ -4234,10 +4234,15 @@ def c15_tree(run: Run, name: str, edits: list) -> pathlib.Path:
     clear_path(dst)
     root_dir(dst.parent, 0o755)
     shutil.copytree(ROOT / "tools", dst / "tools", ignore=shutil.ignore_patterns("__pycache__"))
+    # What the tools read beside themselves at import and run (crates/'s
+    # limits, build/'s binaries): this tree's own, through a link each.
+    for entry in sorted(ROOT.iterdir()):
+        if entry.name not in ("tools", ".git", "target"):
+            os.symlink(entry, dst / entry.name)
     for rel, fn in edits:
         path = dst / rel
         path.write_text(fn(path.read_text()))
-    for q in [dst, *dst.rglob("*")]:
+    for q in [dst, *(dst / "tools").rglob("*"), dst / "tools"]:
         os.chmod(q, 0o755 if q.is_dir() else 0o644)
     return dst
 

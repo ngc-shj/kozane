@@ -688,3 +688,16 @@ then:
   after the crash, found the exchange account still in use by its sshd
   child; a later teardown with production stopped removed everything
   (host-clean ok).
+- The run at 38de662 failed in `drivers`:
+  - each mutant's tree held only `tools/`, while `release.py` and
+    `measure.py` read `crates/` and `build/` on import; the tree now links
+    every other top-level entry of the checkout (teardown unlinks the
+    links, never follows them).
+  - the stand-in link store's 32 MiB image could not hold a release; it is
+    128 MiB (production's store is unchanged).
+  - production bug: the monitor tick runs under `UMask=0077`, so its
+    outbox directory came out 0700 and its files 0600, and the link, which
+    reads them through the outbox's group, got Permission denied.
+    `sign_status` now sets 0750 and 0640 explicitly (case: status signing
+    under UMask=0077; mutants `monitorhost-outbox-dir-umask` and
+    `monitorhost-outbox-file-umask`).

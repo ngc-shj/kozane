@@ -2734,6 +2734,18 @@ def case_status_signing(base) -> list:
                     and body == (w.p("/var/lib/kozane-mon/state/status.json")).read_bytes(), text))
         out.append(("status signing deny: a status altered after signing does not verify",
                     d.is_dir() and not verifies(body.replace(str(T0).encode(), str(T0 + 1).encode())), text))
+        # The tick's unit runs under UMask=0077; the link reads by group.
+        w.monitor(status={"time": T0 + 60, "gateways": {}, "releases": {}})
+        old = os.umask(0o077)
+        try:
+            rc, text = w.tick()
+        finally:
+            os.umask(old)
+        d = w.p(f"/var/spool/kozane/link/outbox/{T0 + 60}")
+        modes = {p.name: stat.S_IMODE(p.stat().st_mode) for p in [d, *d.iterdir()]} if d.is_dir() else {}
+        out.append(("status signing: under UMask=0077, outbox/<time>/ is 0750 and its files 0640",
+                    rc == 0 and modes == {str(T0 + 60): 0o750, "status.json": 0o640,
+                                          "status.json.monitor-sig": 0o640}, text + repr(modes)))
         for k in range(1, 5):
             w.monitor(status={"time": T0 + k * 3600, "gateways": {}, "releases": {}})
             rc, text = w.tick()
@@ -3000,7 +3012,7 @@ def case_install_link_loopback(base) -> list:
     unit = i.unit("kozane-rehearsal-link-fs.service")
     image, mount = f"{i.top}/var/lib/kozane-link.img", f"{i.top}/var/spool/kozane/link"
     out.append(("install-link loopback: a small image mounted by a rehearsal unit, started, its stop unmounting it",
-                f"fallocate -l 32M $ROOT{PREFIX}/var/lib/kozane-link.img.new" in calls
+                f"fallocate -l 128M $ROOT{PREFIX}/var/lib/kozane-link.img.new" in calls
                 and "systemctl start kozane-rehearsal-link-fs.service" in calls
                 and not any(c.startswith("systemctl enable") or ".mount" in c for c in calls)
                 and f"\nExecStart=/usr/bin/mount -o loop,nodev,nosuid,noexec {image} {mount}\n" in unit
