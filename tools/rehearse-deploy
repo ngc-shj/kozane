@@ -4080,7 +4080,15 @@ class Dropper:
         return self
 
     def __exit__(self, *exc):
+        # close() alone leaves the port listening while serve() blocks in
+        # accept(); shutdown wakes it, so the next Dropper can bind.
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
         self.sock.close()
+        for t in self.threads:
+            t.join()
 
     def serve(self):
         while True:

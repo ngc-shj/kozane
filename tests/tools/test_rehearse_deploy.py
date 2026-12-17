@@ -1000,9 +1000,17 @@ def c15_piece_cases(base: pathlib.Path) -> list:
                 return b""
     with RD.Dropper(port, srv.getsockname()[1]) as d:
         first, second = ask(b"first"), ask(b"kozane")
-    srv.close()
     out.append(("c15 allow: the dropper cuts the first connection and forwards the next",
                 first == b"" and second == b"kozane" and d.dropped == 1, repr((first, second, d.dropped))))
+    # C15's drop scenario opens a second dropper on the same port at once.
+    try:
+        with RD.Dropper(port, srv.getsockname()[1]) as d:
+            again = ask(b"first"), ask(b"again")
+        why = None if again == (b"", b"again") else repr(again)
+    except OSError as e:
+        why = str(e)
+    srv.close()
+    out.append(("c15 allow: a second dropper binds the port the first one left", why is None, why or ""))
     return out
 
 

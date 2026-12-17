@@ -679,3 +679,12 @@ then:
 - The next run (7a25cbc) reached gx10-node's first put, which runs as the
   invoking user and could not read root's new `c15/user/src`: setup now
   hands the user directory to that user before the puts, not after.
+- The run at fc61eeb got through the first carrier's drop and failed to
+  bind the second dropper on the same port: `Dropper.__exit__` closed its
+  socket while `serve()` sat in `accept()`, which keeps a Linux socket
+  listening. It now shuts the socket down first and joins the thread (case:
+  a second dropper binds the port the first one left; mutant
+  `rehearse-dropper-close-only`). That run's teardown, started a second
+  after the crash, found the exchange account still in use by its sshd
+  child; a later teardown with production stopped removed everything
+  (host-clean ok).
