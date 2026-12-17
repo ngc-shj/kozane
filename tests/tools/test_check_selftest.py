@@ -3,10 +3,12 @@
 Usage: python3 tests/tools/test_check_selftest.py
 """
 
+import ast
 import contextlib
 import io
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -22,6 +24,95 @@ def load():
     g = {"__file__": str(SRC), "__name__": "check_selftest"}
     exec(compile(SRC.read_text(), str(SRC), "exec"), g)
     return g
+
+
+def tools_file(root: pathlib.Path, name: str, module: bool = True):
+    """tools/<name> (or tools/<name>.py for a module's name) when a file,
+    tools/<name>/ when a directory (a compiled tool's crate: named, never
+    walked), else None."""
+    if not re.fullmatch(r"\w[\w.-]*", name):
+        return None
+    for cand in (name, f"{name}.py") if module else (name,):
+        if (root / "tools" / cand).is_file():
+            return f"tools/{cand}"
+    if (root / "tools" / name).is_dir():
+        return f"tools/{name}/"
+    return None
+
+
+def is_tools_dir(node) -> bool:
+    """`… / "tools"`."""
+    return (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div) and isinstance(node.right, ast.Constant)
+            and node.right.value == "tools")
+
+
+def tools_refs(root: pathlib.Path, tree, out: set):
+    """The files of tools/ a parsed source names in code: an import, a
+    "…tools/<name>…" string or f-string fragment, `… / "tools" / "<name>"`,
+    `NAME / "<name>"` where NAME = `… / "tools"`, load("<name>"),
+    tool("<name>") or a `-p <crate>` argument; code in a string (a runner)
+    is walked too, a docstring is not. Its boundary: a name built at run
+    time (`tools / name`, f"…/tools/{name}") is seen only where a literal
+    reaches it (load("x"), tool("x"))."""
+    docs = {id(n.value) for n in ast.walk(tree) if isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant)}
+    # C15_OUTSIDE records the boundary; naming a directory there is no use of it.
+    docs |= {id(c) for n in ast.walk(tree) if isinstance(n, ast.Assign)
+             and [getattr(x, "id", None) for x in n.targets] == ["C15_OUTSIDE"] for c in ast.walk(n.value)}
+    dirs = {t.id for n in ast.walk(tree) if isinstance(n, ast.Assign) and is_tools_dir(n.value)
+            for t in n.targets if isinstance(t, ast.Name)}
+    for node in ast.walk(tree):
+        names, paths = [], []
+        if isinstance(node, ast.Import):
+            names = [a.name for a in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            names = [node.module]
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docs:
+            paths = [n.rstrip(".") for n in re.findall(r"(?<![\w.-])tools/([\w.-]+)", node.value)]
+            if "import " in node.value:
+                try:
+                    tools_refs(root, ast.parse(node.value), out)
+                except SyntaxError:
+                    pass
+        elif (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div) and isinstance(node.right, ast.Constant)
+              and (is_tools_dir(node.left) or getattr(node.left, "id", None) in dirs)):
+            names = [node.right.value]
+        elif isinstance(node, (ast.List, ast.Tuple)):
+            items = [e.value if isinstance(e, ast.Constant) else None for e in node.elts]
+            names = [b for a, b in zip(items, items[1:]) if a in ("-p", "--package")]
+        elif (isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Constant)
+              and getattr(node.func, "id", getattr(node.func, "attr", None)) in ("load", "tool")):
+            names = [node.args[0].value]
+        out |= {f for f in (tools_file(root, n) for n in names if isinstance(n, str)) if f}
+        out |= {f for f in (tools_file(root, n, module=False) for n in paths) if f}
+
+
+def c15_closure(root: pathlib.Path, sources) -> set:
+    """Every file of tools/ that `sources` name, transitively, and each
+    directory of tools/ they name (tools/<name>/, not walked). A source
+    that is not Python (a shell script) is read line by line for
+    tools/<name> outside comments."""
+    seen, todo = set(), list(sources)
+    while todo:
+        rel = todo.pop()
+        if rel in seen:
+            continue
+        seen.add(rel)
+        if not (root / rel).is_file():
+            continue
+        text, out = (root / rel).read_text(), set()
+        try:
+            tools_refs(root, ast.parse(text), out)
+        except SyntaxError:
+            out = {f for line in text.splitlines() if not line.lstrip().startswith("#")
+                   for f in (tools_file(root, n, module=False) for n in re.findall(r"tools/([\w.-]+)", line)) if f}
+        todo += sorted(out - seen)
+    return seen
+
+
+def c15_unlisted(closure: set, sources, outside) -> list:
+    """What the closure holds that neither C15_SOURCES digests nor
+    C15_OUTSIDE places outside the digest."""
+    return sorted(closure - set(sources) - set(outside))
 
 
 def main() -> int:
@@ -339,6 +430,120 @@ def main() -> int:
     failures += not ok
     print(f"{'ok  ' if ok else 'FAIL'} run_cases: a missed anchor fails only its case: got {got}")
 
+    # The drivers' recorded transcripts (ops automation plan C15): fresh
+    # ones pass; one recorded before a source changed, one missing, one
+    # naming no source each stop the run. The fixture's transcripts carry
+    # rehearse-deploy's own digest, so the twin is pinned too.
+    real_c15 = g["c15_problems"]
+    import importlib.machinery
+    import importlib.util
+    loader = importlib.machinery.SourceFileLoader("rehearse_deploy", str(ROOT / "tools/rehearse-deploy"))
+    rd = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(rd)
+
+    def c15_root(d: pathlib.Path) -> pathlib.Path:
+        (d / "tools").mkdir(parents=True)
+        (d / "tools/rehearse-deploy").write_text(f"C15_SOURCES = {rd.C15_SOURCES!r}\nC15_FILES = {rd.C15_FILES!r}\n"
+                                                 f"C15_RECORDED = {rd.C15_RECORDED!r}\n")
+        for rel in rd.C15_SOURCES[1:]:
+            (d / rel).write_text(f"{rel}\n")
+        (d / rd.C15_RECORDED).mkdir(parents=True)
+        for name in rd.C15_FILES:
+            (d / rd.C15_RECORDED / f"{name}.txt").write_text(
+                f"c15 v1\nrun {name}\nsource {rd.c15_source_digest(d)}\ncommit {'0' * 40}\n")
+        return d
+
+    def c15(name, change, want, count=1):
+        nonlocal failures, ran
+        ran += 1
+        with tempfile.TemporaryDirectory() as d:
+            root = c15_root(pathlib.Path(d))
+            change(root)
+            got = real_c15(root)
+        ok = (got == []) if want is None else (len(got) == count and all(want in x for x in got))
+        failures += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} {name}: {got}")
+
+    def recorded(name: str):
+        return lambda root: root / rd.C15_RECORDED / f"{name}.txt"
+    c15("c15_problems: transcripts recorded over the sources as they are pass", lambda root: None, None)
+    c15("c15_problems: a transcript recorded before a driver changed is refused",
+        lambda root: (root / "tools/keyhost-ops").write_text("changed\n"), ".txt is stale", len(rd.C15_FILES))
+    c15("c15_problems: a missing transcript is refused", lambda root: recorded("no-retry")(root).unlink(),
+        "no-retry.txt is not recorded")
+    c15("c15_problems: a transcript naming no source is refused",
+        lambda root: recorded("teardown")(root).write_text("c15 v1\nrun teardown\n"), "teardown.txt is stale")
+    ran += 1
+    twin = (g["c15_digest"](ROOT, rd.C15_SOURCES), rd.c15_source_digest())
+    ok = twin[0] == twin[1]
+    failures += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} c15_problems: the digest is rehearse-deploy's own over the real tree: {twin}")
+    c15("c15_problems: a transcript recorded before a module the drivers import changed is refused",
+        lambda root: (root / "tools/safecopy.py").write_text("changed\n"), ".txt is stale", len(rd.C15_FILES))
+    # C15_SOURCES is pinned to the closure of what it names: a file of
+    # tools/ a source imports, loads or runs and the list lacks would let a
+    # stale transcript pass.
+    # A directory of tools/ (a compiled tool's crate) is outside the digest
+    # only when C15_OUTSIDE names it, and C15_OUTSIDE names nothing else.
+    ran += 1
+    closure = c15_closure(ROOT, rd.C15_SOURCES)
+    missing = c15_unlisted(closure, rd.C15_SOURCES, rd.C15_OUTSIDE)
+    absent = [rel for rel in rd.C15_SOURCES if not (ROOT / rel).is_file()]
+    stale = [rel for rel in rd.C15_OUTSIDE if rel not in closure or not rel.endswith("/")]
+    ok = not missing and not absent and not stale and rd.C15_SOURCES[0] == "tools/rehearse-deploy"
+    failures += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} c15 closure: C15_SOURCES holds every file of tools/ its sources import, load "
+          f"or run: missing {missing}, absent {absent}, C15_OUTSIDE not a directory the walk finds {stale}")
+    # The walk itself, each way it finds a dependency, one level and
+    # transitively; a comment or a docstring naming a tool is no use of it.
+    with tempfile.TemporaryDirectory() as d:
+        root = pathlib.Path(d)
+        (root / "tools").mkdir()
+        files = {
+            "driver": 'import imported\nX = ROOT / "tools/named"\nY = ROOT / "tools" / "joined"\nm = load("loaded")\n'
+                      'self.tool("run")\nRUNNER = "import embedded\\n"\n"""tools/docstring"""\n# tools/comment\n',
+            "imported.py": "import deep\n", "deep.py": "", "named": "", "joined": "", "loaded": "", "run": "",
+            "embedded.py": "", "docstring": "", "comment": "",
+            "shell": "#!/bin/sh\n# tools/comment\nexec tools/script \"$@\"\n", "script": "",
+            "subdirs": 'C = ROOT / "tools/crate/Cargo.toml"\nD = ["cargo", "run", "-p", "pkg"]\nE = "tools/both run"\n',
+            "idioms": 'T = ROOT / "tools"\nA = T / "aliased"\nB = f"{ROOT}/tools/fragment --x"\n',
+            "aliased": "", "fragment": "", "both.py": "",
+            "outside": 'C15_OUTSIDE = ("tools/unused/",)\n',
+        }
+        for name, text in files.items():
+            (root / "tools" / name).write_text(text)
+        for crate in ("crate", "pkg", "both", "unused"):
+            (root / "tools" / crate).mkdir()
+        for name, sources, want in (
+                ("a tools/ directory, by a path into it, cargo -p or its own path beside a .py, is named with a /",
+                 ["tools/subdirs"], {"tools/subdirs", "tools/crate/", "tools/pkg/", "tools/both/"}),
+                ("NAME / \"x\" with NAME = … / \"tools\", and an f-string fragment", ["tools/idioms"],
+                 {"tools/idioms", "tools/aliased", "tools/fragment"}),
+                ("one level and transitively", ["tools/driver"],
+                 {"tools/driver", "tools/imported.py", "tools/deep.py", "tools/named", "tools/joined", "tools/loaded",
+                  "tools/run", "tools/embedded.py"}),
+                ("a shell script outside its comments", ["tools/shell"], {"tools/shell", "tools/script"}),
+                ("C15_OUTSIDE's own names are no use of a directory", ["tools/outside"], {"tools/outside"})):
+            ran += 1
+            got = c15_closure(root, sources)
+            ok = got == want
+            failures += not ok
+            print(f"{'ok  ' if ok else 'FAIL'} c15 closure walk: {name}: {sorted(got ^ want)}")
+        closure = c15_closure(root, ["tools/subdirs"])
+        for name, outside, want in (
+                ("deny: a directory the walk finds that C15_OUTSIDE lacks is named", ("tools/crate/",),
+                 ["tools/both/", "tools/pkg/"]),
+                ("allow: a directory C15_OUTSIDE names is outside the digest",
+                 ("tools/crate/", "tools/pkg/", "tools/both/"), [])):
+            ran += 1
+            got = c15_unlisted(closure, ["tools/subdirs"], outside)
+            ok = got == want
+            failures += not ok
+            print(f"{'ok  ' if ok else 'FAIL'} c15 closure: {name}: {got}")
+    # The tests of main below plant their own problems; the real
+    # transcripts are the rule's above.
+    g["c15_problems"] = lambda: []
+
     # A case that copies build/counts stops the run, by name, before any
     # case runs, when there is none.
     ran += 1
@@ -381,7 +586,7 @@ def main() -> int:
     ok = code == 1 and not started and "selftest: a planted layer problem" in out.getvalue()
     failures += not ok
     print(f"{'ok  ' if ok else 'FAIL'} main: a layer problem stops the run: code {code}, started {started}")
-    for fn in ("preemptible_problems", "space_problems"):
+    for fn in ("preemptible_problems", "space_problems", "c15_problems"):
         ran += 1
         saved = (g["check_gates"], g["run_case"], g["layer_problems"], g["space_problems"], g[fn], sys.argv)
         started = []
@@ -400,6 +605,29 @@ def main() -> int:
         ok = code == 1 and not started and f"selftest: a planted {fn} problem" in out.getvalue()
         failures += not ok
         print(f"{'ok  ' if ok else 'FAIL'} main: a {fn} problem stops the run: code {code}, started {started}")
+    # A dry run applies anchors alone: a c15 problem does not stop it (the
+    # pre-commit dry run before any transcript is recorded).
+    ran += 1
+    with tempfile.TemporaryDirectory() as d:
+        saved = (g["WORK"], g["check_gates"], g["dry_case"], g["layer_problems"], g["space_problems"],
+                 g["c15_problems"], sys.argv)
+        started = []
+        g["WORK"], g["check_gates"] = pathlib.Path(d) / "work", lambda: real_gates
+        g["layer_problems"] = g["space_problems"] = lambda: []
+        g["c15_problems"] = lambda: ["selftest: a planted c15 problem"]
+        g["dry_case"] = lambda name: started.append(name) or True
+        sys.argv = ["check-selftest", "--dry", "unit"]
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                code = g["main"]()
+        finally:
+            g["WORK"], g["check_gates"], g["dry_case"], g["layer_problems"], g["space_problems"], \
+                g["c15_problems"], sys.argv = saved
+    ok = code == 0 and started == ["unit"] and "a planted c15 problem" not in out.getvalue()
+    failures += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} main: --dry proceeds past a planted c15_problems problem: code {code}, "
+          f"started {started}")
     # The run lock is never opened through a link or as a FIFO a run left
     # under /tmp (review 8): refused by name, no case started. In a thread,
     # bounded, so a FIFO's hung open is a failing line.

@@ -19,7 +19,8 @@ accepted; kozane-notify's normalisation; the token file's mode); every
 cause code from sigsum-monitor's source reaching the stub as itself
 (T103, T110); the payload's bound; the rendered units (systemd-analyze
 verify and its unknown-directive deny, OnFailure='s one alert, the budget
-pairs, T47, T86, T101); receive (the key binds the gateway, the count cap,
+pairs, T47, T86, T101; the verify-tag unit's SuccessExitStatus verify-tag's
+BLOCKED alone); receive (the key binds the gateway, the count cap,
 CAPTURE_MAX, SSH_ORIGINAL_COMMAND, capture-ship's acknowledgement); the
 tick's inbox entry hygiene; install's accounts, files, pins and WSL
 checks (S41, T42); install --prefix (the rehearsal's loopback, C8 legs 4, 5
@@ -64,7 +65,9 @@ sys.path.insert(0, str(ROOT / "tests/tools"))
 import gate_fixture as GF  # noqa: E402
 
 TREE_FILES = ("tools/monitorhost", "tools/hostspec.py", "tools/safecopy.py", "tools/sigsum-monitor",
-              "tools/capture-ship", "tools/host-setup", "crates/layout/src/lib.rs")
+              "tools/capture-ship", "tools/host-setup", "crates/layout/src/lib.rs", "tools/xfer.py",
+              "tools/verify-tag", "tools/oplock.py", "tools/release.py", "tools/measure.py",
+              "crates/limits/src/lib.rs")
 UID, GID = os.getuid(), os.getgid()
 # A group the caller is in other than its own (the dev image's kvm): what
 # /mnt/c can be given without root, a gid of no kozane-* account.
@@ -99,6 +102,15 @@ if sys.argv[1] == "receive":
         os.unlink(conf["unlink"])
     print("SYNTHETIC receive of", os.path.basename(sys.argv[3]))
     sys.exit(2 if conf.get("fail_receive") or conf.get("fail_entry") == os.path.basename(sys.argv[3]) else 0)
+if sys.argv[1] in ("ack", "ledger", "receive-attestation", "clear-tails"):
+    if conf.get("kill_ingest"):
+        os.kill(os.getpid(), signal.SIGKILL)
+    sys.exit(conf.get("ingest", {}).get(sys.argv[1], 0))
+if sys.argv[1] == "run" and conf.get("status"):
+    state = sys.argv[sys.argv.index("--state") + 1]
+    os.makedirs(state, exist_ok=True)
+    with open(os.path.join(state, "status.json"), "w") as f:
+        f.write(json.dumps(conf["status"]))
 sys.stdout.write(conf.get("out", ""))
 sys.stdout.flush()
 if conf.get("kill"):
@@ -131,6 +143,8 @@ elif name == "useradd":
 elif name == "findmnt":
     sys.exit(0 if s.get("mounted") else 1)
 elif name == "systemctl" and argv[:2] == ["enable", "--now"] and argv[2].endswith(".mount"):
+    s["mounted"] = not conf.get("mount_fails")
+elif name == "systemctl" and argv[:1] == ["start"] and argv[1].endswith("-fs.service"):
     s["mounted"] = not conf.get("mount_fails")
 elif name == "fallocate":
     pathlib.Path(argv[-1]).write_bytes(b"")
@@ -281,10 +295,11 @@ class World:
 
 class Stub:
     """The service: records each POST; answers `status`, or holds the
-    request until released. Scans every process's cmdline and environ for
-    the token while kozane-notify waits on it."""
+    request until released, or closes the first `drops` connections
+    without an answer. Scans every process's cmdline and environ for the
+    token while kozane-notify waits on it."""
 
-    def __init__(self, status: int = 200, hang: bool = False, tls: pathlib.Path = None):
+    def __init__(self, status: int = 200, hang: bool = False, tls: pathlib.Path = None, drops: int = 0):
         self.requests, self.leaks, self.release, self.status = [], [], threading.Event(), status
         stub = self
 
@@ -294,6 +309,9 @@ class Stub:
                 # The request line's own path: http.server folds a leading
                 # `//` into `/` in self.path.
                 stub.requests.append((self.requestline.split(" ")[1], dict(self.headers), body.decode()))
+                if len(stub.requests) <= drops:
+                    self.close_connection = True
+                    return
                 stub.leaks += token_holders()
                 if hang:
                     stub.release.wait(30)
@@ -490,7 +508,7 @@ def case_real_path(base) -> list:
     stub = Stub()
     try:
         w.http_conf(stub.url)
-        w.notify()
+        first = w.notify()
         rc, text = w.tick()
         req = stub.requests
         out.append(("real path: stub 2xx: the tick exits 0, the payload in the body",
@@ -513,6 +531,11 @@ def case_real_path(base) -> list:
         w.http_conf(stub.url)
         rc, text = w.tick()
         out.append(("real path: the token file 0400 (paired) is used", rc == 0 and len(stub.requests) == 2, text))
+        w.stop()
+        out.append(("real path: a first-try delivery says no `notify retried` line (C2)",
+                    "monitorhost: notify: kind=heartbeat: " in first.log and "notify retried" not in first.log,
+                    first.log))
+        w.notify()
 
         # kozane-notify's own rule over what reaches it (S45).
         s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
@@ -550,6 +573,30 @@ def case_real_path(base) -> list:
             rc, text = w.tick()
             out.append((f"real path: {label}: the tick exits non-zero",
                         rc != 0 and len(stub.requests) == 1 and "failed" in text, text))
+        finally:
+            w.stop()
+            stub.close()
+
+    dropping = (
+        ("real path: a connection the service drops is made again: delivered (C9)", 2, True),
+        ("real path: a service dropping every connection: NOTIFY_TRIES requests, a failed tick (C9)", 100, False))
+    for label, drops, delivered in dropping:
+        w = World(base, f"real-drops-{drops}")
+        stub = Stub(drops=drops)
+        try:
+            w.http_conf(stub.url)
+            p = w.notify()
+            rc, text = w.tick()
+            ok = (rc == 0 and len(stub.requests) == 3 if delivered
+                  else rc != 0 and len(stub.requests) == 3 and "(try 3 of 3)" in text)
+            out.append((label, ok, f"{len(stub.requests)} request(s)\n{text}"))
+            w.stop()
+            retried = [x for x in p.log.splitlines() if "notify retried" in x]
+            if delivered:
+                out.append(("real path: a delivery after two dropped connections says exactly one `notify retried` line (C2)",
+                            retried == ["monitorhost: notify retried after 2"], p.log))
+            else:
+                out.append(("real path: a delivery never made says no `notify retried` line (C2)", retried == [], p.log))
         finally:
             w.stop()
             stub.close()
@@ -1046,11 +1093,15 @@ class Install:
             if p.is_dir():
                 p.chmod(0o755)
 
-    def run(self, *extra, uid_base: int = 50000, fp: str = None, url: str = "https://hc.example/ping/kozane") -> tuple:
-        r = subprocess.run([sys.executable, "-B", str(self.w.tree / "tools/monitorhost"), "install",
+    def run(self, *extra, uid_base: int = 50000, fp: str = None, url: str = "https://hc.example/ping/kozane",
+            tree: pathlib.Path = None, trusted: int = UID, wrap: str = None) -> tuple:
+        """install from the test's tree, or from `tree` (another checkout);
+        `wrap`: python source that runs the tool (argv[1:]) itself."""
+        pre = ["-c", wrap] if wrap else []
+        r = subprocess.run([sys.executable, "-B", *pre, str((tree or self.w.tree) / "tools/monitorhost"), "install",
                             "--uid-base", str(uid_base), "--notify-url", url, "--notify-token", str(self.w.base / "token"),
                             "--ship-key", "gw1", str(self.w.base / "gw1.pub"), fp or self.fp, *extra,
-                            "--root", str(self.root), "--trusted-uid", str(UID)], capture_output=True, text=True,
+                            "--root", str(self.root), "--trusted-uid", str(trusted)], capture_output=True, text=True,
                            timeout=120, env={**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}",
                                              "FAKE_HOST": str(self.conf)})
         return r.returncode, r.stdout + r.stderr
@@ -1129,6 +1180,106 @@ def case_install(base) -> list:
     rc, text = i.run(url="http://hc.example/ping")
     out.append(("install deny: a plain-http notifier URL off the loopback, nothing written",
                 rc == 1 and "must be https" in text and changing(i.calls()) == [], text))
+    return out
+
+
+# A kill during the key lines' rewrite: the rename of the staged file over
+# them kills the process, as a power cut would.
+KILL_AT_KEYS = ("import os, runpy, signal, sys\nreal = os.rename\n"
+                "def rename(a, b, *k, **kw):\n"
+                "    if str(b).endswith('/authorized_keys'):\n"
+                "        os.kill(os.getpid(), signal.SIGKILL)\n"
+                "    return real(a, b, *k, **kw)\n"
+                "os.rename = rename\nsys.argv = sys.argv[1:]\nrunpy.run_path(sys.argv[0], run_name='__main__')\n")
+
+
+def checkout(i: Install, name: str) -> pathlib.Path:
+    """A second checkout of the same tree beside the first (a new tag's)."""
+    t2 = i.w.base / name
+    shutil.copytree(i.w.tree, t2, symlinks=True)
+    for p in (t2, *t2.rglob("*")):
+        if p.is_dir() and not p.is_symlink():
+            p.chmod(0o755)
+    return t2
+
+
+def case_install_repin(base) -> list:
+    """M11 plan C7's re-pin rule on the inbox's key lines: run from a new
+    verified checkout, the lines are re-pointed and nothing else changes."""
+    out = []
+    keys = "/etc/kozane/inbox/authorized_keys"
+
+    def line(i: Install, tree: pathlib.Path, gateway: str = "gw1", key: str = None) -> str:
+        return (f'restrict,command="/usr/bin/python3 -I {tree}/tools/monitorhost receive {gateway}" '
+                f'{" ".join((key or i.key).split()[:2])} kozane-ship@{gateway}\n')
+
+    i = Install(base, "repin")
+    i.run()
+    t2 = checkout(i, "t2")
+    i.log.unlink(missing_ok=True)
+    rc, text = i.run(tree=t2)
+    out.append(("install re-pin allow: run from a new checkout, the key lines name it, key and options unchanged",
+                rc == 0 and i.p(keys).read_text() == line(i, t2), text + i.p(keys).read_text()))
+    rc, text = i.run(tree=t2)
+    out.append(("install re-pin: a re-run from the new checkout changes nothing",
+                rc == 0 and i.p(keys).read_text() == line(i, t2), text))
+
+    def denied(name: str, needle: str, prepare=lambda i: None, tree_name: str = "t2", **kw) -> tuple:
+        i = Install(base, name)
+        i.run()
+        extra = prepare(i) or ()
+        before = i.p(keys).read_bytes()
+        t2 = checkout(i, tree_name)
+        rc, text = i.run(*extra, tree=t2, **kw)
+        return rc == 1 and needle in text and i.p(keys).read_bytes() == before, text
+
+    def new_key(i: Install):
+        key, fp = ed25519_pub(5)
+        (i.w.base / "gw1.pub").write_text(key)
+        i.fp = fp
+
+    out.append(("install re-pin deny: a changed key blob refuses, the lines kept",
+                *denied("repin-key", "exists and differs", new_key)))
+
+    def option(i: Install):
+        i.p(keys).write_text(i.p(keys).read_text().replace("restrict,command=", "restrict,pty,command="))
+    out.append(("install re-pin deny: a changed option refuses, the lines kept", *denied("repin-option", "exists and differs", option)))
+
+    def added(i: Install):
+        with open(i.p(keys), "a") as f:
+            f.write(line(i, i.w.tree, "gw2", ed25519_pub(6)[0]))
+    out.append(("install re-pin deny: a line added refuses, the lines kept", *denied("repin-added", "exists and differs", added)))
+
+    def removed(i: Install):
+        key, fp = ed25519_pub(6)
+        (i.w.base / "gw2.pub").write_text(key)
+        i.p(keys).write_text(line(i, i.w.tree))
+        return ("--ship-key", "gw2", str(i.w.base / "gw2.pub"), fp)
+    out.append(("install re-pin deny: a line removed refuses, the lines kept", *denied("repin-removed", "exists and differs", removed)))
+    quoted = "has a character a forced command or ExecStart= would need quoted"
+    out.append(("install re-pin deny: a new checkout whose path holds a quote", *denied("repin-quote", quoted, tree_name='t"2')))
+    out.append(("install re-pin deny: a new checkout whose path holds a space", *denied("repin-space", quoted, tree_name="t 2")))
+
+    i = Install(base, "repin-writable")
+    i.run()
+    before = i.p(keys).read_bytes()
+    t2 = checkout(i, "t2")
+    (t2 / "tools").chmod(0o777)
+    rc, text = i.run(tree=t2)
+    out.append(("install re-pin deny: a new checkout that is not verified (others can write its tools/)",
+                rc == 1 and "refusing to run from a tree a non-root user can write" in text and i.p(keys).read_bytes() == before,
+                text))
+    out.append(("install re-pin deny: a new checkout that is not root's",
+                *denied("repin-owner", f"is owned by uid {UID}", trusted=UID + 1)))
+    i = Install(base, "repin-kill")
+    i.run()
+    before = i.p(keys).read_bytes()
+    t2 = checkout(i, "t2")
+    rc, text = i.run(tree=t2, wrap=KILL_AT_KEYS)
+    killed = rc == -9 and i.p(keys).read_bytes() == before
+    rc2, text2 = i.run(tree=t2)
+    out.append(("install re-pin: a kill during the rewrite leaves the old lines intact; the next run re-points them",
+                killed and rc2 == 0 and i.p(keys).read_text() == line(i, t2), f"{rc} {text}\n{rc2} {text2}"))
     return out
 
 
@@ -2176,6 +2327,719 @@ def case_install_guards(base) -> list:
     return out
 
 
+# ---------------------------------------------------------------- the monitor link (ops automation plan C8, C9)
+
+sys.path.insert(0, str(ROOT / "tools"))
+import xfer  # noqa: E402  (the link's tar rules, as gx10's link-ship packs)
+
+T0 = 1_800_000_000
+WEEK = 7 * 24 * 3600
+REL_ID, ATT_ID, BUNDLE_ID = "ab" * 32, "cd" * 32, "4"
+LINK_DIRS = ("artifacts/release", "artifacts/bundle", "artifacts/attestation", "artifacts/status-sig",
+             "artifacts/.arrived/release", "artifacts/.arrived/bundle", "artifacts/.arrived/attestation",
+             "artifacts/.arrived/status-sig", "rejected", "outbox")
+
+
+def linked(w: World) -> World:
+    """The link as install-link leaves it, under the World's root, and
+    kozane-link (the test's uid) in its passwd."""
+    for d in LINK_DIRS:
+        w.p(f"/var/spool/kozane/link/{d}").mkdir(parents=True, exist_ok=True)
+    with open(w.p("/etc/passwd"), "a") as f:
+        f.write(f"kozane-link:x:{UID}:{GID}::/var/lib/kozane-link:/bin/sh\n")
+    return w
+
+
+def link(w: World, text: str, stdin: bytes = b"", now: int = T0) -> tuple:
+    return w.mh("link", "gw1", "--now", now, stdin=stdin, env={"SSH_ORIGINAL_COMMAND": text})
+
+
+def tree_tar(d: pathlib.Path, files: dict, mtime: int = None) -> bytes:
+    """`files` ({relative name: bytes}) as xfer.pack streams them; with
+    `mtime`, every member carries it (a sender's clock)."""
+    for name, data in files.items():
+        (d / name).parent.mkdir(parents=True, exist_ok=True)
+        (d / name).write_bytes(data)
+    with xfer.pack(d) as f:
+        data = f.read()
+    if mtime is None:
+        return data
+    import tarfile
+    out = io.BytesIO()
+    with tarfile.open(fileobj=io.BytesIO(data)) as src, tarfile.open(fileobj=out, mode="w", format=tarfile.PAX_FORMAT) as dst:
+        for m in src.getmembers():
+            m.mtime = mtime
+            dst.addfile(m, src.extractfile(m) if m.isfile() else None)
+    return out.getvalue()
+
+
+RELEASE_TREE = {"release/manifest": b"SYNTHETIC manifest\n", "ack.sig": b"SYNTHETIC sig\n"}
+ATT_TREE = {"attestation": b"SYNTHETIC\n", "attestation.sig": b"s", "attestation.proof": b"p"}
+BUNDLE_TREE = {"ledger/entries/0000000004.bin": b"SYNTHETIC\n", "bundle.sig": b"s"}
+STATUS_SIG_TREE = {"status.json": b'{"time": 1}', "status.json.sig": b"s"}
+
+
+def put(w: World, kind: str, ident: str, files: dict, now: int = T0, mtime: int = None) -> tuple:
+    n = len(list(w.base.glob("tree-*")))
+    (w.base / f"tree-{n}").mkdir()
+    return link(w, f"put {kind} {ident}", tree_tar(w.base / f"tree-{n}", files, mtime), now)
+
+
+def art(w: World, kind: str, ident: str = None) -> pathlib.Path:
+    return w.p(f"/var/spool/kozane/link/artifacts/{kind}" + (f"/{ident}" if ident else ""))
+
+
+def arrival(w: World, kind: str, ident: str) -> str:
+    p = w.p(f"/var/spool/kozane/link/artifacts/.arrived/{kind}/{ident}")
+    return p.read_text() if p.exists() else ""
+
+
+def rejected(w: World) -> list:
+    return sorted(n for n in os.listdir(w.p("/var/spool/kozane/link/rejected")) if not n.startswith("."))
+
+
+def ingest_calls(w: World) -> list:
+    return [c[0] for c in w.mon_calls() if c[0] in ("ack", "ledger", "receive-attestation", "clear-tails")]
+
+
+def case_link(base) -> list:
+    out = []
+    w = linked(World(base, "link"))
+    rc, o, e = put(w, "release", REL_ID, RELEASE_TREE, now=T0)
+    out.append(("link allow: put release stores the tree, its arrival the link's clock",
+                rc == 0 and o.startswith("stored ") and (art(w, "release", REL_ID) / "release/manifest").exists()
+                and arrival(w, "release", REL_ID) == f"{T0}\n", o + e))
+    rc, o, e = put(w, "release", REL_ID, RELEASE_TREE, now=T0 + 600)
+    out.append(("link: a killed push sent again, an equal tree, is a no-op; the first arrival kept",
+                rc == 0 and o.startswith("exists ") and arrival(w, "release", REL_ID) == f"{T0}\n", o + e))
+    rc, o, e = put(w, "release", REL_ID, {**RELEASE_TREE, "ack.sig": b"another"})
+    out.append(("link deny: another tree under a stored ID", rc == 1 and "stored with another tree" in e, o + e))
+    for label, kind, ident in (("link deny: the link key cannot put fleet", "fleet", "ee" * 32),
+                               ("link deny: the link key cannot put status", "status", "5"),
+                               ("link deny: the link key cannot put pkg-public", "pkg-public", "ab" * 20)):
+        rc, o, e = put(w, kind, ident, {"x": b"x"})
+        out.append((label, rc == 1 and "the link takes" in e and not art(w, kind).exists(), o + e))
+    for label, text in (("link deny: status with an argument refuses", "status now"),
+                        ("link deny: status with a trailing space refuses", "status "),
+                        ("link deny: get refuses", "get release " + REL_ID),
+                        ("link deny: list refuses", "list release")):
+        rc, o, e = link(w, text)
+        out.append((label, rc == 1 and "the link takes" in e and o == "", o + e))
+    rc, o, e = link(w, "put attestation " + ATT_ID, b"not a tar stream")
+    out.append(("link deny: a stream that is no tar leaves no entry and no arrival",
+                rc == 1 and not art(w, "attestation", ATT_ID).exists() and arrival(w, "attestation", ATT_ID) == "", o + e))
+    rc, o, e = link(w, "status")
+    out.append(("link deny: status with nothing in the outbox", rc == 1 and "no status" in e, o + e))
+    for t, body in ((T0, b'{"time": 1}'), (T0 + 1, b'{"time": 2}')):
+        d = w.p(f"/var/spool/kozane/link/outbox/{t}")
+        d.mkdir()
+        (d / "status.json").write_bytes(body)
+        (d / "status.json.monitor-sig").write_bytes(b"sig")
+    r = subprocess.run([sys.executable, "-B", str(w.tree / "tools/monitorhost"), "link", "gw1", *w.seam()],
+                       capture_output=True, env={**os.environ, "SSH_ORIGINAL_COMMAND": "status"})
+    got = w.base / "got"
+    try:
+        xfer.unpack(io.BytesIO(r.stdout), got)
+        names = sorted(p.name for p in got.iterdir())
+        body = (got / "status.json").read_bytes()
+    except (xfer.Refused, OSError) as ex:
+        names, body = [], repr(ex).encode()
+    out.append(("link allow: status answers the newest outbox entry, status.json and its signature, as a tar",
+                r.returncode == 0 and names == ["status.json", "status.json.monitor-sig"] and body == b'{"time": 2}',
+                r.stderr.decode() + repr(names)))
+    rc, o, e = w.receive(segment())
+    out.append(("link: segment receive still works with the link installed",
+                rc == 0 and o.startswith("stored ") and len(w.entries()) == 1, o + e))
+    return out
+
+
+def case_link_kinds(base) -> list:
+    """INGESTED tied to xfer.LINK_KINDS at import; ingest_argv names each
+    kind it runs (R3)."""
+    out = []
+    for extra in ((), ("extra",)):
+        # monitorhost imported beside an xfer whose LINK_KINDS is `extra` longer.
+        prog = ("import importlib.machinery, importlib.util, sys\n"
+                f"sys.path.insert(0, {str(ROOT / 'tools')!r})\n"
+                f"import xfer\nxfer.LINK_KINDS += {extra!r}\n"
+                f"loader = importlib.machinery.SourceFileLoader('mh', {str(ROOT / 'tools/monitorhost')!r})\n"
+                "loader.exec_module(importlib.util.module_from_spec(importlib.util.spec_from_loader('mh', loader)))\n")
+        r = subprocess.run([sys.executable, "-B", "-c", prog], capture_output=True, text=True, timeout=60)
+        out.append(("link kinds deny: a kind xfer adds that INGESTED lacks fails at import" if extra
+                    else "link kinds allow: monitorhost imports beside xfer as it is",
+                    (r.returncode != 0 and "INGESTED and xfer.LINK_KINDS differ" in r.stderr) if extra
+                    else r.returncode == 0, r.stdout + r.stderr))
+    mh = load(ROOT / "tools/monitorhost", "monitorhost_kinds")
+    copy = base / "link-kinds-copy"
+    try:
+        argv = mh.ingest_argv("extra", "1", copy)
+    except ValueError as e:
+        argv = str(e)
+    out.append(("link kinds deny: ingest_argv refuses a kind it does not run", argv == "monitorhost: the link stores no kind extra",
+                repr(argv)))
+    out.append(("link kinds allow: ingest_argv runs receive-attestation for an attestation",
+                mh.ingest_argv("attestation", "ab", copy)[:2] == ["receive-attestation", str(copy / "attestation")], ""))
+    return out
+
+
+def ingest_world(base, name: str, **mon) -> World:
+    w = linked(World(base, name))
+    w.monitor(**mon)
+    w.file_notify()
+    return w
+
+
+def tick_at(w: World, now: int) -> tuple:
+    return w.tick("--now", now)
+
+
+def case_ingest(base) -> list:
+    out = []
+    w = ingest_world(base, "ingest-order")
+    try:
+        put(w, "attestation", ATT_ID, ATT_TREE, now=T0)
+        put(w, "release", REL_ID, RELEASE_TREE, now=T0 + 1)
+        rc, text = tick_at(w, T0 + 2)
+        out.append(("ingest: an attestation before its release in one tick: release first, both ingested",
+                    rc == 0 and ingest_calls(w) == ["ack", "receive-attestation"]
+                    and not art(w, "release", REL_ID).exists() and not art(w, "attestation", ATT_ID).exists()
+                    and arrival(w, "release", REL_ID) == "" and w.deliveries()[-1].startswith(
+                        "kozane-monitor v1 kind=heartbeat"), text + repr(w.mon_calls())))
+        call = next((c for c in w.mon_calls() if c[0] == "ack"), [])
+        out.append(("ingest: ack --ingest --id gets the private copy, never the link's tree",
+                    "--ingest" in call and call[call.index("--id") + 1] == REL_ID
+                    and "/var/spool/kozane/link" not in " ".join(call[:3]), repr(call)))
+    finally:
+        w.stop()
+
+    w = ingest_world(base, "ingest-refused", ingest={"ack": 3})
+    try:
+        put(w, "release", REL_ID, RELEASE_TREE)
+        rc, text = tick_at(w, T0 + 1)
+        d = w.deliveries()
+        out.append(("ingest: exit 3 moves the entry to rejected/ and alerts artifact-refused",
+                    rc == 0 and rejected(w) == [f"{1:020d}.release.{REL_ID}"] and not art(w, "release", REL_ID).exists()
+                    and len(d) == 1 and "\ncause artifact-refused new -\n" in d[0], text + repr(d)))
+        rc, text = tick_at(w, T0 + 2)
+        d = w.deliveries()[1:]
+        out.append(("ingest: the next tick without a refusal does not alert artifact-refused",
+                    rc == 0 and len(d) == 1 and d[0].startswith("kozane-monitor v1 kind=heartbeat"), text + repr(d)))
+    finally:
+        w.stop()
+
+    for label, conf in (("ingest: exit 2 (busy, not yet verified) waits: the entry stays, nothing rejected",
+                         {"ingest": {"ack": 2}}),
+                        ("ingest: a signal-killed command waits: the entry stays, nothing rejected",
+                         {"kill_ingest": True}),
+                        ("ingest: an unexpected exit (5) waits: the entry stays, nothing rejected",
+                         {"ingest": {"ack": 5}})):
+        w = ingest_world(base, f"ingest-wait-{len(out)}", **conf)
+        try:
+            put(w, "release", REL_ID, RELEASE_TREE)
+            rc, text = tick_at(w, T0 + 1)
+            out.append((label,
+                        rc == 0 and art(w, "release", REL_ID).exists() and rejected(w) == []
+                        and arrival(w, "release", REL_ID) == f"{T0}\n", text))
+        finally:
+            w.stop()
+
+    for label, at, refused in (("ingest: a wait from the arrival one second before the bound waits", T0 + WEEK - 1, False),
+                               ("ingest: a wait from the arrival at the bound instant refuses", T0 + WEEK, True),
+                               ("ingest: a wait from the arrival one second past the bound refuses", T0 + WEEK + 1, True)):
+        w = ingest_world(base, f"ingest-bound-{len(out)}", ingest={"ack": 2})
+        try:
+            put(w, "release", REL_ID, RELEASE_TREE, now=T0)
+            rc, text = tick_at(w, at)
+            out.append((label,
+                        rc == 0 and art(w, "release", REL_ID).exists() is not refused
+                        and (rejected(w) != []) is refused, text))
+        finally:
+            w.stop()
+
+    w = ingest_world(base, "ingest-mtime", ingest={"ack": 2})
+    try:
+        put(w, "release", REL_ID, RELEASE_TREE, now=T0, mtime=978307200)
+        rc, text = tick_at(w, T0 + 1)
+        out.append(("ingest: members carrying a 2001 mtime still wait: the arrival is the receiver's",
+                    rc == 0 and art(w, "release", REL_ID).exists() and rejected(w) == [], text))
+    finally:
+        w.stop()
+
+    w = ingest_world(base, "ingest-mismatch", ingest={"receive-attestation": 1})
+    try:
+        put(w, "attestation", ATT_ID, ATT_TREE)
+        rc, text = tick_at(w, T0 + 1)
+        out.append(("ingest: receive-attestation's exit 1 (a recorded mismatch) is ingested",
+                    rc == 0 and not art(w, "attestation", ATT_ID).exists() and rejected(w) == [], text))
+    finally:
+        w.stop()
+
+    w = ingest_world(base, "ingest-status-sig")
+    try:
+        put(w, "status-sig", str(T0 - 60), STATUS_SIG_TREE, now=T0)
+        put(w, "release", REL_ID, RELEASE_TREE, now=T0 + 1)
+        rc, text = tick_at(w, T0 + 2)
+        call = next((c for c in w.mon_calls() if c[0] == "clear-tails"), [])
+        out.append(("ingest: a status-sig goes to clear-tails --ingest with the outbox copy of its time, last",
+                    rc == 0 and ingest_calls(w) == ["ack", "clear-tails"] and call[call.index("--id") + 1] == str(T0 - 60)
+                    and call[call.index("--monitor-status") + 1]
+                    == str(w.p(f"/var/spool/kozane/link/outbox/{T0 - 60}/status.json"))
+                    and "/var/spool/kozane/link/artifacts" not in call[1]
+                    and not art(w, "status-sig", str(T0 - 60)).exists(), text + repr(call)))
+    finally:
+        w.stop()
+
+    w = ingest_world(base, "ingest-status-sig-refused", ingest={"clear-tails": 3})
+    try:
+        put(w, "status-sig", str(T0 - 60), STATUS_SIG_TREE)
+        rc, text = tick_at(w, T0 + 1)
+        d = w.deliveries()
+        out.append(("ingest: clear-tails' exit 3 moves the status-sig to rejected/ and alerts artifact-refused",
+                    rc == 0 and rejected(w) == [f"{1:020d}.status-sig.{T0 - 60}"]
+                    and len(d) == 1 and "\ncause artifact-refused new -\n" in d[0], text + repr(d)))
+    finally:
+        w.stop()
+
+    w = ingest_world(base, "ingest-bundle")
+    try:
+        put(w, "bundle", BUNDLE_ID, BUNDLE_TREE)
+        rc, text = tick_at(w, T0 + 1)
+        call = next((c for c in w.mon_calls() if c[0] == "ledger"), [])
+        out.append(("ingest: a bundle goes to ledger --ingest with its ID",
+                    rc == 0 and "--ingest" in call and call[call.index("--id") + 1] == BUNDLE_ID
+                    and not art(w, "bundle", BUNDLE_ID).exists(), text + repr(call)))
+    finally:
+        w.stop()
+
+    for label, plant in (("ingest deny: a link in an artifact is refused without the monitor",
+                          lambda p: os.symlink("/etc/passwd", p / "release/evil")),
+                         ("ingest deny: an artifact holding a FIFO is refused without the monitor",
+                          lambda p: os.mkfifo(p / "release/evil"))):
+        w = ingest_world(base, f"ingest-plant-{len(out)}")
+        try:
+            put(w, "release", REL_ID, RELEASE_TREE)
+            plant(art(w, "release", REL_ID))
+            rc, text = tick_at(w, T0 + 1)
+            out.append((label,
+                        rc == 0 and ingest_calls(w) == [] and rejected(w) == [f"{1:020d}.release.{REL_ID}"], text))
+        finally:
+            w.stop()
+
+    w = ingest_world(base, "ingest-arrival-fifo", ingest={"ack": 2})
+    try:
+        put(w, "release", REL_ID, RELEASE_TREE, now=T0)
+        fifo = w.p(f"/var/spool/kozane/link/artifacts/.arrived/release/{REL_ID}")
+        fifo.unlink()
+        os.mkfifo(fifo)
+        try:
+            # A hang guard only: the FIFO is never written, so an open
+            # that blocks never returns.
+            rc, text = tick_at(w, T0 + 1)
+        except subprocess.TimeoutExpired:
+            rc, text = None, "the tick blocked on the FIFO"
+        out.append(("ingest deny: an arrival that is a FIFO does not block the tick; it is re-recorded now",
+                    rc == 0 and art(w, "release", REL_ID).exists() and arrival(w, "release", REL_ID) == f"{T0 + 1}\n",
+                    text))
+    finally:
+        w.stop()
+
+    w = ingest_world(base, "ingest-keep", ingest={"ack": 3})
+    try:
+        rej = w.p("/var/spool/kozane/link/rejected")
+        for n in range(1, 17):
+            (rej / f"{n:020d}.release.{n:02x}").mkdir()
+        (rej / ".counter").write_text("16\n")
+        put(w, "release", REL_ID, RELEASE_TREE)
+        rc, text = tick_at(w, T0 + 1)
+        held = rejected(w)
+        out.append(("ingest: rejected/ keeps the newest 16; the 17th removes the oldest, counted",
+                    rc == 0 and len(held) == 16 and held[0] == f"{2:020d}.release.02"
+                    and held[-1] == f"{17:020d}.release.{REL_ID}" and (rej / ".counter").read_text() == "17\n",
+                    text + repr(held)))
+    finally:
+        w.stop()
+    return out
+
+
+def case_tag_refused(base) -> list:
+    out = []
+    w = ingest_world(base, "tag-refused")
+    oid1, oid2 = "0f" * 20, "0e" * 20
+    try:
+        log = w.p("/opt/kozane/verify-tag.log")
+        log.parent.mkdir(parents=True)
+
+        def logged(line: str) -> tuple:
+            with open(log, "a") as f:
+                f.write(line)
+            n = len(w.deliveries())
+            rc, text = w.tick()
+            return rc, w.deliveries()[n:], text
+        rc, d, text = logged(f"2026-12-17T00:00:00Z refused v0.4.0 {oid1} SYNTHETIC: signature refused\n")
+        out.append(("tag-refused: a new refused tag alerts once",
+                    rc == 0 and len(d) == 1 and "\ncause tag-refused new -\n" in d[0], text + repr(d)))
+        rc, d, text = logged("")
+        out.append(("tag-refused: the next tick without a new entry does not alert",
+                    rc == 0 and len(d) == 1 and d[0].startswith("kozane-monitor v1 kind=heartbeat"), text + repr(d)))
+        rc, d, text = logged(f"2026-12-17T01:00:00Z blocked v0.4.1 {oid2} SYNTHETIC: pre-M11 list refused\n")
+        out.append(("tag-refused: a newly blocked tag alerts",
+                    rc == 0 and len(d) == 1 and "\ncause tag-refused new -\n" in d[0], text + repr(d)))
+        rc, d, text = logged(f"2026-12-17T02:00:00Z blocked v0.4.1 {oid2} SYNTHETIC: pre-M11 list refused\n")
+        out.append(("tag-refused: the same blocked tag logged again does not alert again",
+                    rc == 0 and len(d) == 1 and d[0].startswith("kozane-monitor v1 kind=heartbeat"), text + repr(d)))
+        rc, d, text = logged("2026-12-18T00:00:00Z transient - - SYNTHETIC: the network\n")
+        out.append(("tag-refused: a transient line does not alert",
+                    rc == 0 and len(d) == 1 and d[0].startswith("kozane-monitor v1 kind=heartbeat"), text + repr(d)))
+        rc, d, text = logged(f"2026-12-18T01:00:00Z refused v0.4.2 {oid1} SYNTHETIC: signature refused\n")
+        out.append(("tag-refused: another refused tag alerts again",
+                    rc == 0 and len(d) == 1 and "\ncause tag-refused new -\n" in d[0], text + repr(d)))
+    finally:
+        w.stop()
+    return out
+
+
+def case_verify_tag_unit(base) -> list:
+    """The verify-tag unit counts verify-tag's blocking exit, and no other,
+    as success, so the repin still runs on a tag that blocks (T2-2)."""
+    mh, vt = load(ROOT / "tools/monitorhost", "monitorhost"), load(ROOT / "tools/verify-tag", "verify_tag")
+    got = [line for line in mh.verify_tag_unit("/opt/kozane/v0.4.1").splitlines()
+           if line.startswith("SuccessExitStatus=")]
+    return [("verify-tag unit: SuccessExitStatus is verify-tag's BLOCKED exit alone",
+             got == [f"SuccessExitStatus={vt.BLOCKED}"], repr(got))]
+
+
+def case_status_signing(base) -> list:
+    out = []
+    w = ingest_world(base, "status-sig", status={"time": T0, "gateways": {}, "releases": {}})
+    try:
+        key = w.p("/var/lib/kozane-mon/status-key")
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "kozane-monitor-status", "-f", str(key)],
+                       check=True)
+        rc, text = w.tick()
+        d = w.p(f"/var/spool/kozane/link/outbox/{T0}")
+        pub = (w.base / "printed.pub")
+        pub.write_text(key.with_name("status-key.pub").read_text())
+        fp = subprocess.run(["ssh-keygen", "-lf", str(pub)], capture_output=True, text=True).stdout.split()[1]
+        signers = w.base / "signers"
+        signers.write_text("monitor " + pub.read_text())
+
+        def verifies(body: bytes) -> bool:
+            sig = d / "status.json.monitor-sig"
+            r = subprocess.run(["ssh-keygen", "-Y", "verify", "-f", str(signers), "-I", "monitor", "-n",
+                                "kozane-monitor-status", "-s", str(sig)], input=body, capture_output=True)
+            return r.returncode == 0
+        body = (d / "status.json").read_bytes() if d.is_dir() else b""
+        out.append(("status signing allow: outbox/<time>/ signed, verifying under the printed key",
+                    rc == 0 and d.is_dir() and verifies(body) and fp.startswith("SHA256:")
+                    and body == (w.p("/var/lib/kozane-mon/state/status.json")).read_bytes(), text))
+        out.append(("status signing deny: a status altered after signing does not verify",
+                    d.is_dir() and not verifies(body.replace(str(T0).encode(), str(T0 + 1).encode())), text))
+        for k in range(1, 5):
+            w.monitor(status={"time": T0 + k * 3600, "gateways": {}, "releases": {}})
+            rc, text = w.tick()
+        held = sorted(os.listdir(w.p("/var/spool/kozane/link/outbox")))
+        out.append(("status signing: the outbox keeps the newest four signed statuses, the oldest removed",
+                    rc == 0 and held == [str(T0 + k * 3600) for k in range(1, 5)], text + repr(held)))
+    finally:
+        w.stop()
+    return out
+
+
+# ---------------------------------------------------------------- repin (ops automation A0, H3)
+
+REPIN_TAG, REPIN_COMMIT, REPIN_OID = "v0.4.1", "4c" * 20, "0f" * 20
+
+
+def repin_install(base, name: str, *, head: str = REPIN_COMMIT, env_tag: str = REPIN_TAG, row: bool = True,
+                  owner_units: bool = True) -> tuple:
+    """install run from the test's tree, the link's key line and the owner's
+    verify-tag and repin units beside it, and verify-tag's record of
+    REPIN_TAG with its checkout: (install, the new checkout, monitorhost)."""
+    i = Install(base, name)
+    rc, text = i.run()
+    assert rc == 0, text
+    mh, vt = load(i.w.tree / "tools/monitorhost", "monitorhost"), load(ROOT / "tools/verify-tag", "verify_tag")
+    top = i.p("/opt/kozane")
+    new = top / REPIN_TAG
+    (new / ".git").mkdir(parents=True)
+    (new / ".git/HEAD").write_text(head + "\n")
+    (new / "tools").mkdir(mode=0o755)
+    if row:
+        vt.record_tag(top, REPIN_TAG, REPIN_OID, REPIN_COMMIT, 4)
+    vt.write_env(top, (env_tag, REPIN_OID, REPIN_COMMIT, 4), None)
+    blob = base64.b64decode(ed25519_pub(9)[0].split()[1])
+    i.p(mh.LINK_KEYS).parent.mkdir(parents=True, exist_ok=True)
+    i.p(mh.LINK_KEYS).write_text(mh.link_line("gw1", blob, i.w.tree))
+    if owner_units:
+        i.p(f"/etc/systemd/system/{mh.VERIFY_TAG_SERVICE}").write_text(mh.verify_tag_unit(i.w.tree))
+        i.p(f"/etc/systemd/system/{mh.REPIN_SERVICE}").write_text(mh.repin_unit(i.w.tree))
+    return i, new, mh
+
+
+def repin_run(i: Install, to) -> tuple:
+    i.log.unlink(missing_ok=True)
+    r = subprocess.run([sys.executable, "-B", str(i.w.tree / "tools/monitorhost"), "repin", "--to", str(to),
+                        "--root", str(i.root), "--trusted-uid", str(UID)], capture_output=True, text=True, timeout=120,
+                       env={**os.environ, "PATH": f"{i.bin}:{os.environ['PATH']}", "FAKE_HOST": str(i.conf)})
+    return r.returncode, r.stdout + r.stderr
+
+
+def repin_files(i: Install, mh) -> dict:
+    return {f: i.p(f).read_bytes() for f in (mh.INBOX_KEYS, mh.LINK_KEYS, *(
+        f"/etc/systemd/system/{u}" for u in mh.repin_units())) if i.p(f).exists()}
+
+
+def case_repin(base) -> list:
+    out = []
+    i, new, mh = repin_install(base, "repin-cmd")
+    rc, text = repin_run(i, new)
+    want = {u: render(new) for u, render in mh.repin_units().items()}
+    got = {u: i.p(f"/etc/systemd/system/{u}").read_text() for u in want}
+    out.append(("monitorhost repin allow: the tick, notifier, verify-tag and repin units moved to the verified checkout",
+                rc == 0 and got == want and set(want) == {"kozane-monitor.service", "kozane-monitor-failed.service",
+                                                          "kozane-notify.service", "kozane-verify-tag.service",
+                                                          "kozane-repin.service"}
+                and i.log.exists() and "systemctl daemon-reload" in i.log.read_text(), text))
+    blob = base64.b64decode(ed25519_pub(9)[0].split()[1])
+    inbox = i.p(mh.INBOX_KEYS).read_text()
+    out.append(("monitorhost repin allow: the inbox's and the link's key lines moved, keys and options unchanged",
+                rc == 0 and i.p(mh.LINK_KEYS).read_text() == mh.link_line("gw1", blob, new)
+                and inbox.startswith(f'restrict,command="/usr/bin/python3 -I {new}/tools/monitorhost receive gw1" ')
+                and " ".join(i.key.split()[:2]) in inbox, text + inbox))
+    before = repin_files(i, mh)
+    rc, text = repin_run(i, new)
+    out.append(("monitorhost repin allow: a second run changes nothing", rc == 0 and repin_files(i, mh) == before
+                and "nothing moved" in text and not i.log.exists(), text))
+
+    i, new, mh = repin_install(base, "repin-no-owner-units", owner_units=False)
+    rc, text = repin_run(i, new)
+    out.append(("monitorhost repin allow: verify-tag and repin units not installed stay absent",
+                rc == 0 and not i.p(f"/etc/systemd/system/{mh.REPIN_SERVICE}").exists()
+                and not i.p(f"/etc/systemd/system/{mh.VERIFY_TAG_SERVICE}").exists(), text))
+
+    def refused(name: str, needle: str, edit=None, to=None, **kw) -> tuple:
+        i, new, mh = repin_install(base, name, **kw)
+        if edit:
+            edit(i, mh)
+        before = repin_files(i, mh)
+        rc, text = repin_run(i, to(i) if to else new)
+        return rc == 1 and needle in text and repin_files(i, mh) == before, text
+
+    out.append(("monitorhost repin deny: --to not the tag verified.env names; nothing written",
+                *refused("repin-env", "the tag verified.env names", env_tag="v0.4.2")))
+    out.append(("monitorhost repin deny: --to a tag with no verified-tags row; nothing written",
+                *refused("repin-row", "holds no row of", row=False)))
+    out.append(("monitorhost repin deny: --to a checkout whose HEAD is not its row's commit; nothing written",
+                *refused("repin-head", "is not a checkout of", head="5d" * 20)))
+
+    def tick_edited(i, mh):
+        unit = i.p("/etc/systemd/system/kozane-monitor.service")
+        unit.write_text(unit.read_text().replace("Type=oneshot\n", "Type=oneshot\nUser=root\n"))
+    out.append(("monitorhost repin deny: a unit changed by hand is refused and nothing is written, the key lines neither",
+                *refused("repin-unit", "kozane-monitor.service exists and differs", edit=tick_edited)))
+
+    def link_options(i, mh):
+        keys = i.p(mh.LINK_KEYS)
+        keys.write_text(keys.read_text().replace("restrict,command=", "restrict,pty,command=", 1))
+    out.append(("monitorhost repin deny: a link key line with other options is refused and nothing is written",
+                *refused("repin-link", "link/authorized_keys exists and differs", edit=link_options)))
+
+    def writable_tools(i, mh):
+        (i.p("/opt/kozane") / REPIN_TAG / "tools").chmod(0o775)
+    out.append(("monitorhost repin deny: --to a checkout whose tools/ others can write; nothing written",
+                *refused("repin-new-writable", "refusing to run from a tree a non-root user can write",
+                         edit=writable_tools)))
+
+    def no_tools(i, mh):
+        (i.p("/opt/kozane") / REPIN_TAG / "tools").rmdir()
+    out.append(("monitorhost repin deny: --to a checkout with no tools/; nothing written",
+                *refused("repin-new-empty", "holds no tools/", edit=no_tools)))
+    return out
+
+
+def case_install_link(base) -> list:
+    out = []
+    keys = "/etc/kozane/link/authorized_keys"
+
+    def run_link(i: Install, *extra, uid: int = 59004, fp: str = None, tree: pathlib.Path = None) -> tuple:
+        r = subprocess.run([sys.executable, "-B", str((tree or i.w.tree) / "tools/monitorhost"), "install-link",
+                            "--uid", str(uid), "--link-key", "gw1", str(i.w.base / "link.pub"), fp or i.link_fp, *extra,
+                            "--root", str(i.root), "--trusted-uid", str(UID)], capture_output=True, text=True, timeout=120,
+                           env={**os.environ, "PATH": f"{i.bin}:{os.environ['PATH']}", "FAKE_HOST": str(i.conf)})
+        return r.returncode, r.stdout + r.stderr
+
+    def prepared(name: str) -> Install:
+        i = Install(base, name)
+        rc, text = i.run()
+        assert rc == 0, text
+        key, i.link_fp = ed25519_pub(9)
+        i.link_key = key
+        (i.w.base / "link.pub").write_text(key)
+        return i
+
+    i = prepared("link-install")
+    # The fake host says one mount for all; the link's is not there yet.
+    (i.w.base / "host-state.json").write_text(json.dumps({"mounted": False}))
+    inbox_before = i.p("/etc/kozane/inbox/authorized_keys").read_bytes()
+    rc, text = run_link(i)
+    line = (f'restrict,command="/usr/bin/python3 -I {i.w.tree}/tools/monitorhost link gw1" '
+            f'{" ".join(i.link_key.split()[:2])} kozane-link@gw1\n')
+    drop = i.p("/etc/ssh/sshd_config.d/60-kozane-link.conf")
+    drop = drop.read_text() if drop.exists() else ""
+    out.append(("install-link: kozane-link with its uid, one forced-command line in its own root-owned key file",
+                rc == 0 and "kozane-link:x:59004:59004::/var/lib/kozane-link:/bin/sh" in i.p("/etc/passwd").read_text()
+                and i.p(keys).exists() and i.p(keys).read_text() == line, text))
+    restrictions = drop.split("    AuthorizedKeysFile /etc/kozane/link/authorized_keys\n")[-1]
+    inbox_restrictions = i.p("/etc/ssh/sshd_config.d/60-kozane-inbox.conf").read_text().split(
+        "    AuthorizedKeysFile /etc/kozane/inbox/authorized_keys\n")[-1]
+    out.append(("install-link: the sshd Match block names its own key file, the inbox's restrictions",
+                "Match User kozane-link\n    AuthorizedKeysFile /etc/kozane/link/authorized_keys\n" in drop
+                and restrictions == inbox_restrictions and "PermitTTY no" in restrictions, drop))
+    out.append(("install-link: the inbox's keys are untouched and hold no link key; the link's no inbox key",
+                i.p("/etc/kozane/inbox/authorized_keys").read_bytes() == inbox_before
+                and i.link_key.split()[1].encode() not in inbox_before
+                and " ".join(i.key.split()[:2]) not in i.p(keys).read_text(), text))
+    modes = {d: stat.S_IMODE(i.p(f"/var/spool/kozane/link/{d}").stat().st_mode) for d in ("artifacts", "rejected", "outbox")}
+    out.append(("install-link: artifacts/ setgid 2770, rejected/ the monitor's alone, outbox/ 2750, on a 1 GiB image",
+                modes == {"artifacts": 0o2770, "rejected": 0o700, "outbox": 0o2750}
+                and "fallocate -l 1024M $ROOT/var/lib/kozane-link.img.new" in i.calls()
+                and "systemctl enable --now var-spool-kozane-link.mount" in i.calls(), repr(modes)))
+    pub = i.p("/var/lib/kozane-mon/status-key.pub")
+    fp = subprocess.run(["ssh-keygen", "-lf", str(pub)], capture_output=True, text=True).stdout.split()[1] \
+        if pub.exists() else "none"
+    out.append(("install-link: the status key made, its fingerprint printed",
+                f"the monitor's status key (pin it on z1mn): ssh-ed25519 " in text and text.rstrip().count(fp) >= 1
+                and fp.startswith("SHA256:"), text))
+    unit = i.p("/etc/systemd/system/kozane-monitor.service").read_text()
+    out.append(("install-link: the tick's unit may write the link", "ReadWritePaths=/var/lib/kozane-mon "
+                "/var/spool/kozane/inbox/segments -/var/spool/kozane/link\n" in unit, unit))
+    i.log.unlink(missing_ok=True)
+    key_before = pub.read_bytes() if pub.exists() else b""
+    rc, text = run_link(i)
+    out.append(("install-link: a re-run changes nothing and keeps the status key",
+                rc == 0 and changing(i.calls()) == [] and pub.exists() and pub.read_bytes() == key_before,
+                text + "\n".join(i.calls())))
+    t2 = checkout(i, "t2")
+    rc, text = run_link(i, tree=t2)
+    out.append(("install-link re-pin allow: from a new checkout the line names it, key and options unchanged",
+                rc == 0 and i.p(keys).read_text() == line.replace(str(i.w.tree), str(t2)), text))
+    key, i.link_fp = ed25519_pub(10)
+    (i.w.base / "link.pub").write_text(key)
+    before = i.p(keys).read_bytes()
+    rc, text = run_link(i, tree=t2)
+    out.append(("install-link re-pin deny: a changed key blob refuses, the line kept",
+                rc == 1 and "exists and differs" in text and i.p(keys).read_bytes() == before, text))
+
+    i = prepared("link-uid-taken")
+    with open(i.p("/etc/passwd"), "a") as f:
+        f.write("someone:x:59100:100::/home/someone:/bin/sh\n")
+    rc, text = run_link(i, uid=59100)
+    out.append(("install-link deny: a uid already another user's, nothing written",
+                rc == 1 and "uid 59100 is user someone's" in text and not i.p(keys).exists(), text))
+    i = prepared("link-gid-taken")
+    rc, text = run_link(i, uid=50003)
+    out.append(("install-link deny: a gid already another group's, nothing written",
+                rc == 1 and "gid 50003 is group kozane-notify-clients's" in text and not i.p(keys).exists(), text))
+    i = prepared("link-fp")
+    rc, text = run_link(i, fp=ed25519_pub(11)[1])
+    out.append(("install-link deny: a link key off the compared fingerprint, nothing written",
+                rc == 1 and "not the compared" in text and not i.p(keys).exists(), text))
+    return out
+
+
+LINK_UID = 59987
+
+
+def case_install_link_loopback(base) -> list:
+    """install-link --prefix (ops automation plan C15): the link under the
+    rehearsal's prefix, beside install --prefix's loopback."""
+    out = []
+    keys = "/etc/kozane/link/authorized_keys"
+
+    def run_link(i, *extra, fp: str = None, prefix: bool = True) -> tuple:
+        r = subprocess.run([sys.executable, "-B", str(i.w.tree / "tools/monitorhost"), "install-link", "--uid",
+                            str(LINK_UID), "--link-key", "gw1", str(i.w.base / "link.pub"), fp or i.link_fp,
+                            *(["--prefix", i.prefix] if prefix else []), "--sshd-port", str(PORT), *extra,
+                            "--root", str(i.root), "--trusted-uid", str(UID)], capture_output=True, text=True,
+                           timeout=120, env={**os.environ, "PATH": f"{i.bin}:{os.environ['PATH']}",
+                                             "FAKE_HOST": str(i.conf)})
+        return r.returncode, r.stdout + r.stderr
+
+    def prepared(name: str, install: bool = True) -> Loopback:
+        i = Loopback(base, name)
+        if install:
+            rc, text = i.install("--tick-monitor", f"{PREFIX}/opt/fake-monitor")
+            assert rc == 0, text
+        i.link_key, i.link_fp = ed25519_pub(12)
+        (i.w.base / "link.pub").write_text(i.link_key)
+        i.log.unlink(missing_ok=True)
+        return i
+
+    i = prepared("link-loop")
+    rc, text = run_link(i)
+    calls = i.calls()
+    out.append(("install-link loopback: the rehearsal's link account, named kozane-link in the prefix's own tables",
+                rc == 0 and f"kozane-rehearsal-link:x:{LINK_UID}:{LINK_UID}::{PREFIX}/var/lib/kozane-link:/bin/sh"
+                in i.p("/etc/passwd").read_text()
+                and f"kozane-link:x:{LINK_UID}:{LINK_UID}::{PREFIX}/var/lib/kozane-link:/bin/sh\n" in i.text("/etc/passwd")
+                and f"kozane-link:x:{LINK_UID}:\n" in i.text("/etc/group")
+                and "kozane-mon:x:50000:" in i.text("/etc/passwd"), text))
+    line = (f'restrict,command="/usr/bin/python3 -I {i.w.tree}/tools/monitorhost link gw1 --root {i.top} '
+            f'--trusted-uid {UID}" {" ".join(i.link_key.split()[:2])} kozane-link@gw1\n')
+    out.append(("install-link loopback: one key line, `link` under the prefix's seam, in the prefix's key file",
+                i.text(keys) == line and not i.p(keys).exists(), i.text(keys)))
+    conf = i.text("/etc/ssh/sshd_config")
+    head = conf.split("Match User", 1)[0].splitlines()
+    inbox = [x for x in block(conf, "kozane-rehearsal-inbox") if not x.startswith("AuthorizedKeysFile ")]
+    out.append(("install-link loopback: the loopback sshd admits the link under the inbox's restrictions, its own keys",
+                [x for x in head if x.startswith("AllowUsers")]
+                == ["AllowUsers kozane-rehearsal-inbox kozane-rehearsal-hop", "AllowUsers kozane-rehearsal-link"]
+                and re.findall(r"^Match (.*)$", conf, re.M)[-1] == "User kozane-rehearsal-link"
+                and block(conf, "kozane-rehearsal-link") == sorted([*inbox, f"AuthorizedKeysFile {i.top}{keys}"])
+                and "PermitTTY no" in inbox and not i.p("/etc/ssh/sshd_config.d").exists(), conf))
+    unit = i.unit("kozane-rehearsal-link-fs.service")
+    image, mount = f"{i.top}/var/lib/kozane-link.img", f"{i.top}/var/spool/kozane/link"
+    out.append(("install-link loopback: a small image mounted by a rehearsal unit, started, its stop unmounting it",
+                f"fallocate -l 32M $ROOT{PREFIX}/var/lib/kozane-link.img.new" in calls
+                and "systemctl start kozane-rehearsal-link-fs.service" in calls
+                and not any(c.startswith("systemctl enable") or ".mount" in c for c in calls)
+                and f"\nExecStart=/usr/bin/mount -o loop,nodev,nosuid,noexec {image} {mount}\n" in unit
+                and f"\nExecStop=/usr/bin/umount {mount}\n" in unit, unit + "\n".join(calls)))
+    tick = i.unit("kozane-rehearsal-monitor.service")
+    out.append(("install-link loopback: the tick may write the link and keeps its --monitor",
+                f"\nReadWritePaths={i.top}/var/lib/kozane-mon {i.top}/var/spool/kozane/inbox/segments "
+                f"{i.top}/var/spool/kozane/link\n" in tick and f"--monitor {i.top}/opt/fake-monitor" in tick, tick))
+    modes = {d: i.mode(f"/var/spool/kozane/link/{d}") if i.at(f"/var/spool/kozane/link/{d}").exists() else None
+             for d in ("artifacts", "rejected", "outbox")}
+    out.append(("install-link loopback: artifacts/ 2770, rejected/ 0700, outbox/ 2750, and the prefix's status key",
+                modes == {"artifacts": 0o2770, "rejected": 0o700, "outbox": 0o2750}
+                and i.at("/var/lib/kozane-mon/status-key.pub").exists()
+                and "the monitor's status key (pin it on z1mn): ssh-ed25519 " in text, repr(modes)))
+    i.log.unlink(missing_ok=True)
+    rc, again = run_link(i)
+    out.append(("install-link loopback: a re-run changes nothing", rc == 0 and changing(i.calls()) == [],
+                again + "\n".join(i.calls())))
+    rc, text = i.install("--tick-monitor", f"{PREFIX}/opt/fake-monitor")
+    out.append(("install-link loopback: install --prefix again keeps the link's sshd block and the tick's way to it",
+                rc == 0 and i.text("/etc/ssh/sshd_config") == conf
+                and f"{i.top}/var/spool/kozane/link\n" in i.unit("kozane-rehearsal-monitor.service"), text))
+    key, i.link_fp = ed25519_pub(13)
+    (i.w.base / "link.pub").write_text(key)
+    rc, text = run_link(i)
+    out.append(("install-link loopback deny: another link key, the pinned line kept",
+                rc == 1 and "exists and differs" in text and i.text(keys) == line, text))
+
+    i = prepared("link-loop-first", install=False)
+    rc, text = run_link(i)
+    out.append(("install-link loopback deny: no loopback under the prefix yet, nothing written",
+                rc == 1 and "run install --prefix first" in text and changing(i.calls()) == [], text))
+    i = prepared("link-loop-port")
+    rc, text = run_link(i, prefix=False)
+    out.append(("install-link loopback deny: --sshd-port without --prefix",
+                rc == 1 and "it needs --prefix" in text and changing(i.calls()) == [], text))
+    return out
+
+
 def delimiter(token: str) -> str:
     """A string token's quote: its first three characters when tripled."""
     body = token.lstrip("rRbBfFtTuU")
@@ -2319,7 +3183,8 @@ def main() -> int:
         for case in (case_matrix, case_real_path, case_real_path_tls, case_causes, case_units, case_receive, case_hygiene, case_install,
                      case_wsl, case_notify_url, case_inbox_image, case_loopback, case_loopback_gate, case_loopback_flags, case_tick_state_durable,
                      case_tick_custodian, case_evidence, case_ship_key_file, case_guards, case_install_guards,
-                     case_py310):
+                     case_install_repin, case_link, case_link_kinds, case_ingest, case_tag_refused, case_verify_tag_unit, case_status_signing,
+                     case_install_link, case_install_link_loopback, case_repin, case_py310):
             try:
                 got = case(base)
             except (Exception, SystemExit) as e:  # a fixture that breaks, or exits, is that function's failing line

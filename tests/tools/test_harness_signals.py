@@ -310,8 +310,42 @@ def threads_started_only_through_the_helper() -> list:
     return []
 
 
+PORT_CHILD = r"""
+import importlib.util, socket, sys
+spec = importlib.util.spec_from_file_location("run", sys.argv[1])
+run = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(run)
+top = run.ephemeral_low()
+held = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+for k in range(1000):
+    try:
+        held.bind(("127.0.0.1", run.PORT_FLOOR + k))
+        break
+    except OSError:
+        continue
+held_port = held.getsockname()[1]
+real = run.secrets.randbelow
+offered = [held_port - run.PORT_FLOOR]
+run.secrets.randbelow = lambda n: offered.pop() if offered else real(n)
+ports = [run.free_udp_port() for _ in range(50)]
+print("held-skipped", held_port not in ports,
+      "below", all(run.PORT_FLOOR <= p < top for p in ports), "unique", len(set(ports)) == len(ports))
+"""
+
+
+def ports_below_the_ephemeral_range() -> list:
+    """C17: a port is drawn below the kernel's ephemeral range, never one
+    another socket holds, never one handed out before in the run."""
+    r = subprocess.run([sys.executable, "-c", PORT_CHILD, str(ROOT / "tests/integration/run.py")],
+                       capture_output=True, text=True, timeout=60)
+    if r.returncode != 0 or "held-skipped True below True unique True" not in r.stdout:
+        return [f"rc={r.returncode} {r.stdout.strip()!r} {r.stderr[-200:]!r}"]
+    return []
+
+
 # Standalone checks: each returns a list of errors (empty when it holds).
 CHECKS = [
+    ("free_udp_port skips a held port and stays below the ephemeral range", lambda: ports_below_the_ephemeral_range()),
     ("the run-time guard refuses threads with unblocked stop signals", lambda: threads_started_only_through_the_helper()),
     ("the netns harness installs the guard first", lambda: netns_harness_installs_the_guard()),
     ("the final teardown holds an exit until removal", lambda: final_teardown_holds_an_exit()),

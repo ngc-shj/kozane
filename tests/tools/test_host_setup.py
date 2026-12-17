@@ -111,10 +111,12 @@ moved = state.get("moved", False)
 if name == "dpkg-query":
     print("\n".join(f"{p} ii " for p in argv[2:]))
 elif name == "useradd":
-    uid = os.getuid() if argv[-1] == "kozane-swtpm" else 4243
-    gid = os.getgid() if argv[-1] == "kozane-swtpm" else 4243
+    uid = os.getuid() if argv[-1] in ("kozane-swtpm", "kozane-xchg") else 4243
+    gid = os.getgid() if argv[-1] in ("kozane-swtpm", "kozane-xchg") else 4243
+    home = argv[argv.index("--home-dir") + 1] if "--home-dir" in argv else "/nonexistent"
+    shell = argv[argv.index("--shell") + 1] if "--shell" in argv else "/usr/sbin/nologin"
     with open(P("/etc/passwd"), "a") as f:
-        f.write(f"{argv[-1]}:x:{uid}:{gid}::/nonexistent:/usr/sbin/nologin\n")
+        f.write(f"{argv[-1]}:x:{uid}:{gid}::{home}:{shell}\n")
 elif name in ("userdel", "groupdel"):
     # Exit 6, as shadow's: the account does not exist.
     db = P("/etc/passwd" if name == "userdel" else "/etc/group")
@@ -154,13 +156,21 @@ elif name == "systemctl":
         units.setdefault(argv[1], {}).update(ActiveState="inactive", InvocationID="")
     elif argv[:2] == ["enable", "--now"] and argv[2] == "var-log-kozane.mount":
         state["logfs"] = True
+    elif argv[:2] == ["enable", "--now"] and argv[2] == "var-lib-kozane\\x2dexchange.mount":
+        state["xchgfs"] = not conf.get("xchg_mount_fails")
     elif argv[:2] == ["enable", "--now"]:
         units.setdefault(argv[2], {}).update(UnitFileState="enabled", ActiveState="active")
     elif argv[0] == "--version":
         print("systemd 255 (255.4-1ubuntu8.6)")
     save()
+elif name == "findmnt" and argv[-1].endswith("/var/lib/kozane-exchange"):
+    sys.exit(0 if state.get("xchgfs") else 1)
+elif name == "sshd":
+    sys.exit(conf.get("sshd", 0))
 elif name == "findmnt":
-    if not state.get("logfs"):
+    # conf "logfs_unmounted": host-check's view (-J) kept, upgrade's own
+    # `findmnt -n --mountpoint` says the capture is not mounted (S4-2).
+    if not state.get("logfs") or (conf.get("logfs_unmounted") and "-n" in argv):
         sys.exit(1)
     if "-J" in argv:
         print(json.dumps({"filesystems": [{"target": "/var/log/kozane", "size": 4227842048}]}))
@@ -326,13 +336,17 @@ else:
     print("nv_ctr_name=000b11\nnv_base_name=000b22\nreset_at_provision=0\nprovision: NV state at version 0")
 '''
 
+# Run as a script; imported (verify-tag's `import release`, repin's reader)
+# it does nothing.
 RELEASE_PY = r'''#!/usr/bin/env python3
 import json, os, sys
-conf = json.load(open(__CONF__))
-with open(conf["log"], "a") as f:
-    f.write("release.py " + " ".join(sys.argv[1:]).replace(conf["root"], "$ROOT").replace(conf["base"], "$BASE") + "\n")
-sys.exit(1 if os.environ.get("HS_VERIFY_FAIL") or (os.environ.get("HS_VERIFY_ENVELOPE_FAIL") and "--envelope" in sys.argv)
-         else 0)
+if __name__ == "__main__":
+    conf = json.load(open(__CONF__))
+    with open(conf["log"], "a") as f:
+        f.write("release.py " + " ".join(sys.argv[1:]).replace(conf["root"], "$ROOT").replace(conf["base"], "$BASE")
+                + "\n")
+    sys.exit(1 if os.environ.get("HS_VERIFY_FAIL")
+             or (os.environ.get("HS_VERIFY_ENVELOPE_FAIL") and "--envelope" in sys.argv) else 0)
 '''
 
 # The policy tool: `verify --slot F` over a SYNTHETIC slot file
@@ -392,7 +406,7 @@ class World:
         for name in ("dpkg-query", "apt-get", "useradd", "netplan", "swapoff", "systemctl", "findmnt", "fallocate",
                      "chmod", "mkfs.ext4", "curl", "tar", "make", "ip", "openssl", "pgrep", "unshare", "setpriv",
                      "mount", "umount", "swtpm_setup", "systemd-run", "docker", "apparmor_parser", "ssh-keygen",
-                     "userdel", "groupdel"):
+                     "userdel", "groupdel", "sshd"):
             os.symlink("fakehost", self.bin / name)
         self.make_tree()
         self.make_root()
@@ -411,8 +425,8 @@ class World:
     def make_tree(self):
         t = self.tree
         for rel in ("tools/host-setup", "tools/host-check", "tools/hostspec.py", "tools/pin.py", "tools/safecopy.py", "tools/measure.py",
-                    "tools/handoff.py", "crates/limits/src/lib.rs", "tools/capture-ship",
-                    "crates/layout/src/lib.rs"):
+                    "tools/handoff.py", "crates/limits/src/lib.rs", "tools/capture-ship", "tools/xfer.py", "tools/exchange",
+                    "crates/layout/src/lib.rs", "tools/verify-tag", "tools/oplock.py"):
             (t / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / rel, t / rel)
         # Stand-ins for the other sources host-setup checks (S6), as a
@@ -539,11 +553,14 @@ class World:
         return {**{k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "HS_"))},
                 "PATH": f"{self.bin}:{os.environ['PATH']}", **extra}
 
-    def setup(self, *args, stdin: bytes = None, commit: str = None, timeout: float = None, **env) -> tuple:
+    def setup(self, *args, stdin: bytes = None, commit: str = None, timeout: float = None, tree: pathlib.Path = None,
+              wrap: str = None, **env) -> tuple:
         """host-setup's exit and output; past `timeout`, 124 and a note (a
-        read that blocks is a finding, not a hung suite)."""
+        read that blocks is a finding, not a hung suite). `tree`: run from
+        another checkout; `wrap`: python source that runs the tool itself."""
         try:
-            r = subprocess.run([sys.executable, "-B", str(self.tree / "tools/host-setup"), *map(str, args),
+            r = subprocess.run([sys.executable, "-B", *(["-c", wrap] if wrap else []),
+                                str((tree or self.tree) / "tools/host-setup"), *map(str, args),
                                 "--expect-commit", commit or self.commit, "--root", str(self.root),
                                 "--trusted-uid", str(os.getuid())], input=stdin, capture_output=True,
                                env=self.env(**env), timeout=timeout)
@@ -1057,11 +1074,17 @@ def case_teardown_loopback(base) -> list:
         return w.setup("teardown-rehearsal", m, "--confirm", "/srv/kozane-rehearsal", *extra)
 
     w, m = world("td-loopback")
+    # C15's runtime drop-in for a manifest unit, and one for another unit.
+    GF.put(w.root, f"{unit_file}.d/c15.conf", b"SYNTHETIC drop-in\n")
+    GF.put(w.root, f"{H.RUNTIME_UNIT_DIR}/ssh.service.d/c15.conf", b"SYNTHETIC drop-in\n")
     rc, got = teardown(w, m)
     calls = w.calls()
     out.append(("teardown allow: a manifest unit's file in the runtime directory is removed, another unit's kept",
                 rc == 0 and not w.p(unit_file).exists() and w.p(f"{H.RUNTIME_UNIT_DIR}/ssh.service").exists()
                 and not (w.root / "srv/kozane-rehearsal").exists(), got))
+    out.append(("teardown allow: a manifest unit's runtime drop-in directory is removed, another unit's kept",
+                rc == 0 and not os.path.lexists(w.p(f"{unit_file}.d"))
+                and w.p(f"{H.RUNTIME_UNIT_DIR}/ssh.service.d/c15.conf").exists(), got))
     deleted = [c for c in calls if c.startswith(("userdel", "groupdel"))]
     out.append(("teardown allow: the manifest's users, then its groups, are deleted once the units stopped; no other "
                 "account",
@@ -1664,9 +1687,43 @@ def prefix_world(base, name: str, launcher="marker") -> World:
     return w
 
 
-def upgrade(w: World, *extra, prefix: str = GF.PREFIX, **env) -> tuple:
+# Boots of the prefix's console: B0 before B1, B1 running when upgrade
+# reads it, B2 the restarted one.
+B0, B1, B2, B3 = "a0" * 16, "a1" * 16, "b2" * 16, "c3" * 16
+
+
+def tool_module(name: str):
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), str(ROOT / "tools" / name))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+# The marker's reader (retire-package), and its writer's constants.
+NH = tool_module("nodehost")
+HS = tool_module("host-setup")
+
+
+def text_of(path: pathlib.Path):
+    try:
+        return path.read_text()
+    except OSError:
+        return None
+
+
+def checkpoint(boot: str, seq: int = 5) -> bytes:
+    """audit-verify's SIGNED line (crates/pds/audit's checkpoint_line), as
+    the console holds it."""
+    return (f"audit: checkpoint srk={'00' * 34} boot={boot} reset=1 restart=0 chain={'00' * 32} lost=0 "
+            f"sig={'00' * 64} seq={seq}\r\r\n").encode()
+
+
+def upgrade(w: World, *extra, prefix: str = GF.PREFIX, status_before: str = "none", status_boot: str = "none",
+            wrap: str = None, timeout: float = None, **env) -> tuple:
     return w.setup("upgrade", w.handoff, "--package", w.package, "--expect-release-pub-sha256", w.pub_sums,
-                   *(["--prefix", prefix] if prefix else []), *extra, **env)
+                   *(["--status-before", status_before] if status_before is not None else []),
+                   *(["--status-boot", status_boot] if status_boot is not None else []),
+                   *(["--prefix", prefix] if prefix else []), *extra, wrap=wrap, timeout=timeout, **env)
 
 
 def ran_prefix_launcher(w: World) -> bool:
@@ -1770,6 +1827,397 @@ def case_build_seams(base) -> list:
     out.append(("build deny T118: a SEAMS=0 artifact in build/host-seams fails the build; the commit is not recorded",
                 rc == 1 and "not SEAMS=1" in text and stamp.read_text() == "0" * 40 + "\n", text))
     return out
+
+
+IMAGE_ID = "sha256:" + "5e" * 32
+
+
+def case_build_image(base) -> list:
+    """M11 ops plan C11: `build --image` runs in the image D18 built, named
+    by its ID as keyhost-docker takes it, and records it beside the commit
+    (gateway-ops' done-marker for its build step)."""
+    out = []
+    w = fresh(base, "build-image")
+    record = w.tree / "build/host-setup/image"
+    rc, text = w.setup("build", "--pin-file", w.pin_file, "--image", IMAGE_ID)
+    out.append(("build --image allow: an image ID runs the build in that image and is recorded",
+                rc == 0 and any(c.startswith("docker run ") and f" {IMAGE_ID} make " in c for c in w.calls())
+                and record.is_file() and record.read_text() == IMAGE_ID + "\n", text))
+
+    def refused(given: str) -> tuple:
+        w.log.unlink(missing_ok=True)
+        rc, text = w.setup("build", "--pin-file", w.pin_file, "--image", given)
+        return (rc == 1 and "must be the ID of the image D18 built" in text
+                and not any(c.startswith("docker") for c in w.calls()) and record.is_file()
+                and record.read_text() == IMAGE_ID + "\n"), text
+    out.append(("build --image deny: a tag is refused before docker runs; the record is kept",
+                *refused("kozane-dev:latest")))
+    out.append(("build --image deny: a short ID is refused before docker runs; the record is kept",
+                *refused("sha256:" + "5e" * 6)))
+    out.append(("build --image deny: an upper-case ID is refused before docker runs; the record is kept",
+                *refused("sha256:" + "5E" * 32)))
+    rc, text = w.setup("build", "--pin-file", w.pin_file)
+    out.append(("build allow: without --image the default image is recorded",
+                rc == 0 and record.is_file() and record.read_text() == "kozane-dev:latest\n", text))
+    return out
+
+
+# One boot's console as QEMU's serial gave it (test_rehearse_deploy's
+# CHECKPOINT_REAL and CONSOLE_HEAD, pinned equal there): the "\r\r\n"
+# ends, audit's ` seq=<n>` trailer, the ready checkpoint once every PD is
+# ready.
+CHECKPOINT_REAL = ("audit: checkpoint srk=000b6617a41af5fdd250827a21388ad0e98903098d0fcf5c1f3b86ce04c85522f11d "
+                   "boot=8c3d9e02ea3f11f5847d19e6cb37a9fc reset=1 restart=0 "
+                   "chain=026a062a72d70f83aef6ed0ef7aef809fe5622a053adf34c3ae54ba24d6c1626 lost=0 "
+                   "sig=f6f702ec4fd74497f345b9566496b0c4df21730ef3abc9fa73986f1a6bff0356b5b7172891c1a96ac633d1d6e4b66476"
+                   "cec07a95b3093b393acd503052a06304 seq=16\r\r\n")
+CONSOLE_HEAD = ("audit: ready seq=0\r\r\neth_out: ready seq=1\r\r\neth_in: ready seq=2\r\r\n"
+                "policy: accepted version=0 slot=A lost=0 seq=3\r\r\npolicy: release_seq=1 lost=0 seq=4\r\r\n"
+                "audit: src=policy StackHighWater bytes=68832 lost=0 seq=5\r\r\npolicy: ready seq=6\r\r\n"
+                "data: ready seq=7\r\r\ntls: ready seq=8\r\r\naudit: src=tls StackHighWater bytes=133888 lost=0 seq=9\r\r\n"
+                "inner: ready seq=10\r\r\ningress: ready seq=11\r\r\nhs: ready seq=12\r\r\n"
+                "audit: src=hs KeyWaitHighWater us=666 lost=0 seq=13\r\r\n"
+                "audit: src=pq KeyStackHighWater bytes=103120 lost=0 seq=14\r\r\npq: ready seq=15\r\r\n")
+REAL_BOOT = "8c3d9e02ea3f11f5847d19e6cb37a9fc"
+
+
+def real_boot(boot: str, seq: int = 16) -> bytes:
+    """CONSOLE_HEAD and CHECKPOINT_REAL as boot `boot` printed them."""
+    return (CONSOLE_HEAD + CHECKPOINT_REAL.replace(REAL_BOOT, boot).replace("seq=16", f"seq={seq}")).encode()
+
+
+# An unsigned checkpoint (audit-verify's UNSIGNED: no TPM key that boot).
+UNSIGNED = b"audit: checkpoint boot=unavailable chain=" + b"00" * 32 + b" lost=0 sig=unavailable reason=2 seq=30\r\r\n"
+# A wrap that makes `HS_FOREIGN`'s path another uid's to lstat and fstat
+# (the suite cannot chown): the owner check is what is judged.
+FOREIGN = ("import os, runpy, sys\nwant = os.environ['HS_FOREIGN']\n"
+           "def foreign(st, path):\n"
+           "    if not str(path).endswith(want):\n"
+           "        return st\n"
+           "    f = list(st)\n"
+           "    f[4] = st.st_uid + 1\n"
+           "    return os.stat_result(f)\n"
+           "real_lstat, real_fstat = os.lstat, os.fstat\n"
+           "os.lstat = lambda p, *a, **k: foreign(real_lstat(p, *a, **k), p)\n"
+           "os.fstat = lambda fd: foreign(real_fstat(fd), os.readlink(f'/proc/self/fd/{fd}'))\n"
+           "sys.argv = sys.argv[1:]\nrunpy.run_path(sys.argv[0], run_name='__main__')\n")
+
+# os.lstat reporting the path ending in HS_NOT_DIR as a regular file, its
+# owner and mode kept: only the file-type clause can refuse it.
+NOT_DIR = ("import os, runpy, stat, sys\nwant = os.environ['HS_NOT_DIR']\n"
+           "real_lstat = os.lstat\n"
+           "def lstat(p, *a, **k):\n"
+           "    st = real_lstat(p, *a, **k)\n"
+           "    if not str(p).endswith(want):\n"
+           "        return st\n"
+           "    f = list(st)\n"
+           "    f[0] = stat.S_IFREG | stat.S_IMODE(st.st_mode)\n"
+           "    return os.stat_result(f)\n"
+           "os.lstat = lstat\n"
+           "sys.argv = sys.argv[1:]\nrunpy.run_path(sys.argv[0], run_name='__main__')\n")
+
+
+def case_upgrade_marker(base) -> list:
+    """M11 ops plan C11 (rounds 3, 4): upgrade reads the boot running and
+    every other boot the prefix's own console holds right before the
+    restart, notes them with --status-before in upgrading-<manifest
+    sha256>, and after the restart writes upgraded-<manifest sha256>
+    naming them; a rerun takes the note's, never the console's restarted
+    boot; a marker already there is read again (S4-3)."""
+    out = []
+    logs = H.prefixed(GF.PREFIX, H.LOG_DIR)
+    state = H.prefixed(GF.PREFIX, "/var/lib/kozane")
+
+    def world(name: str, console: bytes = None, gens: dict = None, counter: bytes = b"gen=0\nconsole_log=present\n"):
+        w = prefix_world(base, f"up-marker-{name}")
+        GF.put(w.root, f"{logs}/console.gen", counter, 0o600)
+        if console is not None:
+            GF.put(w.root, f"{logs}/console.log", console, 0o600)
+        for g, data in (gens or {}).items():
+            GF.put(w.root, f"{logs}/console.log.{g}", data, 0o600)
+        digest = hashlib.sha256((w.handoff / "release/manifest").read_bytes()).hexdigest()
+        return w, digest, w.p(f"{state}/upgraded-{digest}"), w.p(f"{state}/upgrading-{digest}")
+
+    def says(digest: str, boot: str, held: str = "none", status: str = "none") -> str:
+        return f"manifest_sha256={digest}\nbefore_boot={boot}\nheld_boots={held}\nstatus_before={status}\n"
+
+    w, digest, marker, note = world("allow", b"guest\n" + checkpoint(B0) + b"x" * 9000 + b"\n" + checkpoint(B1)
+                                    + b"policy: accepted version=0 slot=A lost=0 seq=9\r\r\n")
+    rc, text = upgrade(w, status_before="400")
+    written = text_of(marker)
+    out.append(("upgrade marker allow: upgraded-<manifest sha256> written after the restart, naming the boot of "
+                "console.log's last checkpoint, the other boot held and --status-before; the note removed",
+                upgraded(w, rc) and written == says(digest, B1, B0, "400") and not os.path.lexists(note), text))
+    out.append(("upgrade marker twin T3-7: the written marker is nodehost's UPGRADE_MARKER, before_boot its boot",
+                written is not None and (m := NH.UPGRADE_MARKER.fullmatch(written)) is not None
+                and m["digest"] == digest and m["boot"] == B1 and m["held"] == B0 and m["status"] == "400",
+                repr(written)))
+    # Round 5 F35: --status-boot, the boot the newest signed status last
+    # accepted, is held though the console no longer holds it; the boot
+    # running before the upgrade stays its before_boot, not held.
+    w, digest, marker, note = world("status-boot", checkpoint(B1))
+    rc, text = upgrade(w, status_before="400", status_boot=B2)
+    out.append(("upgrade marker allow F35: --status-boot, a boot the console no longer holds, is held",
+                upgraded(w, rc) and text_of(marker) == says(digest, B1, B2, "400"), text))
+    w, digest, marker, note = world("status-boot-running", checkpoint(B0) + checkpoint(B1))
+    rc, text = upgrade(w, status_before="400", status_boot=B1)
+    out.append(("upgrade marker allow F35: --status-boot the boot running before the upgrade: its before_boot, not "
+                "held", upgraded(w, rc) and text_of(marker) == says(digest, B1, B0, "400"), text))
+    # Round 4 T4-7: the generations as the launcher leaves them (the
+    # counter one past the newest, console.log under its header), each
+    # boot's console the real one's lines.
+    gens = {9: real_boot(B0), 10: real_boot(B1) + b"torn audit: checkpoint srk=", 2: real_boot(B2)}
+    w, digest, marker, note = world("gens", b"kozane-vm: generation gen=11 nonce=" + b"0" * 32 + b"\nguest\n", gens,
+                                    b"gen=11\n")
+    rc, text = upgrade(w)
+    out.append(("upgrade marker allow: no checkpoint in console.log: the newest console.log.<gen> holding one "
+                "(10 over 9 and 2), the boots of 9 and 2 held",
+                rc == 0 and ran_prefix_launcher(w) and text_of(marker) == says(digest, B1, f"{B0},{B2}"), text))
+    w, digest, marker, note = world("unsigned", real_boot(B1) + UNSIGNED)
+    rc, text = upgrade(w)
+    out.append(("upgrade marker allow T4-7: an unsigned checkpoint after a signed one: the signed one's boot",
+                upgraded(w, rc) and text_of(marker) == says(digest, B1), text))
+    # Another PD's output landing first on the line the audit PD's
+    # checkpoint of the running boot is printed into (the serial
+    # interleaves them): that boot is held, never passed over.
+    w, digest, marker, note = world("interleaved", real_boot(B0) + CONSOLE_HEAD.encode()
+                                    + b"policy: accepted vers" + CHECKPOINT_REAL.replace(REAL_BOOT, B1).encode()
+                                    + b"ion=0 slot=A lost=0 seq=41\r\r\n")
+    rc, text = upgrade(w)
+    out.append(("upgrade marker allow T4-7: a checkpoint inside another PD's line: its boot is held beside the last "
+                "line-start checkpoint's", upgraded(w, rc) and text_of(marker) == says(digest, B0, B1), text))
+    w, digest, marker, note = world("none", b"release 2 line\n")
+    rc, text = upgrade(w)
+    out.append(("upgrade marker allow: no checkpoint in any generation: before_boot=none",
+                upgraded(w, rc) and text_of(marker) == says(digest, "none"), text))
+    # The checkpoint's text begins exactly at the fourth 1 MiB piece, inside
+    # a line that began three pieces earlier.
+    w, digest, marker, note = world("long", b"y" * (3 << 20) + checkpoint(B1) + b"z" * 9 + b"\n")
+    rc, text = upgrade(w)
+    out.append(("upgrade marker allow T5-4: a line longer than a piece is skipped whole, even where a piece begins "
+                "with a checkpoint's text, but its boot is held", upgraded(w, rc)
+                and text_of(marker) == says(digest, "none", B1), text))
+    # Round 5 T5-4: one skipped line, a checkpoint near its head (in the
+    # carry dropped); another line with two across a piece's edge (the
+    # first, the second) and one inside the second piece.
+    head = b"q" * 10 + checkpoint(B2)[:-3] + b"q" * (1 << 20) + b"\n"
+    w, digest, marker, note = world("long-head", head + checkpoint(B3))
+    rc, text = upgrade(w)
+    out.append(("upgrade marker allow T5-4: a checkpoint near the head of a skipped line (the carry dropped) is held",
+                upgraded(w, rc) and text_of(marker) == says(digest, B3, B2), text))
+    split = b"y" * ((1 << 20) - 50) + checkpoint(B1)[:-3]
+    split += b"y" * ((3 << 19) - len(split)) + checkpoint(B3)[:-3]
+    split += b"y" * ((2 << 20) - 50 - len(split)) + checkpoint(B2)
+    w, digest, marker, note = world("long-split", split)
+    rc, text = upgrade(w)
+    out.append(("upgrade marker allow T5-4: checkpoints of a skipped line across the first and the second piece's "
+                "edge and inside the second piece are held",
+                upgraded(w, rc) and text_of(marker) == says(digest, "none", f"{B1},{B2},{B3}"), text))
+    w, digest, marker, note = world("unterminated", checkpoint(B0) + checkpoint(B1)[:-3])
+    rc, text = upgrade(w)
+    out.append(("upgrade marker allow: an unterminated last checkpoint line counts",
+                upgraded(w, rc) and text_of(marker) == says(digest, B1, B0), text))
+    w, digest, marker, note = world("midline", b"q" * 5000 + b" " + checkpoint(B1) + checkpoint(B0)[6:])
+    rc, text = upgrade(w)
+    out.append(("upgrade marker allow: a checkpoint's text inside another line is no last checkpoint, but its boot "
+                "is held", upgraded(w, rc) and text_of(marker) == says(digest, "none", B1), text))
+    w, digest, marker, note = world("many", b"".join(checkpoint(f"{i:032x}") for i in range(HS.HELD_MAX + 2)))
+    rc, text = upgrade(w)
+    out.append((f"upgrade marker deny: checkpoints of more than {HS.HELD_MAX} other boots: refused before any "
+                "restart, no marker", rc == 1 and f"more than {HS.HELD_MAX}" in text and not os.path.lexists(marker)
+                and not any(c.startswith(("systemctl", "systemd-run")) for c in w.calls()), text))
+    w, digest, marker, note = world("many-inline", b"".join(b"x " + checkpoint(f"{i:032x}")
+                                                            for i in range(HS.HELD_MAX + 1)))
+    rc, text = upgrade(w)
+    out.append((f"upgrade marker deny: {HS.HELD_MAX + 1} boots held and no line-start checkpoint (none running): "
+                "refused before any restart, no marker", rc == 1 and f"of {HS.HELD_MAX + 1} other boots, more than "
+                f"{HS.HELD_MAX}" in text and not os.path.lexists(marker)
+                and not any(c.startswith(("systemctl", "systemd-run")) for c in w.calls()), text))
+    # Round 5 S5-1: the bound refuses as the set grows, inside the first
+    # file read, before the next (here one no file read could pass).
+    w, digest, marker, note = world("many-early", b"".join(checkpoint(f"{i:032x}") for i in range(HS.HELD_MAX + 2)))
+    os.mkfifo(w.p(f"{logs}/console.log.1"), 0o600)
+    rc, text = upgrade(w, timeout=60)
+    out.append((f"upgrade marker deny S5-1: more than {HS.HELD_MAX} other boots in console.log refuse while it is "
+                "read, before an older generation is opened", rc == 1 and f"more than {HS.HELD_MAX}" in text
+                and "is not a regular file" not in text and not os.path.lexists(marker), text))
+    w, digest, marker, note = world("most", b"".join(checkpoint(f"{i:032x}") for i in range(HS.HELD_MAX + 1)))
+    rc, text = upgrade(w)
+    out.append((f"upgrade marker allow: checkpoints of {HS.HELD_MAX} other boots fit the marker nodehost reads",
+                upgraded(w, rc) and (m := NH.UPGRADE_MARKER.fullmatch(text_of(marker) or "")) is not None
+                and len(m["held"].split(",")) == HS.HELD_MAX and len(marker.read_bytes()) <= NH.MARKER_MAX, text))
+
+    # Round 3 S3-3: the boots read before the first restart survive a
+    # rerun, from the note (the restart failed), with its status_before.
+    w, digest, marker, note = world("note", checkpoint(B1))
+    w.settings["fail"] = {"systemd-run": 1}
+    w.save()
+    rc1, text1 = upgrade(w, status_before="400")
+    noted = rc1 == 1 and not os.path.lexists(marker) and text_of(note) == says(digest, B1, status="400")
+    out.append(("upgrade marker deny: a failed restart leaves no upgraded-<manifest sha256>, its note naming the "
+                "boot read and --status-before", noted, text1))
+    with open(w.p(f"{logs}/console.log"), "ab") as f:
+        f.write(checkpoint(B2))
+    w.settings["fail"] = {}
+    w.save()
+    rc, text = upgrade(w, status_before="500")
+    out.append(("upgrade marker resume S3-3: the rerun after a failed restart takes the note's boot and "
+                "status_before, not the console's newer boot nor the rerun's --status-before",
+                noted and upgraded(w, rc) and text_of(marker) == says(digest, B1, status="400")
+                and not os.path.lexists(note), text1 + text))
+    # Round 4 S4-3: the same release upgraded again after a completed
+    # upgrade reads the console again and replaces the marker.
+    with open(w.p(f"{logs}/console.log"), "ab") as f:
+        f.write(checkpoint(B3))
+    rc, text = upgrade(w, status_before="600")
+    out.append(("upgrade marker S4-3: a re-upgrade after a completed one reads the console again: the marker names "
+                "the boot running now, the earlier ones held, and the new --status-before",
+                upgraded(w, rc) and text_of(marker) == says(digest, B3, f"{B1},{B2}", "600")
+                and not os.path.lexists(note), text))
+    w, digest, marker, note = world("marker-writable", checkpoint(B1))
+    GF.put(w.root, f"{state}/upgraded-{digest}", says(digest, B0).encode(), 0o666)
+    rc, text = upgrade(w)
+    out.append(("upgrade marker S4-3: a marker others can write is replaced after the restart, root's and only "
+                "root's to write, naming the console's boot",
+                upgraded(w, rc) and text_of(marker) == says(digest, B1)
+                and not stat.S_IMODE(os.lstat(marker).st_mode) & 0o022, text))
+
+    def refused(name: str, fault, needle: str, before_install: bool, wrap: str = None, timeout: float = None,
+                **env) -> tuple:
+        w, digest, marker, note = world(name, checkpoint(B1))
+        fault(w, digest, marker, note)
+        snap = GF.snapshot(w.p(GF.PREFIX)) if before_install else None
+        rc, text = upgrade(w, wrap=wrap, timeout=timeout, **env)
+        names = os.listdir(w.p(state)) if w.p(state).is_dir() else []
+        return (rc == 1 and needle in text and not any(c.startswith(("systemctl", "systemd-run")) for c in w.calls())
+                and (GF.snapshot(w.p(GF.PREFIX)) == snap if before_install
+                     else not any(n.startswith("upgraded-") for n in names))), text
+
+    def fifo(w, *_):
+        w.p(f"{logs}/console.log").unlink()
+        os.mkfifo(w.p(f"{logs}/console.log"), 0o600)
+
+    def dir_link(w, *_):
+        d = w.p(logs)
+        d.rename(d.with_name("kozane-elsewhere"))
+        d.symlink_to(d.with_name("kozane-elsewhere"))
+    for label, fault, needle, early, extra in (
+            ("a console.log others can write", lambda w, *_: w.p(f"{logs}/console.log").chmod(0o666),
+             "only root can write; nothing was restarted", False, {}),
+            ("a console.log that cannot be read", lambda w, *_: w.p(f"{logs}/console.log").chmod(0),
+             "nothing was restarted", False, {}),
+            ("a console.log.<gen> that is a link, console.log holding no checkpoint", lambda w, *_: (
+                w.p(f"{logs}/console.log").write_bytes(b"guest\n"),
+                w.p(f"{logs}/console.log.3").symlink_to(w.p(f"{logs}/console.log"))), "nothing was restarted",
+             False, {}),
+            ("T4-1: a console.log that is a FIFO (opened without blocking)", fifo,
+             "is not a regular file of root's", False, {"timeout": 60}),
+            ("T4-1: a console.log of another uid", lambda *_: None, "is not a regular file of root's", False,
+             {"wrap": FOREIGN, "HS_FOREIGN": "/var/log/kozane/console.log"}),
+            ("T4-1: a log directory that is a link (its mode 0777: the mode clause's guard too)", dir_link,
+             "is not a directory of root's", False, {}),
+            ("T5-2: a log directory that is no directory, root's and only root's to write (swapped after the "
+             "install, which writes into it)", lambda *_: None, "is not a directory of root's", False,
+             {"wrap": NOT_DIR, "HS_NOT_DIR": "/var/log/kozane"}),
+            ("S4-2: a log directory others can write", lambda w, *_: w.p(logs).chmod(0o777),
+             "is not a directory of root's", False, {}),
+            ("S4-2: a log directory of another uid", lambda *_: None, "is not a directory of root's", False,
+             {"wrap": FOREIGN, "HS_FOREIGN": "/var/log/kozane"}),
+            ("S4-2: a log directory that cannot be listed", lambda w, *_: w.p(logs).chmod(0o300),
+             "the console capture: Permission denied; nothing was restarted", False, {}),
+            ("a note others can write", lambda w, d, m, n: GF.put(w.root, f"{state}/upgrading-{d}",
+                                                                  says(d, B0).encode(), 0o666),
+             "nothing was installed", True, {}),
+            ("a note naming another release", lambda w, d, m, n: GF.put(w.root, f"{state}/upgrading-{d}",
+                                                                       says("0" * 64, B0).encode()),
+             "is not upgrade's record", True, {}),
+            ("a note in round 3's grammar (no held_boots, no status_before)", lambda w, d, m, n: GF.put(
+                w.root, f"{state}/upgrading-{d}", f"manifest_sha256={d}\nbefore_boot={B0}\n".encode()),
+             "is not upgrade's record", True, {})):
+        out.append((f"upgrade marker deny: {label}: refused before any restart, no marker",
+                    *refused(label, fault, needle, early, **extra)))
+    w, digest, marker, note = world("args", checkpoint(B1))
+    snap = GF.snapshot(w.p(GF.PREFIX))
+    rc, text = upgrade(w, "--accepted-boot", B0, "--accepted-time", "400")
+    out.append(("upgrade marker deny F22: --accepted-boot and --accepted-time are no arguments: refused, the prefix "
+                "byte-identical", rc == 2 and "unrecognized arguments" in text and GF.snapshot(w.p(GF.PREFIX)) == snap,
+                text))
+    for label, value, code, needle in (("absent", None, 1, "upgrade needs --status-before"),
+                                       ("not a time", "-1", 1, "upgrade needs --status-before"),
+                                       ("a time with a leading zero", "0400", 1, "upgrade needs --status-before")):
+        w, digest, marker, note = world(f"status-{code}-{label[:6].replace(' ', '')}", checkpoint(B1))
+        snap = GF.snapshot(w.p(GF.PREFIX))
+        rc, text = upgrade(w, status_before=value)
+        out.append((f"upgrade marker deny round 4: --status-before {label}: refused, the prefix byte-identical",
+                    rc == code and needle in text and GF.snapshot(w.p(GF.PREFIX)) == snap, text))
+    for i, (label, value) in enumerate((("absent", None), ("not a boot ID", "B1"),
+                                        ("a boot ID inside other text", f"x{B1}"))):
+        w, digest, marker, note = world(f"status-boot-bad-{i}", checkpoint(B1))
+        snap = GF.snapshot(w.p(GF.PREFIX))
+        rc, text = upgrade(w, status_boot=value)
+        out.append((f"upgrade marker deny F35: --status-boot {label}: refused, the prefix byte-identical",
+                    rc == 1 and "upgrade needs --status-boot" in text and GF.snapshot(w.p(GF.PREFIX)) == snap, text))
+    return out
+
+
+def case_upgrade_log_mount(base) -> list:
+    """Round 4 S4-2: in production the console capture is read only from
+    its own mounted filesystem; an unmounted /var/log/kozane refuses
+    before the restart (no marker), the mounted one upgrades."""
+    out = []
+    for name, mounted in (("up-mount", True), ("up-unmounted", False)):
+        w = fresh(base, name)
+        full(w)
+        GF.put(w.root, H.LOG_DIR + "/console.log", checkpoint(B1), 0o600)
+        st = json.loads((w.base / "state.json").read_text())
+        st["logfs"] = True
+        (w.base / "state.json").write_text(json.dumps(st))
+        w.settings["logfs_unmounted"] = not mounted
+        w.save()
+        w.log.unlink(missing_ok=True)
+        rc, text = upgrade(w, prefix="")
+        markers = [n for n in os.listdir(w.p("/var/lib/kozane")) if n.startswith("upgraded-")]
+        if mounted:
+            out.append(("upgrade allow S4-2: the mounted console capture is read, kozane-vm.service restarted",
+                        rc == 0 and f"systemctl restart {H.UNIT}" in w.calls() and len(markers) == 1, text))
+        else:
+            out.append(("upgrade deny S4-2: an unmounted console capture: refused before the restart, no marker",
+                        rc == 1 and "is not mounted; nothing was restarted" in text and not markers
+                        and f"systemctl restart {H.UNIT}" not in w.calls(), text))
+    return out
+
+
+def case_marker_twin(base) -> list:
+    """Testing T3-2/T3-7: the marker's and the boot's grammar is one, across
+    host-setup (writer), nodehost and gateway-ops (readers) and
+    audit-verify (the checkpoint line)."""
+    def load(name):
+        loader = importlib.machinery.SourceFileLoader(name.replace("-", "_") + "_twin", str(ROOT / "tools" / name))
+        module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(module)
+        return module
+    HS, GO, AV = load("host-setup"), load("gateway-ops"), load("audit-verify")
+    d = "ab" * 32
+    texts = [HS.before_text(d, b).decode() for b in ((B1, (), "none"), ("none", (), "400"), (B1, (B0, B2), "0"))]
+    old = [f"manifest_sha256={d}\nboot={B1}\nstatus_time=400\n", f"manifest_sha256={d}\nbefore_boot={B1}\n"]
+    line = checkpoint(B1).rstrip(b"\r\n")
+    signed = AV.SIGNED.match(AV.TRAILER.match(line)["body"])
+    inside = b"policy: accepted vers" + line
+    m = HS.CHECKPOINT_BOOT.match(line)
+    return [("marker twin T3-7: host-setup's before_text is nodehost's UPGRADE_MARKER and its own BEFORE_TEXT",
+             all(NH.UPGRADE_MARKER.fullmatch(t) and HS.BEFORE_TEXT.fullmatch(t) for t in texts), repr(texts)),
+            ("marker twin T3-7: round 2's and round 3's marker grammars are neither",
+             not any(NH.UPGRADE_MARKER.fullmatch(t) or HS.BEFORE_TEXT.fullmatch(t) for t in old), ""),
+            ("marker twin T3-7: one boot ID grammar in host-setup, nodehost and gateway-ops",
+             HS.BOOT_ID.pattern == NH.BOOT_ID.pattern == GO.BOOT_ID.pattern,
+             repr((HS.BOOT_ID.pattern, NH.BOOT_ID.pattern, GO.BOOT_ID.pattern))),
+            ("marker twin T3-7: host-setup's checkpoint boot is audit-verify's SIGNED boot",
+             signed is not None and m is not None and m[1].decode() == signed["boot"].decode() == B1, repr(line)),
+            ("marker twin round 4: the held boot is the checkpoint boot anywhere in a line",
+             HS.HELD_BOOT.pattern == HS.CHECKPOINT_BOOT.pattern[1:] and HS.CHECKPOINT_BOOT.match(inside) is None
+             and (h := HS.HELD_BOOT.search(inside)) is not None and h[1].decode() == B1, repr(inside)),
+            ("marker twin round 4: host-setup's MARKER_MAX is what nodehost reads",
+             HS.MARKER_MAX == NH.MARKER_MAX, repr((HS.MARKER_MAX, NH.MARKER_MAX)))]
 
 
 def gate_cases(base, tool: str, run, target, world) -> list:
@@ -2557,6 +3005,531 @@ def case_install_ship(base) -> list:
     return out
 
 
+# A kill during the key lines' rewrite (M11 plan C7): the rename of the
+# staged file over them kills the process, as a power cut would.
+KILL_AT_KEYS = ("import os, runpy, signal, sys\nreal = os.rename\n"
+                "def rename(a, b, *k, **kw):\n"
+                "    if str(b).endswith('/authorized_keys'):\n"
+                "        os.kill(os.getpid(), signal.SIGKILL)\n"
+                "    return real(a, b, *k, **kw)\n"
+                "os.rename = rename\nsys.argv = sys.argv[1:]\nrunpy.run_path(sys.argv[0], run_name='__main__')\n")
+# `exchange store` never answering: its run reaches the timeout.
+STORE_HANGS = ("import runpy, subprocess, sys\nreal = subprocess.run\n"
+               "def run(argv, *a, **k):\n"
+               "    if 'store' in argv and 'timeout' in k:\n"
+               "        raise subprocess.TimeoutExpired(argv, k['timeout'])\n"
+               "    return real(argv, *a, **k)\n"
+               "subprocess.run = run\nsys.argv = sys.argv[1:]\nrunpy.run_path(sys.argv[0], run_name='__main__')\n")
+XCHG_KEYS = "/etc/kozane/exchange/authorized_keys"
+
+
+def checkout(w: World, name: str) -> pathlib.Path:
+    """A second checkout of the tree at the same commit (a new tag's)."""
+    t2 = w.base / name
+    shutil.copytree(w.tree, t2, symlinks=True)
+    return t2
+
+
+# The far end of the monitor link (ops automation plan C8), as ssh reaches
+# it: this stand-in logs its argv and runs the real `monitorhost link` for
+# the request ssh would carry, under the monitor's root.
+LINK_SSH = r'''#!/usr/bin/env python3
+import json, os, subprocess, sys
+conf = json.load(open(__CONF__))
+with open(conf["log"], "a") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\n")
+r = subprocess.run([sys.executable, "-B", conf["monitorhost"], "link", "gw1", "--root", conf["mon"], "--trusted-uid",
+                    str(os.getuid())], env={**os.environ, "SSH_ORIGINAL_COMMAND": sys.argv[-1]})
+sys.exit(r.returncode)
+'''
+LINK_REL, LINK_ATT, LINK_T = "ab" * 32, "cd" * 32, 1_800_000_000
+
+
+def case_link_ship(base) -> list:
+    """install-ship --link-key's key and units; link-ship's pushes through
+    the link (the real `monitorhost link` behind a stand-in ssh) and its
+    status pull into the spool by `exchange store`."""
+    import xfer
+    out = []
+    island, island_fp = ed25519_pub(1)
+    monitor, monitor_fp = ed25519_pub(2)
+    w = fresh(base, "link-ship")
+    (w.base / "island.pub").write_text(island)
+    (w.base / "monitor.pub").write_text(monitor)
+    ship = ["install-ship", "--gateway", "gw1", "--island", "192.0.2.13", "--island-port", "22", "--hop-user",
+            "kozane-hop", "--inbox-user", "kozane-inbox", "--inbox-port", "3843", "--island-host-key",
+            w.base / "island.pub", "--island-fingerprint", island_fp, "--monitor-host-key", w.base / "monitor.pub",
+            "--monitor-fingerprint", monitor_fp]
+    rc, text = w.setup(*ship, "--link-key")
+    unit = w.p("/etc/systemd/system/kozane-link-ship.service")
+    unit = unit.read_text() if unit.exists() else ""
+    timer = w.p("/etc/systemd/system/kozane-link-ship.timer")
+    timer = timer.read_text() if timer.exists() else ""
+    out.append(("install-ship --link-key: the link key made, printed for install-link; the 5-minute timer enabled",
+                rc == 0 and "ssh-keygen -q -t ed25519 -N  -C kozane-link@gw1 -f $ROOT/etc/kozane/ship/link-id" in w.calls()
+                and re.search(r"link key for `monitorhost install-link --link-key gw1`: ssh-ed25519 \S+ SHA256:", text)
+                and "systemctl enable --now kozane-link-ship.timer" in w.calls()
+                and re.findall(r"(?m)^OnUnitActiveSec=(.*)$", timer) == ["5min"], text + timer))
+    out.append(("install-ship --link-key: the service runs link-ship from this checkout at its commit",
+                f"ExecStart=/usr/bin/python3 -I {w.tree}/tools/host-setup link-ship --expect-commit {w.commit}\n" in unit,
+                unit))
+    w.log.unlink()
+    rc, text = w.setup(*ship, "--link-key")
+    out.append(("install-ship --link-key: a re-run changes nothing", rc == 0 and changing(w.calls()) == [],
+                text + "\n".join(w.calls())))
+
+    # The exchange's spool (the test's uid its owner), and the monitor's link.
+    spool = w.p(xfer.SPOOL)
+    spool.mkdir(parents=True)
+    for kind, ident, files in (("status-sig", str(LINK_T - 60), {"status.json": b"T", "status.json.sig": b"O"}),
+                               ("attestation", LINK_ATT, {"attestation": b"A"}),
+                               ("release", LINK_REL, {"release/manifest": b"M", "ack.sig": b"S"})):
+        src = w.base / f"src-{kind}"
+        for name, data in files.items():
+            (src / name).parent.mkdir(parents=True, exist_ok=True)
+            (src / name).write_bytes(data)
+        with xfer.Spool(spool) as s, xfer.pack(src) as stream:
+            xfer.put(s, kind, ident, stream)
+    mon = w.base / "mon"
+    for d in ("artifacts/release", "artifacts/bundle", "artifacts/attestation", "artifacts/status-sig",
+              "artifacts/.arrived/release", "artifacts/.arrived/bundle", "artifacts/.arrived/attestation",
+              "artifacts/.arrived/status-sig", "rejected", f"outbox/{LINK_T}"):
+        (mon / "var/spool/kozane/link" / d).mkdir(parents=True)
+    (mon / f"var/spool/kozane/link/outbox/{LINK_T}/status.json").write_text(json.dumps({"time": LINK_T}))
+    (mon / f"var/spool/kozane/link/outbox/{LINK_T}/status.json.monitor-sig").write_text("SYNTHETIC sig\n")
+    stub_conf, stub_log = w.base / "link-ssh.json", w.base / "link-ssh.log"
+    stub_conf.write_text(json.dumps({"log": str(stub_log), "mon": str(mon), "monitorhost": str(ROOT / "tools/monitorhost")}))
+    stub = w.base / "link-ssh"
+    stub.write_text(LINK_SSH.replace("__CONF__", repr(str(stub_conf))))
+    stub.chmod(0o755)
+
+    def link_ship() -> tuple:
+        return w.setup("link-ship", "--ssh", stub)
+
+    def calls() -> list:
+        return [json.loads(x) for x in stub_log.read_text().splitlines()] if stub_log.exists() else []
+    arts = mon / "var/spool/kozane/link/artifacts"
+    rc, text = link_ship()
+    sent = [c[-1] for c in calls()]
+    out.append(("link-ship: the release, then the attestation, put to the link; the status pulled last",
+                rc == 0 and sent == [f"put release {LINK_REL}", f"put attestation {LINK_ATT}",
+                                     f"put status-sig {LINK_T - 60}", "status"]
+                and (arts / "release" / LINK_REL / "release/manifest").read_bytes() == b"M"
+                and (arts / "attestation" / LINK_ATT / "attestation").read_bytes() == b"A", text + repr(sent)))
+    out.append(("link-ship: the owner's status-sig put to the link after the other kinds (A0 H2)",
+                rc == 0 and (arts / "status-sig" / str(LINK_T - 60) / "status.json.sig").is_file()
+                and (arts / "status-sig" / str(LINK_T - 60) / "status.json.sig").read_bytes() == b"O",
+                text + repr(sent)))
+    stored = spool / "status" / str(LINK_T)
+    out.append(("link-ship: the status stored in the spool as status/<its time> by exchange store",
+                stored.is_dir() and (stored / "status.json").read_text() == json.dumps({"time": LINK_T})
+                and (stored / "status.json.monitor-sig").read_text() == "SYNTHETIC sig\n", text))
+    argv = calls()[0] if calls() else []
+    proxy = next((x for x in argv if x.startswith("ProxyCommand=")), "")
+    out.append(("link-ship: ssh pinned and batch, the link key through the island's hop by the shipping key",
+                all(o in argv for o in ("StrictHostKeyChecking=yes", "BatchMode=yes", "HostKeyAlias=ul9c",
+                                        f"UserKnownHostsFile={w.p(H.SHIP_KNOWN_HOSTS)}"))
+                and argv[argv.index("-i") + 1] == str(w.p("/etc/kozane/ship/link-id"))
+                and argv[argv.index("-l") + 1] == "kozane-link"
+                and f"-i {w.p(H.SHIP_KEY)} " in proxy and "HostKeyAlias=ul9c-island" in proxy
+                and "-W 127.0.0.1:3843 kozane-hop@192.0.2.13" in proxy, repr(argv)))
+    stub_log.unlink()
+    before = sorted(str(p.relative_to(spool)) for p in spool.rglob("*"))
+    rc, text = link_ship()
+    out.append(("link-ship: a second run puts nothing acknowledged and stores nothing again",
+                rc == 0 and [c[-1] for c in calls()] == ["status"] and "stored already" in text
+                and sorted(str(p.relative_to(spool)) for p in spool.rglob("*")) == before, text))
+    shutil.rmtree(stored)
+    rc, text = w.setup("link-ship", "--ssh", stub, wrap=STORE_HANGS)
+    out.append(("link-ship deny: an exchange store that does not answer is named and fails the run for the next",
+                rc == 1 and "link-ship: status: " in text and "timed out after 600 seconds" in text
+                and "not done: status; the next run tries again" in text and "Traceback" not in text
+                and not stored.exists(), text))
+    w.p("/var/lib/kozane/ship/link-acked.json").unlink()
+    rc, text = link_ship()
+    out.append(("link-ship: a push whose acknowledgement was lost is sent again, and the link's equal tree is a no-op",
+                rc == 0 and f"put release {LINK_REL}: exists " in text and f"put attestation {LINK_ATT}: exists " in text
+                and f"put status-sig {LINK_T - 60}: exists " in text,
+                text))
+    shutil.rmtree(arts / "release" / LINK_REL)
+    (arts / "release" / LINK_REL).mkdir()
+    (arts / "release" / LINK_REL / "other").write_text("another tree")
+    w.p("/var/lib/kozane/ship/link-acked.json").unlink()
+    rc, text = link_ship()
+    acked = json.loads(w.p("/var/lib/kozane/ship/link-acked.json").read_text())
+    out.append(("link-ship deny: a put the link refuses fails the run, naming it; the other kinds still go",
+                rc == 1 and f"release/{LINK_REL}" in text and acked.get("release") == []
+                and acked.get("attestation") == [LINK_ATT], text))
+    (spool / "attestation").rename(spool / "elsewhere")
+    (spool / "attestation").symlink_to(spool / "elsewhere")
+    w.p("/var/lib/kozane/ship/link-acked.json").unlink()
+    rc, text = link_ship()
+    acked = json.loads(w.p("/var/lib/kozane/ship/link-acked.json").read_text())
+    out.append(("link-ship deny: a kind's directory in the spool that is a link is not read through",
+                rc == 1 and f"attestation/{LINK_ATT}" in text and acked.get("attestation") == [], text))
+    return out
+
+
+def case_link_ship_prefix(base) -> list:
+    """link-ship --prefix (ops automation plan C15): past the prefix's
+    gate, the prefix's ship.conf, pins, keys, records and spool, the link's
+    and the exchange's accounts by their rehearsal names."""
+    import xfer
+    out = []
+    P = GF.PREFIX
+    pp = lambda fixed: H.prefixed(P, fixed)  # noqa: E731
+
+    def world(name: str, launcher=True) -> tuple:
+        w = fresh(base, name)
+        if launcher:
+            GF.place_launcher(w.root, GF.launcher())
+        conf = {"gateway": "gw1", "island": "127.0.0.1", "island_port": "51822", "hop_user": "kozane-rehearsal-hop",
+                "inbox_user": "kozane-rehearsal-inbox", "inbox_port": "51822"}
+        GF.put(w.root, pp(H.SHIP_CONF), "".join(f"{k}={conf[k]}\n" for k in H.SHIP_CONF_KEYS).encode(), 0o600)
+        for fixed in (H.SHIP_KNOWN_HOSTS, H.SHIP_KEY, "/etc/kozane/ship/link-id"):
+            GF.put(w.root, pp(fixed), b"SYNTHETIC\n", 0o600)
+        w.p(pp("/var/lib/kozane/ship")).mkdir(parents=True, exist_ok=True)
+        spool = w.p(pp(xfer.SPOOL))
+        spool.mkdir(parents=True)
+        src = w.base / "src-release"
+        (src / "release").mkdir(parents=True)
+        (src / "release/manifest").write_bytes(b"M")
+        with xfer.Spool(spool) as s, xfer.pack(src) as stream:
+            xfer.put(s, "release", LINK_REL, stream)
+        mon = w.base / "mon"
+        for d in ("artifacts/release", "artifacts/bundle", "artifacts/attestation", "artifacts/.arrived/release",
+                  "artifacts/.arrived/bundle", "artifacts/.arrived/attestation", "rejected", f"outbox/{LINK_T}"):
+            (mon / "var/spool/kozane/link" / d).mkdir(parents=True)
+        (mon / f"var/spool/kozane/link/outbox/{LINK_T}/status.json").write_text(json.dumps({"time": LINK_T}))
+        (mon / f"var/spool/kozane/link/outbox/{LINK_T}/status.json.monitor-sig").write_text("SYNTHETIC sig\n")
+        stub_conf, stub_log = w.base / "link-ssh.json", w.base / "link-ssh.log"
+        stub_conf.write_text(json.dumps({"log": str(stub_log), "mon": str(mon),
+                                         "monitorhost": str(ROOT / "tools/monitorhost")}))
+        stub = w.base / "link-ssh"
+        stub.write_text(LINK_SSH.replace("__CONF__", repr(str(stub_conf))))
+        stub.chmod(0o755)
+        return w, stub, stub_log, mon
+
+    w, stub, stub_log, mon = world("link-ship-prefix")
+    rc, text = w.setup("link-ship", "--prefix", P, "--ssh", stub)
+    calls = [json.loads(x) for x in stub_log.read_text().splitlines()] if stub_log.exists() else []
+    argv = calls[0] if calls else []
+    out.append(("link-ship prefix allow: the prefix's spool pushed to the link and its status stored there",
+                rc == 0 and [c[-1] for c in calls] == [f"put release {LINK_REL}", "status"]
+                and (mon / f"var/spool/kozane/link/artifacts/release/{LINK_REL}/release/manifest").read_bytes() == b"M"
+                and (w.p(pp(xfer.SPOOL)) / "status" / str(LINK_T) / "status.json").is_file()
+                and json.loads(w.p(pp("/var/lib/kozane/ship/link-acked.json")).read_text())["release"] == [LINK_REL]
+                and not w.p(xfer.SPOOL).exists() and not w.p("/var/lib/kozane/ship/link-acked.json").exists(), text))
+    out.append(("link-ship prefix allow: the rehearsal's link account, the prefix's link key and pins",
+                "-l" in argv and "-i" in argv and argv[argv.index("-l") + 1:][:1] == ["kozane-rehearsal-link"]
+                and argv[argv.index("-i") + 1] == str(w.p(pp("/etc/kozane/ship/link-id")))
+                and f"UserKnownHostsFile={w.p(pp(H.SHIP_KNOWN_HOSTS))}" in argv
+                and any(f"-i {w.p(pp(H.SHIP_KEY))} " in x for x in argv), repr(argv)))
+    w, stub, stub_log, _ = world("link-ship-prefix-gate", launcher=False)
+    rc, text = w.setup("link-ship", "--prefix", P, "--ssh", stub)
+    out.append(("link-ship prefix deny: no seams launcher at the prefix, the gate refuses before anything is pushed",
+                rc == 1 and "--prefix" in text and not stub_log.exists(), text))
+    return out
+
+
+# ---------------------------------------------------------------- repin (ops automation A0, H3)
+
+
+def tool_module(name: str):
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_") + "_t", str(ROOT / "tools" / name))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+REPIN_TAG, REPIN_COMMIT, REPIN_OID = "v0.4.1", "4c" * 20, "0f" * 20
+
+
+def repin_world(base, name: str, *, head: str = REPIN_COMMIT, env_tag: str = REPIN_TAG, row: bool = True,
+                units=None, commit: str = None) -> tuple:
+    """A gateway host running this tree's exchange key lines and driver
+    units (as install-exchange, install-ship and the owner wrote them), and
+    verify-tag's record of REPIN_TAG with its checkout: (world, the new
+    checkout, the host-setup module)."""
+    hs, vt = tool_module("host-setup"), tool_module("verify-tag")
+    w = fresh(base, name)
+    top = w.p("/opt/kozane")
+    new = top / REPIN_TAG
+    (new / ".git").mkdir(parents=True)
+    (new / ".git/HEAD").write_text(head + "\n")
+    (new / "tools").mkdir(mode=0o755)
+    if row:
+        vt.record_tag(top, REPIN_TAG, REPIN_OID, REPIN_COMMIT, 4)
+    vt.write_env(top, (env_tag, REPIN_OID, REPIN_COMMIT, 4), None)
+    key = " ".join(ed25519_pub(3)[0].split()[:2])
+    w.p(XCHG_KEYS).parent.mkdir(parents=True, exist_ok=True)
+    w.p(XCHG_KEYS).write_text(hs.exchange_line(w.tree, "z1mn", key) + hs.exchange_line(w.tree, "mrx33", key))
+    units_dir = w.p(H.UNIT_DIR)
+    units_dir.mkdir(parents=True, exist_ok=True)
+    for unit, render in hs.repin_units().items():
+        if units is None or unit in units:
+            (units_dir / unit).write_text(render(w.tree, commit or w.commit))
+    return w, new, hs
+
+
+def repinned_files(w: World) -> dict:
+    out = {str(p): p.read_bytes() for p in sorted(w.p(H.UNIT_DIR).iterdir())}
+    out[XCHG_KEYS] = w.p(XCHG_KEYS).read_bytes()
+    return out
+
+
+def case_verify_tag_unit(base) -> list:
+    """Testing T2-2: the verify-tag unit counts verify-tag's own BLOCKED exit
+    (a tag that blocks) as success, and no other."""
+    hs, vt = tool_module("host-setup"), tool_module("verify-tag")
+    lines = [line for line in hs.verify_tag_unit("/opt/kozane/v0.4.1").splitlines()
+             if line.startswith("SuccessExitStatus=")]
+    return [("verify-tag unit T2-2: SuccessExitStatus= is verify-tag's BLOCKED alone",
+             lines == [f"SuccessExitStatus={vt.BLOCKED}"], repr(lines))]
+
+
+def case_repin(base) -> list:
+    out = []
+    w, new, hs = repin_world(base, "repin")
+    key = " ".join(ed25519_pub(3)[0].split()[:2])
+    rc, text = w.setup("repin", "--to", new)
+    want = {name: render(new, REPIN_COMMIT) for name, render in hs.repin_units().items()}
+    got = {name: (w.p(H.UNIT_DIR) / name).read_text() for name in want}
+    out.append(("host-setup repin allow: every driver unit moved to the verified checkout, link-ship at its commit",
+                rc == 0 and got == want and "systemctl daemon-reload" in w.calls()
+                and set(want) == {"kozane-verify-tag.service", "kozane-repin.service", "kozane-gateway-retire.service",
+                                  "kozane-gateway-prepare.service", "kozane-link-ship.service"}, text))
+    out.append(("host-setup repin allow: the exchange's key lines moved to the verified checkout, keys and options unchanged",
+                rc == 0 and w.p(XCHG_KEYS).read_text()
+                == hs.exchange_line(new, "z1mn", key) + hs.exchange_line(new, "mrx33", key), text))
+    before = repinned_files(w)
+    w.log.unlink(missing_ok=True)
+    rc, text = w.setup("repin", "--to", new)
+    out.append(("host-setup repin allow: a second run changes nothing", rc == 0 and repinned_files(w) == before
+                and changing(w.calls()) == [] and "nothing moved" in text, text))
+
+    w, new, hs = repin_world(base, "repin-some", units=(hs.LINK_SHIP_SERVICE,))
+    rc, text = w.setup("repin", "--to", new)
+    out.append(("host-setup repin allow: a unit not installed stays absent",
+                rc == 0 and sorted(os.listdir(w.p(H.UNIT_DIR))) == [hs.LINK_SHIP_SERVICE], text))
+
+    def refused(name: str, needle: str, edit=None, to=None, **kw) -> tuple:
+        w, new, hs = repin_world(base, name, **kw)
+        if edit:
+            edit(w)
+        before = repinned_files(w)
+        rc, text = w.setup("repin", "--to", to(w) if to else new)
+        return rc == 1 and needle in text and repinned_files(w) == before, text
+
+    out.append(("host-setup repin deny: --to not the tag verified.env names; nothing written",
+                *refused("repin-env", "the tag verified.env names", env_tag="v0.4.2")))
+    out.append(("host-setup repin deny: --to a tag with no verified-tags row; nothing written",
+                *refused("repin-row", "holds no row of", row=False)))
+    out.append(("host-setup repin deny: --to a checkout whose HEAD is not its row's commit; nothing written",
+                *refused("repin-head", "is not a checkout of", head="5d" * 20)))
+    def outside(w: World) -> pathlib.Path:
+        """A checkout of the tag beside the base, its HEAD the row's commit."""
+        (w.base / REPIN_TAG / ".git").mkdir(parents=True)
+        (w.base / REPIN_TAG / ".git/HEAD").write_text(REPIN_COMMIT + "\n")
+        return w.base / REPIN_TAG
+    out.append(("host-setup repin deny: --to a path outside the verified base; nothing written",
+                *refused("repin-outside", "the tag verified.env names", to=outside)))
+
+    def hand_edited(w):
+        unit = w.p(H.UNIT_DIR) / "kozane-gateway-retire.service"
+        if unit.exists():
+            unit.write_text(unit.read_text().replace("Type=oneshot\n", "Type=oneshot\nUser=nobody\n"))
+    out.append(("host-setup repin deny: a unit changed by hand is refused and nothing is written, the key lines neither",
+                *refused("repin-unit", "kozane-gateway-retire.service exists and differs", edit=hand_edited)))
+
+    def key_options(w):
+        keys = w.p(XCHG_KEYS)
+        keys.write_text(keys.read_text().replace("restrict,command=", "restrict,pty,command=", 1))
+    out.append(("host-setup repin deny: an exchange key line with other options is refused and nothing is written",
+                *refused("repin-keys", "authorized_keys exists and differs", edit=key_options)))
+
+    def writable_tools(w):
+        (w.p("/opt/kozane") / REPIN_TAG / "tools").chmod(0o775)
+    out.append(("host-setup repin deny: --to a checkout whose tools/ others can write; nothing written",
+                *refused("repin-new-writable", "refusing to run from a tree a non-root user can write",
+                         edit=writable_tools)))
+
+    def no_tools(w):
+        (w.p("/opt/kozane") / REPIN_TAG / "tools").rmdir()
+    out.append(("host-setup repin deny: --to a checkout with no tools/; nothing written",
+                *refused("repin-new-empty", "holds no tools/", edit=no_tools)))
+
+    w, new, hs = repin_world(base, "repin-old-commit", commit="7a" * 20)
+    rc, text = w.setup("repin", "--to", new)
+    out.append(("host-setup repin allow: a unit's old text is rendered from its own --expect-commit, not this tree's",
+                rc == 0 and (w.p(H.UNIT_DIR) / hs.LINK_SHIP_SERVICE).read_text()
+                == hs.link_ship_unit(REPIN_COMMIT, new), text))
+    return out
+
+
+def case_install_exchange(base) -> list:
+    """M11 plan C7: install-exchange's account, filesystem, key lines and
+    sshd drop-in; its fingerprint compare; a peer appended; the re-pin
+    rule from a new checkout and each of its refusals."""
+    out = []
+    keys = {name: ed25519_pub(seed) for name, seed in (("z1mn", 21), ("mrx33", 22), ("gx10-node", 23))}
+
+    def peers(w: World, *names, fps: dict = None) -> list:
+        args = []
+        for name in names:
+            (w.base / f"{name}.pub").write_text(keys[name][0])
+            args += ["--peer", name, w.base / f"{name}.pub", (fps or {}).get(name, keys[name][1])]
+        return args
+
+    def line(tree: pathlib.Path, name: str) -> str:
+        return (f'restrict,command="/usr/bin/python3 -I {tree}/tools/exchange serve {name}" '
+                f'{" ".join(keys[name][0].split()[:2])} kozane-exchange@{name}\n')
+
+    def nothing_written(w: World) -> bool:
+        return not w.p(XCHG_KEYS).exists() and not any(c.startswith(("useradd", "fallocate", "systemctl"))
+                                                       for c in w.calls())
+
+    w = fresh(base, "xchg")
+    rc, text = w.setup("install-exchange", *peers(w, "z1mn", "mrx33"))
+    calls = w.calls()
+    passwd = w.p("/etc/passwd").read_text()
+    out.append(("install-exchange: the account kozane-xchg with /bin/sh and a root-owned home, no group but its own",
+                rc == 0 and "useradd --system --user-group --no-create-home --home-dir /var/lib/kozane-xchg --shell "
+                "/bin/sh kozane-xchg" in calls and f"kozane-xchg:x:{os.getuid()}:" in passwd
+                and stat.S_IMODE(w.p("/var/lib/kozane-xchg").stat().st_mode) == 0o755, text + "\n".join(calls)))
+    out.append(("install-exchange: the spool on a 4 GiB loop image of its own, mounted before it is made, the "
+                "spool's owner's",
+                "fallocate -l 4G $ROOT/var/lib/kozane-exchange.img.new" in calls
+                and "systemctl enable --now var-lib-kozane\\x2dexchange.mount" in calls
+                and "Where=/var/lib/kozane-exchange\n" in w.p("/etc/systemd/system/var-lib-kozane\\x2dexchange.mount").read_text()
+                and w.p("/var/lib/kozane-exchange.img").exists()
+                and stat.S_IMODE(w.p("/var/lib/kozane-exchange").stat().st_mode) == 0o700, "\n".join(calls)))
+    got = w.p(XCHG_KEYS).read_text() if w.p(XCHG_KEYS).exists() else ""
+    out.append(("install-exchange: one root-owned key line per peer, its forced command `exchange serve <peer>` from "
+                "this checkout", got == line(w.tree, "z1mn") + line(w.tree, "mrx33")
+                and stat.S_IMODE(w.p(XCHG_KEYS).stat().st_mode) == 0o644, got))
+    hs = host_setup()
+    mh = importlib.util.module_from_spec(importlib.util.spec_from_loader(
+        "monitorhost", importlib.machinery.SourceFileLoader("monitorhost", str(ROOT / "tools/monitorhost"))))
+    mh.__loader__.exec_module(mh)
+
+    def restrictions(text: str) -> list:
+        return [x.strip() for x in text.splitlines() if x.startswith("    ") and "AuthorizedKeysFile" not in x]
+    dropin = w.p("/etc/ssh/sshd_config.d/60-kozane-exchange.conf").read_text()
+    out.append(("install-exchange: the sshd drop-in holds the inbox's restrictions line for line",
+                "Match User kozane-xchg\n    AuthorizedKeysFile /etc/kozane/exchange/authorized_keys\n" in dropin
+                and restrictions(dropin) == restrictions(mh.SSHD_TEXT) and len(restrictions(dropin)) == 8
+                and "sshd -t" in calls and "systemctl reload ssh.service" in calls, dropin))
+    w.log.unlink()
+    rc, text = w.setup("install-exchange", *peers(w, "z1mn", "mrx33"))
+    out.append(("install-exchange: a re-run with the same peers changes nothing",
+                rc == 0 and changing(w.calls()) == [] and w.p(XCHG_KEYS).read_text() == got, text + "\n".join(w.calls())))
+    rc, text = w.setup("install-exchange", *peers(w, "z1mn", "mrx33", "gx10-node"))
+    out.append(("install-exchange: a new peer is appended, the existing lines byte-equal",
+                rc == 0 and w.p(XCHG_KEYS).read_text() == got + line(w.tree, "gx10-node"), text))
+    before = w.p(XCHG_KEYS).read_bytes()
+    rc, text = w.setup("install-exchange", *peers(w, "z1mn", "gx10-node"))
+    out.append(("install-exchange deny: a peer left out is not dropped silently",
+                rc == 1 and "names mrx33, not given as --peer" in text and w.p(XCHG_KEYS).read_bytes() == before, text))
+
+    t2 = checkout(w, "t2")
+    rc, text = w.setup("install-exchange", *peers(w, "z1mn", "mrx33", "gx10-node"), tree=t2)
+    out.append(("install-exchange re-pin allow: run from a new checkout, every line names it, keys and options unchanged",
+                rc == 0 and w.p(XCHG_KEYS).read_text() == line(t2, "z1mn") + line(t2, "mrx33") + line(t2, "gx10-node"),
+                text))
+
+    def denied(name: str, needle: str, prepare=lambda w: None, tree_name: str = "t2", trusted: int = None) -> tuple:
+        w = fresh(base, name)
+        w.setup("install-exchange", *peers(w, "z1mn", "mrx33"))
+        prepare(w)
+        before = w.p(XCHG_KEYS).read_bytes()
+        t2 = checkout(w, tree_name)
+        args = peers(w, "z1mn", "mrx33")
+        if trusted is not None:
+            r = subprocess.run([sys.executable, "-B", str(t2 / "tools/host-setup"), "install-exchange", *map(str, args),
+                                "--expect-commit", w.commit, "--root", str(w.root), "--trusted-uid", str(trusted)],
+                               capture_output=True, text=True, env=w.env())
+            rc, text = r.returncode, r.stdout + r.stderr
+        else:
+            rc, text = w.setup("install-exchange", *args, tree=t2)
+        return rc == 1 and needle in text and w.p(XCHG_KEYS).read_bytes() == before, text
+
+    def new_key(w: World):
+        keys["z1mn"] = ed25519_pub(31)
+    out.append(("install-exchange re-pin deny: a changed key blob refuses, the lines kept",
+                *denied("xchg-key", "exists and differs", new_key)))
+    keys["z1mn"] = ed25519_pub(21)
+
+    def option(w: World):
+        w.p(XCHG_KEYS).write_text(w.p(XCHG_KEYS).read_text().replace("restrict,command=", "restrict,pty,command=", 1))
+    out.append(("install-exchange re-pin deny: a changed option refuses, the lines kept",
+                *denied("xchg-option", "exists and differs", option)))
+
+    def added(w: World):
+        with open(w.p(XCHG_KEYS), "a") as f:
+            f.write("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOwn kozane-extra\n")
+    out.append(("install-exchange re-pin deny: a line added refuses, the lines kept",
+                *denied("xchg-added", "exists and differs", added)))
+    quoted = "has a character a forced command or ExecStart= would need quoted"
+    out.append(("install-exchange re-pin deny: a new checkout whose path holds a quote",
+                *denied("xchg-quote", quoted, tree_name='t"2')))
+    out.append(("install-exchange re-pin deny: a new checkout whose path holds a space",
+                *denied("xchg-space", quoted, tree_name="t 2")))
+
+    w2 = fresh(base, "xchg-writable")
+    w2.setup("install-exchange", *peers(w2, "z1mn"))
+    before = w2.p(XCHG_KEYS).read_bytes()
+    t2 = checkout(w2, "t2")
+    (t2 / "tools").chmod(0o777)
+    rc, text = w2.setup("install-exchange", *peers(w2, "z1mn"), tree=t2)
+    out.append(("install-exchange re-pin deny: a new checkout that is not verified (others can write its tools/)",
+                rc == 1 and "refusing to run from a tree a non-root user can write" in text
+                and w2.p(XCHG_KEYS).read_bytes() == before, text))
+    out.append(("install-exchange re-pin deny: a new checkout that is not root's",
+                *denied("xchg-owner", f"is owned by uid {os.getuid()}", trusted=os.getuid() + 1)))
+    w2 = fresh(base, "xchg-kill")
+    w2.setup("install-exchange", *peers(w2, "z1mn"))
+    before = w2.p(XCHG_KEYS).read_bytes()
+    t2 = checkout(w2, "t2")
+    rc, text = w2.setup("install-exchange", *peers(w2, "z1mn"), tree=t2, wrap=KILL_AT_KEYS)
+    killed = rc == -9 and w2.p(XCHG_KEYS).read_bytes() == before
+    rc2, text2 = w2.setup("install-exchange", *peers(w2, "z1mn"), tree=t2)
+    out.append(("install-exchange re-pin: a kill during the rewrite leaves the old lines intact; the next run "
+                "re-points them", killed and rc2 == 0 and w2.p(XCHG_KEYS).read_text() == line(t2, "z1mn"),
+                f"{rc} {text}\n{rc2} {text2}"))
+
+    for name, args, needle in (
+            ("a key off the compared fingerprint", lambda w: peers(w, "z1mn", fps={"z1mn": keys["mrx33"][1]}),
+             f"has fingerprint {keys['z1mn'][1]}, not the compared {keys['mrx33'][1]}"),
+            ("a peer the exchange does not know", lambda w: ["--peer", "ul9c", *peers(w, "z1mn")[2:]],
+             "--peer 'ul9c' is no exchange peer"),
+            ("one key for two peers", lambda w: [*peers(w, "z1mn"), "--peer", "mrx33", w.base / "z1mn.pub",
+                                                 keys["z1mn"][1]], "a peer or a key is named twice")):
+        w = fresh(base, f"xchg-deny-{len(out)}")
+        rc, text = w.setup("install-exchange", *args(w))
+        out.append((f"install-exchange deny: {name}, nothing written", rc == 1 and needle in text and nothing_written(w),
+                    text))
+    w = fresh(base, "xchg-dry")
+    rc, text = w.setup("install-exchange", *peers(w, "z1mn"), "--dry-run")
+    out.append(("install-exchange: --dry-run writes nothing and runs no changing command",
+                rc == 0 and changing(w.calls()) == [] and not w.p(XCHG_KEYS).exists()
+                and "would write /etc/kozane/exchange/authorized_keys" in text, text))
+    w = fresh(base, "xchg-mount")
+    w.settings["xchg_mount_fails"] = True
+    w.save()
+    rc, text = w.setup("install-exchange", *peers(w, "z1mn"))
+    out.append(("install-exchange deny: the spool not mounted after its unit started: nothing made inside it",
+                rc == 1 and "/var/lib/kozane-exchange is not mounted after" in text and not w.p(XCHG_KEYS).exists(), text))
+    w = fresh(base, "xchg-sshd")
+    w.settings.setdefault("fail", {})["sshd"] = 255
+    w.save()
+    rc, text = w.setup("install-exchange", *peers(w, "z1mn"))
+    out.append(("install-exchange deny: a drop-in sshd -t refuses is removed again",
+                rc == 1 and "sshd -t refuses" in text and not w.p("/etc/ssh/sshd_config.d/60-kozane-exchange.conf").exists(),
+                text))
+    return out
+
+
 # install-ship's service, whole (M11 slice 1, its sandbox widened by
 # review S10-2): a prefix's variant must never change it.
 PRODUCTION_SHIP_UNIT = """[Unit]
@@ -2682,7 +3655,9 @@ def main() -> int:
         base = pathlib.Path(d)
         for case in (case_empty_root, case_dry_run, case_netplan, case_reruns, case_tree_guards, case_teardown,
                      case_teardown_loopback, case_provision, case_delete_keys, case_install_release, case_generations,
-                     case_upgrade, case_build_seams, case_gate, case_write_slot, case_install_ship, case_rehearsal_vm,
+                     case_upgrade, case_build_seams, case_build_image, case_upgrade_marker, case_upgrade_log_mount, case_marker_twin, case_gate, case_write_slot, case_install_ship,
+                     case_link_ship, case_link_ship_prefix, case_install_exchange, case_verify_tag_unit, case_repin,
+                     case_rehearsal_vm,
                      case_qemu, case_text, case_one_mksecrets, case_review1):
             # A group that raises, or a fixture of it that exits (the gate
             # fixture without its launcher), is a failing case and not a

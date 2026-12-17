@@ -797,3 +797,46 @@ production run in C9 (the observable the owner records is named).
 | C15 | the rehearsal drives the drivers | R       | — | locked |
 | C16 | operations documents             | L       | — | locked |
 | C17 | the test port race               | L       | — | locked |
+
+## Implementation Checklist
+
+No hosted CI: `.github/workflows` is absent; the gates are the Makefile's
+`make check` (pins, transparency, test, manifest) plus `tools/check-selftest`
+(dry and red-proofs). Parity gap: none.
+
+**Batches** (each with its cases, manifest counts and check-selftest
+mutants; shared files — tests/manifest.txt, tools/check-selftest's case
+table and gate registration, Makefile wiring — are edited by the
+orchestrator only, from each batch's report):
+
+| Batch | Contracts | Files |
+|---|---|---|
+| A | C1, C2 (done), C3, C17, C4 | tools/sigsum-monitor, tools/monitorhost (modes), tools/check-pins (mode rule), tests/integration/run.py, docs/operations/deploy.md, host.md, tests/tools/test_deploy_doc* |
+| B | C7a, C7, exchange install | tools/xfer.py (new), tools/exchange (new), tools/host-setup (install-exchange, re-pin rule), tools/hostspec.py (shared charset rule, re-pin render helper), tools/monitorhost (re-pin for inbox lines), tools/check-pins (extractall/shell=True rules), tests/tools/test_xfer.py, test_exchange.py, test_host_setup* |
+| C | C5, C6, finish-from-ledger, `release --existing` support | tools/nodehost, tools/keyhost, tools/keyhost-docker (render mount mode), tools/rehearse-deploy (call rebuild-inputs; remove rebuild_inputs), tests/tools/test_nodehost*, test_keyhost* |
+| D | C8, C9 | tools/monitorhost (install-link, link, status signing, tick ingest, tag-refused, artifact-refused), tools/sigsum-monitor (ack/ledger/receive-attestation `--ingest`, ack fields, backfill-acks, ledger clears findings), tools/safecopy.py (`owner=`), tools/host-setup (install-ship `--link-key`, link-ship unit), tests/tools/test_monitorhost.py, test_sigsum_monitor.py, test_safecopy*, test_host_setup* |
+| E | C13, C14, N6 | tools/verify-tag (new), tools/preflight (new), tools/oplock.py (new, the flock), tests/tools/test_verify_tag.py, test_preflight.py |
+| F | C10, C11, C12 | tools/keyhost-ops, tools/gateway-ops, tools/rebuild-ops (new), tools/host-setup (`build --image`, upgrade marker), tests/tools/test_keyhost_ops.py, test_gateway_ops.py, test_rebuild_ops.py |
+| G | C15, C16 | tools/rehearse-deploy, tests/tools/test_rehearse_deploy*, docs/operations/*.md, audit-map.md (RM11-11, RM11-12, RM11-10 restated) |
+
+**Reuse (must, not reimplement):**
+- tools/safecopy.py:27 `copy_in` — every root read of another account's
+  tree; gains `owner=` (C9).
+- tools/hostspec.py:551 `check_tree` — verified root-owned checkout.
+- tools/hostspec.py:204 `parse_kv` — key=value config files.
+- tools/handoff.py:273 `check` and tools/keyhost:267 `handed_on` — every
+  put from z1mn and C5's output.
+- tools/release.py:157 `release_seq()` — the one RELEASE_SEQ parser
+  (host-setup:1336 parses a manifest field, a different input; kept).
+- tools/monitorhost:741 `SSHD_TEXT` and :795 `check_tree` (with its
+  charset rule) — the restrictions and the path charset, shared.
+- tools/host-setup:1906 `ssh_fingerprint` — one fingerprint helper
+  (monitorhost's inline copy moves to hostspec with it; R1).
+- tools/monitorhost:1232 `read_entry` — the segment-read discipline the
+  link side mirrors.
+- tests: test_monitorhost `Stub`/`World`, test_sigsum_monitor `served()`,
+  check-selftest `edit()`.
+
+**Patterns:** argv lists only (no shell); `python3 -I` for forced commands
+and units; temp + fsync + rename for every written record; every refusal
+names itself on stderr and exits 1 (never 255 from a forced command).

@@ -1,0 +1,748 @@
+#!/usr/bin/env python3
+"""D18 as a tool: every signed tag newer than the last verified, in order
+(ops automation plan C13).
+
+Usage:
+  verify-tag (--latest | --tag TAG [--commit X]) [--build] [--url URL] [--base DIR]
+  verify-tag install --tag TAG [--base DIR]
+
+Run from a checkout D18 (or this tool) already verified, never from the one
+it checks: a check inside the checkout it checks is circular. The checks
+are docs/operations/deploy.md's D18 script's, unchanged: one environment
+for every git and ssh-keygen step (no system or user configuration,
+attribute, filter or hook, none of the caller's variables, PATH fixed), a
+new clone without checkout, the tag resolved once to `oid`, an annotated
+tag object whose last SSH signature verifies with ssh-keygen against
+/etc/kozane/allowed_signers for the principal github.com@jpng.jp under
+namespace `git`, whose own signed `tag` header names the tag, the pre-M11
+tag list at the tagged commit verifying under `kozane-tags`, a detached
+checkout of that commit, HEAD equal to it and `git status` showing nothing,
+ignored files included. `--build` then runs `make -C <tree>/docker verified
+oid=<oid>` and keeps its KOZANE_IMAGE.
+
+--latest verifies, in semver order (vX.Y.Z; a pre-release `-rc.N` below
+its release, N compared as a number), every signed tag on the remote newer
+than the newest in verified-tags; a name that does not parse is skipped and
+reported. --tag TAG stops at TAG: TAG equal to the newest verified is a
+no-op, an older one is refused. --commit X keeps D18's reviewed-commit
+check for TAG. Without it the owner's tag signature is the approval
+(RM11-11).
+
+Layout under the base (/opt/kozane, root's, on Linux; the owner's
+~/kozane-verified on macOS, where keyhost-docker's git runs as the owner):
+  <tag>/           a verified checkout, made in .new-<tag> and renamed only
+                   after every check (and the build) passed
+  verified-tags    one row per verified tag: `tag oid commit release_seq`,
+                   release_seq read by release.py's release_seq() from the
+                   verified tree; written by record_tag() alone
+  verified.env     the newest verified tag: TAG, KOZANE_TAG_OID, COMMIT,
+                   RELEASE_SEQ and, once built here, KOZANE_IMAGE
+  verify-tag.log   one line per refused or blocking tag and per day of a
+                   transient failure: `<time> <refused|blocked|transient> <tag|-> <oid|-> <why>`
+Every record is written last, by temp file, fsync and rename.
+
+Before any tag, once per run, the verifier's health: ssh-keygen present,
+allowed_signers root's and readable, the pre-M11 list of the checkout this
+tool runs from verifying under `kozane-tags`, the checkout being
+<base>/<tag> for a verified-tags row at its HEAD, that row's tag object
+(never one chosen by ref order, nor another tag's row at the same commit)
+verifying under `git` with its commit that HEAD, and `git status` showing
+nothing, ignored files aside. A checkout outside the base or with no row
+of its own, or no readable verified-tags, fails it. Its failure is
+transient.
+
+Failure classes. Definite (ssh-keygen ran and refused the tag's
+signature, the object is not annotated or carries no SSH signature, its
+header names another tag): reported, written to verify-tag.log, skipped and
+never recorded; the next tag goes on. A later D18 check failing (the
+pre-M11 list's signature, HEAD, the clean checkout, the release sequence,
+`make verified` failing twice): blocks, so no later tag is verified until
+the owner deletes that tag from the remote (a tag absent from the remote is
+skipped), exit 3. Transient (the network, docker, the verifier unable to
+run): stops the run, recording and skipping nothing; exit 2. No stderr of
+ssh-keygen is read.
+
+A killed --build: the next run removes this oid's volumes and builder when
+no container uses them (the lock, below, keeps any other D18 out), then
+builds again. --build holds the host's docker lock (tools/oplock.py, N6);
+another job holding it is transient. --build first builds the last
+recorded tag's image when verified.env has none, before any newer tag, in
+a new clone D18 checks (.build-<tag>, removed after); its build failing
+twice, or the remote's tag no longer the recorded one, blocks that tag
+alone (logged, not tried again) and the newer tags go on.
+
+install (run from <base>/<tag>, the checkout D18 made): checks it as D18
+does and records its row (and verified.env when none names a tag as new).
+
+Exits: 0 done (a refused tag reported), 1 refused, 2 transient, 3 a tag
+blocks (the tags before it recorded). The units treat 3 as done, so a
+blocked tag does not hold back what was verified before it.
+
+--root, --trusted-uid, --os, --owner-uid, --path, --make, --docker, --lock
+and --now are the test seam (refused as root).
+"""
+
+import sys
+
+# A verified tree stays clean: no __pycache__ in the checkout this tool runs
+# from (keyhost-docker refuses one; D18's status check lists it).
+sys.dont_write_bytecode = True
+
+import argparse  # noqa: E402
+import os  # noqa: E402
+import pathlib  # noqa: E402
+import platform  # noqa: E402
+import re  # noqa: E402
+import shutil  # noqa: E402
+import stat  # noqa: E402
+import subprocess  # noqa: E402
+import tempfile  # noqa: E402
+import time  # noqa: E402
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+import hostspec as H  # noqa: E402
+import oplock  # noqa: E402
+import release  # noqa: E402
+
+URL = "https://github.com/ngc-shj/kozane.git"
+PATH = "/usr/bin:/bin"
+SIGNERS = "/etc/kozane/allowed_signers"
+PRINCIPAL = "github.com@jpng.jp"
+LIST = "docs/kozane-release-tags-pre-m11.txt"
+LINUX_BASE = "/opt/kozane"
+MACOS_BASE = "~/kozane-verified"
+SIG_BEGIN = b"-----BEGIN SSH SIGNATURE-----"
+TAG = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-rc\.(0|[1-9][0-9]*))?")
+HEX40 = re.compile(r"[0-9a-f]{40}")
+ROW = re.compile(r"(\S+) ([0-9a-f]{40}) ([0-9a-f]{40}) (0|[1-9][0-9]{0,9})")
+IMAGE_LINE = re.compile(r"KOZANE_IMAGE=(sha256:[0-9a-f]{64}) KOZANE_TAG_OID=([0-9a-f]{40})")
+ENV_KEYS = ("TAG", "KOZANE_TAG_OID", "COMMIT", "RELEASE_SEQ")
+SEQ = re.compile(r"0|[1-9][0-9]{0,9}")
+IMAGE = re.compile(r"sha256:[0-9a-f]{64}")
+RECORD_MAX = 1 << 20
+# The exit for a tag that blocks: distinct from 1, so the units go on with
+# what was verified before it (deploy.md 14.6) while the tag stays loud.
+BLOCKED = 3
+
+
+class Refused(Exception):
+    """The command line or the base: exit 1."""
+
+
+class Transient(Exception):
+    """The run stops and is retried; nothing recorded, nothing skipped."""
+
+
+class Definite(Exception):
+    """This tag is refused for good: reported, skipped, never recorded."""
+
+
+class Blocking(Exception):
+    """This tag fails a later D18 check: no later tag until it is deleted."""
+
+
+class Absent(Exception):
+    """The remote no longer has this tag: skipped."""
+
+
+def order(tag: str):
+    """The tag's semver key, or None for a name that does not parse."""
+    m = TAG.fullmatch(tag)
+    if not m:
+        return None
+    rc = m.group(4)
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), 0 if rc is not None else 1, int(rc or 0))
+
+
+# ---------------------------------------------------------------- records
+
+def write_atomic(path: pathlib.Path, text: str):
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+        raise
+    dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
+def read_record(path: pathlib.Path) -> str:
+    """A record's text, opened without following a link, at most RECORD_MAX
+    bytes; "" when absent."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return ""
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise ValueError(f"{path} is not a regular file")
+        data = f.read(RECORD_MAX + 1)
+    if len(data) > RECORD_MAX:
+        raise ValueError(f"{path} is larger than {RECORD_MAX} bytes")
+    return data.decode()
+
+
+def read_rows(base: pathlib.Path) -> list:
+    """verified-tags' rows, in the order written: (tag, oid, commit,
+    release_seq). A malformed line raises ValueError."""
+    rows = []
+    for n, line in enumerate(read_record(pathlib.Path(base) / "verified-tags").splitlines(), 1):
+        m = ROW.fullmatch(line)
+        if not m or order(m.group(1)) is None:
+            raise ValueError(f"{base}/verified-tags:{n}: not `tag oid commit release_seq`: {line!r}")
+        rows.append((m.group(1), m.group(2), m.group(3), int(m.group(4))))
+    return rows
+
+
+def record_tag(base: pathlib.Path, tag: str, oid: str, commit: str, release_seq) -> bool:
+    """The one writer of verified-tags (the monitor's tests build theirs with
+    it): appends the row for a verified tag, or does nothing when that row
+    is there. Another row for the tag refuses. Returns whether it wrote."""
+    base = pathlib.Path(base)
+    row = f"{tag} {oid} {commit} {int(release_seq)}"
+    if not ROW.fullmatch(row) or order(tag) is None:
+        raise ValueError(f"not a verified-tags row: {row!r}")
+    rows = read_rows(base)
+    same = [r for r in rows if r[0] == tag]
+    if same:
+        if same[0] != (tag, oid, commit, int(release_seq)):
+            raise ValueError(f"{base}/verified-tags holds {tag} as {same[0]}, not {row}")
+        return False
+    old = "".join(f"{t} {o} {c} {s}\n" for t, o, c, s in rows)
+    write_atomic(base / "verified-tags", old + row + "\n")
+    return True
+
+
+def read_env(base: pathlib.Path) -> dict:
+    """verified.env: ENV_KEYS, then KOZANE_IMAGE once built; {} when absent.
+    Each value has the shape write_env gives it (its readers use TAG as a
+    path component, KOZANE_IMAGE as a docker argument), else ValueError."""
+    text = read_record(pathlib.Path(base) / "verified.env")
+    if not text:
+        return {}
+    keys = ENV_KEYS + ("KOZANE_IMAGE",) if "\nKOZANE_IMAGE=" in text else ENV_KEYS
+    env = H.parse_kv(text, keys)
+    if order(env["TAG"]) is None:
+        raise ValueError(f"{base}/verified.env: TAG {env['TAG']!r} is not vX.Y.Z or vX.Y.Z-rc.N")
+    for key, shape in (("KOZANE_TAG_OID", HEX40), ("COMMIT", HEX40), ("RELEASE_SEQ", SEQ), ("KOZANE_IMAGE", IMAGE)):
+        if key in env and not shape.fullmatch(env[key]):
+            raise ValueError(f"{base}/verified.env: {key} {env[key]!r} is not {shape.pattern}")
+    return env
+
+
+def write_env(base: pathlib.Path, row: tuple, image):
+    pairs = dict(zip(ENV_KEYS, (row[0], row[1], row[2], str(row[3]))))
+    if image:
+        pairs["KOZANE_IMAGE"] = image
+    write_atomic(pathlib.Path(base) / "verified.env", H.render_kv(pairs))
+
+
+def read_log(base: pathlib.Path) -> list:
+    """verify-tag.log's entries: (time, kind, tag, oid, why)."""
+    out = []
+    for line in read_record(pathlib.Path(base) / "verify-tag.log").splitlines():
+        parts = line.split(" ", 4)
+        if len(parts) == 5:
+            out.append(tuple(parts))
+    return out
+
+
+# ---------------------------------------------------------------- the run's context
+
+class Ctx:
+    def __init__(self, a):
+        self.seam = H.Seam(a.root, a.trusted_uid)
+        self.os = a.os or ("macos" if platform.system() == "Darwin" else "linux")
+        self.owner_uid = os.getuid() if a.owner_uid is None else a.owner_uid
+        if a.base:
+            self.base = pathlib.Path(a.base)
+        else:
+            self.base = (pathlib.Path(os.path.expanduser(MACOS_BASE)) if self.os == "macos"
+                         else self.seam.p(LINUX_BASE))
+        self.signers = self.seam.p(SIGNERS)
+        self.path = a.path or PATH
+        self.url = getattr(a, "url", None) or URL
+        self.make = a.make or "make"
+        self.docker = a.docker or "docker"
+        self.lock = pathlib.Path(a.lock) if a.lock else oplock.default_path()
+        self.now = a.now
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="verify-tag-"))
+        (self.tmp / "home").mkdir()
+
+    def clock(self) -> float:
+        return time.time() if self.now is None else self.now
+
+    def stamp(self) -> str:
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.clock()))
+
+    def env(self) -> dict:
+        return {"PATH": self.path, "HOME": str(self.tmp / "home"), "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_ATTR_NOSYSTEM": "1"}
+
+    def clean(self, *argv, stdin=None, quiet=False):
+        """D18's `clean`: argv run with only its environment."""
+        try:
+            r = subprocess.run(list(argv), env=self.env(), cwd=self.tmp, input=stdin,
+                               stdout=subprocess.DEVNULL if quiet else subprocess.PIPE,
+                               stderr=subprocess.DEVNULL if quiet else subprocess.PIPE)
+        except OSError as e:
+            # The verifier cannot run: never a verdict on a tag.
+            raise Transient(f"{argv[0]} did not run: {e}")
+        if r.returncode < 0:
+            # Nor one ended by a signal: it examined nothing.
+            raise Transient(f"{argv[0]} ended by signal {-r.returncode}")
+        return r
+
+    def git(self, repo, *args, cls=Transient) -> str:
+        r = self.clean("git", "-C", str(repo), *args)
+        if r.returncode != 0:
+            raise cls(f"git {' '.join(args)} in {repo}: {r.stderr.decode(errors='replace').strip()}")
+        return r.stdout.decode().strip()
+
+    def verify(self, namespace: str, sig: bytes, signed: bytes) -> bool:
+        p = self.tmp / "sig"
+        p.write_bytes(sig)
+        r = self.clean("ssh-keygen", "-Y", "verify", "-f", str(self.signers), "-I", PRINCIPAL, "-n", namespace,
+                       "-s", str(p), stdin=signed, quiet=True)
+        return r.returncode == 0
+
+    def log(self, kind: str, tag: str, oid: str, why: str):
+        why = " ".join(why.split())[:500]
+        fd = os.open(self.base / "verify-tag.log", os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+        try:
+            os.write(fd, f"{self.stamp()} {kind} {tag} {oid} {why}\n".encode())
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def log_transient(self, why: str):
+        """One line per day: a host that cannot verify is visible off ul9c."""
+        day = self.stamp()[:10]
+        try:
+            if any(e[0].startswith(day) and e[1] == "transient" for e in read_log(self.base)):
+                return
+            self.log("transient", "-", "-", why)
+        except (OSError, ValueError):
+            pass
+
+
+def check_base(ctx: Ctx):
+    """The base: a directory, not a link, writable by its owner alone; root's
+    on Linux (with its parents), the owner's on macOS."""
+    try:
+        st = ctx.base.lstat()
+    except OSError as e:
+        raise Transient(f"the base {ctx.base}: {e.strerror}")
+    want = ctx.owner_uid if ctx.os == "macos" else ctx.seam.trusted_uid
+    whose = "the owner's" if ctx.os == "macos" else "root's"
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != want or stat.S_IMODE(st.st_mode) & 0o022:
+        raise Transient(f"the base {ctx.base} is not a directory of {whose} (uid {want}) that only it can write "
+                        f"(uid {st.st_uid}, mode {stat.S_IMODE(st.st_mode):04o})")
+    if ctx.os == "linux":
+        problems = H.parent_problems(ctx.base, ctx.seam)
+        if problems:
+            raise Transient(f"the base {ctx.base}: " + "; ".join(problems))
+
+
+def split_signed(data: bytes):
+    """D18's split: the bytes before the object's last line that is exactly
+    the SSH signature's armour, and that line on."""
+    lines = data.splitlines(keepends=True)
+    at = [i for i, line in enumerate(lines) if line.rstrip(b"\n") == SIG_BEGIN]
+    if not at:
+        return None
+    return b"".join(lines[:at[-1]]), b"".join(lines[at[-1]:])
+
+
+def header_tags(signed: bytes) -> str:
+    """D18's `sed -n -e '/^$/q' -e 's/^tag //p'`: each `tag ` header line
+    before the first empty line."""
+    out = []
+    for line in signed.decode(errors="replace").split("\n"):
+        if line == "":
+            break
+        if line.startswith("tag "):
+            out.append(line[4:])
+    return "\n".join(out)
+
+
+def tag_object(ctx: Ctx, repo, oid: str, tag: str, cls):
+    """The tag object `oid`: annotated, its last SSH signature the owner's
+    under `git`, its header naming `tag`. Returns the tagged commit."""
+    if ctx.git(repo, "cat-file", "-t", oid, cls=cls) != "tag":
+        raise cls(f"{tag} is not an annotated tag")
+    data = ctx.clean("git", "-C", str(repo), "cat-file", "tag", oid).stdout
+    parts = split_signed(data)
+    if parts is None:
+        raise cls(f"tag object {oid} carries no SSH signature")
+    if not ctx.verify("git", parts[1], parts[0]):
+        raise cls(f"tag object {oid} is not signed by the owner's key")
+    if header_tags(parts[0]) != tag:
+        raise cls(f"tag object {oid} does not name {tag}")
+    return ctx.git(repo, "rev-parse", "--verify", f"{oid}^{{commit}}", cls=cls)
+
+
+def tag_list(ctx: Ctx, repo, commit: str, cls):
+    r1 = ctx.clean("git", "-C", str(repo), "show", f"{commit}:{LIST}")
+    r2 = ctx.clean("git", "-C", str(repo), "show", f"{commit}:{LIST}.sig")
+    if r1.returncode != 0 or r2.returncode != 0 or not ctx.verify("kozane-tags", r2.stdout, r1.stdout):
+        raise cls(f"the pre-M11 tag list at {commit} is not signed by the owner's key under kozane-tags")
+
+
+def health(ctx: Ctx):
+    """The verifier itself, before any tag: a failure here is transient. An
+    ssh-keygen or git not on PATH fails the first command (ctx.clean)."""
+    try:
+        fd = os.open(ctx.signers, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            st = os.fstat(fd)
+            os.read(fd, 1)
+        finally:
+            os.close(fd)
+    except OSError as e:
+        raise Transient(f"{ctx.signers}: {e.strerror}")
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != ctx.seam.trusted_uid or stat.S_IMODE(st.st_mode) & 0o022:
+        raise Transient(f"{ctx.signers} is not a regular file of root's that only root can write")
+    head = ctx.git(ROOT, "rev-parse", "HEAD")
+    tag_list(ctx, ROOT, head, Transient)
+    # The tag object checked is the one verified-tags' row for this checkout
+    # names: <base>/<tag> is the clone made for <tag> (install's or an
+    # earlier --latest's), holding that object. Never one chosen by ref
+    # order, nor another tag's row at this HEAD: an rc and its release
+    # share a commit, and the rc's older clone lacks the release's object.
+    if ROOT.parent != ctx.base.resolve():
+        raise Transient(f"this checkout {ROOT} is not one under {ctx.base}; run verify-tag from a checkout "
+                        "it recorded")
+    try:
+        own = [r for r in read_rows(ctx.base) if r[2] == head and (ctx.base / r[0]).resolve() == ROOT]
+    except (OSError, ValueError) as e:
+        raise Transient(f"{ctx.base}/verified-tags: {e}")
+    if not own:
+        raise Transient(f"this checkout {ROOT} (HEAD {head}) has no row in {ctx.base}/verified-tags; run "
+                        "`verify-tag install` from it, or verify-tag from a checkout it recorded")
+    tag, oid = own[0][:2]
+    commit = tag_object(ctx, ROOT, oid, tag, Transient)
+    if commit != head:
+        raise Transient(f"verified-tags' {tag} is commit {commit}, not this checkout's HEAD {head}")
+    # D18's clean checkout, ignored files aside: the units' python writes
+    # __pycache__ and host-setup its build/ here. Run from the tree it
+    # checks, this is a tripwire for an edit, not a proof.
+    if ctx.git(ROOT, "status", "--porcelain", "--untracked-files=all"):
+        raise Transient(f"this checkout {ROOT} is not clean")
+
+
+def d18(ctx: Ctx, tree: pathlib.Path, tag: str, clone: bool, want_commit=None):
+    """deploy.md's D18 checks of `tag` in `tree` (a new clone when `clone`,
+    else a checkout an earlier run made and renamed). Returns (oid, commit)."""
+    if clone:
+        r = ctx.clean("git", "clone", "--quiet", "--no-checkout", "--", ctx.url, str(tree))
+        if r.returncode != 0:
+            raise Transient(f"git clone {ctx.url}: {r.stderr.decode(errors='replace').strip()}")
+    r = ctx.clean("git", "-C", str(tree), "rev-parse", "--verify", f"refs/tags/{tag}")
+    if r.returncode != 0:
+        raise Absent(f"the clone has no tag {tag}")
+    oid = r.stdout.decode().strip()
+    try:
+        tagged = tag_object(ctx, tree, oid, tag, Definite)
+    except Definite as e:
+        raise Definite(str(e), oid) from None
+    if want_commit and tagged != want_commit:
+        raise Refused(f"{tag} is commit {tagged}, not the reviewed {want_commit}")
+    tag_list(ctx, tree, tagged, Blocking)
+    if clone:
+        ctx.git(tree, "-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false",
+                "-c", "core.attributesFile=/dev/null", "checkout", "--quiet", "--detach", tagged, cls=Blocking)
+    if ctx.git(tree, "rev-parse", "HEAD", cls=Blocking) != tagged:
+        raise Blocking(f"HEAD is not the verified commit {tagged}")
+    if ctx.git(tree, "status", "--porcelain", "--untracked-files=all", "--ignored", cls=Blocking):
+        raise Blocking(f"the checkout of {tagged} is not clean")
+    return oid, tagged
+
+
+# ---------------------------------------------------------------- --build
+
+def docker(ctx: Ctx, *args) -> str:
+    try:
+        r = subprocess.run([ctx.docker, *args], capture_output=True, text=True)
+    except OSError as e:
+        raise Transient(f"docker did not run: {e}")
+    if r.returncode != 0:
+        raise Transient(f"docker {' '.join(args)}: {r.stderr.strip()}")
+    return r.stdout
+
+
+def leftovers(ctx: Ctx, oid: str):
+    """What a killed build of this oid left: its two volumes, when no
+    container uses them, and its builder. Nothing of another oid."""
+    names = (f"kozane-cargo-{oid}", f"kozane-tools-{oid}")
+    present = [v for v in names if v in docker(ctx, "volume", "ls", "-q").split()]
+    for v in present:
+        users = docker(ctx, "ps", "-a", "-q", "--filter", f"volume={v}").split()
+        if users:
+            raise Transient(f"the volume {v} is in use by {', '.join(users)}; left as it is")
+    if present:
+        docker(ctx, "volume", "rm", *present)
+    builder = f"kozane-d18-{oid}"
+    try:
+        found = subprocess.run([ctx.docker, "buildx", "inspect", builder], capture_output=True).returncode == 0
+    except OSError as e:
+        raise Transient(f"docker did not run: {e}")
+    if found:
+        docker(ctx, "buildx", "rm", builder)
+
+
+def build(ctx: Ctx, tree: pathlib.Path, oid: str) -> str:
+    """`make verified` for `oid` in `tree`, once: its KOZANE_IMAGE is kept in
+    <base>/.image-<oid> until the record names it. A failure is transient
+    once and blocking the second time."""
+    saved = ctx.base / f".image-{oid}"
+    text = read_record(saved).strip()
+    if re.fullmatch(r"sha256:[0-9a-f]{64}", text):
+        return text
+    leftovers(ctx, oid)
+    try:
+        r = subprocess.run([ctx.make, "-C", str(tree / "docker"), "verified", f"oid={oid}"],
+                           stdout=subprocess.PIPE, text=True)
+    except OSError as e:
+        raise Transient(f"make did not run: {e}")
+    sys.stdout.write(r.stdout)
+    found = [m for m in (IMAGE_LINE.fullmatch(line) for line in r.stdout.splitlines()) if m and m.group(2) == oid]
+    if r.returncode != 0 or len(found) != 1:
+        failed = ctx.base / f".build-failed-{oid}"
+        why = f"make verified oid={oid} failed (exit {r.returncode}, {len(found)} KOZANE_IMAGE lines)"
+        if os.path.lexists(failed):
+            raise Blocking(why + " a second time")
+        write_atomic(failed, why + "\n")
+        raise Transient(why + "; a second failure blocks the tag")
+    write_atomic(saved, found[0].group(1) + "\n")
+    if os.path.lexists(ctx.base / f".build-failed-{oid}"):
+        os.unlink(ctx.base / f".build-failed-{oid}")
+    return found[0].group(1)
+
+
+# ---------------------------------------------------------------- one tag
+
+def verify_one(ctx: Ctx, tag: str, build_it: bool, want_commit=None) -> tuple:
+    final, new = ctx.base / tag, ctx.base / f".new-{tag}"
+    tree = final if os.path.isdir(final) and not os.path.islink(final) else new
+    if tree == new and os.path.lexists(new):
+        shutil.rmtree(new)
+    try:
+        oid, commit = d18(ctx, tree, tag, clone=tree == new, want_commit=want_commit)
+        try:
+            seq = int(release.release_seq(tree))
+        except (release.Refused, OSError) as e:
+            raise Blocking(f"release_seq at {commit}: {e}")
+        image = build(ctx, tree, oid) if build_it else None
+    except BaseException:
+        # A failing check leaves no <tag>: the clone it made goes with it.
+        if tree == new:
+            shutil.rmtree(new, ignore_errors=True)
+        raise
+    if tree == new:
+        os.rename(new, final)
+        dfd = os.open(ctx.base, os.O_RDONLY | os.O_DIRECTORY)
+        os.fsync(dfd)
+        os.close(dfd)
+    row = (tag, oid, commit, seq)
+    record_tag(ctx.base, *row)
+    write_env(ctx.base, row, image)
+    print(f"verify-tag: {tag} verified: {oid} at {commit}, release_seq {seq}"
+          + (f", KOZANE_IMAGE={image}" if image else ""))
+    return row
+
+
+def build_recorded(ctx: Ctx, row: tuple):
+    """A recorded tag's image, built in a new clone D18 checks, never in
+    <base>/<tag>: this host's tools run from that checkout, and their
+    __pycache__ and build/ fail D18's clean check. The clone goes after."""
+    tag, oid, commit = row[:3]
+    tree = ctx.base / f".build-{tag}"
+    if os.path.lexists(tree):
+        shutil.rmtree(tree)
+    try:
+        try:
+            got = d18(ctx, tree, tag, clone=True)
+        except (Definite, Absent) as e:
+            raise Blocking(f"{tag} on the remote: {e.args[0]}") from None
+        if got != (oid, commit):
+            raise Blocking(f"{tag} on the remote is {got[0]} at {got[1]}, not the recorded {oid} at {commit}")
+        image = build(ctx, tree, oid)
+    finally:
+        shutil.rmtree(tree, ignore_errors=True)
+    write_env(ctx.base, row, image)
+    print(f"verify-tag: {tag} built: KOZANE_IMAGE={image}")
+
+
+def last_verified(ctx: Ctx):
+    try:
+        rows = read_rows(ctx.base)
+    except (OSError, ValueError) as e:
+        raise Transient(str(e))
+    if not rows:
+        raise Transient(f"{ctx.base}/verified-tags names no tag: run `verify-tag install` first")
+    return max(rows, key=lambda r: order(r[0]))
+
+
+def remote_tags(ctx: Ctx) -> dict:
+    r = ctx.clean("git", "ls-remote", "--tags", "--refs", "--", ctx.url)
+    if r.returncode != 0:
+        raise Transient(f"git ls-remote {ctx.url}: {r.stderr.decode(errors='replace').strip()}")
+    out = {}
+    for line in r.stdout.decode(errors="replace").splitlines():
+        oid, _, ref = line.partition("\t")
+        if ref.startswith("refs/tags/"):
+            out[ref[len("refs/tags/"):]] = oid
+    return out
+
+
+def cmd_verify(ctx: Ctx, a) -> int:
+    check_base(ctx)
+    health(ctx)
+    last = last_verified(ctx)
+    remote = remote_tags(ctx)
+    for name in sorted(n for n in remote if order(n) is None):
+        print(f"verify-tag: skipped {name!r}: not vX.Y.Z or vX.Y.Z-rc.N")
+    stop = None
+    if a.tag:
+        stop = order(a.tag)
+        if stop is None:
+            raise Refused(f"{a.tag} is not vX.Y.Z or vX.Y.Z-rc.N")
+        if stop < order(last[0]):
+            raise Refused(f"{a.tag} is older than the last verified {last[0]}")
+        if stop > order(last[0]) and a.tag not in remote:
+            raise Refused(f"the remote has no tag {a.tag}")
+    todo = sorted((n for n in remote if order(n) is not None and order(n) > order(last[0])
+                   and (stop is None or order(n) <= stop)), key=order)
+    env = read_env(ctx.base)
+    seen = {(e[2], e[3]): e[1] for e in read_log(ctx.base) if e[1] in ("refused", "blocked")}
+    done = 0
+    # The last recorded tag's image, whatever comes after it: a newer tag
+    # that blocks must not leave it unbuilt. Its build failing twice blocks
+    # it alone (logged once, never retried); the newer tags go on.
+    if a.build and env.get("TAG") == last[0] and "KOZANE_IMAGE" not in env:
+        if seen.get((last[0], last[1])) == "blocked":
+            print(f"verify-tag: {last[0]}'s image was blocked before; not built", file=sys.stderr)
+            done = BLOCKED
+        else:
+            try:
+                build_recorded(ctx, last)
+            except Blocking as e:
+                ctx.log("blocked", last[0], last[1], str(e))
+                print(f"verify-tag: {last[0]} blocked: {e}; its image is not built", file=sys.stderr)
+                done = BLOCKED
+    if not todo:
+        print(f"verify-tag: nothing newer than {last[0]}")
+        return done
+    for name in todo:
+        oid = remote[name]
+        if seen.get((name, oid)) == "refused":
+            print(f"verify-tag: {name} ({oid}) was refused before; skipped")
+            continue
+        if seen.get((name, oid)) == "blocked":
+            print(f"verify-tag: {name} ({oid}) blocks later tags until it is deleted from the remote", file=sys.stderr)
+            return BLOCKED
+        try:
+            verify_one(ctx, name, a.build, a.commit if name == a.tag else None)
+        except Absent as e:
+            print(f"verify-tag: {name}: {e}; skipped")
+        except Definite as e:
+            ctx.log("refused", name, oid, str(e.args[0]))
+            print(f"verify-tag: {name} refused: {e.args[0]}; skipped, not recorded", file=sys.stderr)
+        except Blocking as e:
+            ctx.log("blocked", name, oid, str(e))
+            print(f"verify-tag: {name} blocked: {e}; no later tag is verified until {name} is deleted "
+                  "from the remote", file=sys.stderr)
+            return BLOCKED
+    return done
+
+
+def cmd_install(ctx: Ctx, a) -> int:
+    """Adopt the checkout this tool runs from, <base>/<tag>, made by D18."""
+    if order(a.tag) is None:
+        raise Refused(f"{a.tag} is not vX.Y.Z or vX.Y.Z-rc.N")
+    check_base(ctx)
+    if ROOT != (ctx.base / a.tag).resolve():
+        raise Refused(f"install runs from {ctx.base / a.tag}, not {ROOT}")
+    try:
+        oid, commit = d18(ctx, ROOT, a.tag, clone=False)
+    except (Definite, Blocking, Absent) as e:
+        raise Refused(f"{a.tag}: {e.args[0]}") from None
+    row = (a.tag, oid, commit, int(release.release_seq(ROOT)))
+    record_tag(ctx.base, *row)
+    env = read_env(ctx.base)
+    if not env or order(env["TAG"]) < order(a.tag):
+        write_env(ctx.base, row, None)
+    print(f"verify-tag: installed from {a.tag} ({oid})")
+    return 0
+
+
+def parse(argv) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(prog="verify-tag", description="D18 as a tool (ops automation plan C13).")
+    ap.add_argument("command", nargs="?", choices=("install",))
+    pick = ap.add_mutually_exclusive_group()
+    pick.add_argument("--latest", action="store_true")
+    pick.add_argument("--tag")
+    ap.add_argument("--commit")
+    ap.add_argument("--build", action="store_true")
+    ap.add_argument("--url")
+    ap.add_argument("--base")
+    for flag in ("--root", "--path", "--make", "--docker", "--lock", "--os"):
+        ap.add_argument(flag, help=argparse.SUPPRESS)
+    ap.add_argument("--trusted-uid", type=int, default=0, help=argparse.SUPPRESS)
+    ap.add_argument("--owner-uid", type=int, help=argparse.SUPPRESS)
+    ap.add_argument("--now", type=float, help=argparse.SUPPRESS)
+    a = ap.parse_intermixed_args(argv)
+    if a.command == "install":
+        if not a.tag or a.latest or a.commit or a.build or a.url:
+            ap.error("install takes --tag TAG and --base only")
+    elif not (a.latest or a.tag):
+        ap.error("give --latest or --tag TAG")
+    if a.commit and not HEX40.fullmatch(a.commit):
+        ap.error("--commit is a 40-hex commit")
+    if a.os not in (None, "linux", "macos"):
+        ap.error("--os is linux or macos")
+    seams = [f for f in ("path", "make", "docker", "lock", "os", "owner_uid", "now") if getattr(a, f) is not None]
+    if seams and a.root is None:
+        ap.error(f"{', '.join(seams)} are test seams; they need --root and --trusted-uid")
+    if (a.root is not None or a.trusted_uid) and os.geteuid() == 0:
+        ap.error("--root and --trusted-uid are the test seam; refused as root")
+    a.root = a.root or "/"
+    return a
+
+
+def main(argv=None) -> int:
+    a = parse(sys.argv[1:] if argv is None else argv)
+    ctx = Ctx(a)
+    try:
+        if a.command == "install":
+            return cmd_install(ctx, a)
+        if a.build:
+            with oplock.held(ctx.lock, f"verify-tag --build ({' '.join(sys.argv[1:])})"):
+                return cmd_verify(ctx, a)
+        return cmd_verify(ctx, a)
+    except Refused as e:
+        print(f"verify-tag: {e}", file=sys.stderr)
+        return 1
+    except (Transient, oplock.Busy) as e:
+        # Another docker job holding the lock is a wait, like the network.
+        print(f"verify-tag: transient, the run stops and nothing is recorded: {e}", file=sys.stderr)
+        ctx.log_transient(str(e))
+        return 2
+    finally:
+        shutil.rmtree(ctx.tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

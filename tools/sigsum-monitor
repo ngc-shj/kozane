@@ -20,13 +20,15 @@ Usage:
   sigsum-monitor run --state DIR [--record NEW_DIR]
   sigsum-monitor replay --state NEW_DIR RECORD
   sigsum-monitor status --state DIR GATEWAY
-  sigsum-monitor ack --state DIR RELEASE_DIR ACK_SIG
+  sigsum-monitor ack --state DIR RELEASE_DIR ACK_SIG [--ingest --id MANIFEST_SHA256]
   sigsum-monitor clear --state DIR KEY --reason TEXT
   sigsum-monitor drop-spool --state DIR GATEWAY --to GEN:OFFSET
                             [--from-entry INBOX_ENTRY_FILE] --reason TEXT
   sigsum-monitor reanchor --state DIR GATEWAY --to GEN:OFFSET --reason TEXT
   sigsum-monitor drop-segment --state DIR INBOX_ENTRY_FILE --reason TEXT
   sigsum-monitor ledger --state DIR FLEET LEDGER --reason TEXT
+  sigsum-monitor ledger --state DIR --ingest BUNDLE_DIR --id VERSION
+  sigsum-monitor backfill-acks --state DIR --reason TEXT
   sigsum-monitor migrate --state DIR [--release RELEASE_DIR...]
   sigsum-monitor drop-capture --state DIR GATEWAY CAPTURE_FILE --reason TEXT
                               (an M10-shaped state only, before `migrate`)
@@ -34,12 +36,14 @@ Usage:
                                  --pub-fingerprint SHA256:B64
                                  --submitter SUBMITTER_PUB
                                  --submitter-fingerprint SHA256:B64
-  sigsum-monitor receive-attestation --state DIR ATTESTATION SIG PROOF
+  sigsum-monitor receive-attestation --state DIR ATTESTATION SIG PROOF [--ingest --id MANIFEST_SHA256]
+  sigsum-monitor clear-tails --state DIR --ingest STATUS_SIG_DIR --monitor-status FILE --id TIME
 Seams (tests only, refused unless both tool binaries are test-seams
 builds): --release-bin BIN --policy-bin BIN --now SECONDS
 --log-url LOG=URL --policy FILE --inbox-uid UID --spool-quota BYTES
 --account-deadline SECONDS --spool-deadline SECONDS --audit-verify BIN
---sigsum-verify BIN --test-hook NAME.
+--sigsum-verify BIN --test-hook NAME --tags-base DIR --allowed-signers FILE
+--trusted-uid UID.
 
 Each run, per log of the trust policy: fetch the tree head and require
 its log signature and a quorum of cosignatures timed in [now - 24 h,
@@ -206,6 +210,56 @@ findings go, in one write. A manifest acked already under another
 checksum (signed again) is refused: `receive-attestation` finds the
 release by its manifest's sha256.
 
+The monitor's ingest (ops automation plan C9): the tick (tools/monitorhost)
+runs `ack`, `ledger` and `receive-attestation` with `--ingest` over what the
+monitor link stored, authorised by the owner's signatures alone (N4), and
+`--id` the ID the link stored it under, which must equal the verified
+field (the manifest's sha256; the ledger's version). Exits: 0 ingested; 3
+refused for good (a bad signature, a malformed artifact, an ID off its
+field, and each rule below); 2 wait (busy, a tool missing, an internal
+error, a verifier ended by a signal or its timeout, and the waits named
+below); only a verifier's own refusal (exit 1) is definite. Without --ingest every refusal is 2, as
+before.
+`ack --ingest` acks only a release whose manifest's `commit` is a tag's in
+the host's own verify-tag record (TAGS_BASE/verified-tags, root's: one not
+root's, writable by another or unreadable is a wait; tools/verify-tag's
+own reader, no second parser); "that tag" is the newest verified tag
+naming the commit. In order: the release verifies and its ID is its
+manifest's sha256; a checksum acked already is a no-op (release 2's
+re-arrival); the ack signature; the same manifest under another checksum
+refuses; a commit no tag names yet waits; (b) the manifest's release_seq
+is that tag's; (c) no other manifest is acked at that commit; (a) that tag
+is not older than the newest tag of an ack that carries one (a migrated
+ack carries none); (d) the release_seq is at least every acked release's,
+an ack without one (no `backfill-acks`) a wait. The ack then stores the
+release_seq and the tag beside the manifest's sha256, commit and time
+(the custodian's `ack` stores the release_seq, no tag).
+`ledger --ingest BUNDLE_DIR` takes BUNDLE_DIR/ledger and BUNDLE_DIR/bundle.sig,
+the owner's signature (ALLOWED_SIGNERS' owner principal, namespace
+kozane-bundle) over `kozane-bundle v1 fleet=<fleet_id> version=<v>
+message=<sha256 of what policy log-message --version v prints>` and LF
+(tools/keyhost-ops' statement), fleet_id being the one fleet
+the state's record-keys pins (a state of more than one fleet, or
+record-keys of more than one, waits). The ledger is copied to
+DIR/ledgers/FLEET/<v> and verified there (`policy verify --ledger`
+under the fleet's keys); v must be the current copy's head + 1 (its head:
+a no-op), every file of the current copy byte-equal in the new one, and
+the message recomputed from the new copy the signed one. Only then is the
+fleet's ledger re-pointed, in one state write; a copy the state does not
+name is removed (a kill before the write leaves the old copy in use).
+`backfill-acks --reason TEXT` (the custodian's, once): every ack without a
+release_seq gets MIGRATED_ACK_SEQ and no tag, named in the cleared log; a
+second run changes nothing. `ledger` (both forms) also clears the
+`unaccounted` findings whose checksum the new ledger accounts.
+`clear-tails --ingest STATUS_SIG_DIR --monitor-status FILE` (A0, H2) takes
+the owner's signed status export (keyhost-ops' status-sig: status.json and
+status.json.sig, EVIDENCE_NAMESPACE, ALLOWED_SIGNERS' owner principal), whose
+status.json must be FILE's bytes, the status this monitor signed at that
+time, and whose time is --id; it clears each gateway's `unverified-tail`
+causes whose key that status lists (status.json's `unverified_tail`) and
+that were raised at or before its time, named in the cleared log; nothing
+else. ssh-keygen refusing is definite; ended by a signal, a wait.
+
 Rebuilds (M11 plan D17; detection only, SC64). `enrol-rebuilder NAME`
 enrols a rebuilder's two keys, its signing key and its own Sigsum submitter
 key, each refused unless its SHA256 fingerprint is the one the owner
@@ -273,6 +327,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 
 from cryptography.exceptions import InvalidSignature
@@ -296,9 +351,27 @@ POLICIES = {"SEAMS=0": ROOT / "crates/sigsum-wire/policy/sigsum-generic-2025-1.p
             "SEAMS=1": ROOT / "crates/sigsum-wire/policy/test.policy"}
 SUBMITTER_FILE = "sigsum-submitter.pub"
 ACK_NAMESPACE = "kozane-release-ack"
+# The ingest (ops automation plan C9): the host's verify-tag record, read by
+# tools/verify-tag's own reader; and the owner's bundle statement, verified
+# under the host's allowed_signers for the owner principal.
+VERIFY_TAG = ROOT / "tools/verify-tag"
+TAGS_BASE = "/opt/kozane"
+BUNDLE_NAMESPACE = "kozane-bundle"
+BUNDLE_SIG_MAX = 64 << 10
+INGEST_REFUSED = 3
+# The release_seq of every ack made before C9 (M10's release 2, migrated):
+# what `backfill-acks` gives them. An ack's field, never a gateway's floor
+# (check-pins P48 keeps the floor's seed apart).
+MIGRATED_ACK_SEQ = 2
 WINDOW_PAST, WINDOW_FUTURE = 24 * 3600, 5 * 60
 RESPONSE_MAX = 4 << 20
 HEAD_MAX = 64 << 10
+# A log over http(s) that drops a connection (C9: ginkgo cut 10-15 % of TLS
+# handshakes) is asked again, FETCH_WAIT seconds later, up to FETCH_TRIES
+# times in all; an HTTP status or a malformed answer is not. ACCOUNT_DEADLINE
+# still bounds the whole.
+FETCH_TRIES = 3
+FETCH_WAIT = 2
 # crates/layout (M11 plan D3, D4): a segment, its header included.
 CAPTURE_MAX = H.capture_const("CAPTURE_MAX")
 SEGMENT_HEADER_MAX = H.capture_const("SEGMENT_HEADER_MAX")
@@ -344,7 +417,7 @@ CAUSES = ("accounting", "log", "pending", "anchor", "failed", "gap", "unaligned"
 # children run under it and take none): a custodian's command and the
 # tick's never interleave (review 1 F1, S12).
 LOCKED = ("enrol", "receive", "run", "ack", "clear", "drop-spool", "reanchor", "migrate", "drop-capture",
-          "enrol-rebuilder", "receive-attestation", "drop-segment", "ledger")
+          "enrol-rebuilder", "receive-attestation", "drop-segment", "ledger", "backfill-acks", "clear-tails")
 # Inbox entries `drop-segment` keeps under DIR/quarantine, at most.
 QUARANTINE_MAX = 8
 # A run's record (`run --record`, M11 plan C3 "Replay"): the log responses
@@ -364,7 +437,7 @@ RECORD_BOUND = "its log responses pass"
 # Test hooks: of the spool child, between its work and its result; and of
 # `drop-segment` and `drop-spool --from-entry` (`replace`), another file
 # under the entry's name between its read and its removal.
-HOOKS = ("hang", "crash", "empty", "truncated", "partial", "replace")
+HOOKS = ("hang", "crash", "empty", "truncated", "partial", "replace", "ledger-kill")
 # What `release verify` reads of a release directory; `ack` copies these.
 RELEASE_FILES = ("manifest", "manifest.sig", "manifest.sigsum-proof", "published.img", "boot.desc")
 # D16's rebuild message domain, and D17's grace for an acked release's
@@ -393,6 +466,11 @@ class Unexaminable(Exception):
     def __init__(self, msg: str, code: str = "other"):
         super().__init__(msg)
         self.code = code
+
+
+class Rejected(Unexaminable):
+    """A subject examined and refused for good: exit 3 under --ingest (C9),
+    2 otherwise."""
 
 
 def sha256(*parts: bytes) -> bytes:
@@ -502,11 +580,27 @@ def consistent(m: int, n: int, old: bytes, new: bytes, proof: list) -> bool:
 
 def fetch(base: str, path: str, limit: int) -> str:
     url = f"{base.rstrip('/')}/{path}"
-    try:
-        with urllib.request.urlopen(url, timeout=30) as r:
-            body = r.read(limit + 1)
-    except (OSError, http.client.HTTPException) as e:
-        raise Unexaminable(f"{url}: {e!r}" if isinstance(e, http.client.HTTPException) else f"{url}: {e}")
+    retried = url.startswith(("http://", "https://"))
+    for attempt in range(1, FETCH_TRIES + 1):
+        try:
+            with urllib.request.urlopen(url, timeout=30) as r:
+                body = r.read(limit + 1)
+            # On stderr: replay compares a run's stdout line by line, and
+            # file:// is never retried.
+            if attempt > 1:
+                print(f"retried {url} after {attempt - 1}", file=sys.stderr)
+            break
+        except urllib.error.HTTPError as e:
+            raise Unexaminable(f"{url}: {e}")
+        # Before HTTPException: a connection closed before the status line
+        # (RemoteDisconnected) is both, and is asked again; a body cut short
+        # (IncompleteRead) is only an HTTPException, and is not.
+        except OSError as e:
+            if not retried or attempt == FETCH_TRIES:
+                raise Unexaminable(f"{url}: {e}" + (f" (try {attempt} of {FETCH_TRIES})" if retried else ""))
+            time.sleep(FETCH_WAIT)
+        except http.client.HTTPException as e:
+            raise Unexaminable(f"{url}: {e!r}")
     record_response(base, path, body)
     if len(body) > limit:
         raise Unexaminable(f"{url}: more than {limit} bytes")
@@ -854,6 +948,9 @@ def tools(a) -> str:
         raise Unexaminable("--now, --log-url, --policy, --inbox-uid, --spool-quota, --account-deadline, "
                            "--spool-deadline, --audit-verify, --sigsum-verify and --test-hook are test seams; they need "
                            "the test-seams binaries")
+    if seams == "SEAMS=0" and (a.tags_base or a.allowed_signers or a.trusted_uid is not None):
+        raise Unexaminable("--tags-base, --allowed-signers and --trusted-uid are test seams; they need the test-seams "
+                           "binaries")
     return seams
 
 
@@ -872,8 +969,11 @@ def run_tool(binary: str, args: list) -> str:
         r = subprocess.run([binary, *args], capture_output=True, text=True, timeout=TOOL_TIMEOUT)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise Unexaminable(f"{pathlib.Path(binary).name} {args[0]}: {e}")
+    # The tools' own refusal is exit 1 (C9: definite under --ingest); any
+    # other end of them (a signal, a timeout, a crash) examined nothing.
     if r.returncode != 0:
-        raise Unexaminable(f"{pathlib.Path(binary).name} {args[0]}: {(r.stderr or r.stdout).strip()}")
+        raise (Rejected if r.returncode == 1 else Unexaminable)(
+            f"{pathlib.Path(binary).name} {args[0]}: {(r.stderr or r.stdout).strip()}")
     return r.stdout
 
 
@@ -1353,11 +1453,18 @@ def status_of(state: dict, now: int) -> dict:
     """D8: each gateway's floor and last acceptance, and each acked
     release's manifest sha256 and whether a counted rebuild matched it:
     `mismatch` while a rebuilder's mismatch finding stands uncleared,
-    whatever another rebuilder matched (S10-5), else `yes` or `no`."""
+    whatever another rebuilder matched (S10-5), else `yes` or `no`. A
+    gateway with standing `unverified-tail` causes lists their keys
+    (`unverified_tail`, A0 H2): what the owner's signed status clears. The
+    field is absent when there are none, so a record without tails replays
+    as before."""
     disputed = {f["release"] for f in state["findings"] if f["kind"] == "mismatch"}
+
+    def gateway(g: dict) -> dict:
+        tails = sorted(c["key"] for c in g["causes"] if c["code"] == "unverified-tail")
+        return {"floor": g["floor"], "last_accepted": g["last_accepted"], **({"unverified_tail": tails} if tails else {})}
     return {"time": now,
-            "gateways": {gw: {"floor": g["floor"], "last_accepted": g["last_accepted"]}
-                         for gw, g in sorted(state["gateways"].items())},
+            "gateways": {gw: gateway(g) for gw, g in sorted(state["gateways"].items())},
             "releases": {c: {**state["releases"][c], "match": "mismatch" if c in disputed
                              else "yes" if matched(state, c) else "no"} for c in state["acks"]}}
 
@@ -2263,6 +2370,25 @@ def cmd_init(a, d: pathlib.Path) -> int:
     return 0
 
 
+def ssh_verify(label: str, signers: pathlib.Path, principal: str, namespace: str, data: bytes,
+               sig: pathlib.Path) -> bool:
+    """Whether `sig` is `principal`'s signature over `data` under
+    `namespace`, by `signers`. ssh-keygen ran and refused (any exit >= 1;
+    -Y verify refuses with 255): definite. One that cannot run, or ended by
+    a signal or its timeout, examined nothing: a wait, never a verdict."""
+    keygen = shutil.which("ssh-keygen")
+    if keygen is None:
+        raise Unexaminable(f"{label}: ssh-keygen is not on PATH")
+    try:
+        r = subprocess.run([keygen, "-Y", "verify", "-f", str(signers), "-I", principal, "-n", namespace,
+                            "-s", str(sig)], input=data, capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Unexaminable(f"{label}: ssh-keygen: {e}")
+    if r.returncode < 0:
+        raise Unexaminable(f"{label}: ssh-keygen ended by signal {-r.returncode}; waiting")
+    return r.returncode == 0
+
+
 def ack_principal(d: pathlib.Path) -> str:
     lines = [l for l in (d / "ack.allowed-signers").read_text().splitlines() if l.strip() and not l.startswith("#")]
     if len(lines) != 1:
@@ -2361,16 +2487,24 @@ def release_entry(release: pathlib.Path, now: int) -> tuple:
         raise Unexaminable(f"{release}: {e}")
     commit = re.search(rb"^commit=(\S+)$", manifest, re.M)
     if not commit:
-        raise Unexaminable(f"{release}/manifest names no commit")
+        raise Rejected(f"{release}/manifest names no commit")
     return sha256(sha256(b"kozane-release-v1\0", manifest, sig)), {"manifest_sha256": sha256(manifest).hex(), "commit": commit[1].decode(), "time": now}
 
 
-def cmd_ack(a, d: pathlib.Path) -> int:
-    state = load_state(d)
-    sig = pathlib.Path(a.ack_sig)
-    if not sig.is_file():
-        raise Unexaminable(f"ack: {sig} is not a file")
-    now = int(time.time()) if a.now is None else a.now
+def manifest_seq(release: pathlib.Path) -> int:
+    """The verified manifest's release_seq: one `release_seq=` line."""
+    found = re.findall(rb"^release_seq=(0|[1-9][0-9]{0,9})$", (release / "manifest").read_bytes(), re.M)
+    if len(found) != 1:
+        raise Rejected(f"{release}/manifest names no single release_seq")
+    return int(found[0])
+
+
+def verified_release(a, d: pathlib.Path, now: int) -> tuple:
+    """(checksum, ack entry) of the release at a.release once `release
+    verify` accepts the private copy it is read from: a release missing a
+    file, or refused by the verifier, is refused; a copy that failed any
+    other way (the monitor's disk, a file it cannot read), or a verifier
+    that ended any other way, examined nothing (a wait under --ingest)."""
     # The bytes verified are the bytes acked: one private copy serves both.
     with tempfile.TemporaryDirectory(prefix="sigsum-monitor-") as s:
         release = pathlib.Path(s) / "release"
@@ -2378,34 +2512,100 @@ def cmd_ack(a, d: pathlib.Path) -> int:
             release.mkdir()
             for name in RELEASE_FILES:
                 shutil.copyfile(pathlib.Path(a.release) / name, release / name)
+        except (FileNotFoundError, NotADirectoryError, IsADirectoryError, shutil.SpecialFileError) as e:
+            raise Rejected(f"ack: {e}")
         except OSError as e:
-            raise Unexaminable(f"ack: {e}")
+            raise Unexaminable(f"ack: {e}; waiting")
         run_tool(a.release_bin_path, ["verify", "--pub", str(d / "release-keys"), "--release", str(release)])
         checksum, entry = release_entry(release, now)
-    keygen = shutil.which("ssh-keygen")
-    if keygen is None:
-        raise Unexaminable("ack: ssh-keygen is not on PATH")
+        return checksum, {**entry, "release_seq": manifest_seq(release)}
+
+
+def tags_record(a) -> tuple:
+    """(verify-tag's module, the host's verified-tags rows): the record must
+    be a regular file of root's (--trusted-uid under the seam) that no one
+    else can write; absent is no row. Anything else is a wait (C9 (a))."""
+    vt = tool_module("verify_tag", VERIFY_TAG)
+    base = pathlib.Path(a.tags_base or TAGS_BASE)
     try:
-        r = subprocess.run([keygen, "-Y", "verify", "-f", str(d / "ack.allowed-signers"), "-I", ack_principal(d),
-                            "-n", ACK_NAMESPACE, "-s", str(sig)], input=checksum, capture_output=True, timeout=60)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        raise Unexaminable(f"ack: ssh-keygen: {e}")
-    if r.returncode != 0:
-        raise Unexaminable(f"ack: the ack signature is not the owner ack key's over this release's checksum "
-                           f"({(r.stderr or r.stdout).decode(errors='replace').strip()})")
+        st = os.lstat(base / "verified-tags")
+    except FileNotFoundError:
+        return vt, []
+    except OSError as e:
+        raise Unexaminable(f"ack: {base}/verified-tags: {e.strerror}; waiting")
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != a.trusted_uid or stat.S_IMODE(st.st_mode) & 0o022:
+        raise Unexaminable(f"ack: {base}/verified-tags is not a regular file of root's that only root can write; "
+                           "waiting")
+    try:
+        return vt, vt.read_rows(base)
+    except (OSError, ValueError, UnicodeDecodeError) as e:
+        raise Unexaminable(f"ack: {base}/verified-tags: {e}; waiting")
+
+
+def tag_rules(a, state: dict, entry: dict) -> str:
+    """C9 (a)-(d) over a release the owner's ack key signed: the tag that
+    authorises it (N4), else why not. Returns that tag."""
+    vt, rows = tags_record(a)
+    commit, seq = entry["commit"], entry["release_seq"]
+    named = [r for r in rows if r[2] == commit]
+    if not named:
+        raise Unexaminable(f"ack: commit {commit} is not yet verified (no tag of it in verified-tags); waiting")
+    # "That tag": the newest verified tag naming the commit.
+    tag, _, _, tag_seq = max(named, key=lambda r: vt.order(r[0]))
+    if seq != tag_seq:
+        raise Rejected(f"ack: the manifest's release_seq={seq} is not {tag}'s RELEASE_SEQ {tag_seq} (b)")
+    releases = [state["releases"][c] for c in state["acks"]]
+    other = [r for r in releases if r["commit"] == commit and r["manifest_sha256"] != entry["manifest_sha256"]]
+    if other:
+        raise Rejected(f"ack: manifest_sha256={other[0]['manifest_sha256']} is acked already at commit {commit}; a "
+                       "second manifest at one commit is refused (c)")
+    # A migrated ack carries no tag and never blocks (a).
+    tagged = [r["tag"] for r in releases if r.get("tag")]
+    last = max(tagged, key=vt.order, default=None)
+    if last is not None and vt.order(tag) < vt.order(last):
+        raise Rejected(f"ack: {tag} is older than {last}, the tag of the last acked release (a)")
+    if any("release_seq" not in r for r in releases):
+        raise Unexaminable("ack: an acked release has no release_seq (the custodian's `backfill-acks` gives the "
+                           "migrated ones theirs); waiting (d)")
+    highest = max((r["release_seq"] for r in releases), default=None)
+    if highest is not None and seq < highest:
+        raise Rejected(f"ack: release_seq={seq} is below {highest}, an acked release's (d)")
+    return tag
+
+
+def cmd_ack(a, d: pathlib.Path) -> int:
+    state = load_state(d)
+    sig = pathlib.Path(a.ack_sig)
+    if not sig.is_file():
+        raise Rejected(f"ack: {sig} is not a file")
+    now = int(time.time()) if a.now is None else a.now
+    checksum, entry = verified_release(a, d, now)
+    if a.ingest:
+        if entry["manifest_sha256"] != a.id:
+            raise Rejected(f"ack: the link stored this release as {a.id}; its manifest's sha256 is "
+                           f"{entry['manifest_sha256']}")
+        # Release 2, acked in M10, arrives again: a no-op before any rule.
+        if checksum.hex() in state["acks"]:
+            print(f"sigsum-monitor: release checksum {checksum.hex()} is acked already; nothing changed")
+            return 0
+    if not ssh_verify("ack", d / "ack.allowed-signers", ack_principal(d), ACK_NAMESPACE, checksum, sig):
+        raise Rejected(f"ack: the ack signature is not the owner ack key's over this release's checksum")
     # One checksum per manifest: receive-attestation finds the release by
     # its manifest's sha256 (FB12-4).
     twin = [c for c in state["acks"] if c != checksum.hex()
             and state["releases"][c]["manifest_sha256"] == entry["manifest_sha256"]]
     if twin:
-        raise Unexaminable(f"ack: manifest_sha256={entry['manifest_sha256']} is acked already, as release {twin[0]}; "
-                           "the same manifest signed again is not acked twice")
+        raise Rejected(f"ack: manifest_sha256={entry['manifest_sha256']} is acked already, as release {twin[0]}; "
+                       "the same manifest signed again is not acked twice")
+    if a.ingest:
+        entry["tag"] = tag_rules(a, state, entry)
     if checksum.hex() not in state["acks"]:
         state["acks"].append(checksum.hex())
         state["releases"][checksum.hex()] = entry
     state["findings"] = [f for f in state["findings"] if not (f["kind"] == "unaccounted" and f.get("checksum") == checksum.hex())]
     save_state(d, state)
-    print(f"sigsum-monitor: acked release checksum {checksum.hex()}")
+    print(f"sigsum-monitor: acked release checksum {checksum.hex()}"
+          + (f" (tag {entry['tag']}, release_seq {entry['release_seq']})" if a.ingest else ""))
     return 0
 
 
@@ -2516,8 +2716,8 @@ def rebuilder_of(a, s: pathlib.Path, state: dict) -> str:
         if p.returncode != 1 or p.stderr.strip() != REBUILD_SIG_REFUSED:
             raise Unexaminable(f"receive-attestation: check-rebuild-sig did not examine the attestation (exit "
                                f"{p.returncode}: {(p.stderr or p.stdout).strip()})")
-    raise Unexaminable("receive-attestation: the attestation's signature verifies under no enrolled rebuilder's "
-                       "signing key")
+    raise Rejected("receive-attestation: the attestation's signature verifies under no enrolled rebuilder's "
+                   "signing key")
 
 
 def cmd_receive_attestation(a, d: pathlib.Path) -> int:
@@ -2530,19 +2730,25 @@ def cmd_receive_attestation(a, d: pathlib.Path) -> int:
     # The bytes verified are the bytes recorded: one private copy serves both.
     with tempfile.TemporaryDirectory(prefix="sigsum-monitor-") as s:
         s = pathlib.Path(s)
-        att, sig, proof = (read_bounded(p, n) for p, n in zip(a.args, (rb.ATTESTATION_MAX, 64, PROOF_MAX)))
+        try:
+            att, sig, proof = (read_bounded(p, n) for p, n in zip(a.args, (rb.ATTESTATION_MAX, 64, PROOF_MAX)))
+        except Unexaminable as e:
+            raise Rejected(str(e))
         for file, data in (("attestation", att), ("attestation.sig", sig), ("proof", proof)):
             (s / file).write_bytes(data)
         try:
             fields = rb.parse(att)
         except rb.Malformed as e:
-            raise Unexaminable(f"receive-attestation: {e}")
+            raise Rejected(f"receive-attestation: {e}")
+        if a.ingest and fields["manifest_sha256"] != a.id:
+            raise Rejected(f"receive-attestation: the link stored this attestation as {a.id}; it names "
+                           f"manifest_sha256={fields['manifest_sha256']}")
         acked = [c for c in state["acks"] if state["releases"][c]["manifest_sha256"] == fields["manifest_sha256"]]
         if not acked:
             raise Unexaminable(f"receive-attestation: manifest_sha256={fields['manifest_sha256']} is no acked release's")
         release = acked[0]
         if fields["commit"] != state["releases"][release]["commit"]:
-            raise Unexaminable(f"receive-attestation: commit={fields['commit']} is not release {release}'s manifest "
+            raise Rejected(f"receive-attestation: commit={fields['commit']} is not release {release}'s manifest "
                                f"commit {state['releases'][release]['commit']}")
         name = rebuilder_of(a, s, state)
         (s / "submitter.pub").write_text(state["rebuilders"][name]["submitter"] + "\n")
@@ -2551,7 +2757,7 @@ def cmd_receive_attestation(a, d: pathlib.Path) -> int:
                                       "--proof", str(s / "proof")])
         message = sha256(REBUILD_DOMAIN, att, sig)
         if not sigsum_verify(a, message, s / "proof", s / "submitter.pub"):
-            raise Unexaminable("receive-attestation: sigsum-verify refuses a proof release check-rebuild-proof "
+            raise Rejected("receive-attestation: sigsum-verify refuses a proof release check-rebuild-proof "
                                "accepts: the verifiers disagree")
     leaf = sha256(message).hex()
     if any(x["leaf"] == leaf for x in state["attestations"]):
@@ -3104,8 +3310,262 @@ def cmd_ledger(a, d: pathlib.Path) -> int:
     now = int(time.time()) if a.now is None else a.now
     state["cleared"] += [{"id": f"ledger:{name}", "time": now, "reason": a.reason.strip(),
                           "ledger": {"fleet": name, "from": was, "to": new}}]
+    clear_accounted(state, ledger_messages(a, new, d / "fleets" / name / "keys-pub")[1])
     save_state(d, state)
     print(f"sigsum-monitor: fleet {name}'s ledger copy is read from {new} (was {was})")
+    return 0
+
+
+def ledger_messages(a, ledger, keys, judged: bool = False) -> tuple:
+    """(height, each version's message) of a ledger copy `policy verify
+    --ledger --messages` accepts under `keys`; height -1 for the genesis.
+    `judged`: its refusal (exit 1) is a Rejected, the copy's own fault."""
+    try:
+        r = subprocess.run([a.policy_bin_path, "verify", "--ledger", str(ledger), "--keys-pub", str(keys), "--messages"],
+                           capture_output=True, text=True, timeout=TOOL_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Unexaminable(f"policy verify --ledger {ledger}: {e}")
+    if r.returncode != 0:
+        raise (Rejected if judged and r.returncode == 1 else Unexaminable)(
+            f"policy verify --ledger {ledger}: {(r.stderr or r.stdout).strip()}")
+    *lines, last = r.stdout.splitlines() or [""]
+    m = re.fullmatch(r"policy: ledger verifies up to version (\d+)", last)
+    height = -1 if last == "policy: ledger verifies (genesis, empty)" else int(m[1]) if m else None
+    msgs = [re.fullmatch(r"message (\d+) ([0-9a-f]{64})", line) for line in lines]
+    if height is None or len(msgs) != height + 1 or any(not x or int(x[1]) != v for v, x in enumerate(msgs)):
+        raise Unexaminable(f"policy verify --ledger {ledger} --messages printed {r.stdout.strip()[:400]!r}")
+    return height, [x[2] for x in msgs]
+
+
+def clear_accounted(state: dict, messages: list):
+    """The `unaccounted` findings whose checksum a ledger's bundles account
+    go: the ledger now holds what the log showed first."""
+    sums = {sha256(bytes.fromhex(m)).hex() for m in messages}
+    state["findings"] = [f for f in state["findings"] if not (f["kind"] == "unaccounted" and f.get("checksum") in sums)]
+
+
+def files_of(top: pathlib.Path) -> dict:
+    """Every regular file under `top` by its relative path, with its bytes;
+    a link or another type refuses."""
+    out = {}
+    for root, dirs, files in os.walk(top):
+        for name in (*dirs, *files):
+            p = pathlib.Path(root) / name
+            st = p.lstat()
+            if stat.S_ISREG(st.st_mode):
+                out[str(p.relative_to(top))] = p.read_bytes()
+            elif not stat.S_ISDIR(st.st_mode):
+                raise Unexaminable(f"{p} is not a regular file or a directory")
+    return out
+
+
+def ingest_fleet(d: pathlib.Path, state: dict) -> tuple:
+    """(the state's fleet name, its fleet_id): the one fleet of the state and
+    the one fleet_id its record-keys pin (C9: the bundle's fleet must be the
+    state's). Anything else is the host's to settle: a wait."""
+    try:
+        ids = {line.split()[0] for line in (d / "record-keys").read_text().splitlines()
+               if line.strip() and not line.startswith("#")}
+    except OSError as e:
+        raise Unexaminable(f"ledger --ingest: {d}/record-keys: {e.strerror}")
+    if len(state["fleets"]) != 1 or len(ids) != 1:
+        raise Unexaminable(f"ledger --ingest: the state holds {len(state['fleets'])} fleet(s) and record-keys pins "
+                           f"{len(ids)} fleet ID(s); ingest needs one of each; waiting")
+    return next(iter(state["fleets"])), ids.pop()
+
+
+def owner_signed(a, statement: bytes, sig: pathlib.Path) -> bool:
+    """Whether `sig` is the owner's signature over `statement` under
+    BUNDLE_NAMESPACE, by ALLOWED_SIGNERS' owner principal. A verifier that
+    cannot run, or ended by a signal or its timeout, is a wait, never a
+    verdict."""
+    signers = pathlib.Path(a.allowed_signers or H.ALLOWED_SIGNERS)
+    try:
+        with open(signers, "rb") as f:
+            f.read(1)
+    except OSError as e:
+        raise Unexaminable(f"ledger --ingest: {signers}: {e.strerror}; waiting")
+    return ssh_verify("ledger --ingest", signers, H.EVIDENCE_PRINCIPAL, BUNDLE_NAMESPACE, statement, sig)
+
+
+def cmd_ledger_ingest(a, d: pathlib.Path) -> int:
+    """`ledger --ingest BUNDLE_DIR --id V` (C9): the owner's signed bundle
+    becomes the fleet's ledger copy, or nothing changes."""
+    state = load_state(d)
+    check_pin(a, state["genesis_pin"])
+    name, fleet_id = ingest_fleet(d, state)
+    keys = d / "fleets" / name / "keys-pub"
+    bundle = pathlib.Path(a.args[0])
+    sig = bundle / "bundle.sig"
+    if not (bundle / "ledger").is_dir() or (bundle / "ledger").is_symlink():
+        raise Rejected(f"ledger --ingest: {bundle} holds no ledger/ directory")
+    if not sig.is_file() or sig.is_symlink() or sig.stat().st_size > BUNDLE_SIG_MAX:
+        raise Rejected(f"ledger --ingest: {bundle} holds no bundle.sig of at most {BUNDLE_SIG_MAX} bytes")
+    current = pathlib.Path(state["fleets"][name]["ledger"])
+    head, _ = ledger_messages(a, current, keys)
+    # The bytes verified are the bytes the state will name: the copy is made
+    # first, under DIR/ledgers, and only it is read from here on.
+    top = d / "ledgers" / name
+    top.mkdir(parents=True, exist_ok=True)
+    staged = top / f".new-{a.id}"
+    if os.path.lexists(staged):
+        shutil.rmtree(staged)
+    try:
+        safecopy.copy_in(bundle / "ledger", staged, total=1 << 30)
+    except safecopy.CopyError as e:
+        shutil.rmtree(staged, ignore_errors=True)
+        raise Rejected(f"ledger --ingest: {e}")
+    try:
+        height, messages = ledger_messages(a, staged, keys, judged=True)
+        if str(height) != a.id:
+            raise Rejected(f"ledger --ingest: the link stored this bundle as version {a.id}; its ledger's head is "
+                           f"{height}")
+        if height == head:
+            shutil.rmtree(staged)
+            print(f"sigsum-monitor: fleet {name}'s ledger copy is at version {head} already; nothing changed")
+            return 0
+        if height != head + 1:
+            raise Rejected(f"ledger --ingest: version {height} is not the next after the copy's head {head}")
+        now_files, new_files = files_of(current), files_of(staged)
+        forked = sorted(k for k, v in now_files.items() if new_files.get(k) != v)
+        if forked:
+            raise Rejected(f"ledger --ingest: the new ledger differs from the current copy at {forked[0]} (of "
+                           f"{len(forked)}): a forked prefix")
+        message, printed = ledger_tool_message(a, staged, keys, height)
+        if message != messages[height]:
+            raise Rejected(f"ledger --ingest: policy log-message --version {height} gives {message}, verify "
+                           f"--messages {messages[height]}")
+        # keyhost-ops signs the sha256 of what log-message printed (its
+        # v<v>.message file), the statement ending in LF.
+        statement = (f"kozane-bundle v1 fleet={fleet_id} version={height} "
+                     f"message={hashlib.sha256(printed.encode()).hexdigest()}\n").encode()
+        if not owner_signed(a, statement, sig):
+            raise Rejected(f"ledger --ingest: bundle.sig is not the owner's signature over {statement.decode()!r}")
+        final = top / str(height)
+        if os.path.lexists(final):
+            # A killed ingest's copy: the state never named it.
+            shutil.rmtree(final)
+        os.rename(staged, final)
+    except BaseException:
+        shutil.rmtree(staged, ignore_errors=True)
+        raise
+    if a.test_hook == "ledger-kill":
+        os.kill(os.getpid(), signal.SIGKILL)
+    now = int(time.time()) if a.now is None else a.now
+    state["fleets"][name]["ledger"] = str(final)
+    state["cleared"] += [{"id": f"ledger:{name}", "time": now,
+                          "reason": f"ingested: the owner's bundle.sig over version {height}",
+                          "ledger": {"fleet": name, "from": str(current), "to": str(final)}}]
+    clear_accounted(state, messages)
+    save_state(d, state)
+    for old in os.listdir(top):
+        if old != str(height):
+            shutil.rmtree(top / old, ignore_errors=True)
+    print(f"sigsum-monitor: fleet {name}'s ledger copy is read from {final} (version {height}, was {current})")
+    return 0
+
+
+def owner_status_signed(a, data: bytes, sig: pathlib.Path):
+    """`sig` is the owner's signature over `data` under EVIDENCE_NAMESPACE,
+    by ALLOWED_SIGNERS' owner principal, or Rejected. ssh-keygen ran and
+    refused (any exit but 0): definite; one that cannot run, or ended by a
+    signal or its timeout: a wait."""
+    signers = pathlib.Path(a.allowed_signers or H.ALLOWED_SIGNERS)
+    try:
+        with open(signers, "rb") as f:
+            f.read(1)
+    except OSError as e:
+        raise Unexaminable(f"clear-tails --ingest: {signers}: {e.strerror}; waiting")
+    if not ssh_verify("clear-tails --ingest", signers, H.EVIDENCE_PRINCIPAL, H.EVIDENCE_NAMESPACE, data, sig):
+        raise Rejected(f"clear-tails --ingest: status.json.sig is not the owner's signature under "
+                       f"{H.EVIDENCE_NAMESPACE}")
+
+
+def cmd_clear_tails(a, d: pathlib.Path) -> int:
+    """`clear-tails --ingest STATUS_SIG_DIR --monitor-status FILE --id T`
+    (ops automation A0, H2): the owner's signed status export clears the
+    `unverified-tail` causes a restart leaves. STATUS_SIG_DIR holds
+    status.json and the owner's status.json.sig (keyhost-ops' status-sig);
+    FILE is the status.json this monitor signed at T (the link's outbox).
+    The status must be FILE's bytes, its time T, and the owner's signature
+    over it must verify; then each gateway's `unverified-tail` causes whose
+    key that status lists and that were raised at or before T are cleared,
+    named in the cleared log. Nothing else: a cause raised later, or not
+    listed, stands."""
+    state = load_state(d)
+    top = pathlib.Path(a.args[0])
+    status, sig = top / "status.json", top / "status.json.sig"
+    for p, limit in ((status, H.STATUS_MAX), (sig, BUNDLE_SIG_MAX)):
+        if not p.is_file() or p.is_symlink() or p.stat().st_size > limit:
+            raise Rejected(f"clear-tails --ingest: {top} holds no {p.name} of at most {limit} bytes")
+    data = status.read_bytes()
+    try:
+        fd = os.open(a.monitor_status, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        raise Rejected(f"clear-tails --ingest: this monitor signed no status at {a.id} (none in its outbox)")
+    except OSError as e:
+        raise Unexaminable(f"clear-tails --ingest: {a.monitor_status}: {e.strerror}")
+    with os.fdopen(fd, "rb") as f:
+        mine = f.read(H.STATUS_MAX + 1) if stat.S_ISREG(os.fstat(f.fileno()).st_mode) else None
+    if mine != data:
+        raise Rejected(f"clear-tails --ingest: status.json is not the status this monitor signed at {a.id}")
+    owner_status_signed(a, data, sig)
+    try:
+        export = json.loads(data)
+        when, gateways = export["time"], export["gateways"]
+        listed = {gw: x.get("unverified_tail", []) for gw, x in gateways.items()}
+        if type(when) is not int or not all(isinstance(v, list) for v in listed.values()):
+            raise ValueError("no time, or a gateway's unverified_tail is not a list")
+    except (ValueError, KeyError, TypeError, AttributeError) as e:
+        raise Rejected(f"clear-tails --ingest: status.json is not a monitor status export: {e}")
+    if str(when) != a.id:
+        raise Rejected(f"clear-tails --ingest: the link stored this status as {a.id}; its time is {when}")
+    now = int(time.time()) if a.now is None else a.now
+    gone = []
+    for gw, g in sorted(state["gateways"].items()):
+        tails = [c for c in g["causes"] if c["code"] == "unverified-tail" and c["key"] in listed.get(gw, [])
+                 and c["time"] <= when]
+        g["causes"] = [c for c in g["causes"] if c not in tails]
+        gone += [(gw, c) for c in tails]
+    if not gone:
+        print(f"sigsum-monitor: the owner's status of {when} clears no standing unverified-tail; nothing changed")
+        return 0
+    state["cleared"] += [{"id": c["key"], "time": now, "reason": f"the owner's signed status of {when}",
+                          "cause": {"gateway": gw, **c}} for gw, c in gone]
+    save_state(d, state)
+    for gw, c in gone:
+        print(f"sigsum-monitor: cleared {c['key']} (gateway {gw}, raised at {c['time']}) on the owner's status of "
+              f"{when}")
+    return 0
+
+
+def ledger_tool_message(a, ledger: pathlib.Path, keys: pathlib.Path, version: int) -> tuple:
+    """`policy log-message --version`: D2's message, recomputed, and what
+    the tool printed (keyhost's v<v>.message)."""
+    printed = run_tool(a.policy_bin_path, ["log-message", "--ledger", str(ledger), "--keys-pub", str(keys),
+                                           "--version", str(version)])
+    if not re.fullmatch(r"[0-9a-f]{64}\n", printed):
+        raise Unexaminable(f"policy log-message printed {printed[:200]!r}")
+    return printed.strip(), printed
+
+
+def cmd_backfill_acks(a, d: pathlib.Path) -> int:
+    """C9's one-time state step (the custodian's): every ack without a
+    release_seq gets MIGRATED_ACK_SEQ and no tag; named in the cleared log."""
+    state = load_state(d)
+    if not (a.reason or "").strip():
+        raise Unexaminable("backfill-acks needs a non-empty --reason")
+    todo = [c for c in state["acks"] if "release_seq" not in state["releases"][c]]
+    if not todo:
+        print("sigsum-monitor: every ack holds its release_seq; nothing changed")
+        return 0
+    for c in todo:
+        state["releases"][c]["release_seq"] = MIGRATED_ACK_SEQ
+    now = int(time.time()) if a.now is None else a.now
+    state["cleared"] += [{"id": "backfill-acks", "time": now, "reason": a.reason.strip(),
+                          "backfill": {"release_seq": MIGRATED_ACK_SEQ, "releases": todo}}]
+    save_state(d, state)
+    print(f"sigsum-monitor: backfilled release_seq={MIGRATED_ACK_SEQ} into {len(todo)} ack(s): {', '.join(todo)}")
     return 0
 
 
@@ -3202,7 +3662,8 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="sigsum-monitor", description=__doc__.split("\n\n")[0])
     ap.add_argument("command", choices=["init", "enrol", "receive", "run", "status", "ack", "clear", "drop-spool",
                                         "reanchor", "migrate", "drop-capture", "spool-child", "enrol-rebuilder",
-                                        "receive-attestation", "drop-segment", "ledger", "replay"])
+                                        "receive-attestation", "drop-segment", "ledger", "replay", "backfill-acks",
+                                        "clear-tails"])
     ap.add_argument("args", nargs="*")
     ap.add_argument("--state", required=True)
     ap.add_argument("--release-keys")
@@ -3238,14 +3699,31 @@ def main(argv=None) -> int:
     ap.add_argument("--audit-verify")
     ap.add_argument("--sigsum-verify")
     ap.add_argument("--test-hook", choices=HOOKS)
+    ap.add_argument("--ingest", action="store_true")
+    ap.add_argument("--id")
+    ap.add_argument("--monitor-status")
+    ap.add_argument("--tags-base")
+    ap.add_argument("--allowed-signers")
+    ap.add_argument("--trusted-uid", type=int)
     # Intermixed: python 3.10 (the monitor host's, P8) binds `args` empty
     # to the command when an option follows it, then refuses the rest.
     a = ap.parse_intermixed_args(argv)
     d = pathlib.Path(a.state)
     want = {"init": 0, "enrol": 1, "receive": 2, "run": 0, "status": 1, "ack": 2, "clear": 1, "drop-spool": 1,
             "reanchor": 1, "migrate": 0, "drop-capture": 2, "spool-child": 0, "enrol-rebuilder": 1,
-            "receive-attestation": 3, "drop-segment": 1, "ledger": 2, "replay": 1}[a.command]
+            "receive-attestation": 3, "drop-segment": 1, "ledger": 2, "replay": 1, "backfill-acks": 0,
+            "clear-tails": 1}[a.command]
+    if a.command == "ledger" and a.ingest:
+        want = 1
     try:
+        if a.ingest and a.command not in ("ack", "ledger", "receive-attestation", "clear-tails"):
+            raise Unexaminable("--ingest goes with ack, ledger, receive-attestation and clear-tails")
+        if a.ingest != (a.id is not None):
+            raise Unexaminable("--ingest and --id go together: the ID the monitor link stored the artifact under")
+        if a.command == "clear-tails" and not (a.ingest and a.monitor_status is not None):
+            raise Unexaminable("clear-tails goes with --ingest, --id and --monitor-status")
+        if a.monitor_status is not None and a.command != "clear-tails":
+            raise Unexaminable("--monitor-status goes with clear-tails")
         if len(a.args) != want:
             raise Unexaminable(f"{a.command} takes {want} positional arguments")
         if a.command == "spool-child":
@@ -3259,6 +3737,7 @@ def main(argv=None) -> int:
         a.account_deadline = ACCOUNT_DEADLINE if a.account_deadline is None else a.account_deadline
         a.spool_deadline = SPOOL_DEADLINE if a.spool_deadline is None else a.spool_deadline
         a.ledgers = {}
+        a.trusted_uid = 0 if a.trusted_uid is None else a.trusted_uid
         if a.record and a.command != "run":
             raise Unexaminable("--record goes with run")
         if a.command == "init":
@@ -3285,7 +3764,11 @@ def main(argv=None) -> int:
                 "clear": cmd_clear, "drop-spool": cmd_drop_spool, "reanchor": cmd_reanchor, "migrate": cmd_migrate,
                 "drop-capture": cmd_drop_capture, "enrol-rebuilder": cmd_enrol_rebuilder,
                 "receive-attestation": cmd_receive_attestation, "drop-segment": cmd_drop_segment,
-                "ledger": cmd_ledger}[a.command](a, d)
+                "ledger": cmd_ledger_ingest if a.ingest else cmd_ledger,
+                "backfill-acks": cmd_backfill_acks, "clear-tails": cmd_clear_tails}[a.command](a, d)
+    except Rejected as e:
+        print(f"sigsum-monitor: {'refused: ' if a.ingest else ''}{e}", file=sys.stderr)
+        return INGEST_REFUSED if a.ingest else 2
     except Unexaminable as e:
         print(f"sigsum-monitor: {e}", file=sys.stderr)
         return 2

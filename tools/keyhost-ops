@@ -1,0 +1,820 @@
+#!/usr/bin/env python3
+"""The key host's driver (z1mn; ops automation plan C10): the owner runs it,
+or its timer does, and does only what needs a human (A0): types a policy
+diff's digest and touches the FIDO key.
+
+Usage:
+  keyhost-ops [--config FILE] release [--existing DIR --release-seq N]
+  keyhost-ops [--config FILE] floor --min-release N
+  keyhost-ops [--config FILE] sign-status
+
+No key operation is this tool's: every one is tools/keyhost-docker's
+(release, log-release, release-pub-sums, render, sign, log-bundle,
+finish-from-ledger), run from the checkout verify-tag verified
+(<verified>/<TAG>) with KOZANE_IMAGE and KOZANE_TAG_OID from its record
+(verified.env). The owner's two signatures (bundle.sig under kozane-bundle,
+status.json.sig under kozane-evidence) are `ssh-keygen -Y sign` with the
+owner's key (a FIDO touch), each checked under /etc/kozane/allowed_signers
+before it is kept. Every put packs a directory that tools/handoff.py, with
+KEYDIR's secrets (keyhost's handed_on), passes just before packing; the
+exchange is reached only through tools/xfer.py's client.
+
+The config (~/.config/kozane/keyhost.conf, written once, key=value in this
+order; ssh_keygen alone may be left out):
+  keydir                 KEYDIR
+  work                   the work directory: ledger/, peers.toml, and what
+                         this tool keeps (outside KEYDIR and the checkouts)
+  verified               verify-tag's base (~/kozane-verified)
+  exchange_host          gx10's address
+  exchange_known_hosts   a known_hosts file pinning gx10's host key
+  exchange_key           this host's exchange key (peer z1mn)
+  owner_key              the owner's FIDO key handle for ssh-keygen -Y sign
+  gateway                the gateway's name in the monitor's status
+  status_key             the monitor's status-key fingerprint (SHA256:...)
+  ssh_keygen             the ssh-keygen that signs and verifies: an absolute
+                         path (the build the owner signs tags with: macOS's
+                         /usr/bin one may lack FIDO support), or ssh-keygen
+                         or absent for the one on PATH, resolved once to an
+                         absolute path
+
+release: for each pkg-public/<commit> the exchange offers whose commit a
+verified-tags row holds and whose release/<commit>/put is absent, oldest
+tag first: get it; keyhost release into release/<commit>/made.<k>,
+log-release into logged.<k>, release-pub-sums; put release/<manifest
+sha256> of the logged hand-off; mark release/<commit>/put. Each runs from
+the checkout and image of the newest row at its commit (<verified>/<tag>,
+verified.env's KOZANE_IMAGE for the record's tag, else
+<verified>/.image-<oid>; KOZANE_TAG_OID that row's oid), never another
+tag's: a missing one refuses, naming it. A tag signed while the gateway's
+release is under way no longer holds that release back. A pkg-public at a
+commit no row holds is skipped, named on stderr. The session account
+offers pkg-public, so a commit is released only when its newest row's tag
+is above work/release/high-water (the newest tag released and put here,
+moved before the put marker; "-" for none; written once by the owner, since
+this host cannot list the exchange's releases: absent, empty or malformed
+refuses) and at or below verified.env's TAG; any other is named on stderr
+and nothing of it runs, except an offer at the mark's own tag whose logged
+hand-off is here (a run stopped before its put marker): put again and
+marked. One release per commit (the monitor refuses a second manifest at
+one commit): a final tag on an rc's released commit is not released
+again; that release stands under the newer tag. --existing DIR
+--release-seq N: an already logged
+hand-off (its release-pub must be KEYDIR's public/release-pub) is copied,
+verified by `release.py verify --release-seq N` (an older release's own
+number, not this checkout's) in the verified image with no KEYDIR path
+mounted, and put. Each of the two flags refuses without the other.
+
+floor --min-release N: the one fleet/* (more than one refuses, naming
+them); keyhost render; keyhost sign (the owner types the digest); log-bundle
+(or finish-from-ledger when the proof is in the ledger); the statement
+`kozane-bundle v1 fleet=<fleet_id> version=<v> message=<sha256 of
+v<v>.message>` and LF, printed beside the typed digest, then signed
+(touch) into bundle.sig; put bundle/<v>. Its record is work/floor.env.
+
+sign-status: the newest status/* (by its ID, which must be its signed time)
+into a private copy; the monitor's signature (kozane-monitor-status) by
+the key whose fingerprint is pinned; refused when its time is not after the
+last signed, is at or before now minus two tick periods, or at or after
+now + 5 min, or when the release_seq the gateway last accepted is no
+verified-tags row's, or a release of those rows' commits in the export is
+a `mismatch`, or none is `yes` (an rc and its release share one
+release_seq, and the export does not name which was accepted): the
+release the gateway accepted, which may be older than the newest verified
+tag while that tag's package waits for the gateway's retire; printed,
+with the matched commits, the releases there still `no` (an abandoned
+rc's stays so for good) and the unverified-tail keys the signature clears
+(any `no` or tail listed: the owner types the status's sha256 to go on,
+once for both); that same copy signed (touch); put status-sig/<time>.
+
+Step table (done-marker: resume):
+  release: keyhost release   made.<k>.done and the hand-off check: skip; else a new made.<k>
+  release: log-release       logged.<k>.done and its proof attached: skip; else a new logged.<k>
+  release: put               release/<commit>/put: skip (the exchange keeps an equal
+                             tree: a put again is a no-op)
+  floor: pending draft       draft.bin: --restart only when it equals a fresh render, else refuse
+  floor: sign                ledger height reaches the record's version: skip to log
+  floor: log-bundle          v<v>.<k>.done: skip; the proof in the ledger: finish-from-ledger
+                             into a new v<v>.<k>; else log-bundle into a new one
+  floor: bundle.sig          present and verifying: skip (present and not: refuse)
+  sign-status                status/<time>.put: skip
+
+Exits: 0 done, 1 refused (stderr names why). release and floor, which run
+docker, hold the host's docker lock (tools/oplock.py); sign-status does
+not. --config and --lock are the test seam.
+"""
+
+import argparse
+import base64
+import contextlib
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import pathlib
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+import hostspec as H  # noqa: E402
+import oplock  # noqa: E402
+import xfer  # noqa: E402
+
+
+def load(name: str):
+    """A tool of this checkout that has no .py suffix, as a module."""
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), str(ROOT / "tools" / name))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+keyhost = load("keyhost")
+verify_tag = load("verify-tag")
+
+CONFIG = "~/.config/kozane/keyhost.conf"
+CONF_KEYS = ("keydir", "work", "verified", "exchange_host", "exchange_known_hosts", "exchange_key", "owner_key",
+             "gateway", "status_key")
+XCHG_USER = "kozane-xchg"
+CONF_OPTIONAL = ("ssh_keygen",)
+SSH_KEYGEN = "ssh-keygen"
+SIGNERS = H.ALLOWED_SIGNERS
+OWNER = H.EVIDENCE_PRINCIPAL
+BUNDLE_NS = "kozane-bundle"
+EVIDENCE_NS = H.EVIDENCE_NAMESPACE
+MONITOR_NS = "kozane-monitor-status"
+MONITOR_PRINCIPAL = "kozane-monitor"
+# monitorhost's tick timer (CALENDAR_PERIODS[TIMER_CALENDAR], hourly).
+TICK = 3600
+FUTURE = 300
+STATUS_MAX = H.STATUS_MAX
+STATUS_FILES = ["status.json", "status.json.monitor-sig"]
+STATUS_ADMIT = ["status.json", "status.json.sig"]
+RELEASE_ADMIT = ["release/", "release-pub/", "release.proof", "ack.sig", "ack.allowed-signers"]
+FLOOR_KEYS = ("min_release", "version", "fleet", "typed", "state")
+HEX64 = re.compile(r"[0-9a-f]{64}")
+IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
+FINGERPRINT = re.compile(r"SHA256:[A-Za-z0-9+/]{43}")
+ENTRY = re.compile(r"(\d{10})\.bin")
+PROOF = re.compile(r"(\d{10})\.proof")
+
+
+class Refused(Exception):
+    pass
+
+
+def sha256(path: pathlib.Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def bundle_admit(v: int) -> list:
+    return [f"v{v}.message", f"v{v}.proof", f"v{v}.slot", "keys-pub/", "ledger/", "bundle.sig"]
+
+
+def bundle_statement(fleet: str, version: int, message: str) -> bytes:
+    """What the owner signs for a logged bundle (C9 reads it back)."""
+    return f"kozane-bundle v1 fleet={fleet} version={version} message={message}\n".encode()
+
+
+def conf_keys(text: str) -> tuple:
+    """The keys a keyhost.conf of this many lines carries (preflight parses by the same rule)."""
+    return CONF_KEYS + CONF_OPTIONAL if text.count("\n") > len(CONF_KEYS) else CONF_KEYS
+
+
+def read_conf(path: pathlib.Path) -> dict:
+    try:
+        text = path.read_text()
+        conf = H.parse_kv(text, conf_keys(text))
+    except (OSError, UnicodeDecodeError, ValueError) as e:
+        raise Refused(f"keyhost-ops: {path}: {e}")
+    exe = conf.get("ssh_keygen", SSH_KEYGEN)
+    if exe == SSH_KEYGEN:
+        # Resolved once, so every signature and verification runs one binary.
+        exe = shutil.which(SSH_KEYGEN)
+        if exe is None or not exe.startswith("/"):
+            raise Refused(f"keyhost-ops: {path}: no ssh_keygen and no ssh-keygen at an absolute path on PATH")
+    elif not exe.startswith("/"):
+        raise Refused(f"keyhost-ops: {path}: ssh_keygen {exe!r} is neither an absolute path nor ssh-keygen")
+    conf["ssh_keygen"] = exe
+    paths = ("keydir", "work", "verified", "exchange_known_hosts", "exchange_key", "owner_key")
+    for k in paths:
+        if not conf[k].startswith("/"):
+            raise Refused(f"keyhost-ops: {path}: {k} is not an absolute path")
+        conf[k] = pathlib.Path(conf[k])
+    kd, work, base = conf["keydir"], conf["work"], conf["verified"]
+    for a, b in ((work, kd), (kd, work), (work, base), (base, work)):
+        if a == b or b in a.parents:
+            raise Refused(f"keyhost-ops: {path}: the work directory, KEYDIR and the verified base lie apart")
+    if not H.GATEWAY_NAME.fullmatch(conf["gateway"]):
+        raise Refused(f"keyhost-ops: {path}: gateway {conf['gateway']!r} is not a gateway name")
+    if not FINGERPRINT.fullmatch(conf["status_key"]):
+        raise Refused(f"keyhost-ops: {path}: status_key is not an OpenSSH SHA256: fingerprint")
+    return conf
+
+
+def attempts(parent: pathlib.Path, stem: str) -> list:
+    """(k, dir) of parent/<stem>.<k>, by k."""
+    found = []
+    for name in os.listdir(parent) if parent.is_dir() else []:
+        m = re.fullmatch(re.escape(stem) + r"\.([1-9][0-9]{0,5})", name)
+        if m:
+            found.append((int(m[1]), parent / name))
+    return sorted(found)
+
+
+def new_attempt(parent: pathlib.Path, stem: str) -> pathlib.Path:
+    got = attempts(parent, stem)
+    return parent / f"{stem}.{got[-1][0] + 1 if got else 1}"
+
+
+def done_attempt(parent: pathlib.Path, stem: str):
+    """The newest parent/<stem>.<k> whose command exited 0 (<stem>.<k>.done)."""
+    done = [d for _, d in attempts(parent, stem) if (parent / f"{d.name}.done").is_file()]
+    return done[-1] if done else None
+
+
+def mark(path: pathlib.Path, text: str = ""):
+    verify_tag.write_atomic(path, text)
+
+
+class Ops:
+    def __init__(self, conf: dict, env: dict, client, *, signers=SIGNERS, now=time.time, ask=input, docker=None):
+        self.conf, self.env, self.client = conf, env, client
+        self.kd, self.work, self.ssh_keygen = conf["keydir"], conf["work"], conf["ssh_keygen"]
+        self.signers, self.now, self.ask = pathlib.Path(signers), now, ask
+        self.docker = docker or self.run_docker
+        for k in ("TAG", "KOZANE_TAG_OID", "COMMIT", "RELEASE_SEQ"):
+            if k not in env:
+                raise Refused(f"keyhost-ops: {conf['verified']}/verified.env names no {k}; run verify-tag first")
+        # The pair the key operations run from: the record's tag's, or the
+        # row release runs a package from (pair_for).
+        self.checkout = conf["verified"] / env["TAG"]
+        self.pinned_image, self.tag_oid = env.get("KOZANE_IMAGE"), env["KOZANE_TAG_OID"]
+
+    # ------------------------------------------------------------ the tools
+
+    def image(self) -> str:
+        if self.pinned_image is None:
+            raise Refused(f"keyhost-ops: {self.conf['verified']}/verified.env names no KOZANE_IMAGE; run "
+                          f"verify-tag --build")
+        return self.pinned_image
+
+    def run_docker(self, argv: list, capture: bool = False) -> bytes:
+        env = {**os.environ, "KOZANE_IMAGE": self.image(), "KOZANE_TAG_OID": self.tag_oid}
+        try:
+            r = subprocess.run([str(x) for x in argv], cwd=self.work, env=env,
+                               stdout=subprocess.PIPE if capture else None)
+        except OSError as e:
+            raise Refused(f"keyhost-ops: {argv[0]}: {e}")
+        if r.returncode != 0:
+            raise Refused(f"keyhost-ops: {pathlib.Path(str(argv[0])).name} {argv[1]} exited {r.returncode}")
+        return r.stdout or b""
+
+    def keydocker(self, cmd: str, *args, capture: bool = False) -> bytes:
+        self.image()
+        return self.docker([self.checkout / "tools/keyhost-docker", cmd, self.kd, *args], capture=capture)
+
+    def handed_on(self, out: pathlib.Path, admit: list):
+        try:
+            keyhost.handed_on(out, self.kd, self.kd / "sigsum-submit.toml", admit)
+        except keyhost.Refused as e:
+            raise Refused(f"keyhost-ops: {out} fails the hand-off check:\n{e}")
+
+    def put(self, kind: str, ident: str, src: pathlib.Path, admit: list):
+        # Just before packing: what is packed is what was checked.
+        self.handed_on(src, admit)
+        answer = self.client.put(kind, ident, src)
+        print(f"keyhost-ops: put {kind}/{ident}: {answer}")
+
+    def fetch(self, kind: str, ident: str, dest: pathlib.Path) -> pathlib.Path:
+        """kind/ident into dest, renamed there only once complete."""
+        if dest.is_dir() and not dest.is_symlink():
+            return dest
+        part = dest.with_name(dest.name + ".part")
+        if os.path.lexists(part):
+            shutil.rmtree(part)
+        dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.client.get(kind, ident, part)
+        os.rename(part, dest)
+        return dest
+
+    def owner_verifies(self, data: bytes, sig: pathlib.Path, ns: str) -> bool:
+        try:
+            r = subprocess.run([self.ssh_keygen, "-Y", "verify", "-f", str(self.signers), "-I", OWNER, "-n", ns,
+                                "-s", str(sig)], input=data, capture_output=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise Refused(f"keyhost-ops: ssh-keygen: {e}")
+        if r.returncode < 0:
+            # It examined nothing: never a reason to remove a signature.
+            raise Refused(f"keyhost-ops: ssh-keygen -Y verify under {ns} ended by signal {-r.returncode}; nothing "
+                          f"changed, try again")
+        return r.returncode == 0
+
+    def owner_sign(self, data: bytes, ns: str, dest: pathlib.Path):
+        """The owner's signature over `data` (a touch) into dest, kept only
+        once it verifies under allowed_signers."""
+        with tempfile.TemporaryDirectory(dir=self.work, prefix=".sign-") as t:
+            f = pathlib.Path(t) / "data"
+            f.write_bytes(data)
+            r = subprocess.run([self.ssh_keygen, "-Y", "sign", "-f", str(self.conf["owner_key"]), "-n", ns, str(f)])
+            sig = pathlib.Path(t) / "data.sig"
+            if r.returncode != 0 or not sig.is_file():
+                raise Refused(f"keyhost-ops: ssh-keygen -Y sign under {ns} exited {r.returncode}; nothing signed")
+            if not self.owner_verifies(data, sig, ns):
+                raise Refused(f"keyhost-ops: the signature does not verify for {OWNER} under {ns} in {self.signers}")
+            os.replace(sig, dest)
+
+    # ------------------------------------------------------------ release
+
+    def pair_for(self, commit: str, rows: list) -> tuple:
+        """The checkout, image and tag oid keyhost release runs from for
+        `commit`: those of the newest verified-tags row at `commit` (rebuild-
+        ops' x_for), its image verified.env's KOZANE_IMAGE for the record's
+        tag, else <verified>/.image-<oid>. Both from that one row: a missing
+        one refuses, naming it, and no other tag's is taken."""
+        base = self.conf["verified"]
+        tag, oid = max((r for r in rows if r[2] == commit), key=lambda r: verify_tag.order(r[0]))[:2]
+        if tag == self.env["TAG"]:
+            image = self.env.get("KOZANE_IMAGE")
+            if image is None:
+                raise Refused(f"keyhost-ops: {base}/verified.env names no KOZANE_IMAGE; run verify-tag --build")
+        else:
+            try:
+                image = verify_tag.read_record(base / f".image-{oid}").strip()
+            except (OSError, ValueError, UnicodeDecodeError) as e:
+                raise Refused(f"keyhost-ops: {base}/.image-{oid}: {e}")
+        checkout = base / tag
+        if not IMAGE_ID.fullmatch(image) or checkout.is_symlink() or not checkout.is_dir():
+            raise Refused(f"keyhost-ops: pkg-public/{commit} is {tag}'s, whose checkout {checkout} or image "
+                          f"({base}/.image-{oid}: {image or 'none'}) is missing; `verify-tag --build` makes them. "
+                          "Nothing of another tag is used")
+        return checkout, image, oid
+
+    def release(self):
+        """Each pkg-public/<commit> the exchange offers whose commit a
+        verified-tags row holds and whose release is not yet put
+        (release/<commit>/put), oldest tag first, from that row's checkout
+        and image: X's package is released while verified.env already
+        names Y, but only above the high-water mark (high_water) and at or
+        below verified.env's tag. A pkg-public at a commit no row holds,
+        or outside those bounds, is skipped, named on stderr; one at the
+        mark's own tag with its logged hand-off here is put again."""
+        try:
+            rows = verify_tag.read_rows(self.conf["verified"])
+        except (OSError, ValueError) as e:
+            raise Refused(f"keyhost-ops: {self.conf['verified']}/verified-tags: {e}")
+        offered = self.client.list("pkg-public")
+        verified = {r[2] for r in rows}
+        for c in sorted(c for c in offered if c not in verified):
+            # Never released, and no reason to hold back the verified ones.
+            print(f"keyhost-ops: pkg-public/{c} is at a commit no row of {self.conf['verified']}/verified-tags "
+                  f"holds; skipped (`exchange prune pkg-public {c}` on gx10)", file=sys.stderr)
+        todo = [c for c in offered if c in verified and not (self.work / "release" / c / "put").is_file()]
+        high = self.high_water()
+        if not todo:
+            print("keyhost-ops: release: every pkg-public offered is released and put")
+            return
+        order = verify_tag.order
+        newest = {c: max((r[0] for r in rows if r[2] == c), key=order) for c in todo}
+        for commit in sorted(todo, key=lambda c: order(newest[c])):
+            tag = newest[commit]
+            # The session account offers pkg-public: an older verified
+            # commit would have the release keys sign, and Sigsum log, a
+            # superseded release. Nothing of it is started.
+            if high != "-" and order(tag) <= order(high):
+                # At the mark itself (never below it) with its logged hand-
+                # off here: a run stopped between the mark's move and the
+                # put marker. The same tree is put again (the exchange keeps
+                # an equal one) and marked; nothing is signed or logged.
+                logged = self.logged(commit) if tag == high else None
+                if logged is not None:
+                    self.put("release", sha256(logged / "release/manifest"), logged, RELEASE_ADMIT)
+                    mark(self.work / "release" / commit / "put")
+                    print(f"keyhost-ops: pkg-public/{commit} is {tag}'s, the high-water mark's, and its logged release "
+                          "had no put marker: put again and marked put; nothing signed or logged")
+                    continue
+                print(f"keyhost-ops: pkg-public/{commit} is {tag}'s, at or below {self.work}/release/high-water "
+                      f"({high}); not released", file=sys.stderr)
+                continue
+            if order(tag) > order(self.env["TAG"]):
+                print(f"keyhost-ops: pkg-public/{commit} is {tag}'s, newer than verified.env's {self.env['TAG']}; "
+                      "not released until verify-tag records it", file=sys.stderr)
+                continue
+            self.checkout, self.pinned_image, self.tag_oid = self.pair_for(commit, rows)
+            self.release_one(commit, tag)
+
+    def high_water(self) -> str:
+        """The newest tag whose release this host put (work/release/high-
+        water; "-" for none): an offer at or below it is never released.
+        Never seeded here: this host reads no release from the exchange
+        (xfer.READS), so what was released before this tool (by hand) is the
+        owner's to write once (deploy.md 14.7). A guess below verified.env's
+        tag held a pending package back for good; a lower one would release
+        a hand-made release again. Absent, empty or malformed: refused."""
+        path = self.work / "release" / "high-water"
+        if not os.path.lexists(path):
+            raise Refused(f"keyhost-ops: {path} is absent: this host cannot list the exchange's releases, so what "
+                          "was released before it is not known here; write tag=<the newest tag released by hand> "
+                          "into it, or tag=- when none was (deploy.md 14.7). Nothing released")
+        try:
+            tag = H.parse_kv(verify_tag.read_record(path), ("tag",))["tag"]
+            if tag != "-" and verify_tag.order(tag) is None:
+                raise ValueError(f"tag {tag!r} is not vX.Y.Z or vX.Y.Z-rc.N")
+        except (OSError, ValueError, UnicodeDecodeError) as e:
+            raise Refused(f"keyhost-ops: {path}: {e}; nothing released")
+        return tag
+
+    def logged(self, commit: str):
+        """release/<commit>'s newest logged hand-off with its proof
+        attached, or None."""
+        logged = done_attempt(self.work / "release" / commit, "logged")
+        return logged if logged is not None and (logged / "release/manifest.sigsum-proof").is_file() else None
+
+    def release_one(self, commit: str, tag: str):
+        top = self.work / "release" / commit
+        top.mkdir(mode=0o700, parents=True, exist_ok=True)
+        pkg = self.fetch("pkg-public", commit, top / "pkg")
+        try:
+            named = (pkg / "commit").read_text()
+        except (OSError, UnicodeDecodeError) as e:
+            raise Refused(f"keyhost-ops: {pkg}/commit: {e}")
+        if named != commit + "\n":
+            raise Refused(f"keyhost-ops: pkg-public/{commit} names commit {named.strip()!r}, not the verified "
+                          f"{commit}")
+        made = done_attempt(top, "made")
+        if made is None:
+            made = new_attempt(top, "made")
+            self.keydocker("release", "--pkg", pkg, "--out", made)
+            mark(top / f"{made.name}.done")
+        self.handed_on(made, ["release/"])
+        logged = done_attempt(top, "logged")
+        if logged is None or not (logged / "release/manifest.sigsum-proof").is_file():
+            # A failed phase starts again with a new --out (keyhost:658).
+            logged = new_attempt(top, "logged")
+            self.keydocker("log-release", "--release", made / "release", "--out", logged)
+            mark(top / f"{logged.name}.done")
+        self.keydocker("release-pub-sums")
+        self.put("release", sha256(logged / "release/manifest"), logged, RELEASE_ADMIT)
+        # Before the put marker: the mark is never behind a put.
+        mark(self.work / "release" / "high-water", f"tag={tag}\n")
+        mark(top / "put")
+
+    def release_existing(self, given: pathlib.Path, seq: str):
+        if not re.fullmatch(r"0|[1-9][0-9]{0,8}", seq):
+            raise Refused(f"keyhost-ops: --release-seq {seq!r} is not a release number")
+        given = given.resolve()
+        if not given.is_dir():
+            raise Refused(f"keyhost-ops: --existing {given} is not a directory")
+        for a, b in ((given, self.kd), (self.kd, given)):
+            if a == b or b in a.parents:
+                raise Refused(f"keyhost-ops: --existing {given} and KEYDIR lie apart")
+        pub = self.kd / "public/release-pub"
+        with tempfile.TemporaryDirectory(dir=self.work, prefix=".existing-") as t:
+            copy = pathlib.Path(t) / "r"
+            # The bytes verified are the bytes put.
+            shutil.copytree(given, copy, symlinks=True)
+            names = sorted(os.listdir(copy / "release-pub")) if (copy / "release-pub").is_dir() else None
+            if names != sorted(os.listdir(pub)) or any((copy / "release-pub" / n).read_bytes() != (pub / n).read_bytes()
+                                                       for n in names):
+                raise Refused(f"keyhost-ops: {given}/release-pub is not KEYDIR's public/release-pub")
+            if "," in str(copy) or "\n" in str(copy):
+                raise Refused(f"keyhost-ops: {copy} holds a comma or a newline; docker's --mount cannot take it")
+            # Offline, nothing of KEYDIR mounted: the checkout, its tools'
+            # volume and the copy, each read-only.
+            self.docker(["docker", "run", "--rm", "--network", "none", "--cap-drop", "ALL", "--security-opt",
+                         "no-new-privileges", "-w", "/work",
+                         "--mount", f"type=bind,src={self.checkout},dst=/work,readonly",
+                         "--mount", f"type=volume,src=kozane-tools-{self.env['KOZANE_TAG_OID']},dst=/work/build,readonly",
+                         "--mount", f"type=bind,src={copy},dst=/release,readonly",
+                         self.image(), "python3", "-B", "/work/tools/release.py", "verify",
+                         "--pub", "/release/release-pub", "--release", "/release/release", "--release-seq", seq])
+            self.put("release", sha256(copy / "release/manifest"), copy, RELEASE_ADMIT)
+
+    # ------------------------------------------------------------ floor
+
+    def ledger_state(self) -> tuple:
+        """(height, attached versions) from the ledger's file names: the
+        resume guide; keyhost's own checks decide."""
+        ledger = self.work / "ledger"
+        try:
+            entries = [ENTRY.fullmatch(n) for n in os.listdir(ledger / "entries")]
+            proofs = [PROOF.fullmatch(n) for n in os.listdir(ledger / "proofs")] \
+                if (ledger / "proofs").is_dir() else []
+        except OSError as e:
+            raise Refused(f"keyhost-ops: {ledger}: {e}; keyhost genesis makes the ledger")
+        versions = sorted(int(m[1]) for m in entries if m)
+        if not versions or versions != list(range(len(versions))) or len(versions) != len(entries):
+            raise Refused(f"keyhost-ops: {ledger}/entries is not versions 0..n")
+        return versions[-1], {int(m[1]) for m in proofs if m}
+
+    def read_floor(self):
+        path = self.work / "floor.env"
+        if not path.exists():
+            return None
+        try:
+            rec = H.parse_kv(path.read_text(), FLOOR_KEYS)
+        except (OSError, ValueError) as e:
+            raise Refused(f"keyhost-ops: {path}: {e}")
+        return rec
+
+    def write_floor(self, rec: dict):
+        mark(self.work / "floor.env", H.render_kv(rec))
+
+    def fleet(self) -> tuple:
+        ids = self.client.list("fleet")
+        if len(ids) != 1:
+            raise Refused(f"keyhost-ops: the exchange holds {len(ids)} fleet IDs, not one: {' '.join(ids) or '-'}; "
+                          f"prune all but the gateway's own")
+        fid = ids[0]
+        d = self.fetch("fleet", fid, self.work / "fleet" / fid)
+        if sorted(os.listdir(d)) != ["fleet.toml"]:
+            raise Refused(f"keyhost-ops: fleet/{fid} holds {sorted(os.listdir(d))}, not fleet.toml alone")
+        if sha256(d / "fleet.toml") != fid:
+            raise Refused(f"keyhost-ops: fleet/{fid}'s fleet.toml has sha256 {sha256(d / 'fleet.toml')}")
+        return fid, d / "fleet.toml"
+
+    def floor(self, n: str):
+        if not re.fullmatch(r"0|[1-9][0-9]{0,8}", n):
+            raise Refused(f"keyhost-ops: --min-release {n!r} is not a release number")
+        height, attached = self.ledger_state()
+        rec = self.read_floor()
+        if rec and rec["state"] == "put" and rec["min_release"] != n:
+            rec = None
+        if rec and rec["min_release"] != n:
+            raise Refused(f"keyhost-ops: the floor to {rec['min_release']} (version {rec['version']}) is under way; "
+                          f"finish it with floor --min-release {rec['min_release']}")
+        if rec is None:
+            if height not in attached:
+                raise Refused(f"keyhost-ops: ledger version {height} is signed but not logged, and this tool did not "
+                              f"sign it; log it with keyhost log-bundle first")
+            rec = {"min_release": n, "version": str(height + 1), "fleet": "-", "typed": "-", "state": "started"}
+            self.write_floor(rec)
+        v = int(rec["version"])
+        if rec["state"] == "put":
+            print(f"keyhost-ops: the floor to {n} is bundle/{v}, put already")
+            return
+        if height < v:
+            self.sign(rec, n, height, v)
+        out = done_attempt(self.work / "bundle", f"v{v}")
+        if out is None:
+            out = new_attempt(self.work / "bundle", f"v{v}")
+            out.parent.mkdir(mode=0o700, exist_ok=True)
+            ledger = self.work / "ledger"
+            if v in self.ledger_state()[1]:
+                # Logged and attached by a run that stopped before its --out
+                # was complete: nothing is logged again.
+                self.keydocker("finish-from-ledger", "--ledger", ledger, "--version", str(v), "--out", out)
+            else:
+                self.keydocker("log-bundle", "--ledger", ledger, "--version", str(v), "--out", out)
+            mark(out.parent / f"{out.name}.done")
+        sig = out / "bundle.sig"
+        statement = bundle_statement(keyhost.fleet_id(self.kd), v, sha256(out / f"v{v}.message"))
+        if sig.exists():
+            if not self.owner_verifies(statement, sig, BUNDLE_NS):
+                raise Refused(f"keyhost-ops: {sig} does not verify over this bundle's statement; remove it to sign "
+                              f"again")
+        else:
+            print(f"keyhost-ops: the statement to sign under {BUNDLE_NS}: {statement.decode().strip()}")
+            print(f"keyhost-ops: the policy diff you approved: {rec['typed']}")
+            print("keyhost-ops: touch the key to sign it")
+            self.owner_sign(statement, BUNDLE_NS, sig)
+        self.put("bundle", str(v), out, bundle_admit(v))
+        rec["state"] = "put"
+        self.write_floor(rec)
+
+    def sign(self, rec: dict, n: str, height: int, v: int):
+        if height != v - 1:
+            raise Refused(f"keyhost-ops: the ledger is at version {height}; the floor signs version {v}")
+        fid, fleet = self.fleet()
+        rec["fleet"] = fid
+        self.write_floor(rec)
+        fresh = self.work / f".render-v{v}.bin"
+        fresh.unlink(missing_ok=True)
+        self.keydocker("render", "--work", self.work, "--peers", self.work / "peers.toml", "--fleet", fleet,
+                       "--min-release", n, "--out", fresh)
+        print(f"keyhost-ops: fleet/{fid} (fleet.toml's sha256)")
+        pending = self.work / "draft.bin"
+        if pending.exists():
+            if sha256(pending) != sha256(fresh):
+                raise Refused(f"keyhost-ops: {pending} is a pending draft that differs from this render; nothing "
+                              f"is restarted")
+            self.keydocker("sign", "--work", self.work, "--draft", fresh, "--restart")
+        else:
+            self.keydocker("sign", "--work", self.work, "--draft", fresh)
+        fresh.unlink()
+        typed = self.ask("keyhost-ops: type the diff_sha256 above to approve it: ").strip()
+        if not HEX64.fullmatch(typed):
+            raise Refused(f"keyhost-ops: {typed!r} is not 64 lowercase hex digits; nothing is approved")
+        rec["typed"] = typed
+        self.write_floor(rec)
+        self.keydocker("sign", "--work", self.work, "--diff-sha256", typed)
+        if self.ledger_state()[0] != v:
+            raise Refused(f"keyhost-ops: keyhost sign left the ledger short of version {v}")
+
+    # ------------------------------------------------------------ sign-status
+
+    def monitor_problem(self, data: bytes, armored: bytes):
+        """Why `armored` is not the pinned monitor key's signature over
+        `data` under MONITOR_NS, or None."""
+        text = armored.decode("ascii", errors="replace").strip().splitlines()
+        if len(text) < 3 or text[0] != "-----BEGIN SSH SIGNATURE-----" or text[-1] != "-----END SSH SIGNATURE-----":
+            return "no SSH signature"
+        try:
+            blob = base64.b64decode("".join(text[1:-1]), validate=True)
+            if blob[:6] != b"SSHSIG":
+                return "no SSHSIG blob"
+            (size,) = struct.unpack(">I", blob[10:14])
+            pub = blob[14:14 + size]
+            (tsize,) = struct.unpack(">I", pub[:4])
+            keytype = pub[4:4 + tsize].decode("ascii")
+        except (ValueError, struct.error, UnicodeDecodeError):
+            return "a malformed SSH signature"
+        if len(pub) != size or not re.fullmatch(r"[a-z0-9@.-]{1,64}", keytype):
+            return "a malformed SSH signature"
+        if H.ssh_fingerprint(pub) != self.conf["status_key"]:
+            return f"signed by {H.ssh_fingerprint(pub)}, not the pinned {self.conf['status_key']}"
+        with tempfile.TemporaryDirectory(dir=self.work, prefix=".monitor-") as t:
+            t = pathlib.Path(t)
+            (t / "signers").write_text(f'{MONITOR_PRINCIPAL} namespaces="{MONITOR_NS}" {keytype} '
+                                       f'{base64.b64encode(pub).decode()}\n')
+            (t / "sig").write_bytes(armored)
+            try:
+                r = subprocess.run([self.ssh_keygen, "-Y", "verify", "-f", str(t / "signers"), "-I", MONITOR_PRINCIPAL,
+                                    "-n", MONITOR_NS, "-s", str(t / "sig")], input=data, capture_output=True, timeout=60)
+            except (OSError, subprocess.TimeoutExpired) as e:
+                raise Refused(f"keyhost-ops: ssh-keygen: {e}; nothing signed, try again")
+        if r.returncode < 0:
+            # It examined nothing: no verdict on the monitor's signature.
+            raise Refused(f"keyhost-ops: ssh-keygen -Y verify under {MONITOR_NS} ended by signal {-r.returncode}; "
+                          "nothing signed, try again")
+        return None if r.returncode == 0 else "the signature does not verify over status.json"
+
+    def sign_status(self):
+        ids = self.client.list("status")
+        if not ids:
+            raise Refused("keyhost-ops: the exchange holds no status")
+        t = max(ids, key=int)
+        top = self.work / "status"
+        top.mkdir(mode=0o700, exist_ok=True)
+        if (top / f"{t}.put").is_file():
+            print(f"keyhost-ops: status {t} is signed and put already")
+            return
+        out = top / t
+        if not out.is_dir():
+            data = self.checked_status(t, top)
+            part = top / f"{t}.part"
+            if os.path.lexists(part):
+                shutil.rmtree(part)
+            part.mkdir(mode=0o700)
+            (part / "status.json").write_bytes(data)
+            print("keyhost-ops: touch the key to sign this status under " + EVIDENCE_NS)
+            self.owner_sign(data, EVIDENCE_NS, part / "status.json.sig")
+            os.rename(part, out)
+        elif not self.owner_verifies((out / "status.json").read_bytes(), out / "status.json.sig", EVIDENCE_NS):
+            raise Refused(f"keyhost-ops: {out} holds a status signature that does not verify; remove it to sign again")
+        self.put("status-sig", t, out, STATUS_ADMIT)
+        mark(top / f"{t}.put")
+        last = self.last_signed()
+        if last is None or int(t) > last:
+            mark(self.work / "status-signed", f"time={t}\n")
+
+    def last_signed(self):
+        try:
+            return H.read_seen(self.work / "status-signed", "keyhost-ops")
+        except H.GateError as e:
+            raise Refused(str(e))
+
+    def checked_status(self, t: str, top: pathlib.Path) -> bytes:
+        """status/<t>'s status.json, once every sign-status check passes,
+        from the one private copy."""
+        got = top / f"{t}.get"
+        if os.path.lexists(got):
+            shutil.rmtree(got)
+        self.client.get("status", t, got)
+        try:
+            if sorted(os.listdir(got)) != STATUS_FILES:
+                raise Refused(f"keyhost-ops: status/{t} holds {sorted(os.listdir(got))}, not {STATUS_FILES}")
+            data, armored = ((got / n).read_bytes() for n in STATUS_FILES)
+        finally:
+            shutil.rmtree(got)
+        if len(data) > STATUS_MAX or len(armored) > STATUS_MAX:
+            raise Refused(f"keyhost-ops: status/{t} is larger than {STATUS_MAX} bytes")
+        problem = self.monitor_problem(data, armored)
+        if problem:
+            raise Refused(f"keyhost-ops: status/{t} is not the monitor's: {problem}")
+        gw = self.conf["gateway"]
+        try:
+            rows = verify_tag.read_rows(self.conf["verified"])
+        except (OSError, ValueError) as e:
+            raise Refused(f"keyhost-ops: {self.conf['verified']}/verified-tags: {e}")
+        try:
+            export = json.loads(data)
+            when = export["time"]
+            last = export["gateways"][gw]["last_accepted"] if gw in export["gateways"] else None
+            if type(when) is not int or (last is not None and type(last.get("version")) is not int):
+                raise ValueError("time or version is not a number")
+            seq = last.get("release_seq") if last is not None and type(last.get("release_seq")) is int else None
+            # The release the gateway accepted: its verified-tags rows (an rc
+            # and its release share one release_seq).
+            commits = sorted({c for _, _, c, s in rows if s == seq})
+            # The export cannot name the release accepted: each release of
+            # those commits is judged.
+            matches = [(r.get("commit"), r.get("match"), k) for k, r in sorted(export["releases"].items())
+                       if r.get("commit") in commits]
+            if any(m not in ("yes", "no", "mismatch") for _, m, _ in matches):
+                raise ValueError("a release's match is not yes, no or mismatch")
+        except (ValueError, KeyError, TypeError, AttributeError) as e:
+            raise Refused(f"keyhost-ops: status/{t} is not a monitor status export: {e}")
+        if str(when) != t:
+            raise Refused(f"keyhost-ops: status/{t} is signed at {when}, not at its ID")
+        now, signed = int(self.now()), self.last_signed()
+        if signed is not None and when <= signed:
+            raise Refused(f"keyhost-ops: status/{t} is not newer than the last signed status ({signed})")
+        if when <= now - 2 * TICK:
+            raise Refused(f"keyhost-ops: status/{t} is two tick periods old or older (now {now})")
+        if when >= now + FUTURE:
+            raise Refused(f"keyhost-ops: status/{t} is {FUTURE} s or more ahead of this clock (now {now})")
+        if last is None or not commits:
+            raise Refused(f"keyhost-ops: status/{t} does not show a verified release accepted by {gw} (release_seq "
+                          f"{'none' if last is None else seq}, no row of {self.conf['verified']}/verified-tags); wait "
+                          "for its upgrade")
+        disputed = sorted({c for c, m, _ in matches if m == "mismatch"})
+        if disputed:
+            raise Refused(f"keyhost-ops: status/{t} holds a standing rebuild mismatch for commit "
+                          f"{' and '.join(disputed)} at the accepted release_seq {seq}; nothing signed")
+        if not any(m == "yes" for _, m, _ in matches):
+            raise Refused(f"keyhost-ops: status/{t} counts no rebuild match for commit {' or '.join(commits)} "
+                          f"({', '.join(f'{c} {m}' for c, m, _ in matches) or 'no ack'}); wait for the attestation")
+        print(f"keyhost-ops: gateway {gw} time {when} sha256 {hashlib.sha256(data).hexdigest()} release_seq {seq} "
+              f"match yes last accepted version {last['version']}")
+        print(f"keyhost-ops: rebuild match yes for commit {', '.join(sorted({c for c, m, _ in matches if m == 'yes'}))}")
+        # An rc abandoned at the accepted release_seq stays acked and `no`
+        # for good: the owner passes it, as the tails, by typing.
+        unmatched = [f"{k} (commit {c})" for c, m, k in matches if m == "no"]
+        print(f"keyhost-ops: releases at release_seq {seq} with no counted rebuild match: "
+              f"{', '.join(unmatched) or 'none'}")
+        # A0 H2: the monitor clears exactly these on this signature.
+        tails = [str(k) for _, x in sorted(export["gateways"].items()) if isinstance(x, dict)
+                 for k in (x.get("unverified_tail") or [])]
+        print(f"keyhost-ops: signing clears the monitor's unverified-tail (restarts): {', '.join(tails) or 'none'}")
+        if tails or unmatched:
+            # One touch clears the tails on every gateway and passes the
+            # unmatched releases: a typed approval, as the floor's diff
+            # digest is; one covers both lists.
+            typed = self.ask("keyhost-ops: type this status's sha256 above to go on past both lists: ").strip()
+            if typed != hashlib.sha256(data).hexdigest():
+                raise Refused(f"keyhost-ops: {typed!r} is not status/{t}'s sha256; nothing signed")
+        return data
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="keyhost-ops", description=__doc__.split("\n\n")[0], allow_abbrev=False)
+    ap.add_argument("--config", default=os.path.expanduser(CONFIG), help=argparse.SUPPRESS)
+    ap.add_argument("--lock", help=argparse.SUPPRESS)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("release")
+    r.add_argument("--existing")
+    r.add_argument("--release-seq")
+    f = sub.add_parser("floor")
+    f.add_argument("--min-release", required=True)
+    sub.add_parser("sign-status")
+    a = ap.parse_args(argv)
+    if a.cmd == "release" and (a.existing is None) != (a.release_seq is None):
+        print("keyhost-ops: refused: release --existing DIR and --release-seq N go together", file=sys.stderr)
+        return 1
+    pre = subprocess.run([sys.executable, "-I", str(ROOT / "tools/preflight"), "keyhost"])
+    if pre.returncode != 0:
+        print("keyhost-ops: refused: preflight keyhost names what is missing", file=sys.stderr)
+        return 1
+    try:
+        conf = read_conf(pathlib.Path(a.config))
+        # Only release and floor run docker; sign-status must not wait on a build.
+        held = oplock.held if a.cmd in ("release", "floor") else lambda *_: contextlib.nullcontext()
+        with held(pathlib.Path(a.lock) if a.lock else oplock.default_path(), f"keyhost-ops {a.cmd}"):
+            client = xfer.client(conf["exchange_host"], XCHG_USER, conf["exchange_known_hosts"], conf["exchange_key"])
+            ops = Ops(conf, verify_tag.read_env(conf["verified"]), client)
+            if a.cmd == "release" and a.existing:
+                ops.release_existing(pathlib.Path(a.existing), a.release_seq)
+            elif a.cmd == "release":
+                ops.release()
+            elif a.cmd == "floor":
+                ops.floor(a.min_release)
+            else:
+                ops.sign_status()
+    except (Refused, oplock.Busy, xfer.Refused, keyhost.Refused) as e:
+        print(e, file=sys.stderr)
+        return 1
+    except (OSError, ValueError) as e:
+        print(f"keyhost-ops: refused: {type(e).__name__}: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

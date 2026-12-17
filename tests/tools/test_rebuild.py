@@ -19,8 +19,10 @@ accepted (F53, T60); each member of the identity set differing refuses
 (F85); each container's `docker inspect` against its own allowed set, the
 allowed shapes accepted (S69, S43, S50), and a read-write source refused
 before anything starts; the seams refused with the shipped build; init;
-verify's refusals; `--descriptor-only` gives package's descriptor with no
-secrets present (F44); what the build container wrote is read only as data
+verify's refusals; verify --authentic exits 3 for an authentic mismatch or
+ct=fail of the manifest, 1 for anything not authentic or not that
+manifest's; `--descriptor-only` gives package's descriptor with no secrets
+present (F44); what the build container wrote is read only as data
 (a link, a FIFO or a file past the bound is absent, review 1 S6); docker,
 git or openssl failing, or a container exiting non-zero, is a refusal that
 names it and leaves no attestation, container or volume; each input guard
@@ -842,6 +844,32 @@ def verify_cases(fx: Fixture, allow: dict, rel: pathlib.Path) -> list:
     rc, text = fx.verify(other)
     out.append(("verify allow: without --manifest that attestation verifies under the rebuilder's key",
                 rc == 0 and "a match with CT pass" in text, text))
+
+    # --authentic (rebuild-ops): an authentic attestation of the manifest
+    # that is not a counted match exits 3; anything not authentic stays 1.
+    auth = ("--manifest", rel / "manifest", "--authentic")
+    mismatch = resign(fx, fx.d / "auth-mismatch", data.replace(b"result=match\n", b"result=mismatch:loader_img_sha256\n"))
+    ct_fail = resign(fx, fx.d / "auth-ct-fail", data.replace(b"ct=pass\n", b"ct=fail\n"))
+    rc, text = fx.verify(mismatch, *auth)
+    out.append(("verify --authentic: an authentic mismatch of the manifest exits 3",
+                b"result=match\n" in data and rc == 3 and "not a counted match" in text, f"{rc} {text}"))
+    rc, text = fx.verify(mismatch, "--manifest", rel / "manifest")
+    out.append(("verify deny: without --authentic that mismatch still exits 1", rc == 1, f"{rc} {text}"))
+    rc, text = fx.verify(ct_fail, *auth)
+    out.append(("verify --authentic: an authentic match with ct=fail exits 3",
+                b"ct=pass\n" in data and rc == 3 and "ct=fail" in text, f"{rc} {text}"))
+    rc, text = fx.verify(allow["work"], *auth)
+    out.append(("verify --authentic allow: the match with CT pass exits 0", rc == 0 and "a match with CT pass" in text,
+                f"{rc} {text}"))
+    rc, text = fx.verify(bad, *auth)
+    out.append(("verify --authentic deny: a signature with one byte changed exits 1",
+                rc == 1 and "does not verify" in text, f"{rc} {text}"))
+    rc, text = fx.verify(other, *auth)
+    out.append(("verify --authentic deny: an attestation of another commit than the manifest's exits 1",
+                rc == 1 and "is not" in text, f"{rc} {text}"))
+    rc, text = fx.verify(mismatch, "--authentic")
+    out.append(("verify --authentic deny: without --manifest it refuses (exit 1)",
+                rc == 1 and "--authentic needs --manifest" in text, f"{rc} {text}"))
     return out
 
 

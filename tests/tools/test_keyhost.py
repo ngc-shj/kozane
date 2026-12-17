@@ -216,7 +216,7 @@ def world_cases(w: World) -> list:
     # directory holding only what the submit phase's container shows.
     phased_ledger, phased_release = d / "ledger-phased", d / "rel-phased"
     shutil.copytree(w.ledger, phased_ledger)
-    for name in ("ledger-changed", "ledger-late", "ledger-pin", "ledger-attached"):
+    for name in ("ledger-changed", "ledger-late", "ledger-pin", "ledger-attached", "ledger-unattached"):
         shutil.copytree(w.ledger, d / name)
     for name in ("rel-phased", "rel-early", "rel-leak2", "rel-changed", "rel-retry", "rel-late", "rel-swap",
                  "rel-carried", "rel-again", "rel-named"):
@@ -480,6 +480,53 @@ def world_cases(w: World) -> list:
                        "--phase", "check", env=w.env())
     out.append(("deny: log-bundle's check phase with a policy build not pinned to the roster, before anything is "
                 "logged", rc == 1 and "(D6)" in text and not (d / "bp-pin/v0.proof").exists(), text))
+
+    # finish-from-ledger (M11 C10): version 0 logged and attached to
+    # w.ledger above, its --out made again from the ledger alone. A
+    # sigsum-submit that counts its calls: any call is a leaf.
+    counting = d / "counting-submit"
+    counting.write_text(f"#!/bin/sh\necho called >> {d / 'submit-calls'}\nexit 3\n")
+    counting.chmod(0o755)
+    before = snapshot(w.ledger)
+
+    def finish(ledger, o, *extra):
+        return keyhost("finish-from-ledger", w.kd, "--ledger", ledger, "--version", "0", "--out", o, *extra, *w.seams,
+                       env=dict(w.env(), KOZANE_SIGSUM_SUBMIT=str(counting)))
+
+    rc, text = finish(w.ledger, d / "ffl")
+    o = d / "ffl"
+    ok = rc == 0 and sorted(p.name for p in o.iterdir()) == ["keys-pub", "ledger", "v0.message", "v0.proof", "v0.slot"]
+    if ok:
+        vrc, vout = run(w.policy, "verify", "--keys-pub", o / "keys-pub", "--slot", o / "v0.slot", "--fleet",
+                        d / "fleet.toml")
+        ok = (vrc == 0 and (o / "v0.message").read_bytes() == (b / "v0.message").read_bytes()
+              and (o / "v0.proof").read_bytes() == (w.ledger / "proofs/0000000000.proof").read_bytes()
+              and snapshot(o / "ledger") == before)
+        text += vout
+    out.append(("allow: finish-from-ledger writes log-bundle's outputs from the attached proof, the slot verifying",
+                ok, text))
+    out.append(("allow: finish-from-ledger logs nothing (sigsum-submit never runs) and leaves the ledger as it was",
+                rc == 0 and not (d / "submit-calls").exists() and snapshot(w.ledger) == before, text))
+    rc, text = finish(d / "ledger-unattached", d / "ffl-unattached")
+    out.append(("deny: finish-from-ledger over a ledger with no attached proof of the version", rc == 1
+                and "has no attached proof" in text and not (d / "ffl-unattached").exists()
+                and not (d / "submit-calls").exists(), text))
+    bad = d / "ledger-ffl-bad"
+    shutil.copytree(w.ledger, bad)
+    (bad / "proofs/0000000001.proof").write_text("SYNTHETIC\n")
+    rc, text = finish(bad, d / "ffl-bad")
+    out.append(("deny: finish-from-ledger over a ledger policy verify --ledger refuses", rc == 1
+                and "policy verify" in text and not (d / "ffl-bad").exists(), text))
+    rc, text = finish(w.ledger, d / "ffl-phase", "--phase", "check")
+    out.append(("deny: finish-from-ledger given --phase: never one of log-bundle's phases", rc == 2
+                and "--phase" in text and not (d / "ffl-phase").exists(), text))
+    # log-bundle's own finish is unchanged: an --out holding a proof and no
+    # check record is still refused.
+    (d / "bp-norecord").mkdir()
+    shutil.copyfile(w.ledger / "proofs/0000000000.proof", d / "bp-norecord/v0.proof")
+    rc, text = phase("log-bundle", ["--ledger", w.ledger, "--version", "0"], d / "bp-norecord", "finish")
+    out.append(("deny: log-bundle's finish phase over an --out with a proof and no check record", rc == 1
+                and "run the phases in order" in text and sorted(os.listdir(d / "bp-norecord")) == ["v0.proof"], text))
     return out
 
 
@@ -725,6 +772,48 @@ def operator_cases(w: World) -> list:
     _, vout = run(P, "verify", "--ledger", work / "ledger", "--keys-pub", kd / "public/keys-pub")
     out.append(("allow: sign with the printed digest signs version 1", rc == 0
                 and vout.strip() == "policy: ledger verifies up to version 1", text2 + vout))
+
+    # render (M11 C6): peers.toml's one `min_release = 0` line set on a
+    # copy beside it, rendered over --work's ledger.
+    peers_text = (pe / "peers.toml").read_text()
+
+    def render(name, *extra, peers=pe / "peers.toml", policy=seams):
+        return keyhost("render", kd, "--work", work, "--peers", peers, "--fleet", d / "fleet.toml", "--min-release",
+                       "3", "--out", d / name, *extra, *policy)
+
+    (pe / "by-hand.toml").write_text(peers_text.replace("min_release = 0\n", "min_release = 3\n"))
+    rc, text = run(P, "render", "--input", pe / "by-hand.toml", "--fleet", d / "fleet.toml", "--ledger",
+                   work / "ledger", "--out", d / "by-hand.draft")
+    assert rc == 0, text
+    (pe / "by-hand.toml").unlink()
+    rc, text = render("v2.draft")
+    out.append(("allow: render sets the one min_release = 0 line and renders the draft, the copy removed", rc == 0
+                and (d / "v2.draft").read_bytes() == (d / "by-hand.draft").read_bytes()
+                and (pe / "peers.toml").read_text() == peers_text
+                and sorted(p.name for p in pe.iterdir()) == ["peers.toml", "rp.pub"], text))
+    rc, text = sign("--draft", d / "v2.draft")
+    m = re.search(r"^diff_sha256=([0-9a-f]{64})$", text, re.M)
+    rc2, text2 = sign("--diff-sha256", m[1] if m else "0" * 64)
+    _, vout = run(P, "verify", "--ledger", work / "ledger", "--keys-pub", kd / "public/keys-pub")
+    out.append(("allow: sign --draft takes render's draft and signs version 2 with min_release 3", rc == 0
+                and re.search(r"min_release.*3", text) is not None and rc2 == 0
+                and vout.strip() == "policy: ledger verifies up to version 2", text + text2 + vout))
+    for name, peers_change, needle in (
+            ("no min_release = 0 line", peers_text.replace("min_release = 0\n", "min_release = 2\n"),
+             "holds 0 `min_release = 0` lines"),
+            ("two min_release = 0 lines", peers_text + "min_release = 0\n", "holds 2 `min_release = 0` lines")):
+        f, draft = pe.parent / f"peers-{len(out)}.toml", f"draft-{len(out)}"
+        f.write_text(peers_change)
+        rc, text = render(draft, peers=f)
+        out.append((f"deny: render over a peers.toml with {name}", rc == 1 and needle in text
+                    and not (d / draft).exists() and not list(pe.parent.glob(".peers-*")), text))
+    rc, text = render("draft-pin", policy=[])
+    out.append(("deny: render with a policy build pinned to another roster than KEYDIR's", rc == 1 and "(D6)" in text
+                and not (d / "draft-pin").exists(), text))
+    (d / "draft-there").write_text("SYNTHETIC\n")
+    rc, text = render("draft-there")
+    out.append(("deny: render over an existing --out", rc == 1 and "nothing is overwritten" in text
+                and (d / "draft-there").read_text() == "SYNTHETIC\n", text))
     return out
 
 
@@ -1118,6 +1207,30 @@ def docker_cases(w: World) -> list:
                   and carried.is_file() and carried.read_text() == 2 * (here / "o/checked").read_text()
                   and not list(here.glob(".keyhost-checked.*")))
         out.append((name, ok, text + repr(runs)))
+    # render (M11 C6) sees KEYDIR's public/ alone, read-only, offline; no
+    # other KEYDIR path is mounted.
+    public_ro = f"type=bind,src={w.kd / 'public'},dst={w.kd / 'public'},readonly"
+    render_args = ["--work", "w", "--peers", "p/peers.toml", "--fleet", "f.toml", "--min-release", "3", "--out", "o"]
+    rc, text, runs, _ = docker(here, "render", w.kd, *render_args)
+    ok = rc == 0 and len(runs) == 3 and fetch_and_tools(runs)
+    if ok:
+        opts, mounts, cmd = split(runs[2])
+        ok = (opts == KEY and mounts == sorted([checkout, tools_ro, public_ro, f"type=bind,src={here},dst={here}"])
+              and [m for m in mounts if str(w.kd) in m] == [public_ro]
+              and cmd == ["python3", "-B", "/work/tools/keyhost", "render", str(w.kd), *render_args])
+    out.append(("allow: keyhost-docker render runs offline with KEYDIR's public/ read-only and the cwd, no key "
+                "mounted", ok, text + repr(runs)))
+    rc, text, runs, _ = docker(here, "render", w.kd, *render_args[:2], "--peers", w.kd / "peers.toml",
+                               *render_args[4:])
+    out.append(("deny: keyhost-docker render with an input inside KEYDIR", rc == 2
+                and "sees only the keys it uses" in text and runs == [], text))
+    rc, text, runs, _ = docker(w.kd, "render", w.kd, *render_args)
+    out.append(("deny: keyhost-docker render run from KEYDIR", rc == 2 and "run it from outside KEYDIR" in text
+                and runs == [], text))
+    rc, text, runs, _ = docker(here, "finish-from-ledger", w.kd, "--ledger", "l", "--version", "0", "--out", "o")
+    out.append(("allow: keyhost-docker finish-from-ledger runs one offline container with all of KEYDIR, no phase",
+                rc == 0 and len(runs) == 3 and split(runs[2])[0] == KEY and split(runs[2])[1] == full
+                and "--phase" not in runs[2], text + repr(runs)))
     # The record keyhost-docker hands on is the one check left, read before
     # submit runs; a check that left none stops the run there.
     shutil.rmtree(here / "o", ignore_errors=True)

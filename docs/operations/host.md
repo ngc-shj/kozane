@@ -190,10 +190,13 @@ shows (M11 S39):
 
 - **The anchor is the owner's YubiKey key.** Its public half is the one
   line of `/etc/kozane/allowed_signers`, which root writes on each host
-  from a fingerprint compared out of band, outside any checkout. A tag
-  from M11 on is signed with that key. [deploy.md](deploy.md)'s
+  from a fingerprint compared out of band, outside any checkout, root's
+  and mode 0644, under the four namespaces [deploy.md](deploy.md)'s
+  signed-source section names (`git`, `kozane-tags`, `kozane-evidence`,
+  `kozane-bundle`). A tag from M11 on is signed with that key. The
   signed-source steps (M11 plan D18) check it, and every owner host runs
-  them before it runs anything from a checkout.
+  them before it runs anything from a checkout; `tools/verify-tag` runs
+  them for each new tag (deploy.md step 14).
 - **The tags made before M11** (v0.1.0, v0.2.0, v0.3.0) were signed with
   an earlier key. They are vouched for by
   `docs/kozane-release-tags-pre-m11.txt`, one `<tag object id> <name>`
@@ -222,11 +225,65 @@ plan D11). The order across the hosts (the signed tag, the package, the
 release and its ack, the rebuild, this step, the old package's removal,
 the fence) is the runbook's
 ["Code patches"](peer-policy-runbook.md#code-patches). On this host, as
-root, from the root-owned copy at X, after `host-setup build` at X:
+root, from the root-owned copy at X, after `host-setup build` at X.
+Under the drivers ([deploy.md](deploy.md) step 14) the owner starts it
+with `tools/gateway-ops upgrade`. `gateway-ops prepare` builds at X
+beforehand and records X in `/var/lib/kozane/prepared` (root's); `upgrade`
+takes the one release of that commit X from the exchange, the package
+from `<NODEDIR>/pkg` and the sums from `/etc/kozane/release-keys`, and
+runs this command from X's checkout, with `--status-before` the signed
+time of the newest status-sig in the exchange and `--status-boot` the
+boot it last accepted (`none` for both when there is none: no signed
+status is needed). It writes
+`/var/lib/kozane/upgraded-<manifest sha256>` after the restart, naming
+the boot that was running right before it, the other boots the console
+held and that time. That marker is gateway-ops' resume point and, with a
+status signed after that time showing a boot it does not name last
+accepted, `retire`'s evidence that the gateway runs X:
 
 ```
-host-setup upgrade <hand-off: release> --package <NODEDIR>/pkg --expect-release-pub-sha256 <release-pub.sha256> --expect-commit X
+host-setup upgrade <hand-off: release> --package <NODEDIR>/pkg --expect-release-pub-sha256 <release-pub.sha256> --status-before <n> --status-boot <boot> --expect-commit X
 ```
+
+`<n>` and `<boot>` come from the newest owner-signed status, exactly as
+gateway-ops takes them; a hand run that gives an older one, or `none`
+while one exists, lets retire take an older status's boot for the
+upgraded one's. `ls /var/lib/kozane-exchange/status-sig` lists the
+status-sigs by their time: the largest is `<n>`. In
+`/var/lib/kozane-exchange/status-sig/<n>`,
+`ssh-keygen -Y verify -f /etc/kozane/allowed_signers -I github.com@jpng.jp -n kozane-evidence -s status.json.sig < status.json`
+must print `Good "kozane-evidence" signature …`, `status.json`'s `time` must
+be `<n>`, and `<boot>` is its `gateways.<the gateway>.last_accepted.boot`
+(`none` when it names none). Both are `none` only when no status-sig
+exists.
+
+- After the install and right before the restart it reads this host's
+  console capture (`/var/log/kozane`: `console.log`, then
+  `console.log.<gen>` newest first) and takes the `boot=` of the last
+  `audit: checkpoint` line of the newest file holding one, or `none`
+  when no file holds one, and every other boot ID of a checkpoint any of
+  those files holds (one printed inside another PD's line too). It
+  prints `host-setup: the boot before this upgrade: <boot> (…)` and
+  `host-setup: the other boots the console capture holds: …`; the
+  `--status-boot` boot, unless it is that boot or `none`, is held too
+  (capture-ship ships and removes older generations, so the capture
+  may no longer hold it). A checkpoint inside a line longer than 4 KiB
+  is held as well. More than 256 boots held beside the one running
+  refuses as soon as the reading finds them. It writes them with
+  `--status-before` to
+  `/var/lib/kozane/upgrading-<manifest sha256>` before the restart; the
+  marker (`manifest_sha256=…`, `before_boot=<boot>|none`,
+  `held_boots=<boot>,…|none`, `status_before=<time>|none`) replaces that
+  note after it. A rerun takes them from the note, never from the
+  console again (after a restart the console names the new boot). An
+  upgrade of a release already upgraded to (its marker there, the
+  install run again) reads the console again and replaces the marker.
+  `nodehost retire-package` keeps N's package until a status signed
+  after `status_before` (a tie keeps it) shows a boot last accepted that
+  is neither `before_boot` nor in `held_boots`.
+- In production `/var/log/kozane` must be root's, writable by root
+  alone and its own mounted filesystem; under `--prefix` the prefix's
+  directory, root's, writable by root alone.
 
 - It runs `install-release`'s steps on the new release, every check
   before the first write, and then `systemctl restart kozane-vm.service`.
@@ -253,6 +310,13 @@ What a refusal means:
 | It prints | Meaning |
 |---|---|
 | `host-setup: upgrade needs --expect-release-pub-sha256 FILE …` | the release keys' sums, carried apart from the hand-off, were not given |
+| `host-setup: /var/log/kozane/<file>: … nothing was restarted` or `… is not a regular file of root's that only root can write; nothing was restarted` | the console capture could not be read as root's: the release is installed, the gateway not restarted and no marker written. Fix the file's owner or mode, then run `upgrade` again |
+| `host-setup: /var/log/kozane, the console capture, is not a directory of root's that only root can write; …`, `… is not mounted; …` or `…, the console capture: <error>; nothing was restarted` | the log directory is a link, not root's, writable by others, not its own filesystem, or cannot be listed: installed, not restarted, no marker. Fix it, then run `upgrade` again |
+| `host-setup: /var/log/kozane holds checkpoints of <n> other boots, more than 256; …` | ship and remove the older generations (`capture-ship`), then run `upgrade` again |
+| `host-setup: /var/lib/kozane/upgrading-<sha256>: …; nothing was installed` or `… is not upgrade's record of the boot before it; nothing was installed` | an earlier run's note is not root's alone or not its text (round 3's note, without `held_boots=` and `status_before=`, among them); nothing was installed. Find out who wrote it before removing it |
+| `host-setup: upgrade needs --status-before, the time of the newest owner-signed status …` | give the newest signed status's `time`, or `none` when none was ever signed |
+| `host-setup: upgrade needs --status-boot, the boot the newest owner-signed status last accepted, or none` | give that status's last accepted `boot` (32 hex), or `none` when it names none or none was ever signed |
+| `unrecognized arguments: --accepted-boot …` | round 2's arguments: upgrade takes none since the boot comes from this host's console |
 | `release_seq: crates/release-seq says <n>, the signed manifest says <m>` | the release was not made at X: this tree installs only its own `release_seq` |
 | `host-setup: the release's release_seq <n> is below the pinned <m>; nothing is installed` | an older release; there is no flag that installs it |
 | `host-setup: /etc/kozane/release-keys differs from the release's release-pub; a key rotation is its own step, never an install` | the hand-off carries other release keys than the host trusts |
@@ -270,7 +334,10 @@ already at the prefix reports `SEAMS=1`, which no release build does.
 After every node runs N+1, a bundle whose `min_release` is N+1's
 `release_seq` keeps N closed (M11 plan D13; runbook, "Code patches").
 `write-slot` writes that bundle's slot file, as root, from the root-owned
-copy at X:
+copy at X. Under the drivers the owner runs `tools/gateway-ops fence`,
+which takes the newest signed status and `bundle/<its last accepted
+version + 1>` from the exchange and runs this command with the values of
+`/etc/kozane/gateway-ops.conf`:
 
 ```
 host-setup write-slot <slot file> --status <status.json> --fleet <fleet.toml> --keys-pub <keys-pub> --expect-pin <roster.sha256> --expect-commit X
@@ -286,7 +353,8 @@ host-setup write-slot <slot file> --status <status.json> --fleet <fleet.toml> --
   otherwise verify the wrong fleet).
 - `--status` is the monitor's `status.json` of a tick that ran after the
   upgrade, with the owner's signature beside it as `<status.json>.sig`:
-  `ssh-keygen -Y sign -f <the YubiKey key> -n kozane-evidence <status.json>`.
+  `ssh-keygen -Y sign -f <the YubiKey key> -n kozane-evidence <status.json>`
+  (under the drivers, `tools/keyhost-ops sign-status` on the key host).
   `write-slot` verifies it under `/etc/kozane/allowed_signers` for
   `github.com@jpng.jp` in the namespace `kozane-evidence`.
 - The gateway's name comes from `/etc/kozane/ship.conf`, so

@@ -583,7 +583,7 @@ Exit codes and what to do:
   | `unaligned` | a migrated gateway's anchor line is not in its spool yet | it waits for the line; if the line was never shipped, `reanchor` |
   | `gap` | the spool does not resume at the chain anchor: a boot outside the capture, or a stream that began again past lost bytes (`drop-spool --from-entry`) | `drop-spool` or `reanchor` (below). Before the node's first anchor (`the first boot after provisioning ...`: that boot was never captured) neither recovers it: no later boot is the record's first. Re-provision the node and `enrol --reprovision` (below) |
   | `failed` | `audit-verify` FAILED the stretch: an edited, deleted or forged line, or a line cut at a rotation | an incident unless the cut is explained; it stays, and everything after it waits. `drop-spool` past it, `reanchor`, or re-provision |
-  | `unverified-tail` | standing, key `<node>:<boot>:<reset>:<restart>` of the boot that began: the boot before it ended, and no signed checkpoint covers its end (its last lines, or lines that never arrived) | every restart leaves one, once the new boot's first signed checkpoint is verified. Check that the restart was yours, then `clear` its key. Unexplained, it is RM11-1's shape |
+  | `unverified-tail` | standing, key `<node>:<boot>:<reset>:<restart>` of the boot that began: the boot before it ended, and no signed checkpoint covers its end (its last lines, or lines that never arrived) | every restart leaves one, once the new boot's first signed checkpoint is verified. Under the drivers the owner's next signed status clears it (`clear-tails --ingest`, the status lists its key); otherwise check that the restart was yours, then `clear` its key. Unexplained, it is RM11-1's shape |
   | `conflict` | two streams differ and neither alone verifies yet; the key is the second stream's id | the run decides it when one verifies; `clear` removes an unverified stream |
   | `conflict-flood` | standing, key `<node>:conflict-flood`: conflicting segments past the two streams, refused | someone is sending with the shipping key: an incident. `clear` the key afterwards |
   | `spool-quota` | standing, key `<node>:spool-quota`: a segment refused at the quota | the spool is not being read: resolve the `failed` or `gap` before it, then `clear` the key |
@@ -1021,6 +1021,27 @@ order; who runs each is in brackets. With the hosts of the first
 deployment, the commands are those of [deploy.md](deploy.md) and
 [host.md](host.md).
 
+**Under the drivers** ([deploy.md](deploy.md) step 14; M11 ops automation
+plan) these steps are what the drivers run, and their reference; the
+owner does only what needs a person:
+
+| Step | Run by | The owner |
+|---|---|---|
+| 1 | the owner | reviews the diff and signs the tag (a touch); each host's `tools/verify-tag --latest` then checks it |
+| 2 | `tools/gateway-ops prepare`, on the gateway host's timer | |
+| 3 | `tools/keyhost-ops release` on the key host's job; the monitor host's tick acks the release from the link, on the tag it verified (`ack --ingest`), not on `ack.sig` | |
+| 4 | `tools/rebuild-ops run` on the rebuilder's job; the tick takes the attestation from the link | |
+| 5 | `tools/gateway-ops upgrade` | starts it, on the gateway host |
+| 6 | `tools/keyhost-ops sign-status`, then `tools/gateway-ops retire` on the gateway host's unit chain (it waits, exit 0, until the signed status arrives) | touches the key for the status |
+| 7 | the owner, as below | |
+| 8 | `tools/keyhost-ops floor --min-release <n>`, `sign-status`, then `tools/gateway-ops fence` | types the diff's digest and touches the key for the bundle statement, touches it for the status, runs `fence` |
+
+Each restart (5, 8) leaves an `unverified-tail` cause. The owner's next
+signed status (6; after a fence, the next one) clears it: `sign-status` prints
+the keys the status lists, and the tick's `clear-tails --ingest` clears
+those raised at or before its time. One nobody explains is the
+custodian's, as below.
+
 1. **Review and sign the source** [the owner]. The commit to release, X,
    raises `RELEASE_SEQ` in `crates/release-seq/src/lib.rs`: `release.py`
    signs the source's value, and check-pins P30 keeps it the only source.
@@ -1106,7 +1127,18 @@ deployment, the commands are those of [deploy.md](deploy.md) and
      aside is kept` (clear or resolve the mismatch first); `--status
      <file> is not signed by github.com@jpng.jp under kozane-evidence`; or
      an export older than the last one it took.
-   - Until then N's package is the only way back to N, and stays.
+   - It also keeps them and exits 1 on the upgrade's evidence: `no
+     upgrade to commit <commit> is recorded (…upgraded-<…>)` (run step
+     5); `the upgrade marker … is not host-setup upgrade's …` (find out
+     who wrote it); `the status export of <time> is not later than <t>,
+     the newest signed status when the upgrade … began` (sign a later
+     export); `… names no boot for gateway <node>'s last acceptance`, `…
+     shows boot <boot> last accepted, the boot running before the
+     upgrade …` or `…, a boot the console held before the upgrade …`
+     (wait for the upgraded boot's acceptance, then sign a newer export).
+   - Until then N's package is kept. It is no way back to N: there is no
+     rollback, a bad release is fixed forward with N+2 (host.md,
+     "Upgrade").
 7. **Check the refusal** [root on the gateway host]. `kozane-vm
    pin-firmware <N's release directory>` must refuse with `release_seq
    <N> is below the pinned <N+1>`, and `sha256sum /etc/kozane/firmware.pin`
@@ -1170,7 +1202,15 @@ tools/sigsum-monitor enrol-rebuilder --state <dir> <name> --pub <rebuilder.pub> 
   fingerprint <got>, not the compared <given>`), and so is a name or a
   key enrolled before.
 
-**Each release**, after its ack. On the rebuilder host, from the verified
+**Each release**, after its ack. Under the drivers, `tools/rebuild-ops run`
+on the rebuilder's job runs what follows for each release in the
+exchange whose inputs are there, and puts the attestation back; the
+monitor host's tick receives it (`receive-attestation --ingest`). An
+authentic mismatch or `ct=fail` is logged and put like a match, so the
+monitor raises it, and only then recorded in the work directory as
+failed. A deterministic refusal (an attestation that does not verify, a
+rebuild failing twice in a row) is recorded without logging or putting
+anything. Neither is tried again until the release changes. By hand: on the rebuilder host, from the verified
 checkout X, clean, with the dev image that the signed-source steps built
 from X, named by its image ID:
 
@@ -1204,7 +1244,9 @@ tools/sigsum-submit --rebuild <work> --keys-pub <KEYDIR>/rebuilder.pub --config 
 - `rebuild verify` prints the fields and `rebuild: the attestation
   verifies: a match with CT pass`, exit 0. Anything else authentic exits
   1: `rebuild: the attestation verifies, but it is not a counted match
-  (<result>, ct=<pass|fail>)`.
+  (<result>, ct=<pass|fail>)`. With `--authentic` (rebuild-ops' form,
+  which needs `--manifest`) that case exits 3 instead, so a caller can
+  tell an authentic mismatch from a refusal.
 - `sigsum-submit --rebuild` checks the signature before it logs
   anything. A non-zero exit means nothing is assumed logged; run it
   again.

@@ -6,7 +6,7 @@ verified checkout (D18), never inside `make check`.
 Usage:
   rebuild init KEYDIR --domain D
   rebuild --release DIR --release-pub DIR --inputs DIR --image sha256:<id> --keys KEYDIR --work DIR
-  rebuild verify --attestation FILE --sig FILE --pub FILE [--manifest FILE]
+  rebuild verify --attestation FILE --sig FILE --pub FILE [--manifest FILE [--authentic]]
 
 `init` makes KEYDIR (outside this repository, 0700, new or empty):
   rebuilder.pem, rebuilder.pub   the attestation signing key (Ed25519,
@@ -64,7 +64,9 @@ one that is not a number, is refused (T84, T100).
 signature under --pub (`release check-rebuild-sig`). With --manifest, its
 manifest_sha256 and commit must be that manifest's. It exits 0 only for a
 match with ct=pass; an authentic attestation of anything else is reported
-and exits 1.
+and exits 1, or 3 with --authentic (which needs --manifest): rebuild-ops
+logs and puts such an attestation, as the finding it is, and tells it from
+one that is not authentic or not that manifest's (exit 1).
 
 The tools are the shipped builds (`release --build-info` prints SEAMS=0).
 --release-bin names a test-seams build (SEAMS=1) instead, and only then are
@@ -160,6 +162,11 @@ python3 {x}/tools/package --descriptor-only --out {build}/desc --system system/k
 
 class Refused(Exception):
     pass
+
+
+class NotCounted(Refused):
+    """An authentic attestation, bound to --manifest when given, that is
+    not a match with ct=pass."""
 
 
 def run(cmd: list, *, cwd=None, env=None, data: bytes = None) -> bytes:
@@ -632,6 +639,8 @@ def rebuild(a) -> None:
 # --- verify -------------------------------------------------------------
 
 def verify(a) -> None:
+    if a.authentic and not a.manifest:
+        raise Refused("rebuild: --authentic needs --manifest")
     att = pathlib.Path(a.attestation)
     with open(att, "rb") as f:
         data = f.read(attestation.ATTESTATION_MAX + 1)
@@ -649,7 +658,7 @@ def verify(a) -> None:
     for k in attestation.KEYS:
         print(f"{k}={fields[k]}")
     if fields["result"] != "match" or fields["ct"] != "pass":
-        raise Refused(f"rebuild: the attestation verifies, but it is not a counted match "
+        raise NotCounted(f"rebuild: the attestation verifies, but it is not a counted match "
                       f"({fields['result']}, ct={fields['ct']})")
     print("rebuild: the attestation verifies: a match with CT pass")
 
@@ -666,6 +675,7 @@ def main(argv=None) -> int:
         for opt in ("attestation", "sig", "pub"):
             ap.add_argument(f"--{opt}", required=True)
         ap.add_argument("--manifest")
+        ap.add_argument("--authentic", action="store_true")
         ap.add_argument("--release-bin")
         a = ap.parse_args(argv[1:])
         command = verify
@@ -690,7 +700,7 @@ def main(argv=None) -> int:
         command(a)
     except (Refused, release.Refused, OSError) as e:
         print(e if str(e).startswith("rebuild:") else f"rebuild: refused: {e}", file=sys.stderr)
-        return 1
+        return 3 if isinstance(e, NotCounted) and a.authentic else 1
     return 0
 
 

@@ -5,7 +5,8 @@
   release.py make --keys DIR --pkg DIR --out DIR [--kozane-vm FILE --launcher-record FILE] [--version V]
                   [--allow-dirty] [--release-bin BIN]
   release.py attach-proof --pub DIR --release DIR --proof FILE [--release-bin BIN]
-  release.py verify --pub DIR --release DIR [--envelope FILE --kind key|pq|tls|audit] [--allow-dirty] [--release-bin BIN]
+  release.py verify --pub DIR --release DIR [--envelope FILE --kind key|pq|tls|audit] [--allow-dirty] [--release-seq N]
+                    [--release-bin BIN]
 
 `make` writes OUT/{manifest, manifest.sig, published.img, boot.desc,
 u-boot.bin, kozane-vm}. The manifest's image, descriptor and firmware digests and its
@@ -46,7 +47,8 @@ proof for D2's release message, once both tools/release (C1) and sigsum-go's
 image and descriptor digests, the trust blob and the Sigsum proof), then recomputes every digest
 and PCRs 0-8 from the shipped files and compares them with the signed
 fields, and refuses a release_seq other than crates/release-seq's: the
-release is checked against the source it claims to be. The shipped
+release is checked against the source it claims to be; --release-seq N
+checks an older release against N instead. The shipped
 kozane-vm must match kozane_vm_sha256 and then report `SEAMS=0`: it is read
 once, and the bytes hashed are the bytes run, from a sealed memfd, so a file
 swapped after the read is neither hashed nor run. With --envelope it
@@ -154,10 +156,12 @@ def git(*args) -> str:
     return subprocess.run(["git", *args], cwd=ROOT, check=True, capture_output=True, text=True).stdout.strip()
 
 
-def release_seq() -> str:
+def release_seq(root: pathlib.Path = ROOT) -> str:
     """crates/release-seq's RELEASE_SEQ, the one place the number is set
-    (check-pins P30)."""
-    found = re.findall(r"^pub const RELEASE_SEQ: u32 = (0|[1-9][0-9]*);$", RELEASE_SEQ_SRC.read_text(), re.M)
+    (check-pins P30). `root` is another checkout's: tools/verify-tag records
+    each verified tag's (ops automation plan C13)."""
+    src = root / RELEASE_SEQ_SRC.relative_to(ROOT)
+    found = re.findall(r"^pub const RELEASE_SEQ: u32 = (0|[1-9][0-9]*);$", src.read_text(), re.M)
     if len(found) != 1 or int(found[0]) > 0xFFFFFFFF:
         raise Refused(f"{RELEASE_SEQ_SRC.relative_to(ROOT)}: no single `pub const RELEASE_SEQ: u32 = <n>;`")
     return found[0]
@@ -413,6 +417,8 @@ def attach_proof(a) -> None:
 
 
 def verify(a) -> None:
+    if a.release_seq is not None and not re.fullmatch(r"0|[1-9][0-9]{0,8}", a.release_seq):
+        raise Refused(f"--release-seq {a.release_seq!r} is not a release number (1-9 decimal digits)")
     checked_release_bin(a)
     rel = pathlib.Path(a.release)
     printed = tool("verify", "--pub", a.pub, "--release", str(rel))
@@ -436,9 +442,13 @@ def verify(a) -> None:
     for key, value in want.items():
         if fields.get(key) != value:
             raise Refused(f"{key}: the shipped files give {value}, the signed manifest says {fields.get(key)}")
-    seq = release_seq()
-    if fields.get("release_seq") != seq:
-        raise Refused(f"release_seq: crates/release-seq says {seq}, the signed manifest says {fields.get('release_seq')}")
+    if a.release_seq is None:
+        seq = release_seq()
+        if fields.get("release_seq") != seq:
+            raise Refused(f"release_seq: crates/release-seq says {seq}, the signed manifest says {fields.get('release_seq')}")
+    elif fields.get("release_seq") != a.release_seq:
+        raise Refused(f"release_seq: --release-seq says {a.release_seq}, the signed manifest says "
+                      f"{fields.get('release_seq')}")
     # Hash first: only the signed launcher is run for its build info.
     checked_launcher(rel / "kozane-vm", want=fields.get("kozane_vm_sha256", ""))
     if a.envelope:
@@ -483,6 +493,9 @@ def main() -> int:
     v.add_argument("--envelope")
     v.add_argument("--kind", choices=("key", "pq", "tls", "audit"))
     v.add_argument("--allow-dirty", action="store_true")
+    # An older release (release 2 put by keyhost-ops release --existing)
+    # checked against its own number instead of this tree's.
+    v.add_argument("--release-seq")
     v.add_argument("--release-bin")
     a = ap.parse_args()
     if a.cmd == "verify" and bool(a.envelope) != bool(a.kind):

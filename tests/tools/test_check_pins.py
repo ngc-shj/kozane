@@ -32,7 +32,7 @@ FILES = ["docker/Dockerfile", "Makefile", "rust-toolchain.toml", "Cargo.toml", "
          "tools/measure.py",
          # P48: the files M11's forbidden patterns name.
          "tools/host-setup", "tools/monitorhost", "tools/rebuild", "tools/sigsum-monitor", "tools/keyhost-docker",
-         "docker/Makefile",
+         "docker/Makefile", "tools/xfer.py", "tools/exchange",
          # P49: the pre-M11 tag list and its signature.
          "docs/kozane-release-tags-pre-m11.txt", "docs/kozane-release-tags-pre-m11.txt.sig",
          # P1, P2, P50: the monitor host's Dockerfile.
@@ -1407,6 +1407,9 @@ CASES = [
     ("allow the notifier token in a header mapping", set(),
      lambda t: append(t / MONITORHOST, '\n\ndef headers(token: str) -> dict:\n'
                                        '    return {"Authorization": f"Bearer {token}"}\n')),
+    ("P48 a tool that starts with #!/ left 0644", {"P48"}, lambda t: (t / MONITORHOST).chmod(0o644)),
+    ("allow a 0644 file under tools/ that does not start with #!/", set(),
+     lambda t: write(t / "tools/notes.txt", "#! not a script\n")),
     ("P48 id_ed25519 in a tool", {"P48"}, lambda t: write(t / "tools/ship-probe", "ssh -i ~/.ssh/id_ed25519 host\n")),
     ("P48 id_ed25519.pub in an operations doc", {"P48"},
      lambda t: append(t / HOST_UNIT, "\nCopy `~/.ssh/id_ed25519.pub` to the host.\n")),
@@ -1419,6 +1422,22 @@ CASES = [
     ("allow kozane-dev:latest in another wrapper, and another tag in docker/Makefile", set(),
      lambda t: (write(t / "tools/nodehost-docker", 'docker run "${KOZANE_IMAGE:-kozane-dev:latest}"\n'),
                 append(t / "docker/Makefile", "\n# kozane-dev:amd64\n"))),
+    # P48 (M11 plan C7): no extractall( where exchange payloads are read, no
+    # shell=True in the exchange's tools.
+    ("P48 extractall( in tools/xfer.py", {"P48"}, lambda t: append(t / "tools/xfer.py", "\ntar.extractall(dest)\n")),
+    ("P48 extractall( in tools/exchange", {"P48"}, lambda t: append(t / "tools/exchange", "\ntar.extractall(dest)\n")),
+    ("P48 extractall( in tools/monitorhost", {"P48"},
+     lambda t: append(t / MONITORHOST, "\ntarfile.open(f).extractall(path=d)\n")),
+    ("allow extractall( in a tool that reads no exchange payload, and a name only beginning with it", set(),
+     lambda t: (write(t / "tools/unpack-sdk", "tar.extractall(dest)\n"),
+                append(t / "tools/xfer.py", "\ndef extractall_members():\n    pass\n"))),
+    ("P48 shell=True in tools/xfer.py", {"P48"},
+     lambda t: append(t / "tools/xfer.py", "\nsubprocess.run(cmd, shell=True)\n")),
+    ("P48 shell=True in tools/exchange", {"P48"},
+     lambda t: append(t / "tools/exchange", "\nsubprocess.run(cmd, shell = True)\n")),
+    ("allow shell=False in tools/exchange, and shell=True in a tool outside the exchange", set(),
+     lambda t: (append(t / "tools/exchange", "\nsubprocess.run(cmd, shell=False)\n"),
+                write(t / "tools/other-runner", "subprocess.run(cmd, shell=True)\n"))),
     # P49 (M11 plan D18, C10): the signed pre-M11 tag list, a regression gate.
     ("P49 the tag list with one byte changed", {"P49"},
      lambda t: edit(t / TAG_LIST, "99775f5c615347e0b2fb865d3e1d947cdd1d06aa v0.3.0", "99775f5c615347e0b2fb865d3e1d947cdd1d06ab v0.3.0")),

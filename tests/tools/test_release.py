@@ -700,8 +700,9 @@ def signed_release(d, commit: str, image: bytes = None, seq: str = SEQ, launcher
     return rc == 0 and rc2 == 0
 
 
-def verify_default(d):
-    return run(*RELEASE, "verify", "--pub", str(d / "keys"), "--release", str(d / "rel"), "--release-bin", SEAMS_BIN)
+def verify_default(d, *extra):
+    return run(*RELEASE, "verify", "--pub", str(d / "keys"), "--release", str(d / "rel"), "--release-bin", SEAMS_BIN,
+               *extra)
 
 
 def case_dirty_refused(d):
@@ -788,6 +789,27 @@ def case_release_seq_other(d):
     made = signed_release(d, "0" * 40, seq=str(int(SEQ) + 1))
     rc, out = verify_default(d)
     return made and rc == 1 and f"release_seq: crates/release-seq says {SEQ}" in out, out
+
+
+def case_release_seq_given(d):
+    """keyhost-ops release --existing: an older release (release 2 under a
+    checkout at 3) verifies against the number given."""
+    made = signed_release(d, "0" * 40, seq=str(int(SEQ) - 1))
+    rc, out = verify_default(d, "--release-seq", str(int(SEQ) - 1))
+    return made and rc == 0 and "release: verified" in out, out
+
+
+def case_release_seq_given_other(d):
+    made = signed_release(d, "0" * 40)
+    rc, out = verify_default(d, "--release-seq", str(int(SEQ) - 1))
+    return made and rc == 1 and f"release_seq: --release-seq says {int(SEQ) - 1}, the signed manifest says {SEQ}" \
+        in out, out
+
+
+def case_release_seq_given_malformed(d):
+    made = signed_release(d, "0" * 40)
+    outs = [verify_default(d, "--release-seq", bad) for bad in ("02", "", "1234567890", "2 ")]
+    return made and all(rc == 1 and "is not a release number" in out for rc, out in outs), str(outs)
 
 
 def case_release_seq_missing(d):
@@ -1083,6 +1105,9 @@ CASES = [
     ("a release from a dirty tree is refused unless accepted", case_dirty_refused),
     ("a clean release verifies by default, no flag", case_clean_default_verify),
     ("verify refuses a release_seq other than the source's", case_release_seq_other),
+    ("verify --release-seq N accepts an older release signed at N", case_release_seq_given),
+    ("verify --release-seq N refuses a release signed at another number", case_release_seq_given_other),
+    ("verify refuses a --release-seq that is not a release number", case_release_seq_given_malformed),
     ("a manifest without release_seq does not render", case_release_seq_missing),
     ("verify refuses a signed range over non-zero image bytes", case_verify_placeholder),
     ("make refuses an image holding a fault-inject PD", case_make_fault_inject),

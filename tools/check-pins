@@ -327,13 +327,17 @@ the only guard for pqkey-core's wrappers. L8's adjudicating control is
      `--allow-downgrade`, `--skip-pin`, `--slot` as a whole flag in
      tools/host-setup; `|| true` and `2>/dev/null` in tools/monitorhost;
      `setdefault` in tools/sigsum-monitor's `load_state`; `kozane-dev:latest`
-     in tools/keyhost-docker and docker/Makefile; in tools/rebuild,
+     in tools/keyhost-docker and docker/Makefile; `extractall(` in
+     tools/xfer.py, tools/exchange and tools/monitorhost, and `shell=True`
+     in tools/xfer.py and tools/exchange (C7); in tools/rebuild,
      `result=match` spelled, or a "match" literal that is neither compared
      nor the one `"match" if diff is None else` after the one `diff =
      first_mismatch(`; in tools/monitorhost, a name or string holding
      `token` inside a list, a tuple or an `env=` argument. This file and
-     tools/check-selftest (whose mutants spell them) are not read.
-     Tripwires over text; each pattern's reason names its control
+     tools/check-selftest (whose mutants spell them) are not read. A file
+     under tools/ that starts with `#!/` is executable, but for
+     tools/release.py and tools/handoff.py, which are run as `python3 X`
+     (ops-automation C3). Tripwires over text; each pattern's reason names its control
   P49 the pre-M11 tag list (M11 plan D18, C10):
      docs/kozane-release-tags-pre-m11.txt verifies against its .sig under
      TAG_SIGNER, the owner's key as the committed signature carries it,
@@ -2249,6 +2253,10 @@ M11_PATTERNS = (
      "fix-forward only; write-slot derives the slot"),
     (("tools/monitorhost",), r"\|\|\s*true\b|2>\s*/dev/null", "no silent failure (R4)"),
     (("tools/keyhost-docker", "docker/Makefile"), r"kozane-dev:latest", "D18 runs images by ID (T78)"),
+    # The exchange's tar members pass xfer.unpack's rules one by one (C7a).
+    (("tools/xfer.py", "tools/exchange", "tools/monitorhost"), r"\bextractall\(",
+     "every exchange payload is extracted member by member through xfer.unpack (C7)"),
+    (("tools/xfer.py", "tools/exchange"), r"\bshell\s*=\s*True\b", "argv lists only, no shell (C7)"),
 )
 MONITOR_PY = "tools/sigsum-monitor"
 # Where M10_RELEASE_SEQ seeds a gateway's floor: migrate, and enrolment.
@@ -2256,6 +2264,8 @@ FLOOR_SEEDS = ("cmd_migrate", "fresh_gateway")
 REBUILD_PY = "tools/rebuild"
 REBUILD_MATCH = '"match" if diff is None else'
 MONITORHOST_PY = "tools/monitorhost"
+# Scripts run as `python3 X` everywhere, so they keep mode 0644 (C3).
+NOT_EXECUTABLE = {"tools/release.py", "tools/handoff.py"}
 
 
 def m11_texts(root: pathlib.Path, top: str):
@@ -2282,6 +2292,16 @@ def names_token(node: ast.AST) -> bool:
         if "token" in (name or "").lower():
             return True
     return False
+
+
+def check_tool_modes(root: pathlib.Path, out: list):
+    for p in tree_files(root / "tools", ("build", ".git", "__pycache__")):
+        rel = p.relative_to(root).as_posix()
+        if rel in NOT_EXECUTABLE or p.is_symlink() or not p.is_file() or p.stat().st_mode & 0o100:
+            continue
+        with open(p, "rb") as f:
+            if f.read(3) == b"#!/":
+                out.append(f"P48 {rel}: starts with #!/ but is not executable (ops-automation C3)")
 
 
 def check_m11_patterns(root: pathlib.Path, out: list):
@@ -2427,6 +2447,7 @@ def main() -> int:
     check_pin_adjudicator(root, out)
     check_frozen(root, out)
     check_m11_patterns(root, out)
+    check_tool_modes(root, out)
     check_tag_list(root, out)
     failing = [l for l in out if l.split()[0] not in pending]
     for line in out:

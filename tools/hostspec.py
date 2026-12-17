@@ -8,6 +8,8 @@ absolute path is read under PATH, and "owned by root" means owned by uid N.
 The shipped invocation passes neither, so PATH is `/` and N is 0.
 """
 
+import base64
+import hashlib
 import ipaddress
 import json
 import os
@@ -134,6 +136,102 @@ SHIP_PERIOD_S = 60
 SHIP_USER = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
 SHIP_PORT = re.compile(r"[1-9][0-9]{0,4}")
 SSH = "/usr/bin/ssh"
+
+# The restrictions of every forced-command account's sshd `Match` block:
+# the inbox's (tools/monitorhost) and the exchange's (tools/host-setup
+# install-exchange), line for line (M11 plan C7).
+SSHD_RESTRICTIONS = """    AuthenticationMethods publickey
+    PermitTTY no
+    AllowTcpForwarding no
+    AllowStreamLocalForwarding no
+    AllowAgentForwarding no
+    X11Forwarding no
+    PermitTunnel no
+    PermitUserRC no
+"""
+# A checkout path that a forced command or an ExecStart= names unquoted:
+# every installer that writes one refuses any other (M11 plan C7).
+FORCED_PATH = re.compile(r"[A-Za-z0-9/._-]+")
+# The checkout a rendered forced command runs from.
+FORCED_CHECKOUT = re.compile(r'command="/usr/bin/python3 -I ([^"]*)/tools/')
+# The checkout a rendered unit runs from (A0 H3: `repin`).
+UNIT_CHECKOUT = re.compile(r"^ExecStart=/usr/bin/python3 -I (\S*)/tools/", re.M)
+# The commit a rendered unit names (`--expect-commit`), the unit's own field.
+UNIT_COMMIT = re.compile(r" --expect-commit ([0-9a-f]{40})$", re.M)
+
+
+class RepinError(ValueError):
+    pass
+
+
+def forced_path_problem(path) -> str | None:
+    """Why `path` cannot be named unquoted in a forced command or an
+    ExecStart=, or None."""
+    if FORCED_PATH.fullmatch(str(path)):
+        return None
+    return f"{path} has a character a forced command or ExecStart= would need quoted"
+
+
+def ssh_fingerprint(blob: bytes) -> str:
+    """OpenSSH's `SHA256:<base64>` of a public key blob."""
+    return "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+
+
+def repinned(existing: bytes | None, render, path: str, pattern=FORCED_CHECKOUT) -> bytes:
+    """The key lines to write for a checkout at `path` (M11 plan C7's
+    re-pin rule): `render(path)` when there are none yet or they are that
+    already; when they name one other checkout `old`, a path of the same
+    charset, they must equal `render(old)` byte for byte, and then
+    `render(path)` replaces them whole (no span is substituted). Any other
+    difference raises RepinError: a key, an option or a line changed is
+    changed by removing the file first."""
+    new = render(path)
+    if existing is None or existing == new:
+        return new
+    olds = set(pattern.findall(existing.decode(errors="replace")))
+    old = olds.pop() if len(olds) == 1 else None
+    if old is None or forced_path_problem(old) or render(old) != existing:
+        raise RepinError("exists and differs from what this install renders for any one checkout; remove it first "
+                         "to change what is pinned")
+    return new
+
+
+def repin_target(to: str, base: pathlib.Path, rows: list, env: dict) -> tuple:
+    """(the checkout, its commit) `repin --to` moves a host to (A0 H3): a
+    directory, not a link, `<base>/<tag>` of the tag verified.env names
+    (`env`), whose verified-tags row (`rows`, verify-tag's read_rows) gives
+    the commit its .git/HEAD holds. Raises RepinError."""
+    path = pathlib.Path(to)
+    tag = env.get("TAG")
+    why = forced_path_problem(to)
+    if why:
+        raise RepinError(why)
+    if not tag or path != pathlib.Path(base) / tag:
+        raise RepinError(f"--to {to} is not {base}/<the tag verified.env names> ({tag or 'none'})")
+    row = [r for r in rows if r[0] == tag]
+    if len(row) != 1:
+        raise RepinError(f"verified-tags holds no row of {tag}")
+    commit = row[0][2]
+    try:
+        st = os.lstat(path)
+        head = (path / ".git/HEAD").read_bytes() if stat.S_ISDIR(st.st_mode) else b""
+    except OSError as e:
+        raise RepinError(f"--to {to}: {e.strerror}")
+    if head != f"{commit}\n".encode():
+        raise RepinError(f"--to {to} is not a checkout of {tag}'s verified commit {commit}")
+    return str(path), commit
+
+
+def repinned_unit(existing: bytes | None, render, path: str, commit: str) -> bytes | None:
+    """A unit's text for the checkout `path` at `commit` under the re-pin
+    rule: `render(top, commit)`, the old text rendered from its own fields
+    (its ExecStart= checkout, its --expect-commit) and compared byte for
+    byte. None when the unit is not installed: repin installs nothing."""
+    if existing is None:
+        return None
+    m = UNIT_COMMIT.search(existing.decode(errors="replace"))
+    old = m[1] if m else None
+    return repinned(existing, lambda top: render(top, commit if top == path else old), path, UNIT_CHECKOUT)
 
 
 def ship_island(text: str) -> str | None:

@@ -55,11 +55,24 @@ Before it:
 - The owner has reviewed the diff from the last verified tag and signed
   the tag on the key host. `commit` below is the commit that was reviewed.
 - `/etc/kozane/allowed_signers` holds the owner's signing key under the
-  principal `github.com@jpng.jp`. The owner wrote it from the fingerprint
-  compared out of band; it is root's, and no checkout supplies it. A
-  line that names `namespaces=` must allow `git` (the tag) and
-  `kozane-tags` (the pre-M11 list). GitHub's "Verified" mark is not this
-  check.
+  principal `github.com@jpng.jp`, on every host: the gateway host, the key
+  host, the monitor host and the rebuilder. The owner writes it from the
+  fingerprint compared out of band; no tool and no checkout supplies it.
+  It is root's, mode 0644 (the monitor host's ingest reads it as
+  `kozane-mon`), and holds this one line, ending in the YubiKey key's
+  public line:
+
+  ```text
+  github.com@jpng.jp namespaces="git,kozane-tags,kozane-evidence,kozane-bundle" <the YubiKey key's public line>
+  ```
+
+  Each namespace is a signature a tool verifies under it: `git` the tag
+  (this check and `tools/verify-tag`), `kozane-tags` the pre-M11 list,
+  `kozane-evidence` a status export (`write-slot`, `retire-package`,
+  `tools/gateway-ops`), `kozane-bundle` a floor bundle's statement (the
+  monitor host's ingest). A line that lacks one fails only that step, and
+  late: the gateway host's first line lacked `kozane-evidence` (M11 plan
+  C9a, K3). GitHub's "Verified" mark is not this check.
 
 Fill in the first four lines, then run it in a POSIX shell:
 
@@ -306,6 +319,14 @@ Everything else is a tool run. These steps are not:
   | The release-pub sha256 lines | the key host, by `keyhost release-pub-sums` | the gateway host, as `--expect-release-pub-sha256` |
   | The commit X | the key host | the gateway host's `--expect-commit` |
   | The client's Rosenpass digest | the client, by `kzc keygen` | the key host, by `keyhost peers` |
+  | Each exchange peer's key fingerprint | the peer, by `ssh-keygen -l` | the gateway host, as `install-exchange --peer` (step 14.3) |
+  | The gateway host's host key fingerprint | the gateway host | each exchange peer's `exchange_known_hosts` |
+  | The link key's fingerprint | the gateway host, by `install-ship --link-key` | the monitor host, as `install-link --link-key` (step 14.4) |
+  | The monitor's status key fingerprint | the monitor host, by `install-link` | the key host's `status_key` |
+
+  Under the drivers (step 14) the release-pub lines and X are compared
+  once, at the first deployment: `gateway-ops upgrade` reads the sums from
+  the installed release keys, and the signed tag names X (RM11-11).
 
 - **Reading each policy diff** before approving it (`keyhost genesis`
   without `--diff-sha256` prints it).
@@ -417,6 +438,11 @@ rehearse-deploy prepare --log <rehearsal log> --expect-commit X --template <NODE
 - A phase that fails names its check and stops. Run `teardown` with the
   same log, then start again from `preflight` with a new log: a failed
   check stays in its log.
+- The `upgrade` phase's check `upgrade` needs `host-setup upgrade` to
+  read N's boot from the console's last checkpoint line. When the serial
+  printed that checkpoint inside another PD's line, it reads another
+  boot or `none` and the check fails: a false alarm (start again), never
+  a false pass.
 - Leg 4 (`ship`) also probes the shipper's sandbox from inside (check
   `ship-sandbox`): a transient unit (`systemd-run --wait --pipe
   --collect`) with the installed unit's `[Service]` settings finds the
@@ -628,7 +654,9 @@ the tag X by the signed-source steps as yourself (`make verified` builds
 the image under your uid), then make the checkout root-owned
 (`sudo chown -R root:root <dest>`), writable by root alone down to `/`. `monitorhost install` refuses any
 other tree. The units and the inbox's forced command run this checkout
-with `python3 -I`, so it stays where it is.
+with `python3 -I`, so it stays where it is. With the drivers (step 14),
+`dest` is `/opt/kozane/<tag>`, the checkout `verify-tag install` adopts
+(14.2).
 
 **12.2 The static tools.** Build `release`, `policy` (pinned to the
 roster) and sigsum-go's `sigsum-verify` from that tag with the command at
@@ -651,6 +679,71 @@ refuses:`, then one line per finding) unless:
 - `/mnt/c` is mounted with drvfs `umask=077`, under a uid and gid of no
   `kozane-*` account;
 - `/mnt/wsl` is writable by none of them.
+
+`[interop] enabled=false` alone does not keep the entry away: WSL's init
+registers `WSLInterop` all the same, and mounts `/mnt/wsl` mode 1777 (M11
+plan C9a, K4). No tool fixes either; two units the owner writes, in
+`/etc/systemd/system`, undo both at every boot.
+`kozane-wsl-interop-off.service`:
+
+```
+[Unit]
+Description=Kozane: no WSL interop on the monitor host (K4)
+After=systemd-binfmt.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'for f in /proc/sys/fs/binfmt_misc/WSLInterop*; do [ ! -e "$$f" ] || echo -1 > "$$f"; done'
+
+[Install]
+WantedBy=multi-user.target
+```
+
+`kozane-mnt-wsl.service`:
+
+```
+[Unit]
+Description=Kozane: /mnt/wsl writable by root alone (K4)
+RequiresMountsFor=/mnt/wsl
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/chmod 0755 /mnt/wsl
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```
+systemctl daemon-reload
+systemctl enable --now kozane-wsl-interop-off.service kozane-mnt-wsl.service
+```
+
+**The path MTU.** A path MTU below the interface's blackholes large TLS
+records: the monitor host's alerts failed as `SSLEOFError` until `eth0`'s
+MTU was lowered to the path's (K4). From the checkout, after 12.2:
+
+```
+tools/preflight monitor --mtu-target hc-ping.com
+```
+
+- It prints `ok <check>` or `missing <check>: <why>` for the Python (3.10
+  or later), `/opt/sigsum/bin/sigsum-verify` with its `SOURCE`, the clock,
+  the two WSL findings above and the path MTU, and exits 1 when any is
+  missing. It changes nothing.
+- On `missing mtu`, find the largest `<n>` for which `ping -c 1 -M do -s
+  <n> hc-ping.com` answers; the path MTU is `<n>` + 28. Set it at every
+  boot in `/etc/wsl.conf`'s `[boot]` section, beside `systemd=true`, then
+  restart the distro (`wsl --shutdown` on Windows) and run `preflight`
+  again:
+
+```text
+[boot]
+systemd=true
+command=ip link set dev eth0 mtu <the path MTU>
+```
 
 **12.4 The shipping key (gateway host).** As root, from the root-owned
 copy, with the two host keys' fingerprints compared as
@@ -709,7 +802,12 @@ monitorhost install --uid-base <n> --notify-url https://hc-ping.com --notify-tok
   prints each change instead of making it.
 
 **12.6 The monitor's state** is `/var/lib/kozane-mon/state`, and
-`kozane-mon` runs the checkout's `tools/sigsum-monitor` on it.
+`kozane-mon` runs the checkout's `tools/sigsum-monitor` on it. Every
+custodian's command on this host runs as that account, from the
+checkout, as `sudo -u kozane-mon tools/sigsum-monitor <command> --state
+/var/lib/kozane-mon/state …` (the runbook's `--state <dir>`). Run as root
+or as yourself, a command leaves files `kozane-mon` cannot replace; and
+`kozane-mon` reads nothing under `/home`.
 
 - **A new deployment:** step 11's `init`, `enrol` and `ack`, with that
   `--state`. `init` records each ledger copy's absolute path: keep the
@@ -725,12 +823,28 @@ monitorhost install --uid-base <n> --notify-url https://hc-ping.com --notify-tok
   acked:
 
 ```
-tools/sigsum-monitor migrate --state /var/lib/kozane-mon/state --release <acked release dir>
+sudo -u kozane-mon tools/sigsum-monitor migrate --state /var/lib/kozane-mon/state --release <acked release dir>
 ```
 
 - It prints `sigsum-monitor: migrated <dir>: <n> gateway(s), <m> acked
   release(s)`; the runbook has its refusals. Until then every other
   command refuses the state as M10-shaped.
+- **A state made inside the dev image** (step 11 on a host whose glibc is
+  older) records each ledger copy's path as the container saw it
+  (`/in/ledger`, say), which this host lacks (K4). After the migrate,
+  name each copy again where `kozane-mon` reads it:
+
+```
+sudo -u kozane-mon tools/sigsum-monitor ledger --state /var/lib/kozane-mon/state <fleet> <ledger copy> --reason "<text>"
+```
+
+- Then give the acks made before M11 their `release_seq` (2) once, before
+  the first release reaches the monitor through the link (step 14): until
+  then the link's releases wait.
+
+```
+sudo -u kozane-mon tools/sigsum-monitor backfill-acks --state /var/lib/kozane-mon/state --reason "<text>"
+```
 
 **12.7 The first tick.** Start one by hand and read its journal:
 
@@ -792,6 +906,31 @@ Windows host. One Windows account carries that hop and nothing else
   `restrict,port-forwarding,permitopen="127.0.0.1:<inbox port>",command="exit 1"`.
   `<inbox port>` is `install-ship`'s `--inbox-port`.
 - Password login over ssh is off.
+- Its `Match` block, last in `C:\ProgramData\ssh\sshd_config`, holds what
+  `monitorhost` writes for the rehearsal's hop account, line for line,
+  with Windows' command in `ForceCommand`. The key option
+  `port-forwarding` alone also lets the key open a remote (`-R`) forward
+  on the island; `AllowTcpForwarding local` closes it (K3):
+
+```text
+Match User kozane-hop
+    PasswordAuthentication no
+    AuthenticationMethods publickey
+    PermitTTY no
+    AllowTcpForwarding local
+    PermitOpen 127.0.0.1:<inbox port>
+    AllowStreamLocalForwarding no
+    AllowAgentForwarding no
+    X11Forwarding no
+    PermitTunnel no
+    PermitUserRC no
+    ForceCommand exit 1
+```
+
+- Check the file with `sshd -t` in an administrator's shell, then
+  restart the `sshd` service; a directive this build of sshd does not
+  know fails the check, not the restart. The monitor link (step 14) rides
+  the same forward: nothing is added for it.
 - The host's `ssh-ed25519` host key is the one whose fingerprint
   `install-ship` took as `--island-fingerprint`, read at the Windows
   console.
@@ -799,11 +938,577 @@ Windows host. One Windows account carries that hop and nothing else
   command or a shell must exit at once, and a forward to any other
   address or port must be refused.
 
-## 14. Later releases
+## 14. Later releases: the drivers
 
 A later release is not steps 8 and 9 again. It is an upgrade:
 [host.md](host.md) "Upgrade", in the order of the runbook's "Code
-patches".
+patches". A driver on each host runs those steps from the signed tag, and
+machines carry each signed artifact between the hosts: the exchange on
+the gateway host, and the monitor link on the monitor host (M11 ops
+automation plan, A0, C7-C14). The commands of steps 8 and 9, host.md and
+the runbook stay what the drivers run, and their reference.
+
+| Host | Driver | Run by |
+|---|---|---|
+| each | `tools/verify-tag --latest`: every signed tag newer than the last verified, by the signed-source steps above, recorded under the host's base | a timer (14.6) |
+| the gateway host, the monitor host | `host-setup repin`, `monitorhost repin`: the host's forced commands and driver units moved to the newest verified checkout | after each verify-tag run |
+| the gateway host | `tools/gateway-ops retire`: N's package removed once the owner's signed status shows N+1 accepted and matched, by another boot than the one running right before N+1's restart; until then it waits | after each repin run |
+| the gateway host | `tools/gateway-ops prepare`: N's package set aside, X's package made and recorded (root's `/var/lib/kozane/prepared`), its inputs, `pkg-public` and `fleet` put into the exchange; while another release's package waits for its retire it waits | after each retire run |
+| the gateway host | `tools/gateway-ops upgrade`, `fence` | the owner, as root |
+| the gateway host | `host-setup link-ship`: releases, bundles, attestations and the owner's signed statuses pushed to the monitor link, its signed status pulled back | `kozane-link-ship.timer` (14.4) |
+| the key host | `tools/keyhost-ops release`: each `pkg-public` of a verified tag not yet released made into a release from that tag's checkout and image, logged and put | a launchd job (14.6) |
+| the key host | `tools/keyhost-ops floor`, `sign-status` | the owner |
+| the rebuilder | `tools/rebuild-ops run`: each release with its inputs rebuilt, the attestation logged and put | a launchd job (14.6) |
+| the monitor host | the tick: what the link received acked, re-pointed, counted or cleared, then the run, its status signed into the link's outbox | `kozane-monitor.timer` (step 12) |
+
+`gateway-ops`, `keyhost-ops` and `rebuild-ops` run `tools/preflight
+<role>` first and name what is missing (verify-tag, repin, link-ship and
+the tick do not: the monitor host's is run by hand, 14.2); every step that builds or runs build containers holds the
+host's one docker lock, so a second refuses and names the holder (N6);
+each step resumes from its done-marker, so a second run changes nothing
+and a killed one is finished by the next (N1).
+
+### 14.1 Each release
+
+Nothing is copied by hand and no digest is compared by eye: each
+consumer verifies what it takes, under the release keys, the owner's
+signatures and the logs' proofs. The owner:
+
+1. **Signs the tag** of X on the key host after reviewing the diff from
+   the last verified tag (a touch), and pushes it. The signed tag is the
+   approval: no host is given X by hand (residual RM11-11).
+2. Waits for the machines: each host verifies the tag; the gateway host
+   prepares; the key host releases; the monitor host acks the release
+   (its commit is a tag the monitor host verified); the rebuilder
+   attests; the monitor counts the match.
+3. **Starts the upgrade**, on the gateway host as root, from the
+   checkout the units run, `/opt/kozane/<TAG>` with `TAG` from
+   `/opt/kozane/verified.env` (repin moves the units there, 14.8):
+
+```
+tools/gateway-ops upgrade
+```
+
+- Until the release is in the exchange it prints `gateway-ops: upgrade:
+  no release of <commit> at or above the pin; nothing to do`. It finds
+  the one release of X, installs it with `host-setup upgrade` and the
+  release keys' sums read from `/etc/kozane/release-keys`, and the
+  gateway restarts into N+1; `host-setup upgrade` then writes
+  `/var/lib/kozane/upgraded-<manifest sha256>`, naming the boot that was
+  running right before the restart and every other boot its console
+  capture held, read from this host's own console capture (or `none`
+  when it holds no checkpoint; host.md, "Upgrade"), and the signed time
+  of the newest status-sig in the exchange when the upgrade began
+  (`status_before`), with the boot that status last accepted among the
+  held boots (`--status-boot`: capture-ship ships and removes the
+  console's older generations, so in steady state the capture no longer
+  holds it). No signed status is needed (`none` when there is none), so
+  the first automated upgrade from release 2 runs too.
+- X is the package `prepare` recorded in `/var/lib/kozane/prepared`
+  (root's: its tag, oid and commit, written as soon as prepare decides
+  X, before it builds), run from that tag's checkout, not the newest
+  verified tag and not what `<NODEDIR>` says: a `<NODEDIR>/pkg-public`
+  at another commit, or no `prepared`, refuses. A tag signed while X's
+  package waits for its retire is prepared after that retire; the key
+  host releases X meanwhile.
+
+4. **Signs the monitor's status**, on the key host, from its verified
+   checkout, after a tick that shows N+1 accepted and its rebuild
+   matched. Sign only a status exported after the upgrade (after
+   `gateway-ops upgrade` printed `upgraded to release …`): one exported
+   before it but signed after can name a boot between the newest signed
+   status and the restart that the shipped console no longer holds, and
+   retire would take that boot's acceptance for N+1's:
+
+```
+tools/keyhost-ops sign-status
+```
+
+- It refuses until the newest status shows a verified release accepted
+  (a release_seq of a verified tag) and a release of that release_seq's
+  commits in it matched (an rc and its release share a release_seq; the
+  status does not say which was accepted): a mismatch refuses; it prints
+  the matched commits and the releases there still unmatched (an rc
+  abandoned before its rebuild stays so),
+  or when the monitor's own signature does not verify under the pinned
+  status key, or the status is older than two ticks. It prints the
+  gateway, the time, the status's sha256, the release_seq, the match and
+  the last accepted version, then the `unverified-tail` keys the status
+  lists (`none`, or the upgrade's restart): your signature clears those
+  on the monitor, on every gateway. When it lists any tail or unmatched
+  release, read them and type the status's sha256 printed above to go on
+  (once for both); then touch the key.
+  The signed status goes to the exchange, and through the link to the
+  monitor host. It holds no docker lock, so it runs during a build.
+
+5. Waits for the machines again: on the gateway host
+   `kozane-gateway-retire.service` removes N's package on that signed
+   status, once it was signed after the `status_before` the upgrade's
+   `upgraded-<manifest sha256>` names (a tie waits) and its last
+   acceptance names a boot that marker names neither as `before_boot`
+   nor in `held_boots` (before it, it prints `gateway-ops: retire:
+   waiting: ...` and exits 0: an rc and its release share one
+   release_seq, so only the upgraded boot's acceptance is proof; a boot
+   that left the console capture shipped and removed before the upgrade,
+   and is not the newest signed status's, cannot be held, hence step 4's
+   rule (residual)). Only the
+   whole set-aside is removed: a set-aside stopped part way waits for
+   `prepare`; a `pkg-public.old` left alone by a retire stopped part way
+   is removed; a `pkg-public` at another commit than `prepared`, or no
+   `prepared`, waits for `prepare` (which records the package, or waits
+   on another commit's) instead of stopping the chain; `prepare` itself
+   refuses, naming the three commits, when that `pkg-public` is at a
+   commit neither `prepared` nor the verified record names (someone
+   rewrote it: find out who before anything moves).
+   The monitor host's next tick clears the restart's `unverified-tail`.
+
+**A floor** (the runbook's "Code patches", step 8), once every node runs
+N+1. On the key host:
+
+```
+tools/keyhost-ops floor --min-release <N+1's release_seq>
+```
+
+- It renders the floor bundle from the fleet the exchange holds, prints
+  the policy diff and its digest, and waits for you to type the digest
+  (the approval); `keyhost sign` and `log-bundle` follow. It then prints
+  the bundle statement it signs, `kozane-bundle v1 fleet=<fleet_id>
+  version=<v> message=<sha256>`, beside the digest you typed: touch the
+  key. The bundle goes to the exchange and, through the link, to the
+  monitor host, which re-points its ledger copy on that signature.
+
+Then `tools/keyhost-ops sign-status` as above, after a tick that shows the
+bundle's version logged, and on the gateway host as root:
+
+```
+tools/gateway-ops fence
+```
+
+- It writes the bundle into the slot the status says the gateway did not
+  last accept (`host-setup write-slot`), and the gateway restarts.
+
+**Each restart** (upgrade, fence) leaves an `unverified-tail` cause on the
+monitor, which the ticks alert until it is cleared. Your next signed
+status clears it: `keyhost-ops sign-status` prints the keys the status
+lists, and the monitor host's tick (`sigsum-monitor clear-tails
+--ingest`) clears those, and only those raised at or before that
+status's time, once your signature verifies over a status byte-equal to
+one the monitor signed. After a fence, that is the next `sign-status`
+(then or with the next release). A cause you do not recognise is the
+custodian's, as before (runbook, "The monitor"):
+
+```
+sudo -u kozane-mon tools/sigsum-monitor clear --state /var/lib/kozane-mon/state <key> --reason "<text>"
+```
+
+### 14.2 Once per host: the verified checkout
+
+On each host, after `/etc/kozane/allowed_signers` (above): the
+signed-source steps for the tag the drivers start from, with `dest` the
+tag's directory under the host's base, then, from that checkout, its
+adoption:
+
+| Host | Run as | Base | `dest` |
+|---|---|---|---|
+| the gateway host, the monitor host | root | `/opt/kozane` (root's, 0755) | `/opt/kozane/<tag>` |
+| the key host, the rebuilder (macOS) | the owner | `~/kozane-verified` (the owner's) | `~/kozane-verified/<tag>` |
+
+```
+tools/verify-tag install --tag <tag>
+```
+
+- It checks its own checkout as the signed-source steps do, records the
+  tag in `<base>/verified-tags` and `verified.env`, and prints
+  `verify-tag: installed from <tag> (<oid>)`. Every later run checks,
+  before any tag, that the tag object of the newest `verified-tags` row
+  for its own checkout's HEAD still verifies under `allowed_signers` in
+  git's namespace, so a repinned verify-tag checks itself against its
+  new checkout's row.
+- `install` records no image: the first `verify-tag --latest --build`
+  builds the installed tag's.
+- The units and forced commands below run this checkout; keep it while
+  any of them names it.
+
+Then each host's prerequisites, from that checkout; each must print no
+`missing`:
+
+```
+tools/preflight gateway
+tools/preflight keyhost
+tools/preflight rebuilder
+tools/preflight monitor --mtu-target hc-ping.com
+```
+
+- Each line on its own host. `preflight` changes nothing. The key host
+  and the rebuilder need Python 3.11 or later on `PATH`, Docker Desktop's
+  credential helpers on `PATH` and 32 GiB free in its disk image; the
+  rebuilder and the gateway host need sigsum-go's tools in
+  `/opt/sigsum/bin`, with `/opt/sigsum/SOURCE` holding `v1.0.0`.
+- The key host's `ssh-keygen` and `owner-key` read keyhost-ops' config
+  (`keyhost.conf`, below) and stay `missing` until it is written: run
+  `tools/preflight keyhost` again after it. They check that
+  its ssh-keygen reads the owner key and that the key is a FIDO (`sk-`)
+  key; neither touches it.
+
+### 14.3 Once: the exchange (gateway host)
+
+The exchange's account `kozane-xchg` takes one key per peer: `gx10-node`
+(the session account on the gateway host, which puts what `package`
+wrote), `z1mn` (the key host) and `mrx33` (the rebuilder). Each peer
+makes its key with no passphrase (its driver runs unattended), and reads
+its fingerprint at its own console:
+
+```
+ssh-keygen -q -t ed25519 -N "" -C kozane-xchg -f ~/.ssh/kozane-xchg
+ssh-keygen -l -f ~/.ssh/kozane-xchg.pub
+```
+
+Carry each `.pub` to the gateway host, and the fingerprint apart from it.
+As root, from the verified checkout:
+
+```
+host-setup install-exchange --peer gx10-node <gx10-node key .pub> <its fingerprint> --peer z1mn <z1mn key .pub> <its fingerprint> --peer mrx33 <mrx33 key .pub> <its fingerprint> --expect-commit X
+```
+
+- It makes the account, the spool on a 4 GiB filesystem of its own at
+  `/var/lib/kozane-exchange`, one key line per peer
+  (`restrict,command="/usr/bin/python3 -I <checkout>/tools/exchange serve
+  <peer>"`) and an sshd drop-in with the inbox's restrictions. It
+  computes each fingerprint and refuses another, and ends with
+  `host-setup: install-exchange done; peers …`.
+- A peer may put only the kinds it writes and read only the kinds it
+  reads; anything else is refused before the spool is opened.
+
+Each peer pins the gateway host's host key in a file of its own,
+`~/.config/kozane/exchange_known_hosts`, one line: the address its
+config names (below; `127.0.0.1` for `gx10-node`), then the gateway
+host's `/etc/ssh/ssh_host_ed25519_key.pub` without its comment, its
+fingerprint compared with the one read at the gateway host's console.
+
+### 14.4 Once: the monitor link
+
+On the gateway host, as root: `install-ship` again with step 12.4's ten
+flags and `--link-key`. It changes nothing of the shipper:
+
+```
+host-setup install-ship --gateway gw1 --island <ul9c-island address> --island-port <n> --hop-user kozane-hop --inbox-user kozane-inbox --inbox-port <n> --island-host-key <ul9c-island host key .pub> --island-fingerprint <its fingerprint> --monitor-host-key <ul9c host key .pub> --monitor-fingerprint <its fingerprint> --link-key --expect-commit X
+```
+
+- It makes the link key `/etc/kozane/ship/link-id` once, enables
+  `kozane-link-ship.timer` (every 5 minutes) and prints ``host-setup: the
+  link key for `monitorhost install-link --link-key gw1`: ssh-ed25519
+  <base64> SHA256:<fingerprint>``. Carry the key line to the monitor host
+  as a `.pub` file, and the fingerprint apart from it.
+- The link rides the hop's forward (step 13); the island needs nothing
+  more.
+
+On the monitor host, as root, from its verified checkout, after step
+12.5:
+
+```
+monitorhost install-link --uid <n> --link-key gw1 <link key .pub> <its fingerprint>
+```
+
+- `--uid` is the account `kozane-link`'s id and its group's: one no
+  account of the host has held.
+- It makes the link's own 1 GiB filesystem at `/var/spool/kozane/link`
+  (`artifacts/`, `rejected/`, `outbox/`), its one key line
+  (`restrict,command="… monitorhost link gw1"`) and the sshd drop-in
+  `60-kozane-link.conf`. The inbox, its keys and its filesystem are not
+  touched.
+- It makes the monitor's status key once and prints `monitorhost: the
+  monitor's status key (pin it on z1mn): ssh-ed25519 <base64>
+  SHA256:<fingerprint>`. Carry the fingerprint to the key host's config
+  (`status_key`, below), read across.
+
+### 14.5 Once: the drivers' configs
+
+Each is `key=value`, these keys in this order, one per line, no spaces,
+written once by the owner; no tool writes them. Paths are absolute.
+`192.0.2.10` stands for the gateway host's address; write its own.
+
+On the gateway host, `/etc/kozane/gateway-ops.conf`, root's, mode 0600:
+
+```text
+nodedir=<NODEDIR>
+work=/home/<session>/kozane-ops
+keys_pub=/etc/kozane/ops/keys-pub
+fleet=/etc/kozane/ops/fleet.toml
+pin=/etc/kozane/ops/roster.sha256
+xchg_host=127.0.0.1
+xchg_port=22
+xchg_known_hosts=/home/<session>/.config/kozane/exchange_known_hosts
+xchg_key=/home/<session>/.ssh/kozane-xchg
+```
+
+- `<session>` is the account that owns `<NODEDIR>` and holds the
+  `gx10-node` key. `work/package` is the directory steps 5–7 ran
+  `package` from (`keys-pub/`, `roster.sha256` and `provisioned/` as the
+  first package had them): move it there.
+- `/etc/kozane/ops/` holds root's copies of what the first deployment
+  compared: version 0's hand-off `keys-pub/`, `<NODEDIR>/fleet/fleet.toml`
+  and the roster pin `host-setup build --pin-file` took. `prepare` puts
+  root's `fleet.toml` as `fleet/<sha256>` and refuses when
+  `<NODEDIR>/fleet/fleet.toml` differs from it.
+
+On the key host, `~/.config/kozane/keyhost.conf`, the owner's:
+
+```text
+keydir=<KEYDIR>
+work=/Users/<you>/kozane-ops
+verified=/Users/<you>/kozane-verified
+exchange_host=192.0.2.10
+exchange_known_hosts=/Users/<you>/.config/kozane/exchange_known_hosts
+exchange_key=/Users/<you>/.ssh/kozane-xchg
+owner_key=/Users/<you>/.ssh/<yubikey-key-handle>
+gateway=gw1
+status_key=<status-key-fingerprint>
+```
+
+- `work` holds the fleet's `ledger/` and `peers.toml` (step 4's), apart
+  from `<KEYDIR>` and the verified base. `owner_key` is the YubiKey key's
+  handle file, which `ssh-keygen -Y sign` takes.
+- An optional last line `ssh_keygen=<absolute path>` names the ssh-keygen
+  that signs and verifies, the build you sign tags with (macOS's
+  `/usr/bin/ssh-keygen` may lack FIDO support); without it, `ssh-keygen`
+  on `PATH`.
+
+On the rebuilder, `~/.config/kozane/rebuild.conf`, the owner's:
+
+```text
+keydir=<KEYDIR>
+work=/Users/<you>/kozane-rebuild
+verified=/Users/<you>/kozane-verified
+exchange_host=192.0.2.10
+exchange_known_hosts=/Users/<you>/.config/kozane/exchange_known_hosts
+exchange_key=/Users/<you>/.ssh/kozane-xchg
+```
+
+- `keydir` is `rebuild init`'s (runbook, "Rebuilds").
+
+### 14.6 Once: the timers
+
+No tool installs these; the owner writes them, naming the checkout of
+14.2, once. Later tags move them (14.8): each text below is what
+`host-setup repin` and `monitorhost repin` render, and they move a unit
+only while it is that text for one checkout. On the gateway host, in
+`/etc/systemd/system`, a chain: `kozane-verify-tag.service` starts
+`kozane-repin.service` after each run that succeeded, which starts
+`kozane-gateway-retire.service`, which starts
+`kozane-gateway-prepare.service`. `<commit>` is the `COMMIT` line of
+`/opt/kozane/verified.env` when you write them.
+
+verify-tag's exit 3 (a signed tag blocks: `verify-tag: <tag> blocked`, a
+`blocked` line in `verify-tag.log`, and the monitor host's `tag-refused`
+alert) counts as success, so what it verified before that tag is still moved, retired and
+prepared; no later tag is verified until you delete the blocking one. Its
+exit 2 (GitHub or docker unreachable, another docker job holding the
+host's lock, or the verifier's own check failing) and exit 1 stop the
+chain until a run succeeds: a verifier that cannot check itself moves
+nothing. It checks itself only from the checkout recorded for its tag,
+`<base>/<tag>` (`/opt/kozane/<tag>` here, `~/kozane-verified/<tag>` on
+the Macs), with no file changed or added there (ignored ones aside).
+
+`kozane-verify-tag.service`:
+
+```
+[Unit]
+Description=Kozane: verify every signed tag newer than the last (ops automation C13)
+OnSuccess=kozane-repin.service
+
+[Service]
+Type=oneshot
+SuccessExitStatus=3
+ExecStart=/usr/bin/python3 -I /opt/kozane/<tag>/tools/verify-tag --latest --build
+```
+
+`kozane-repin.service` (it reads `verified.env` when it starts, after
+verify-tag wrote it):
+
+```
+[Unit]
+Description=Kozane: move this host's forced commands and units to the verified tag (ops automation A0 H3)
+OnSuccess=kozane-gateway-retire.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/opt/kozane/verified.env
+ExecStart=/usr/bin/python3 -I /opt/kozane/<tag>/tools/host-setup repin --to /opt/kozane/${TAG} --expect-commit <commit>
+```
+
+`kozane-gateway-retire.service` (it exits 0 while it has nothing to do or
+waits for your signed status):
+
+```
+[Unit]
+Description=Kozane: retire the package set aside on the owner's signed status (ops automation C11, A0 H1)
+OnSuccess=kozane-gateway-prepare.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /opt/kozane/<tag>/tools/gateway-ops retire
+```
+
+`kozane-gateway-prepare.service`:
+
+```
+[Unit]
+Description=Kozane: prepare the verified tag's package (ops automation C11)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /opt/kozane/<tag>/tools/gateway-ops prepare
+```
+
+`kozane-verify-tag.timer`:
+
+```
+[Unit]
+Description=Kozane: verify-tag every 15 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=15min
+
+[Install]
+WantedBy=timers.target
+```
+
+```
+systemctl daemon-reload
+systemctl enable --now kozane-verify-tag.timer
+```
+
+On the monitor host, the same timer, and `kozane-verify-tag.service`
+without `--build` (the tick reads only the record), starting the
+monitor's `kozane-repin.service`:
+
+```
+[Unit]
+Description=Kozane: verify every signed tag newer than the last (ops automation C13)
+OnSuccess=kozane-repin.service
+
+[Service]
+Type=oneshot
+SuccessExitStatus=3
+ExecStart=/usr/bin/python3 -I /opt/kozane/<tag>/tools/verify-tag --latest
+```
+
+```
+[Unit]
+Description=Kozane: move this host's forced commands and units to the verified tag (ops automation A0 H3)
+
+[Service]
+Type=oneshot
+EnvironmentFile=/opt/kozane/verified.env
+ExecStart=/usr/bin/python3 -I /opt/kozane/<tag>/tools/monitorhost repin --to /opt/kozane/${TAG}
+```
+
+On the key host, `~/Library/LaunchAgents/kozane.ops.plist`, loaded with
+`launchctl load ~/Library/LaunchAgents/kozane.ops.plist`; on the
+rebuilder the same file with `tools/rebuild-ops run` in place of
+`tools/keyhost-ops release`. `<you>` is the owner's account; `PATH` names
+where the host's Python 3.11 and docker are:
+
+```text
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>kozane.ops</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>cd "$HOME/kozane-verified/<tag>" &amp;&amp; python3 -I tools/verify-tag --latest --build &amp;&amp; python3 -I tools/keyhost-ops release</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>StartInterval</key>
+  <integer>900</integer>
+  <key>StandardOutPath</key>
+  <string>/Users/<you>/Library/Logs/kozane-ops.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/<you>/Library/Logs/kozane-ops.log</string>
+</dict>
+</plist>
+```
+
+- A job runs only while the owner is logged in, and a sleeping Mac runs
+  it on waking. `keyhost-ops release` does nothing, exit 0, until the
+  exchange holds X's `pkg-public`, and changes nothing once the release
+  is put. It releases a package only when its tag is newer than the
+  newest one this host released (`<work>/release/high-water`, which you
+  write once, 14.7; absent, empty or malformed, the job refuses) and not
+  newer than `verified.env`'s tag; an older package, or one at a commit
+  no verified tag holds, is named on stderr and never run, so the
+  session account cannot have an old release signed and logged again.
+  A run stopped after its put but before its put marker puts the same
+  logged release again on its next run and says so; nothing is signed
+  or logged. One release per commit: a final tag on an rc's released
+  commit is not released again, and the gateway installs that release.
+- Here any verify-tag exit but 0, a blocking tag's 3 included, skips the
+  second command: on these hosts you are at the machine, and the log
+  names the tag to delete.
+
+### 14.7 Once: what was made before the drivers
+
+- **The monitor's acks:** `backfill-acks` (step 12.6), before the first
+  release arrives through the link.
+- **The key host's high-water mark:** the key host cannot list the
+  exchange's releases, so before the first `keyhost-ops release` write
+  what was released by hand: `tag=<the newest tag released>` (release
+  2's tag) and a newline into `<work>/release/high-water` (`mkdir -m 700
+  <work>/release` first), or `tag=-`
+  when none was. A package at or below it is never released again; a
+  tag recorded later does not move it. A commit released by hand counts
+  by its newest tag: write the newest tag at the newest hand-released
+  commit (a final tag placed on a hand-released rc's commit, not the
+  rc's), and when such a tag is placed only after the mark was written,
+  write it into the mark before the next `keyhost-ops release`, or that
+  commit is released a second time under it.
+- **Release 2**, logged before the drivers, is put into the exchange once
+  from its hand-off, verified under its own `release_seq`, so the
+  rebuilder and the monitor take it like any other. On the key host:
+
+```
+tools/keyhost-ops release --existing <hand-off: release> --release-seq 2
+```
+
+### 14.8 Moving a host's tools to a new tag
+
+The drivers take each new tag's checkout for the work they run
+(`host-setup`, `nodehost`, `keyhost-docker`, `rebuild`), and for a
+release under way its own tag's: the gateway host's upgrade and retire
+the tag `/var/lib/kozane/prepared` names, the key host's release and the
+rebuilder the newest tag at the release's commit, each with that tag's
+image (`<base>/.image-<oid>`); the key host's release only for a tag
+above its high-water mark (14.6). The forced
+commands and the units above move by themselves: after each verify-tag
+run, `kozane-repin.service` runs `host-setup repin` (the gateway host) or
+`monitorhost repin` (the monitor host) with `--to` the checkout
+`verified.env` names. It refuses a checkout verify-tag did not record,
+and rewrites only a key line or unit that is, byte for byte, what its
+own fields render for the one checkout it names (keys, options and the
+rest unchanged; only the checkout path, and a unit's `--expect-commit`,
+change); anything else refuses with nothing written, and the chain stops
+there (the unit fails). A second run changes nothing. The moved verify-tag
+checks itself against the `verified-tags` row of its new checkout's HEAD,
+which the run that verified the tag recorded; it needs no `install`.
+
+By hand still, from the new verified checkout `<base>/<tag>`: a release
+that changes what a unit or key line looks like (repin renders with the
+checkout it runs from, and refuses a text it would not render), and the
+key host's and rebuilder's launchd jobs: `verify-tag install --tag
+<tag>`; then, as each host has them, `host-setup install-exchange` and
+`install-ship … --link-key` (the gateway host), `monitorhost install` and
+`install-link` (the monitor host), each with the flags it was first given,
+and the job's path. Keep an old checkout, and its `.image-<oid>`, until
+nothing names it: until its release is put, upgraded and retired.
 
 ## Re-provisioning
 

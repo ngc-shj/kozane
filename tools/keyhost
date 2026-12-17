@@ -12,11 +12,13 @@ Usage:
   keyhost record-keys KEYDIR --out DIR
   keyhost peers KEYDIR --entry FILE --rp-pub FILE --allowed-ip IP/LEN --rule PROTO:DST/LEN:PORTS... --fleet F --out DIR
   keyhost genesis KEYDIR --work DIR (--fleet F --peers P [--restart] | --diff-sha256 H)
+  keyhost render KEYDIR --work DIR --peers FILE --fleet FILE --min-release N --out DRAFT
   keyhost sign KEYDIR --work DIR (--draft D [--restart] | --diff-sha256 H)
   keyhost record-sign KEYDIR --work DIR --record R --out DIR
   keyhost release KEYDIR --pkg DIR --out DIR --kozane-vm FILE --launcher-record FILE
   keyhost log-bundle KEYDIR --ledger DIR --version N --out DIR [--phase check|submit|finish]
   keyhost log-release KEYDIR --release DIR --out DIR [--phase check|submit|finish]
+  keyhost finish-from-ledger KEYDIR --ledger DIR --version N --out DIR
 
 `init` makes KEYDIR (outside this repository, 0700, new or empty):
   sigsum-submitter(.pub)   the submitter key, unless --submitter-key names one
@@ -57,6 +59,12 @@ approvers/ (their head files in --work/heads) and signs v0 into the
 ledger; a digest that is not the draft's approves nothing. `sign` does the
 same for the next version of --work's ledger, the draft copied from
 --draft.
+`render` (M11 plan C6) writes the next version's draft to DRAFT for `sign
+--draft`: a copy of --peers beside it (its rp.pub paths are relative to
+it) whose one `min_release = 0` line says N, rendered with --fleet over
+--work's ledger by the policy build pinned to public/roster.sha256 (D6).
+It reads public/ alone of KEYDIR (tools/keyhost-docker mounts nothing
+else). --peers holding no such line, or more than one, is refused.
 `record-sign` signs a provisioning record with both record keys
 (`tools/provision record-sign`), once its v0, body_sha256 and fleet_id are
 --work's ledger head; it writes <record>.sig1 and <record>.sig2.
@@ -97,6 +105,12 @@ once is logged again as the same entry. log-release leaves the release it
 was given as it was. log-bundle's finish attaches the proof to the ledger
 it was given (`policy log-attach`), so its check refuses a ledger that
 already carries that version's proof.
+`finish-from-ledger` (M11 plan C10) is log-bundle's finish for a version
+whose proof is already attached in --ledger (proofs/<N>.proof) when the
+run that logged it stopped before its --out was complete: once `policy
+verify --ledger` passes over the whole ledger it writes log-bundle's
+outputs to a new --out, the proof copied from the ledger, and logs and
+attaches nothing. It is its own command, never a --phase.
 `release-pub-sums` prints public/release-pub's `sha256sum` lines and
 nothing else (`> release-pub.sha256`): host-setup install-release's
 --expect-release-pub-sha256, carried apart from the hand-off.
@@ -536,6 +550,38 @@ def sign(a) -> None:
     stage_draft(policy, work, lambda draft: shutil.copyfile(a.draft, draft))
 
 
+def render(a) -> None:
+    kd = outside_repo(pathlib.Path(a.keydir), "the key directory")
+    if not (kd / "public/roster.sha256").is_file():
+        raise Refused(f"keyhost: {kd}/public holds no roster.sha256; render needs the key directory's public part")
+    if not re.fullmatch(r"\d{1,9}", a.min_release):
+        raise Refused(f"keyhost: --min-release {a.min_release!r} is not a release number")
+    policy = policy_of(a, kd)
+    ledger = work_dir(a, kd) / "ledger"
+    if (ledger_height(policy, ledger, kd) if ledger.is_dir() else None) is None:
+        raise Refused(f"keyhost: {ledger} holds no signed version; the first one is keyhost genesis")
+    peers, draft = pathlib.Path(a.peers), pathlib.Path(a.out)
+    try:
+        text = peers.read_text()
+    except (OSError, UnicodeDecodeError) as e:
+        raise Refused(f"keyhost: --peers {peers}: {e}")
+    lines = re.findall(r"^min_release = 0$", text, re.M)
+    if len(lines) != 1:
+        raise Refused(f"keyhost: --peers {peers} holds {len(lines)} `min_release = 0` lines, not one")
+    if os.path.lexists(draft):
+        raise Refused(f"keyhost: --out {draft} exists; nothing is overwritten")
+    copy = peers.with_name(f".{peers.name}.min-release")
+    copy.unlink(missing_ok=True)
+    try:
+        fd = os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        with os.fdopen(fd, "w") as f:
+            f.write(re.sub(r"^min_release = 0$", f"min_release = {int(a.min_release)}", text, flags=re.M))
+        run([policy, "render", "--input", copy, "--fleet", a.fleet, "--ledger", ledger, "--out", draft])
+    finally:
+        copy.unlink(missing_ok=True)
+    print(f"keyhost: draft with min_release {int(a.min_release)} in {draft}; stage it with keyhost sign --draft {draft}")
+
+
 def head_fields(ledger: pathlib.Path, version: int) -> tuple:
     """(body_sha256, fleet_id) the head's approvals agree on."""
     fields = set()
@@ -696,6 +742,31 @@ def log_bundle(a) -> None:
     print(f"keyhost: version {n} logged and attached; hand on {out}")
 
 
+def finish_from_ledger(a) -> None:
+    """log-bundle's finish for a version already logged and attached: the
+    proof is the ledger's, and nothing is logged or attached."""
+    if not re.fullmatch(r"\d{1,9}", a.version):
+        raise Refused(f"keyhost: --version {a.version!r} is not a version number")
+    n = a.version
+    kd, config = known_keydir(a)
+    attached = pathlib.Path(a.ledger) / f"proofs/{int(n):010d}.proof"
+    if attached.is_symlink() or not attached.is_file():
+        raise Refused(f"keyhost: {attached} is missing: version {n} has no attached proof; log it with keyhost "
+                      f"log-bundle")
+    policy, keys = policy_of(a, kd), kd / "public/keys-pub"
+    ledger_height(policy, pathlib.Path(a.ledger), kd)
+    out = handed_out(a, kd)
+    fresh_dir(out, "--out", 0o755)
+    ledger = ["--ledger", a.ledger, "--keys-pub", keys, "--version", n]
+    (out / f"v{n}.message").write_bytes(run([policy, "log-message", *ledger]))
+    shutil.copyfile(attached, out / f"v{n}.proof")
+    run([policy, "slot", *ledger, "--out", out / f"v{n}.slot"])
+    shutil.copytree(keys, out / "keys-pub")
+    shutil.copytree(a.ledger, out / "ledger", symlinks=True)
+    handed_on(out, kd, config, [f"v{n}.message", f"v{n}.proof", f"v{n}.slot", "keys-pub/", "ledger/"])
+    print(f"keyhost: version {n} was logged and attached; nothing logged now; hand on {out}")
+
+
 # What `release` hands on: tools/release.py make's directory, before its proof.
 RELEASE_DIR = ["boot.desc", "kozane-vm", "manifest", "manifest.sig", "published.img", "u-boot.bin"]
 
@@ -749,8 +820,9 @@ def release_pub_sums(a) -> None:
 
 
 COMMANDS = {"init": init, "add-operators": add_operators, "record-keys": record_keys, "peers": peers,
-            "genesis": genesis, "sign": sign, "record-sign": record_sign, "release": release,
-            "log-bundle": log_bundle, "log-release": log_release, "release-pub-sums": release_pub_sums}
+            "genesis": genesis, "render": render, "sign": sign, "record-sign": record_sign, "release": release,
+            "log-bundle": log_bundle, "log-release": log_release, "finish-from-ledger": finish_from_ledger,
+            "release-pub-sums": release_pub_sums}
 
 
 def main(argv=None) -> int:
@@ -774,6 +846,8 @@ def main(argv=None) -> int:
     p["genesis"].add_argument("--fleet")
     p["genesis"].add_argument("--peers")
     p["sign"].add_argument("--draft")
+    for flag in ("--work", "--peers", "--fleet", "--min-release"):
+        p["render"].add_argument(flag, required=True)
     p["record-sign"].add_argument("--work", required=True)
     p["record-sign"].add_argument("--record", required=True)
     p["release"].add_argument("--pkg", required=True)
@@ -784,9 +858,12 @@ def main(argv=None) -> int:
     p["log-bundle"].add_argument("--ledger", required=True)
     p["log-bundle"].add_argument("--version", required=True)
     p["log-release"].add_argument("--release", required=True)
+    p["finish-from-ledger"].add_argument("--ledger", required=True)
+    p["finish-from-ledger"].add_argument("--version", required=True)
     for name in ("log-bundle", "log-release"):
         p[name].add_argument("--phase", choices=("check", "submit", "finish"))
-    for name in ("record-keys", "peers", "record-sign", "release", "log-bundle", "log-release"):
+    for name in ("record-keys", "peers", "render", "record-sign", "release", "log-bundle", "log-release",
+                 "finish-from-ledger"):
         p[name].add_argument("--out", required=True)
     for q in p.values():
         q.add_argument("keydir")

@@ -6,8 +6,8 @@ A fenced line naming no known tool is refused, so a new step cannot slip
 past unchecked.
 
 Placeholders are filled in: `<NODEDIR>` and `<KEYDIR>` with directories,
-`<n>` with a port, `X` with a commit, `<its sha256>` and `<digest it
-printed>` with a digest, any other `<...>` with a relative
+`<n>` with a port, `<boot>` with a boot ID, `X` with a commit, `<its
+sha256>` and `<digest it printed>` with a digest, any other `<...>` with a relative
 name in the directory the wrapper runs from; `[...]` keeps its contents,
 so optional flags are checked too. A `|` pipeline is checked command by
 command, and a `>` redirect's target is dropped.
@@ -41,7 +41,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 DOC = ROOT / "docs/operations/deploy.md"
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
 # Run by hand or by another program; nothing to parse.
-EXTERNAL = {"kzc", "systemctl", "ssh"}
+EXTERNAL = {"kzc", "systemctl", "ssh", "ssh-keygen"}
 TOOLS = {"host-setup": "host-setup", "host-check": "host-check", "client-setup": "client-setup",
          "rehearse-deploy": "rehearse-deploy",
          "tools/keyhost-docker": "keyhost", "tools/nodehost-docker": "nodehost"}
@@ -52,6 +52,8 @@ D18_ENV = {"KOZANE_IMAGE": IMAGE, "KOZANE_TAG_OID": "7a" * 20}
 SIGNERS = "/etc/kozane/allowed_signers"
 PRINCIPAL = "github.com@jpng.jp"
 TAG_LIST = "docs/kozane-release-tags-pre-m11.txt"
+# The monitor host's custodian account (deploy.md 12.6).
+CUSTODIAN = "kozane-mon"
 
 
 def load(name: str):
@@ -115,13 +117,17 @@ def parse(module, argv: list) -> tuple:
 
 def commands(text: str) -> list:
     """Every non-empty line inside a plain fenced block, with its line
-    number; a ```sh block is a script, run whole (`scripts`)."""
-    out, fence = [], None
+    number; a ```sh block is a script, run whole (`scripts`), and a plain
+    block that starts with `[Unit]` a unit (check-pins P41; its
+    ExecStart= lines are `unit_cases`')."""
+    out, fence, block = [], None, []
     for n, line in enumerate(text.splitlines(), 1):
         if line.startswith("```"):
-            fence = line[3:].strip() if fence is None else None
+            if fence == "" and not (block and block[0][1] == "[Unit]"):
+                out += block
+            fence, block = (line[3:].strip() if fence is None else None), []
         elif fence == "" and line.strip():
-            out.append((n, line.strip()))
+            block.append((n, line.strip()))
     return out
 
 
@@ -144,6 +150,7 @@ def fill(line: str, nodedir: pathlib.Path, keydir: pathlib.Path) -> list:
     line = line.replace("<NODEDIR>", str(nodedir)).replace("<KEYDIR>", str(keydir))
     line = re.sub(r"\[([^\]]*)\]", r"\1", line)
     line = re.sub(r"<n>", "51820", line)
+    line = re.sub(r"<boot>", "ab" * 16, line)
     line = re.sub(r"<(its sha256|digest it printed)>", "ab" * 32, line)
     line = re.sub(r"<[^>]* address>", "192.0.2.13", line)
     line = re.sub(r"<([^>]*)>", lambda m: "ph-" + re.sub(r"[^a-z0-9.]+", "-", m.group(1).lower()).strip("-"), line)
@@ -265,6 +272,10 @@ class World:
         return None
 
     def check_command(self, words: list) -> str | None:
+        # The monitor host's custodian runs as kozane-mon (M11 ops
+        # automation plan C4); no other sudo form is a step.
+        if words[:3] == ["sudo", "-u", CUSTODIAN] and len(words) > 3:
+            words = words[3:]
         if words[0] in EXTERNAL:
             return None
         if words[0] not in TOOLS:
@@ -437,6 +448,7 @@ MONITOR_NEEDS = {
     "drop-spool": ("--to", "--reason"),
     "reanchor": ("--to", "--reason"),
     "enrol-rebuilder": ("--pub", "--pub-fingerprint", "--submitter", "--submitter-fingerprint"),
+    "backfill-acks": ("--reason",),
 }
 POSITION = re.compile(r"(0|[1-9][0-9]*):(0|[1-9][0-9]*)")
 SPAN = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)", re.S)
@@ -943,6 +955,265 @@ def workers_cases(w: World) -> list:
     return out
 
 
+# ------------------------------------------- M11 ops automation plan C4, C16
+#
+# deploy.md's step 14 and what C9 found (K3, K4), against the tools:
+#
+# - The drivers' command lines parse with their tools' own parsers, as
+#   every other line does; a `sudo -u kozane-mon` prefix (the monitor
+#   host's custodian) is dropped, any other sudo is no step.
+# - Each unit's `ExecStart=` that runs a tool (`/usr/bin/python3 -I
+#   <checkout>/tools/<tool> ...`) and each launchd job's `sh -c` command
+#   (`python3 -I tools/<tool> ...`, `&&`-joined) is a command line too.
+# - The allowed_signers line names the owner's principal and exactly the
+#   namespaces the tools verify under: verify-tag's own `verify("<ns>"`
+#   calls, hostspec's EVIDENCE_NAMESPACE and sigsum-monitor's
+#   BUNDLE_NAMESPACE (K3: the first gateway host's lacked one).
+# - Each driver config block is its tool's CONF_KEYS in order
+#   (hostspec.parse_kv); keyhost-ops' and rebuild-ops' own read_conf take
+#   it, placeholders filled with absolute paths and a fingerprint.
+# - The hop's Match block holds every directive of the rehearsal's hop
+#   block, as tools/monitorhost writes it, with its value (PermitOpen's
+#   port being the inbox port), and a ForceCommand (K3).
+
+import html  # noqa: E402
+
+import hostspec  # noqa: E402
+
+DRIVERS = ("verify-tag", "gateway-ops", "keyhost-ops", "rebuild-ops", "preflight")
+TOOLS.update({f"tools/{name}": name for name in DRIVERS})
+# The repin units' ExecStart= (A0 H3) name host-setup and monitorhost by
+# their checkout path, as the units do.
+TOOLS.update({"tools/host-setup": "host-setup", "tools/monitorhost": "monitorhost"})
+INLINE.update({t: name for name in DRIVERS for t in (name, f"tools/{name}")})
+SIGNERS_LINE = re.compile(r'^\s*(\S+) namespaces="([^"]*)" ', re.M)
+CONFIGS = (("/etc/kozane/gateway-ops.conf", "gateway-ops"), ("~/.config/kozane/keyhost.conf", "keyhost-ops"),
+           ("~/.config/kozane/rebuild.conf", "rebuild-ops"))
+FINGERPRINT_FILL = "SHA256:" + "A" * 43
+HOP_PORT = "<inbox port>"
+
+
+def text_block_after(text: str, marker: str) -> str | None:
+    """The body of the first ```text block after `marker`'s first place."""
+    at = text.find(marker)
+    start = text.find("\n```text\n", at) if at >= 0 else -1
+    end = text.find("\n```\n", start + 1) if start >= 0 else -1
+    return text[start + len("\n```text\n"):end + 1] if end >= 0 else None
+
+
+def signer_namespaces() -> set:
+    """What the tools verify the owner's signatures under."""
+    source = (ROOT / "tools/verify-tag").read_text()
+    return (set(re.findall(r'\bverify\("([a-z0-9-]+)"', source))
+            | {load("sigsum-monitor").BUNDLE_NAMESPACE}
+            | {re.search(r'^EVIDENCE_NAMESPACE = "([^"]+)"$', (ROOT / "tools/hostspec.py").read_text(), re.M)[1]})
+
+
+def signers_problem(text: str) -> str | None:
+    lines = SIGNERS_LINE.findall(text)
+    if len(lines) != 1:
+        return f"{len(lines)} allowed_signers lines with namespaces=, not one"
+    principal, names = lines[0]
+    want = signer_namespaces()
+    if principal != PRINCIPAL:
+        return f"the principal is {principal}, not {PRINCIPAL}"
+    if set(names.split(",")) != want or len(names.split(",")) != len(want):
+        return f"namespaces {names}, the tools verify under {','.join(sorted(want))}"
+    return None
+
+
+def config_problem(w: World, text: str, path: str, tool: str) -> str | None:
+    body = text_block_after(text, f"`{path}`")
+    if body is None:
+        return f"no ```text block after `{path}`"
+    filled = body.replace("<KEYDIR>", str(w.keydir)).replace("<NODEDIR>", str(w.nodedir))
+    filled = re.sub(r"<[^>]*fingerprint>", FINGERPRINT_FILL, filled)
+    filled = re.sub(r"<([^>]*)>", lambda m: "ph-" + re.sub(r"[^a-z0-9.]+", "-", m[1].lower()).strip("-"), filled)
+    module = w.module(tool)
+    try:
+        hostspec.parse_kv(filled, module.CONF_KEYS)
+    except ValueError as e:
+        return f"{path}: {e}"
+    if tool == "gateway-ops":
+        return None
+    conf = w.here / f"{tool}.conf"
+    conf.write_text(filled)
+    try:
+        module.read_conf(conf)
+    except module.Refused as e:
+        return str(e)
+    return None
+
+
+def driver_commands(text: str) -> list:
+    """(line, command) of each unit ExecStart= and launchd `sh -c` segment
+    that runs a tool, as `tools/<tool> args`; a malformed one as
+    (line, None, why)."""
+    out = []
+    for n, info, body in blocks(text):
+        lines = [s for _, s in body]
+        if not info and lines[:1] == ["[Unit]"]:
+            for m, line in body:
+                if line.startswith("ExecStart=") and "/tools/" in line:
+                    words = shlex.split(line[len("ExecStart="):])
+                    if words[:2] != ["/usr/bin/python3", "-I"] or "/tools/" not in words[2]:
+                        out.append((m, None, f"{line}: not /usr/bin/python3 -I <checkout>/tools/<tool>"))
+                    else:
+                        out.append((m, " ".join(["tools/" + words[2].split("/tools/")[-1], *words[3:]]), None))
+        elif info == "text" and "<key>ProgramArguments</key>" in lines:
+            args = [html.unescape(re.fullmatch(r"<string>(.*)</string>", s)[1]) for s in lines
+                    if re.fullmatch(r"<string>(.*)</string>", s)]
+            script = args[args.index("-c") + 1] if "-c" in args[:-1] else ""
+            for segment in (s.strip() for s in script.split("&&")):
+                if segment.startswith("cd "):
+                    continue
+                words = segment.split()
+                if words[:2] != ["python3", "-I"] or not words[2:3] or not words[2].startswith("tools/"):
+                    out.append((n, None, f"{segment!r}: not python3 -I tools/<tool>"))
+                else:
+                    out.append((n, " ".join(words[2:]), None))
+    return out
+
+
+def driver_command_cases(w: World, name: str, text: str) -> list:
+    out = []
+    for n, line, why in driver_commands(text):
+        if line is not None:
+            why = w.check(line)
+        out.append((f"allow: {name} runs {line}", why is None, f"line {n}: {why}"))
+    return out
+
+
+def hop_directives(lines: list) -> dict:
+    """{directive: value} of a Match block's indented lines."""
+    return {d: v for d, _, v in (s.strip().partition(" ") for s in lines)}
+
+
+def twin_hop() -> dict:
+    text = load("monitorhost").loopback_sshd_text("/top", 51822)
+    block = text.split(f"Match User {load('monitorhost').REHEARSAL_HOP}\n", 1)[1].split("\nMatch ")[0]
+    found = hop_directives([s for s in block.splitlines() if s.startswith("    ")])
+    found.pop("AuthorizedKeysFile", None)
+    found["PermitOpen"] = found["PermitOpen"].replace("51822", HOP_PORT)
+    return found
+
+
+def hop_problem(text: str) -> str | None:
+    body = text_block_after(text, "Match` block")
+    if body is None or not body.startswith("Match User kozane-hop\n"):
+        return "no ```text block opening `Match User kozane-hop`"
+    doc = hop_directives([s for s in body.splitlines()[1:] if s.strip()])
+    twin = twin_hop()
+    if "ForceCommand" not in doc:
+        return "the hop's Match block has no ForceCommand"
+    differ = [f"{d} {v} (the doc: {doc.get(d)})" for d, v in twin.items() if d != "ForceCommand" and doc.get(d) != v]
+    return f"the rehearsal's hop has {', '.join(differ)}" if differ else None
+
+
+DOC_TOP, DOC_COMMIT = "/opt/kozane/<tag>", "<commit>"
+
+
+def units_problem(text: str) -> str | None:
+    """Each unit repin moves and the owner writes (the gateway host's
+    verify-tag, repin, retire and prepare; the monitor host's verify-tag
+    and repin) is in deploy.md as one block of exactly its render for the
+    checkout of 14.2: repin moves only that text (A0 H3)."""
+    hs, mh = load("host-setup"), load("monitorhost")
+    want = {f"the gateway host's {n}": r(DOC_TOP, DOC_COMMIT) for n, r in hs.repin_units().items()
+            if n != hs.LINK_SHIP_SERVICE}
+    want.update({"the monitor host's verify-tag unit": mh.verify_tag_unit(DOC_TOP),
+                 "the monitor host's repin unit": mh.repin_unit(DOC_TOP)})
+    missing = [name for name, unit in want.items() if f"\n```\n{unit}```\n" not in text]
+    return f"no block of exactly {', '.join(missing)}" if missing else None
+
+
+def drivers_cases(w: World) -> list:
+    text = DOC.read_text()
+    out = driver_command_cases(w, "deploy.md", text)
+    out.append(("reads: deploy.md's units and launchd job run verify-tag, gateway-ops and keyhost-ops",
+                {c.split()[0] for _, c, _ in driver_commands(text) if c}
+                >= {"tools/verify-tag", "tools/gateway-ops", "tools/keyhost-ops"}, repr(driver_commands(text))))
+    why = signers_problem(text)
+    out.append(("allow: deploy.md's allowed_signers line names every namespace the tools verify under", why is None, why))
+    for path, tool in CONFIGS:
+        why = config_problem(w, text, path, tool)
+        out.append((f"allow: deploy.md's {path} is what {tool} reads", why is None, why))
+    why = hop_problem(text)
+    out.append(("allow: deploy.md's hop Match block holds the rehearsal hop's directives", why is None, why))
+    why = units_problem(text)
+    out.append(("allow: deploy.md's driver units are the texts host-setup and monitorhost repin render", why is None, why))
+
+    # Each deny one piece of the doc's own changed.
+    edits = {
+        "the allowed_signers line without kozane-evidence (K3)": (
+            "git,kozane-tags,kozane-evidence,kozane-bundle", "git,kozane-tags,kozane-bundle",
+            signers_problem, "the tools verify under"),
+        "the allowed_signers line without kozane-bundle": (
+            "git,kozane-tags,kozane-evidence,kozane-bundle", "git,kozane-tags,kozane-evidence",
+            signers_problem, "the tools verify under"),
+        "the allowed_signers line under another principal": (
+            'github.com@jpng.jp namespaces="git,', 'owner@example.org namespaces="git,', signers_problem,
+            "not github.com@jpng.jp"),
+        "the hop Match block without AllowTcpForwarding local (K3)": (
+            "    AllowTcpForwarding local\n", "", hop_problem, "AllowTcpForwarding local"),
+        "the hop Match block without ForceCommand": (
+            "    ForceCommand exit 1\n", "", hop_problem, "no ForceCommand"),
+        "the gateway's retire unit not starting prepare": (
+            "OnSuccess=kozane-gateway-prepare.service\n", "", units_problem, "kozane-gateway-retire.service"),
+        "the monitor's repin unit reading no verified.env": (
+            "EnvironmentFile=/opt/kozane/verified.env\nExecStart=/usr/bin/python3 -I /opt/kozane/<tag>/tools/monitorhost",
+            "ExecStart=/usr/bin/python3 -I /opt/kozane/<tag>/tools/monitorhost", units_problem,
+            "the monitor host's repin unit"),
+        "keyhost.conf without status_key": (
+            "gateway=gw1\nstatus_key=<status-key-fingerprint>\n", "gateway=gw1\n",
+            lambda t: config_problem(w, t, "~/.config/kozane/keyhost.conf", "keyhost-ops"), "expected exactly"),
+        "keyhost.conf with a relative work directory": (
+            "work=/Users/<you>/kozane-ops\nverified", "work=kozane-ops\nverified",
+            lambda t: config_problem(w, t, "~/.config/kozane/keyhost.conf", "keyhost-ops"), "not an absolute path"),
+        "gateway-ops.conf with two keys swapped": (
+            "xchg_host=127.0.0.1\nxchg_port=22\n", "xchg_port=22\nxchg_host=127.0.0.1\n",
+            lambda t: config_problem(w, t, "/etc/kozane/gateway-ops.conf", "gateway-ops"), "expected key xchg_host"),
+        "rebuild.conf with its work inside KEYDIR": (
+            "work=/Users/<you>/kozane-rebuild", "work=<KEYDIR>/work",
+            lambda t: config_problem(w, t, "~/.config/kozane/rebuild.conf", "rebuild-ops"), "lie apart"),
+    }
+    for name, (old, new, judge, needle) in edits.items():
+        why = judge(text.replace(old, new, 1)) if old in text else f"{old!r} is not in deploy.md"
+        out.append((f"deny: deploy.md with {name}", why is not None and needle in why, why))
+    for name, (old, new, needle) in {
+            "a unit's ExecStart with a verify-tag flag it lacks": (
+                "tools/verify-tag --latest --build\n", "tools/verify-tag --newest --build\n",
+                "unrecognized arguments"),
+            "a unit's ExecStart not run by python3 -I": (
+                "ExecStart=/usr/bin/python3 -I /opt/kozane/<tag>/tools/gateway-ops prepare",
+                "ExecStart=/usr/bin/python3 /opt/kozane/<tag>/tools/gateway-ops prepare", "not /usr/bin/python3 -I"),
+            "the launchd job with a keyhost-ops subcommand it lacks": (
+                "python3 -I tools/keyhost-ops release</string>", "python3 -I tools/keyhost-ops releases</string>",
+                "invalid choice")}.items():
+        changed = text.replace(old, new, 1)
+        got = [why for _, ok, why in driver_command_cases(w, "deploy.md", changed) if not ok]
+        out.append((f"deny: deploy.md with {name}", old in text and len(got) == 1 and needle in str(got[0]), repr(got)))
+    denials = {
+        "sudo as another account than the custodian": (
+            "sudo -u root tools/sigsum-monitor clear --state <d> <key> --reason <r>", "no tool this check knows"),
+        "sudo without -u": ("sudo tools/sigsum-monitor clear --state <d> <key> --reason <r>",
+                            "no tool this check knows"),
+        "a custodian's command its tool refuses": (
+            "sudo -u kozane-mon tools/sigsum-monitor backfill-acks --state <d>", "backfill-acks needs --reason"),
+        "a gateway-ops command it lacks": ("tools/gateway-ops rollback", "invalid choice"),
+        "keyhost-ops floor without --min-release": ("tools/keyhost-ops floor", "--min-release"),
+        "verify-tag install with --latest": ("tools/verify-tag install --tag <tag> --latest", "not allowed with"),
+        "preflight for a role it lacks": ("tools/preflight relay", "invalid choice"),
+        "rebuild-ops with a flag it lacks": ("tools/rebuild-ops run --all", "unrecognized arguments"),
+        "install-exchange without --peer": ("host-setup install-exchange --expect-commit X", "--peer"),
+    }
+    for name, (line, needle) in denials.items():
+        why = w.check(line)
+        out.append((f"deny: {name}", why is not None and needle in why, why))
+    return out
+
+
+
 # A `docker run` given `--phase check` leaves --out/checked, as keyhost's
 # check phase does: keyhost-docker hands it to the later phases.
 CHECKED_SH = ('w= o= phase= prev=\n'
@@ -1336,7 +1607,8 @@ def main() -> int:
         source = Source(pathlib.Path(d) / "d18")
         bad, count, broken = 0, 0, False
         for group, args in ((cases, (world,)), (d18_cases, (source,)), (d18_docker_cases, (source, world)),
-                            (operations_cases, (world,)), (workers_cases, (world,))):
+                            (operations_cases, (world,)), (workers_cases, (world,)),
+                            (drivers_cases, (world,))):
             # A group that raises, or a helper of it that exits, is its own
             # FAIL line: the groups before and after it still report, and
             # the count line is withheld, so the manifest sees the cases

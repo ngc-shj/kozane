@@ -6,9 +6,12 @@ Usage:
   monitorhost install --uid-base N --notify-url URL --notify-token FILE
                       --ship-key GATEWAY PUB_FILE SHA256:B64 [--ship-key ...] [--dry-run]
                       [--prefix P --sshd-port N [--tick-monitor FILE]]
+  monitorhost install-link --uid N --link-key GATEWAY PUB_FILE SHA256:B64 [--dry-run] [--prefix P --sshd-port N]
   monitorhost receive GATEWAY       kozane-inbox's forced command
+  monitorhost link GATEWAY          kozane-link's forced command
   monitorhost tick [--unit-failed]  kozane-monitor.service (and its OnFailure= unit), as kozane-mon
   monitorhost notify                kozane-notify.service, as kozane-notify
+  monitorhost repin --to /opt/kozane/<tag>   kozane-repin.service's, as root (ops automation A0 H3)
 
 install (root, run from a root-owned checkout at a D18-verified tag; the
 units run that checkout with `python3 -I`): the accounts with explicit ids
@@ -50,7 +53,25 @@ The tick removes no other entry: one the monitor will never accept leaves
 by the custodian's `sigsum-monitor drop-segment`. A custodian's command
 that holds the monitor's lock just then makes a receive fail (the entry
 stays for the next tick) and the run answer the cause `busy`.
-Then `sigsum-monitor run`, and one notification to kozane-notify: a
+Then the link's artifacts (ops automation plan C9), in the fixed order
+release, bundle, attestation, status-sig, each kind's by arrival: each copied
+first into a private directory by safecopy.copy_in (no link followed, every
+component kozane-link's, xfer's bounds), then `sigsum-monitor ack`, `ledger`,
+`receive-attestation` or `clear-tails` (A0 H2: the owner's signed status,
+with --monitor-status outbox/ID/status.json) with `--ingest --id ID`. Its exit 0 (and
+receive-attestation's 1, a recorded mismatch) ingests: the entry leaves; 3
+refuses: the entry moves to rejected/ (the newest REJECTED_KEEP kept) and its
+count, when it changed, is the cause `artifact-refused`; anything else (2,
+another exit, a signal, INGEST_DEADLINE passed) waits, and a wait
+INGEST_WAIT or more past the entry's arrival refuses. A copy that fails
+(a link, a FIFO, another owner, a bound) refuses.
+Then `sigsum-monitor run`; its status.json is signed with STATUS_KEY under
+STATUS_NAMESPACE and the pair written to outbox/<time>/ (all but the newest
+OUTBOX_KEEP removed); and the tags the host's verify-tag log (TAGS_BASE, read by
+tools/verify-tag's own reader) refused or blocked, as distinct (tag, oid)
+pairs (transient lines are none of them), are the cause `tag-refused` when
+they grow. The two counts are kept in INGEST_STATE beside tick.json.
+Then one notification to kozane-notify: a
 heartbeat for a clean run, else an alert carrying exit 1, 2 or `other`
 (a crash, a signal, an unexpected code), finding ids and cause codes, each
 marked new or standing (standing: in the last delivered notification).
@@ -80,6 +101,53 @@ then `/fail` for an alert, so that the service alarms on an alert and on
 a missed heartbeat alike; no redirect followed. It answers `delivered`
 for a 2xx within ADAPTER_TIMEOUT, else `failed`.
 
+install-link (root, after install, from the same kind of checkout; ops
+automation plan C8): the monitor link, gx10's way in, beside the inbox and
+apart from it (the inbox, its keys and INBOX_FS are not touched). The
+account kozane-link (uid and gid N, free on the host or already this
+account; /bin/sh, a root-owned home, no group but its own); its own
+LINK_FS_MIB loop-image filesystem at LINK: artifacts/ (setgid kozane-mon
+2770, a kind directory each and .arrived/, the receiver's arrival record),
+rejected/ (kozane-mon's alone) and outbox/ (2750 kozane-mon:kozane-link);
+its own root-owned AuthorizedKeysFile with one line, `restrict,command=
+"/usr/bin/python3 -I <checkout>/tools/monitorhost link GATEWAY"`, the key's
+fingerprint compared with the one the owner was given, re-pinned from a
+new verified checkout by hostspec's rule as the inbox's lines are; an
+sshd Match block with SSHD_TEXT's restrictions; the tick's units (their
+ReadWritePaths name LINK); and the monitor's status key STATUS_KEY
+(Ed25519, kozane-mon's, made once), whose fingerprint is printed for the
+owner to pin on z1mn.
+
+install-link --prefix P --sshd-port N (the rehearsal's loopback, ops
+automation plan C15), after install --prefix: past the prefix's gate, the
+same link with every fixed path under P: the account by its rehearsal name
+(REHEARSAL_LINK, uid --uid), named kozane-link in P's own passwd and group;
+a LOOPBACK_LINK_FS_MIB image mounted at P's LINK by the unit
+REHEARSAL_LINK_FS_UNIT (in /run/systemd/system, started, not enabled; its
+stop unmounts it); the key line running `link GATEWAY` under the prefix's
+seam; the loopback sshd's configuration (port N) with the link's Match
+block, reached through the hop as in production; the loopback tick allowed
+to write the link; the status key under P, the rehearsal monitor's.
+Nothing under /etc/ssh is touched; the caller restarts the loopback sshd.
+
+repin --to /opt/kozane/<tag> (root; ops automation A0 H3, run by
+kozane-repin.service after verify-tag records a tag): the checkout must be
+the one verified.env names, with its verified-tags row and HEAD that row's
+commit. The inbox's and the link's key lines and the units (the tick, its
+OnFailure= unit, the notifier, verify-tag and repin's own) installed are
+moved to it under hostspec's re-pin rule: each file must equal what its own
+fields render for the one checkout it names, else nothing is written; a
+file not installed stays so; a second run changes nothing.
+
+link GATEWAY: one request per connection, SSH_ORIGINAL_COMMAND by
+tools/xfer.py's link_request: `put KIND ID` of release, bundle,
+attestation or status-sig (the tar stream on stdin, stored by xfer.put under the
+artifacts' lock: unpack's tar rules and bounds, an equal tree again a
+no-op, another one refused), its arrival time written first under
+.arrived/KIND/ID by this host's clock (never a tar's mtime; kept when
+present); or `status`, which answers the newest outbox/<time>/ (status.json
+and status.json.monitor-sig) as a tar stream. Anything else refuses, exit 1.
+
 install --prefix P (the rehearsal's loopback, M11 plan C8 legs 4, 5 and 7:
 the monitor host's side on the gateway host itself): past the rehearsal
 prefix's gate (hostspec.prefix_gate) and before anything else, the same
@@ -106,7 +174,8 @@ and the WSL check reads PATH's /proc and /mnt (T42). Under it alone: tick
 --monitor/--monitor-arg/--notify-timeout/--evidence-max and notify
 --deliver-file (the file notifier)/--adapter-timeout, and receive
 --test-hook vanish (one of the gateway's entries leaves the inbox between
-the listing and its count). They are refused as root.
+the listing and its count); and tick and link --now (the clock). They are
+refused as root.
 """
 
 import argparse
@@ -115,6 +184,8 @@ import base64
 import fcntl
 import hashlib
 import http.client
+import importlib.machinery
+import importlib.util
 import ipaddress
 import json
 import os
@@ -136,6 +207,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import hostspec as H  # noqa: E402
 import safecopy  # noqa: E402
+import xfer  # noqa: E402
 
 MONITOR = ROOT / "tools/sigsum-monitor"
 # The cargo target trees of what the monitor runs from build/: its own
@@ -209,6 +281,14 @@ EVIDENCE_NAME = re.compile(r"[0-9]{20}")
 NOTIFY_TIMEOUT = 120
 # kozane-notify gives its verdict before the tick stops waiting for it.
 ADAPTER_TIMEOUT = 90
+# A connection the service's end drops (C9: SSLEOFError from ul9c) is made
+# again, NOTIFY_WAIT seconds later, up to NOTIFY_TRIES times in all, within
+# ADAPTER_TIMEOUT; a refused connection, a certificate the CA store does not
+# vouch for or an HTTP status is the verdict. The service may then hold one
+# notification twice, which it only logs twice.
+NOTIFY_TRIES = 3
+NOTIFY_WAIT = 2
+DROPPED = (ssl.SSLEOFError, ConnectionResetError, ConnectionAbortedError, BrokenPipeError)
 TIMEOUT_START = 3540
 CALENDAR_PERIODS = {"hourly": 3600}
 TIMER_CALENDAR = "hourly"
@@ -234,8 +314,56 @@ INBOX_GATEWAYS = INBOX_BYTES // CAPTURE_MAX
 # tables, 5 % reserved: under a tenth; an eighth is allowed).
 INBOX_FS = (INBOX_BYTES + CAPTURE_MAX) * 8 // 7
 
+# The monitor link (ops automation plan C8): its account, its own
+# filesystem, its key line and its sshd block; the inbox's are untouched.
+LINK_USER = "kozane-link"
+LINK_HOME = "/var/lib/kozane-link"
+LINK = "/var/spool/kozane/link"
+LINK_ARTIFACTS = f"{LINK}/artifacts"
+LINK_REJECTED = f"{LINK}/rejected"
+LINK_OUTBOX = f"{LINK}/outbox"
+# The receiver's arrival record of each stored entry: .arrived/KIND/ID.
+ARRIVED = ".arrived"
+LINK_IMAGE = "/var/lib/kozane-link.img"
+LINK_MOUNT_UNIT = "var-spool-kozane-link.mount"
+LINK_FS_MIB = 1024
+LINK_KEYS = "/etc/kozane/link/authorized_keys"
+LINK_DROPIN = "/etc/ssh/sshd_config.d/60-kozane-link.conf"
+# install-link --prefix (the rehearsal's loopback, ops automation plan
+# C15): the link's account by its rehearsal name, its filesystem a small
+# image mounted by a unit of the rehearsal's (no .mount unit: its name
+# would be the prefix's path, not a rehearsal name).
+REHEARSAL_LINK = "kozane-rehearsal-link"
+REHEARSAL_LINK_FS_UNIT = "kozane-rehearsal-link-fs.service"
+LOOPBACK_LINK_FS_MIB = 32
+# The monitor's own status signature (C8, control class DA): its key, made
+# at install-link, and the namespace keyhost-ops verifies it under.
+STATUS_KEY = f"{MON_DIR}/status-key"
+STATUS_NAMESPACE = "kozane-monitor-status"
+# The ingest (C9): what rejected/ keeps, the longest wait from an entry's
+# arrival, the tick's time for all of it, and the counts it alerts on.
+# The outbox keeps the newest OUTBOX_KEEP signed statuses: keyhost-ops signs
+# one up to two ticks old, and its status-sig reaches the link and the next
+# tick's ingest within one more tick, where clear-tails compares it with
+# the monitor's own copy (A0 H2).
+OUTBOX_KEEP = 4
+REJECTED_KEEP = 16
+REJECTED_NAME = re.compile(r"[0-9]{20}\.[a-z-]+\.[0-9a-f]{1,64}")
+INGEST_WAIT = 7 * 24 * 3600
+INGEST_DEADLINE = 300
+INGEST_STATE = f"{MON_DIR}/ingest.json"
+INGESTED = {"release": (0,), "bundle": (0,), "attestation": (0, 1), "status-sig": (0,)}
+# Every kind the link stores has its exits (import fails otherwise, as xfer's
+# WRITES/READS tie).
+assert set(INGESTED) == set(xfer.LINK_KINDS), "INGESTED and xfer.LINK_KINDS differ"
+INGEST_REFUSED = 3
+TAGS_BASE = "/opt/kozane"
+# The verify-tag log's verdicts on a tag; its other lines are transient.
+TAG_VERDICTS = ("refused", "blocked")
+VERIFY_TAG = ROOT / "tools/verify-tag"
+
 # The tick's own cause codes, beside sigsum-monitor's CAUSES.
-TICK_CAUSES = ("receive-failed", "inbox-refused", "tick-failed")
+TICK_CAUSES = ("receive-failed", "inbox-refused", "tick-failed", "artifact-refused", "tag-refused")
 CODE_MAX = 32
 ITEMS_MAX = 32
 REQUEST_MAX = 16 << 10
@@ -523,10 +651,15 @@ def ship_key_line(gateway: str, path: str, fingerprint: str, receive: str) -> tu
         raise Refused(f"monitorhost: --ship-key {gateway} {path}: {e}")
     if fields[:1] != ["ssh-ed25519"] or blob[:15] != b"\0\0\0\x0bssh-ed25519" or len(blob) != 51:
         raise Refused(f"monitorhost: --ship-key {gateway} {path} is not one ssh-ed25519 public key")
-    got = "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+    got = H.ssh_fingerprint(blob)
     if got != fingerprint:
         raise Refused(f"monitorhost: --ship-key {gateway} {path} has fingerprint {got}, not the compared {fingerprint}")
-    return blob, f'restrict,command="{receive} {gateway}" ssh-ed25519 {fields[1]} kozane-ship@{gateway}\n'
+    return blob, inbox_line(gateway, blob, receive)
+
+
+def inbox_line(gateway: str, blob: bytes, receive: str) -> str:
+    return (f'restrict,command="{receive} {gateway}" ssh-ed25519 {base64.b64encode(blob).decode()} '
+            f"kozane-ship@{gateway}\n")
 
 
 def check_url(url: str) -> str:
@@ -606,13 +739,13 @@ WantedBy=multi-user.target
 """
 
 
-def unit_files(budget: dict = None) -> dict:
-    """The rendered units, by name."""
-    tick = f"/usr/bin/python3 -I {ROOT}/tools/monitorhost tick"
+def unit_files(budget: dict = None, top=ROOT) -> dict:
+    """The rendered units, by name; `top`: the checkout they run (repin's)."""
+    tick = f"/usr/bin/python3 -I {top}/tools/monitorhost tick"
     return {
         "kozane-monitor.service": tick_unit(
             MON_USER, tick, f"kozane-notify.service {INBOX_MOUNT_UNIT}\nRequires={INBOX_MOUNT_UNIT}",
-            "kozane-monitor-failed.service", f"{MON_DIR} {INBOX_SEGMENTS}"),
+            "kozane-monitor-failed.service", f"{MON_DIR} {INBOX_SEGMENTS} -{LINK}"),
         "kozane-monitor.timer": f"""[Unit]
 Description=Run the Kozane monitor tick hourly
 
@@ -625,7 +758,7 @@ WantedBy=timers.target
 """,
         "kozane-monitor-failed.service": failed_unit(MON_USER, f"{tick} --unit-failed"),
         "kozane-notify.service": notify_unit(
-            NOTIFY_USER, CLIENTS_GROUP, f"/usr/bin/python3 -I {ROOT}/tools/monitorhost notify",
+            NOTIFY_USER, CLIENTS_GROUP, f"/usr/bin/python3 -I {top}/tools/monitorhost notify",
             f"RuntimeDirectory={pathlib.PurePosixPath(NOTIFY_DIR).name}\nRuntimeDirectoryMode=0750\n"),
         INBOX_MOUNT_UNIT: f"""[Unit]
 Description=Kozane inbox filesystem (its quota, M11 plan C2)
@@ -642,12 +775,13 @@ WantedBy=local-fs.target
     }
 
 
-def loopback_unit_files(top: str, seam: str, port: int, monitor: str = None) -> dict:
+def loopback_unit_files(top: str, seam: str, port: int, monitor: str = None, link: bool = False) -> dict:
     """The loopback's units, by name: production's notifier, tick and
     OnFailure= unit as the rehearsal accounts, every path under `top` and
     every command under `seam`; no mount, no RuntimeDirectory= (install
     makes the socket's directory) and no timer (the rehearsal starts each
-    tick); and the loopback's own sshd."""
+    tick); and the loopback's own sshd. With `link` (install-link has run
+    under the prefix), the tick may write the link too."""
     run = f"/usr/bin/python3 -I {ROOT}/tools/monitorhost"
     return {
         REHEARSAL_SSHD_UNIT: f"""[Unit]
@@ -661,7 +795,7 @@ ExecStart=/usr/sbin/sshd -D -e -f {top}{LOOPBACK_SSHD_CONF}
                                            f"ReadWritePaths={top}{NOTIFY_DIR}\n"),
         REHEARSAL_TICK_UNIT: tick_unit(REHEARSAL_MON, f"{run} tick {seam}" + (f" --monitor {monitor}" if monitor else ""),
                                        REHEARSAL_NOTIFY_UNIT, REHEARSAL_FAILED_UNIT,
-                                       f"{top}{MON_DIR} {top}{INBOX_SEGMENTS}"),
+                                       f"{top}{MON_DIR} {top}{INBOX_SEGMENTS}" + (f" {top}{LINK}" if link else "")),
         REHEARSAL_FAILED_UNIT: failed_unit(REHEARSAL_MON, f"{run} tick --unit-failed {seam}"),
     }
 
@@ -733,25 +867,25 @@ def inbox_problem(ship: str, timer: str, entries: int) -> str | None:
 SSHD_TEXT = f"""# Kozane (tools/monitorhost install): the inbox account (M11 plan D1).
 Match User {INBOX_USER}
     AuthorizedKeysFile {INBOX_KEYS}
-    AuthenticationMethods publickey
-    PermitTTY no
-    AllowTcpForwarding no
-    AllowStreamLocalForwarding no
-    AllowAgentForwarding no
-    X11Forwarding no
-    PermitTunnel no
-    PermitUserRC no
-"""
+{H.SSHD_RESTRICTIONS}"""
+LINK_SSHD_TEXT = f"""# Kozane (tools/monitorhost install-link): the monitor link's account (ops automation plan C8).
+Match User {LINK_USER}
+    AuthorizedKeysFile {LINK_KEYS}
+{H.SSHD_RESTRICTIONS}"""
 
 
-def loopback_sshd_text(top: str, port: int) -> str:
+def loopback_sshd_text(top: str, port: int, link: bool = False) -> str:
     """The loopback sshd's whole configuration: the loopback and the two
     rehearsal accounts alone, by public key alone; the inbox under exactly
     SSHD_TEXT's restrictions; the hop a forward to this sshd and nothing
     else. System accounts are locked, and PAM admits them for publickey as
-    it does under the system's sshd."""
+    it does under the system's sshd. With `link` (install-link --prefix),
+    the link's account too, under the inbox's restrictions and its own key
+    file, reached as in production through the hop."""
     inbox = "".join(f"{line}\n" for line in SSHD_TEXT.splitlines()
                     if line.startswith("    ") and not line.startswith("    AuthorizedKeysFile "))
+    allow_link = f"AllowUsers {REHEARSAL_LINK}\n" if link else ""
+    link_block = f"Match User {REHEARSAL_LINK}\n    AuthorizedKeysFile {top}{LINK_KEYS}\n{inbox}" if link else ""
     return f"""# Kozane (tools/monitorhost install --prefix): the rehearsal loopback's sshd (M11 plan C8 leg 5).
 Port {port}
 ListenAddress 127.0.0.1
@@ -762,7 +896,7 @@ PasswordAuthentication no
 KbdInteractiveAuthentication no
 AuthenticationMethods publickey
 AllowUsers {REHEARSAL_INBOX} {REHEARSAL_HOP}
-Match User {REHEARSAL_INBOX}
+{allow_link}Match User {REHEARSAL_INBOX}
     AuthorizedKeysFile {top}{INBOX_KEYS}
 {inbox}Match User {REHEARSAL_HOP}
     AuthorizedKeysFile {top}{HOP_KEYS}
@@ -775,7 +909,7 @@ Match User {REHEARSAL_INBOX}
     PermitTunnel no
     PermitUserRC no
     ForceCommand /usr/sbin/nologin
-"""
+{link_block}"""
 
 
 def pinned(host: Host, fixed: str, data: bytes):
@@ -784,13 +918,19 @@ def pinned(host: Host, fixed: str, data: bytes):
         raise Refused(f"monitorhost: {fixed} exists and differs; remove it first to change what is pinned")
 
 
+def tree_tops(root: pathlib.Path) -> list:
+    return [root / "tools", root / "crates", *(root / b for b in BUILD_TOPS)]
+
+
 def check_tree(seam: H.Seam):
-    """The checkout the units run and root runs now: writable by root
-    alone (tools/host-setup's rule)."""
-    if not re.fullmatch(r"[A-Za-z0-9/._-]+", str(ROOT)):
-        raise Refused(f"monitorhost: {ROOT} has a character a forced command or ExecStart= would need quoted")
+    """The checkout the units run and root runs now: a path the forced
+    commands and ExecStart= name unquoted (hostspec's rule), writable by
+    root alone (tools/host-setup's rule)."""
+    why = H.forced_path_problem(ROOT)
+    if why:
+        raise Refused(f"monitorhost: {why}")
     try:
-        H.check_tree(ROOT, [ROOT / "tools", ROOT / "crates", *(ROOT / b for b in BUILD_TOPS)], [], seam, "monitorhost")
+        H.check_tree(ROOT, tree_tops(ROOT), [], seam, "monitorhost")
     except H.TreeError as e:
         raise Refused(str(e))
 
@@ -808,6 +948,19 @@ def ship_keys(a, receive: str) -> tuple:
         raise Refused(f"monitorhost: {len(blobs)} gateways; the inbox's {INBOX_BYTES} bytes give each of at most "
                       f"{INBOX_GATEWAYS} a share that holds one segment")
     return "".join(sorted(lines)).encode(), blobs
+
+
+def repin(host: Host, fixed: str, render) -> bytes:
+    """The key lines at `fixed` for this checkout under hostspec's re-pin
+    rule (M11 plan C7): written whole when absent, re-pointed from the
+    checkout they name when that is all that differs, else refused."""
+    path = host.p(fixed)
+    if os.path.lexists(path) and (path.is_symlink() or not path.is_file()):
+        raise Refused(f"monitorhost: {fixed} is not a regular file; remove it first")
+    try:
+        return H.repinned(path.read_bytes() if os.path.lexists(path) else None, render, str(ROOT))
+    except H.RepinError as e:
+        raise Refused(f"monitorhost: {fixed} {e}")
 
 
 def read_token(a) -> str:
@@ -829,8 +982,10 @@ def cmd_install(host: Host, a):
     if problems:
         raise Refused("monitorhost: the WSL check refuses:\n  " + "\n  ".join(problems))
     todo = check_accounts(host, plan)
-    receive = f"/usr/bin/python3 -I {ROOT}/tools/monitorhost receive"
-    keys, _ = ship_keys(a, receive)
+    receive = lambda top: f"/usr/bin/python3 -I {top}/tools/monitorhost receive"  # noqa: E731
+    _, blobs = ship_keys(a, receive(ROOT))
+    keys = repin(host, INBOX_KEYS,
+                 lambda top: "".join(sorted(inbox_line(g, b, receive(top)) for g, b in blobs.items())).encode())
     conf = H.render_kv({"url": check_url(a.notify_url)}).encode()
     token = read_token(a)
     units = unit_files()
@@ -841,7 +996,6 @@ def cmd_install(host: Host, a):
     why = inbox_problem(ship_timer(), units["kozane-monitor.timer"], INBOX_ENTRIES)
     if why:
         raise Refused(f"monitorhost: the inbox's entries: {why}")
-    pinned(host, INBOX_KEYS, keys)
     pinned(host, NOTIFY_CONF, conf)
     pinned(host, NOTIFY_TOKEN, f"{token}\n".encode())
 
@@ -900,6 +1054,367 @@ def install_inbox_fs(host: Host) -> bool:
     return True
 
 
+# ---------------------------------------------------------------- install-link
+
+
+def link_key(gateway: str, path: str, fingerprint: str) -> bytes:
+    """The link key's blob: one ssh-ed25519 public key with the compared
+    fingerprint, read as a copy (no link followed, bounded)."""
+    if not H.GATEWAY_NAME.fullmatch(gateway):
+        raise Refused(f"monitorhost: --link-key {gateway!r} is not a gateway name")
+    try:
+        with tempfile.TemporaryDirectory(prefix="monitorhost-") as d:
+            fields = safecopy.copy_in(path, pathlib.Path(d) / "link-key", KEY_FILE_MAX).read_text().split()
+        blob = base64.b64decode(fields[1], validate=True) if len(fields) in (2, 3) else b""
+    except (OSError, UnicodeDecodeError, ValueError) as e:
+        raise Refused(f"monitorhost: --link-key {gateway} {path}: {e}")
+    if fields[:1] != ["ssh-ed25519"] or blob[:15] != b"\0\0\0\x0bssh-ed25519" or len(blob) != 51:
+        raise Refused(f"monitorhost: --link-key {gateway} {path} is not one ssh-ed25519 public key")
+    got = H.ssh_fingerprint(blob)
+    if got != fingerprint:
+        raise Refused(f"monitorhost: --link-key {gateway} {path} has fingerprint {got}, not the compared {fingerprint}")
+    return blob
+
+
+def link_line(gateway: str, blob: bytes, top: str, seam: str = "") -> str:
+    return (f'restrict,command="/usr/bin/python3 -I {top}/tools/monitorhost link {gateway}{seam}" ssh-ed25519 '
+            f"{base64.b64encode(blob).decode()} kozane-link@{gateway}\n")
+
+
+def link_account(host: Host, uid: int, user: str = LINK_USER, home: str = LINK_HOME, mon: str = MON_USER) -> list:
+    """The changes that make kozane-link (uid and gid `uid`), or none when
+    it is there in that shape; refused when the ids are another's, or the
+    account another shape (H0's check). Under a prefix: `user` with the
+    prefix's `home`, after the rehearsal's `mon`."""
+    passwd, group = host.table("/etc/passwd"), host.table("/etc/group")
+    if mon not in passwd:
+        raise Refused(f"monitorhost: install-link: no user {mon}; run install first")
+    todo = []
+    if user in group:
+        if int(group[user][2]) != uid:
+            raise Refused(f"monitorhost: group {user} exists with gid {group[user][2]}, not {uid}")
+    else:
+        taken = [n for n, f in group.items() if int(f[2]) == uid]
+        if taken:
+            raise Refused(f"monitorhost: gid {uid} is group {taken[0]}'s; give --uid a free id")
+        todo.append(["groupadd", "--system", "--gid", uid, user])
+    if user in passwd:
+        f = passwd[user]
+        if len(f) != 7 or (int(f[2]), int(f[3]), f[5], f[6]) != (uid, uid, home, "/bin/sh"):
+            raise Refused(f"monitorhost: user {user} exists as {':'.join(f)}, not uid and gid {uid}, home "
+                          f"{home}, shell /bin/sh")
+    else:
+        taken = [n for n, f in passwd.items() if int(f[2]) == uid]
+        if taken:
+            raise Refused(f"monitorhost: uid {uid} is user {taken[0]}'s; give --uid a free id")
+        todo.append(["useradd", "--system", "--uid", uid, "--gid", uid, "--no-create-home", "--home-dir", home,
+                     "--shell", "/bin/sh", user])
+    members = [n for n, f in group.items() if len(f) == 4 and user in f[3].split(",")]
+    if members:
+        raise Refused(f"monitorhost: {user} is a member of group {members[0]}; it has no group but its own")
+    return todo
+
+
+def install_link_fs(host: Host) -> bool:
+    """The link's own filesystem: a loop image of LINK_FS_MIB, made beside
+    its name and renamed once formatted (install_inbox_fs's way)."""
+    staged = LINK_IMAGE + ".new"
+    host.remove(staged)
+    mounted = host.rc(["findmnt", "-n", "--mountpoint", host.p(LINK)]) == 0
+    if mounted:
+        return False
+    if not os.path.lexists(host.p(LINK_IMAGE)):
+        host.change(["fallocate", "-l", f"{LINK_FS_MIB}M", host.p(staged)])
+        host.change(["chmod", "0600", host.p(staged)])
+        host.change(["mkfs.ext4", "-q", "-F", host.p(staged)])
+        if not host.dry:
+            os.rename(host.p(staged), host.p(LINK_IMAGE))
+    host.write(f"{H.UNIT_DIR}/{LINK_MOUNT_UNIT}", link_mount_unit().encode(), 0o644)
+    host.mkdir(LINK, 0o755)
+    host.change(["systemctl", "daemon-reload"])
+    host.change(["systemctl", "enable", "--now", LINK_MOUNT_UNIT])
+    if not host.dry and host.rc(["findmnt", "-n", "--mountpoint", host.p(LINK)]) != 0:
+        raise Refused(f"monitorhost: {LINK} is not mounted after {LINK_MOUNT_UNIT} started")
+    return True
+
+
+def link_mount_unit() -> str:
+    return f"""[Unit]
+Description=Kozane monitor link filesystem (its quota, ops automation plan C8)
+
+[Mount]
+What={LINK_IMAGE}
+Where={LINK}
+Type=ext4
+Options=loop,nodev,nosuid,noexec
+
+[Install]
+WantedBy=local-fs.target
+"""
+
+
+def status_key(host: Host, fixed: str = STATUS_KEY, owner: str = MON_USER):
+    """The monitor's status key, kozane-mon's alone, made once; its public
+    half and fingerprint printed for the owner to pin on z1mn. Under a
+    prefix, the prefix's, the rehearsal monitor's."""
+    key, pub = host.p(fixed), host.p(f"{fixed}.pub")
+    if not (os.path.lexists(key) or os.path.lexists(pub)):
+        host.change([H.SSH_KEYGEN, "-q", "-t", "ed25519", "-N", "", "-C", STATUS_NAMESPACE, "-f", key])
+        if host.dry:
+            return
+        uid, gid = host.ids(owner, owner)
+        for path in (key, pub):
+            os.chown(path, uid, gid)
+    try:
+        fields = pub.read_text().split() if key.is_file() and not key.is_symlink() and not pub.is_symlink() else []
+        blob = base64.b64decode(fields[1], validate=True) if len(fields) in (2, 3) else b""
+    except (OSError, UnicodeDecodeError, ValueError) as e:
+        raise Refused(f"monitorhost: {fixed}.pub: {e}")
+    if fields[:1] != ["ssh-ed25519"] or blob[:15] != b"\0\0\0\x0bssh-ed25519" or len(blob) != 51:
+        raise Refused(f"monitorhost: {fixed} and its .pub are not one ssh-ed25519 key; remove both to make a new "
+                      "one")
+    print(f"monitorhost: the monitor's status key (pin it on z1mn): ssh-ed25519 {fields[1]} {H.ssh_fingerprint(blob)}")
+
+
+def cmd_install_link(host: Host, a):
+    # Everything decided before anything is written.
+    if a.uid < 1000 or a.uid > 60000:
+        raise Refused(f"monitorhost: --uid {a.uid} is outside 1000-60000")
+    gateway, path, fingerprint = a.link_key
+    blob = link_key(gateway, path, fingerprint)
+    todo = link_account(host, a.uid)
+    keys = repin(host, LINK_KEYS, lambda top: link_line(gateway, blob, top).encode())
+    units = unit_files()
+
+    for cmd in todo:
+        host.change(cmd)
+    changed = install_link_fs(host)
+    host.mkdir(LINK, 0o755)
+    host.mkdir(LINK_HOME, 0o755)
+    host.mkdir(LINK_ARTIFACTS, 0o2770, LINK_USER, MON_USER)
+    host.mkdir(f"{LINK_ARTIFACTS}/{ARRIVED}", 0o2770, LINK_USER, MON_USER)
+    for kind in xfer.LINK_KINDS:
+        host.mkdir(f"{LINK_ARTIFACTS}/{kind}", 0o2770, LINK_USER, MON_USER)
+        host.mkdir(f"{LINK_ARTIFACTS}/{ARRIVED}/{kind}", 0o2770, LINK_USER, MON_USER)
+    host.mkdir(LINK_REJECTED, 0o700, MON_USER, MON_USER)
+    host.mkdir(LINK_OUTBOX, 0o2750, MON_USER, LINK_USER)
+    host.mkdir(str(pathlib.PurePosixPath(LINK_KEYS).parent), 0o755)
+    ssh = host.write(LINK_KEYS, keys, 0o644)
+    if host.write(LINK_DROPIN, LINK_SSHD_TEXT.encode(), 0o644):
+        ssh = True
+        if not host.dry and host.rc(["sshd", "-t"]) != 0:
+            host.remove(LINK_DROPIN)
+            raise Refused(f"monitorhost: sshd -t refuses the configuration with {LINK_DROPIN}; it was removed")
+    for name in ("kozane-monitor.service", "kozane-monitor-failed.service"):
+        changed |= host.write(f"{H.UNIT_DIR}/{name}", units[name].encode(), 0o644)
+    if changed:
+        host.change(["systemctl", "daemon-reload"])
+    if ssh:
+        host.change(["systemctl", "reload", "ssh.service"])
+    status_key(host)
+    print(f"monitorhost: install-link done; {LINK_USER}'s key runs `monitorhost link {gateway}` from {ROOT}")
+
+
+# ---------------------------------------------------------------- repin (ops automation A0, H3)
+
+
+# The monitor host's driver units (deploy.md 14.6), written once by the
+# owner from these texts: verify-tag, then repin on its success (its exit
+# 3, a tag blocks, included).
+VERIFIED_BASE = "/opt/kozane"
+VERIFY_TAG_SERVICE = "kozane-verify-tag.service"
+REPIN_SERVICE = "kozane-repin.service"
+INBOX_LINE = re.compile(rf'restrict,command="/usr/bin/python3 -I \S+/tools/monitorhost receive ({GW})" '
+                        rf'ssh-ed25519 ([A-Za-z0-9+/=]+) kozane-ship@\1\n')
+LINK_LINE = re.compile(rf'restrict,command="/usr/bin/python3 -I \S+/tools/monitorhost link ({GW})" '
+                       rf'ssh-ed25519 ([A-Za-z0-9+/=]+) kozane-link@\1\n')
+
+
+def verify_tag_unit(top) -> str:
+    return f"""[Unit]
+Description=Kozane: verify every signed tag newer than the last (ops automation C13)
+OnSuccess={REPIN_SERVICE}
+
+[Service]
+Type=oneshot
+SuccessExitStatus=3
+ExecStart=/usr/bin/python3 -I {top}/tools/verify-tag --latest
+"""
+
+
+def repin_unit(top) -> str:
+    """verified.env is read when the unit starts, after verify-tag wrote it."""
+    return f"""[Unit]
+Description=Kozane: move this host's forced commands and units to the verified tag (ops automation A0 H3)
+
+[Service]
+Type=oneshot
+EnvironmentFile={VERIFIED_BASE}/verified.env
+ExecStart=/usr/bin/python3 -I {top}/tools/monitorhost repin --to {VERIFIED_BASE}/${{TAG}}
+"""
+
+
+def repin_units() -> dict:
+    """Every unit `repin` moves, by name: render(top)."""
+    units = {name: (lambda top, name=name: unit_files(top=top)[name])
+             for name in ("kozane-monitor.service", "kozane-monitor-failed.service", "kozane-notify.service")}
+    return {**units, VERIFY_TAG_SERVICE: verify_tag_unit, REPIN_SERVICE: repin_unit}
+
+
+def installed(host: Host, fixed: str):
+    """A file's bytes, None when absent; anything but a regular file refuses."""
+    path = host.p(fixed)
+    if not os.path.lexists(path):
+        return None
+    if path.is_symlink() or not path.is_file():
+        raise Refused(f"monitorhost: repin: {fixed} is not a regular file; nothing was moved")
+    return path.read_bytes()
+
+
+def blob(b64: str) -> bytes:
+    return base64.b64decode(b64)
+
+
+def cmd_repin(host: Host, a):
+    """The inbox's and the link's forced commands and the units above,
+    moved to the verified checkout --to under the re-pin rule
+    (hostspec.repinned: each file equal to what its own fields render for
+    its old checkout, else refused); every file decided before any is
+    written; a file not installed stays so."""
+    loader = importlib.machinery.SourceFileLoader("verify_tag", str(VERIFY_TAG))
+    vt = importlib.util.module_from_spec(importlib.util.spec_from_loader("verify_tag", loader))
+    loader.exec_module(vt)
+    base = host.p(VERIFIED_BASE)
+    try:
+        to, _ = H.repin_target(a.to, base, vt.read_rows(base), vt.read_env(base))
+    except (H.RepinError, ValueError, OSError) as e:
+        raise Refused(f"monitorhost: repin: {e}")
+    # The plan's re-pin rule: the new checkout passes check_tree's tops,
+    # as the one install ran from did (its path repin_target checked).
+    if not os.path.isdir(os.path.join(to, "tools")):
+        raise Refused(f"monitorhost: repin: --to {to} holds no tools/; nothing was moved")
+    try:
+        H.check_tree(pathlib.Path(to), tree_tops(pathlib.Path(to)), [], host.seam, "monitorhost")
+    except H.TreeError as e:
+        raise Refused(f"{e}\nmonitorhost: repin: nothing was moved")
+    receive = lambda top: f"/usr/bin/python3 -I {top}/tools/monitorhost receive"  # noqa: E731
+    keys = {INBOX_KEYS: (INBOX_LINE, lambda top, held: "".join(
+                sorted(inbox_line(g, blob(b), receive(top)) for g, b in held))),
+            LINK_KEYS: (LINK_LINE, lambda top, held: "".join(link_line(g, blob(b), top) for g, b in held))}
+    todo = []
+    for fixed, (line, render) in keys.items():
+        existing = installed(host, fixed)
+        if existing is None:
+            continue
+        held = line.findall(existing.decode(errors="replace"))
+        try:
+            todo.append((fixed, H.repinned(existing, lambda top: render(top, held).encode(), to)))
+        except (H.RepinError, ValueError) as e:
+            raise Refused(f"monitorhost: repin: {fixed} {e}; nothing was moved")
+    for name, render in repin_units().items():
+        fixed = f"{H.UNIT_DIR}/{name}"
+        try:
+            text = H.repinned_unit(installed(host, fixed), lambda top, _: render(top).encode(), to, None)
+        except H.RepinError as e:
+            raise Refused(f"monitorhost: repin: {fixed} {e}; nothing was moved")
+        if text is not None:
+            todo.append((fixed, text))
+    moved = [fixed for fixed, data in todo if host.write(fixed, data, 0o644)]
+    if any(f.startswith(H.UNIT_DIR) for f in moved):
+        host.change(["systemctl", "daemon-reload"])
+    print(f"monitorhost: repin: {', '.join(moved) if moved else 'nothing'} moved; every forced command and unit "
+          f"installed runs {to}")
+
+
+def install_link_loopback(host: Host, a):
+    """install-link --prefix: the link under a rehearsal prefix, beside
+    install --prefix's loopback (ops automation plan C15)."""
+    try:
+        H.prefix_gate(a.prefix, host.seam, "monitorhost install-link")
+    except H.GateError as e:
+        raise Refused(str(e))
+    top = str(host.p(a.prefix))
+    if H.forced_path_problem(top) is not None:
+        raise Refused(f"monitorhost: --prefix {a.prefix} has a character a forced command or ExecStart= would need "
+                      "quoted")
+    pp = lambda fixed: H.prefixed(a.prefix, fixed)  # noqa: E731
+    seam = f"--root {top} --trusted-uid {host.seam.trusted_uid}"
+    # Everything decided before anything is written.
+    if a.uid < 1000 or a.uid > 60000:
+        raise Refused(f"monitorhost: --uid {a.uid} is outside 1000-60000")
+    if a.sshd_port is None or not (1024 <= a.sshd_port <= 65535):
+        raise Refused("monitorhost: install-link --prefix needs --sshd-port, the loopback sshd's own, in 1024-65535"
+                      + ("" if a.sshd_port is None else f"; not {a.sshd_port}"))
+    if not os.path.lexists(host.p(pp(LOOPBACK_SSHD_CONF))):
+        raise Refused(f"monitorhost: install-link --prefix: no loopback under {a.prefix}; run install --prefix first")
+    gateway, path, fingerprint = a.link_key
+    blob = link_key(gateway, path, fingerprint)
+    todo = link_account(host, a.uid, REHEARSAL_LINK, pp(LINK_HOME), REHEARSAL_MON)
+    keys = link_line(gateway, blob, str(ROOT), f" {seam}").encode()
+    pinned(host, pp(LINK_KEYS), keys)
+    # What `--root <prefix>` resolves: kozane-link as the rehearsal's account.
+    tables = {}
+    for fixed, line in (("/etc/passwd", f"{LINK_USER}:x:{a.uid}:{a.uid}::{pp(LINK_HOME)}:/bin/sh\n"),
+                        ("/etc/group", f"{LINK_USER}:x:{a.uid}:\n")):
+        held = host.p(pp(fixed))
+        text = held.read_text() if held.is_file() and not held.is_symlink() else ""
+        tables[fixed] = "".join(x + "\n" for x in text.splitlines() if not x.startswith(f"{LINK_USER}:")) + line
+    units = loopback_unit_files(top, seam, a.sshd_port, None, link=True)
+    tick = host.p(f"{H.RUNTIME_UNIT_DIR}/{REHEARSAL_TICK_UNIT}")
+    # The tick keeps the --monitor install --prefix gave it.
+    held = tick.read_text() if tick.is_file() else ""
+    m = re.search(r"^ExecStart=.*$", held, re.M)
+    tick_text = units[REHEARSAL_TICK_UNIT] if not m else re.sub(
+        r"^ExecStart=.*$", lambda _: m[0], units[REHEARSAL_TICK_UNIT], count=1, flags=re.M)
+
+    for cmd in todo:
+        host.change(cmd)
+    for fixed, text in tables.items():
+        host.write(pp(fixed), text.encode(), 0o644)
+    image, mount = pp(LINK_IMAGE), pp(LINK)
+    host.mkdir(mount, 0o755)
+    if host.rc(["findmnt", "-n", "--mountpoint", host.p(mount)]) != 0:
+        if not os.path.lexists(host.p(image)):
+            host.remove(image + ".new")
+            host.change(["fallocate", "-l", f"{LOOPBACK_LINK_FS_MIB}M", host.p(image + ".new")])
+            host.change(["chmod", "0600", host.p(image + ".new")])
+            host.change(["mkfs.ext4", "-q", "-F", host.p(image + ".new")])
+            if not host.dry:
+                os.rename(host.p(image + ".new"), host.p(image))
+        host.write(f"{H.RUNTIME_UNIT_DIR}/{REHEARSAL_LINK_FS_UNIT}", (
+            "[Unit]\nDescription=Kozane rehearsal monitor link filesystem (ops automation plan C15)\n\n"
+            "[Service]\nType=oneshot\nRemainAfterExit=yes\n"
+            f"ExecStart=/usr/bin/mount -o loop,nodev,nosuid,noexec {host.p(image)} {host.p(mount)}\n"
+            f"ExecStop=/usr/bin/umount {host.p(mount)}\n").encode(), 0o644)
+        host.change(["systemctl", "daemon-reload"])
+        host.change(["systemctl", "start", REHEARSAL_LINK_FS_UNIT])
+        if not host.dry and host.rc(["findmnt", "-n", "--mountpoint", host.p(mount)]) != 0:
+            raise Refused(f"monitorhost: {a.prefix}{LINK} is not mounted after {REHEARSAL_LINK_FS_UNIT} started")
+    host.mkdir(mount, 0o755)
+    host.mkdir(pp(LINK_HOME), 0o755)
+    host.mkdir(pp(LINK_ARTIFACTS), 0o2770, REHEARSAL_LINK, REHEARSAL_MON)
+    host.mkdir(pp(f"{LINK_ARTIFACTS}/{ARRIVED}"), 0o2770, REHEARSAL_LINK, REHEARSAL_MON)
+    for kind in xfer.LINK_KINDS:
+        host.mkdir(pp(f"{LINK_ARTIFACTS}/{kind}"), 0o2770, REHEARSAL_LINK, REHEARSAL_MON)
+        host.mkdir(pp(f"{LINK_ARTIFACTS}/{ARRIVED}/{kind}"), 0o2770, REHEARSAL_LINK, REHEARSAL_MON)
+    host.mkdir(pp(LINK_REJECTED), 0o700, REHEARSAL_MON, REHEARSAL_MON)
+    host.mkdir(pp(LINK_OUTBOX), 0o2750, REHEARSAL_MON, REHEARSAL_LINK)
+    host.mkdir(pp(str(pathlib.PurePosixPath(LINK_KEYS).parent)), 0o755)
+    host.write(pp(LINK_KEYS), keys, 0o644)
+    # The loopback sshd's own configuration, the link's block in it; no
+    # file under /etc/ssh and no reload of ssh.service.
+    conf = pp(LOOPBACK_SSHD_CONF)
+    if host.write(conf, loopback_sshd_text(top, a.sshd_port, link=True).encode(), 0o644) and not host.dry \
+            and host.rc(["sshd", "-t", "-f", host.p(conf)]) != 0:
+        host.remove(conf)
+        raise Refused(f"monitorhost: sshd -t refuses {conf}; it was removed")
+    if host.write(f"{H.RUNTIME_UNIT_DIR}/{REHEARSAL_TICK_UNIT}", tick_text.encode(), 0o644):
+        host.change(["systemctl", "daemon-reload"])
+    status_key(host, pp(STATUS_KEY), REHEARSAL_MON)
+    print(f"monitorhost: install-link done under {a.prefix}; {REHEARSAL_LINK}'s key runs `monitorhost link {gateway}` "
+          f"from {ROOT} under the prefix's seam; restart {REHEARSAL_SSHD_UNIT} for its new configuration")
+
+
 def tick_monitor(a) -> str | None:
     """--tick-monitor: a plain absolute path under the prefix that an
     ExecStart= takes unquoted."""
@@ -929,8 +1444,7 @@ def loopback_host_key(host: Host, fixed: str):
     if fields[:1] != ["ssh-ed25519"] or blob[:15] != b"\0\0\0\x0bssh-ed25519" or len(blob) != 51:
         raise Refused(f"monitorhost: {fixed} and {fixed}.pub are not one ssh-ed25519 host key; remove both to make "
                       "a new one")
-    print(f"{HOST_KEY_LINE}ssh-ed25519 {fields[1]} "
-          f"SHA256:{base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip('=')}")
+    print(f"{HOST_KEY_LINE}ssh-ed25519 {fields[1]} {H.ssh_fingerprint(blob)}")
 
 
 def install_loopback(host: Host, a):
@@ -946,7 +1460,7 @@ def install_loopback(host: Host, a):
     # command runs under the seam that reads it there: as root, the prefix
     # itself and `--root <prefix> --trusted-uid 0`.
     top = str(host.p(a.prefix))
-    if not re.fullmatch(r"[A-Za-z0-9/._-]+", top):
+    if H.forced_path_problem(top):
         raise Refused(f"monitorhost: --prefix {a.prefix} has a character a forced command or ExecStart= would need "
                       "quoted")
     pp = lambda fixed: H.prefixed(a.prefix, fixed)  # noqa: E731
@@ -966,7 +1480,10 @@ def install_loopback(host: Host, a):
                          for gateway, blob in blobs.items())).encode()
     conf = H.render_kv({"url": check_url(a.notify_url)}).encode()
     token = read_token(a)
-    units = loopback_unit_files(top, seam, a.sshd_port, tick_monitor(a) and str(host.p(a.tick_monitor)))
+    # A re-run after install-link --prefix keeps the link's sshd block and
+    # the tick's way to it.
+    link = os.path.lexists(host.p(pp(LINK_KEYS)))
+    units = loopback_unit_files(top, seam, a.sshd_port, tick_monitor(a) and str(host.p(a.tick_monitor)), link)
     why = budget_problem(units[REHEARSAL_TICK_UNIT], unit_files()["kozane-monitor.timer"], consts["ACCOUNT_DEADLINE"],
                          consts["SPOOL_DEADLINE"], NOTIFY_TIMEOUT)
     if why:
@@ -1009,7 +1526,7 @@ def install_loopback(host: Host, a):
     host.mkdir(pp(str(pathlib.PurePosixPath(LOOPBACK_SSHD_CONF).parent)), 0o755)
     loopback_host_key(host, pp(LOOPBACK_HOST_KEY))
     sshd_conf = pp(LOOPBACK_SSHD_CONF)
-    if host.write(sshd_conf, loopback_sshd_text(top, a.sshd_port).encode(), 0o644) and not host.dry \
+    if host.write(sshd_conf, loopback_sshd_text(top, a.sshd_port, link).encode(), 0o644) and not host.dry \
             and host.rc(["sshd", "-t", "-f", host.p(sshd_conf)]) != 0:
         host.remove(sshd_conf)
         raise Refused(f"monitorhost: sshd -t refuses {sshd_conf}; it was removed")
@@ -1035,11 +1552,15 @@ def open_dir(path: pathlib.Path) -> int:
 
 
 def read_count(state_fd: int, name: str) -> int:
+    # O_NONBLOCK: the link's .arrived/ is kozane-link's to write, and a
+    # FIFO there must not hold the tick's open (R1).
     try:
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=state_fd)
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=state_fd)
     except FileNotFoundError:
         return 0
     with os.fdopen(fd) as f:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise Refused(f"monitorhost: the inbox's {name} is not a regular file")
         text = f.read(32)
     if not re.fullmatch(r"(0|[1-9][0-9]{0,18})\n", text):
         raise Refused(f"monitorhost: the inbox's {name} is not a count")
@@ -1390,6 +1911,289 @@ def run_monitor(a, items: list, ev: Evidence) -> str:
     return str(r.returncode)
 
 
+# ---------------------------------------------------------------- link
+
+
+def clock(a) -> int:
+    return int(time.time()) if getattr(a, "now", None) is None else a.now
+
+
+def cmd_link(a) -> int:
+    """kozane-link's forced command (C8): one link request."""
+    if not H.GATEWAY_NAME.fullmatch(a.gateway):
+        raise Refused(f"monitorhost: link: {a.gateway!r} is not a gateway name")
+    text = os.environ.get("SSH_ORIGINAL_COMMAND")
+    if text is None:
+        raise Refused("monitorhost: link answers an ssh request; SSH_ORIGINAL_COMMAND is not set")
+    verb, kind, ident = xfer.link_request(text)
+    if verb == "status":
+        outbox = open_dir(a.seam.p(LINK_OUTBOX))
+        try:
+            names = [n for n in os.listdir(outbox) if re.fullmatch(xfer.TIME, n)]
+            if not names:
+                raise Refused("monitorhost: link: no status in the outbox yet")
+            xfer.pack(max(names, key=int), sys.stdout.buffer, dir_fd=outbox)
+            sys.stdout.buffer.flush()
+        finally:
+            os.close(outbox)
+        return 0
+    arrived = open_dir(a.seam.p(f"{LINK_ARTIFACTS}/{ARRIVED}/{kind}"))
+    try:
+        with xfer.Spool(a.seam.p(LINK_ARTIFACTS)) as spool:
+            # The receiver's clock, before the entry can exist: a stored
+            # entry always has its arrival; one stored before keeps it.
+            made = read_count(arrived, ident) == 0
+            if made:
+                write_count(arrived, ident, clock(a))
+            try:
+                answer = xfer.put(spool, kind, ident, sys.stdin.buffer)
+            except BaseException:
+                kfd = spool.kind(kind)
+                held = kfd is not None and ident in os.listdir(kfd)
+                if kfd is not None:
+                    os.close(kfd)
+                if made and not held:
+                    os.unlink(ident, dir_fd=arrived)
+                raise
+    finally:
+        os.close(arrived)
+    print(answer, flush=True)
+    return 0
+
+
+# ---------------------------------------------------------------- ingest
+
+
+def arrival_of(arrived: int, ident: str, now: int) -> int:
+    """The entry's arrival as the link recorded it; one missing or not a
+    count is recorded now (the receiver's clock, never the tar's)."""
+    try:
+        t = read_count(arrived, ident)
+    except Refused:
+        t = 0
+    if t == 0:
+        try:
+            os.unlink(ident, dir_fd=arrived)
+        except FileNotFoundError:
+            pass
+        write_count(arrived, ident, now)
+        t = now
+    return t
+
+
+def ingest_argv(kind: str, ident: str, copy: pathlib.Path, outbox: pathlib.Path = None) -> list:
+    """The sigsum-monitor command for an entry of `kind`, as the link
+    stores it: release/ and ack.sig; ledger/ and bundle.sig; attestation,
+    attestation.sig and attestation.proof; status.json and status.json.sig,
+    beside `outbox`, the status.json this monitor signed at that time."""
+    if kind == "release":
+        args = ["ack", copy / "release", copy / "ack.sig"]
+    elif kind == "bundle":
+        args = ["ledger", copy]
+    elif kind == "status-sig":
+        args = ["clear-tails", copy, "--monitor-status", outbox]
+    elif kind == "attestation":
+        args = ["receive-attestation", copy / "attestation", copy / "attestation.sig", copy / "attestation.proof"]
+    else:
+        raise ValueError(f"monitorhost: the link stores no kind {kind}")
+    return [str(x) for x in args] + ["--ingest", "--id", ident]
+
+
+def ingest_one(a, kind: str, ident: str, link_uid: int, left: float) -> tuple:
+    """(0 ingested, 3 refused or 2 wait, what was said)."""
+    with tempfile.TemporaryDirectory(prefix=".ingest-", dir=a.seam.p(MON_DIR)) as priv:
+        copy = pathlib.Path(priv) / "copy"
+        try:
+            safecopy.copy_in(a.seam.p(f"{LINK_ARTIFACTS}/{kind}/{ident}"), copy, total=xfer.BYTES_MAX,
+                             depth=xfer.DEPTH_MAX + 1, owner=link_uid)
+        except safecopy.CopyError as e:
+            return INGEST_REFUSED, f"its copy is refused: {e}"
+        if left <= 0:
+            return 2, f"INGEST_DEADLINE ({INGEST_DEADLINE} s) passed"
+        try:
+            argv = ingest_argv(kind, ident, copy, a.seam.p(f"{LINK_OUTBOX}/{ident}/status.json"))
+            r = subprocess.run(monitor_argv(a, *argv), capture_output=True, text=True, timeout=left)
+        except subprocess.TimeoutExpired:
+            return 2, f"no verdict within INGEST_DEADLINE ({INGEST_DEADLINE} s)"
+    said = (r.stdout + r.stderr).strip()
+    if r.returncode in INGESTED[kind]:
+        return 0, said
+    return (INGEST_REFUSED if r.returncode == INGEST_REFUSED else 2), f"exit {r.returncode}: {said}"
+
+
+def reject(a, kind_fd: int, kind: str, ident: str):
+    """The entry into rejected/ under the next count (counted first: a kill
+    alerts twice, never not at all); the newest REJECTED_KEEP kept."""
+    rej = open_dir(a.seam.p(LINK_REJECTED))
+    try:
+        n = read_count(rej, ".counter") + 1
+        write_count(rej, ".counter", n)
+        os.rename(ident, f"{n:020d}.{kind}.{ident}", src_dir_fd=kind_fd, dst_dir_fd=rej)
+        os.fsync(rej)
+        held = sorted(x for x in os.listdir(rej) if REJECTED_NAME.fullmatch(x))
+        for old in held[:max(0, len(held) - REJECTED_KEEP)]:
+            xfer.remove_at(rej, old)
+        os.fsync(rej)
+    finally:
+        os.close(rej)
+
+
+def ingest(a, items: list, ev: Evidence):
+    """The link's artifacts, kind by kind in xfer.LINK_KINDS' order: release,
+    bundle, attestation, status-sig (C9)."""
+    if not a.seam.p(LINK_ARTIFACTS).is_dir():
+        return
+    link_uid = account_ids(a.seam, LINK_USER)
+    now, end = clock(a), time.monotonic() + INGEST_DEADLINE
+    for kind in xfer.LINK_KINDS:
+        kind_fd = open_dir(a.seam.p(f"{LINK_ARTIFACTS}/{kind}"))
+        arrived = open_dir(a.seam.p(f"{LINK_ARTIFACTS}/{ARRIVED}/{kind}"))
+        try:
+            idents = [n for n in os.listdir(kind_fd) if re.fullmatch(xfer.IDS[kind], n)]
+            for t, ident in sorted((arrival_of(arrived, i, now), i) for i in idents):
+                verdict, said = ingest_one(a, kind, ident, link_uid, end - time.monotonic())
+                if verdict == 2 and now - t >= INGEST_WAIT:
+                    verdict, said = INGEST_REFUSED, f"waited from {t} to {now}, INGEST_WAIT or more: {said}"
+                ev.write("ingest", f"{kind}/{ident} verdict={verdict}\n{said}\n".encode(), append=True)
+                if verdict == 0:
+                    xfer.remove_at(kind_fd, ident)
+                    os.fsync(kind_fd)
+                    print(f"monitorhost: tick: {kind}/{ident} ingested: {said}")
+                elif verdict == INGEST_REFUSED:
+                    reject(a, kind_fd, kind, ident)
+                    print(f"monitorhost: tick: {kind}/{ident} refused, kept in {LINK_REJECTED}: {said}", file=sys.stderr)
+                else:
+                    print(f"monitorhost: tick: {kind}/{ident} waits (arrived {t}): {said}")
+                    continue
+                os.unlink(ident, dir_fd=arrived)
+        finally:
+            os.close(kind_fd)
+            os.close(arrived)
+
+
+def rejected_count(a) -> int:
+    if not a.seam.p(LINK_REJECTED).is_dir():
+        return 0
+    rej = open_dir(a.seam.p(LINK_REJECTED))
+    try:
+        return read_count(rej, ".counter")
+    finally:
+        os.close(rej)
+
+
+def tag_log_count(a) -> int:
+    """The tags the host's verify-tag log refused or blocked, by tools/
+    verify-tag's own reader: distinct (tag, oid) pairs, so a blocked tag
+    logged on every run counts once; its daily `transient` lines are none
+    (they say the verifier could not run, not that a tag is bad)."""
+    base = a.seam.p(TAGS_BASE)
+    if not (base / "verify-tag.log").exists():
+        return 0
+    loader = importlib.machinery.SourceFileLoader("verify_tag", str(VERIFY_TAG))
+    vt = importlib.util.module_from_spec(importlib.util.spec_from_loader("verify_tag", loader))
+    loader.exec_module(vt)
+    return len({(e[2], e[3]) for e in vt.read_log(base) if e[1] in TAG_VERDICTS})
+
+
+def sign_status(a):
+    """status.json, signed with the monitor's status key, into
+    outbox/<time>/ beside its signature; all but the newest OUTBOX_KEEP
+    removed (C8, A0 H2)."""
+    outbox, status = a.seam.p(LINK_OUTBOX), a.seam.p(MON_STATE) / "status.json"
+    if not outbox.is_dir() or not status.exists():
+        return
+    data = read_private_ok(status, H.STATUS_MAX)
+    t = json.loads(data)["time"]
+    if type(t) is not int or not re.fullmatch(xfer.TIME, str(t)):
+        raise Refused(f"monitorhost: {status}: its time is not a count of seconds")
+    r = subprocess.run([H.SSH_KEYGEN, "-q", "-Y", "sign", "-f", str(a.seam.p(STATUS_KEY)), "-n", STATUS_NAMESPACE],
+                       input=data, capture_output=True, timeout=60)
+    if r.returncode != 0 or not r.stdout:
+        raise Refused(f"monitorhost: signing {status}: {r.stderr.decode(errors='replace').strip()}")
+    fd = open_dir(outbox)
+    try:
+        if str(t) not in os.listdir(fd):
+            temp = f"{xfer.TEMP}{t}"
+            xfer.remove_at(fd, temp)
+            os.mkdir(temp, 0o750, dir_fd=fd)
+            sub = os.open(temp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            try:
+                for name, body in (("status.json", data), ("status.json.monitor-sig", r.stdout)):
+                    out = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640, dir_fd=sub)
+                    with os.fdopen(out, "wb") as f:
+                        f.write(body)
+                        f.flush()
+                        os.fsync(f.fileno())
+                os.fsync(sub)
+            finally:
+                os.close(sub)
+            os.rename(temp, str(t), src_dir_fd=fd, dst_dir_fd=fd)
+        held = sorted((n for n in os.listdir(fd) if re.fullmatch(xfer.TIME, n)), key=int)
+        for old in [n for n in os.listdir(fd) if n not in held[-OUTBOX_KEEP:]]:
+            xfer.remove_at(fd, old)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def read_private_ok(path: pathlib.Path, limit: int) -> bytes:
+    """A file of the monitor's state: no link followed, at most `limit`."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise Refused(f"monitorhost: {path} is not a regular file")
+        data = f.read(limit + 1)
+    if len(data) > limit:
+        raise Refused(f"monitorhost: {path} is larger than {limit} bytes")
+    return data
+
+
+def load_ingest_state(a) -> dict:
+    p = a.seam.p(INGEST_STATE)
+    if not p.exists():
+        return {"artifacts": 0, "tags": 0}
+    s = json.loads(p.read_text())
+    if set(s) != {"artifacts", "tags"} or not all(type(v) is int for v in s.values()):
+        raise ValueError(f"{INGEST_STATE} is not the ingest's state")
+    return s
+
+
+def save_ingest_state(a, s: dict):
+    p = a.seam.p(INGEST_STATE)
+    tmp = p.with_name(".ingest.json.new")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(json.dumps(s, sort_keys=True))
+        f.flush()
+        os.fsync(f.fileno())
+    os.rename(tmp, p)
+    fd = os.open(p.parent, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def link_side(a, items: list, ev: Evidence, prev: dict) -> dict:
+    """The link's part of a tick after the run: the status signed, and the
+    two counts (C9's artifact-refused, C13's tag-refused) as causes when
+    they changed. Each failure is an `other` cause; the tick goes on."""
+    got = dict(prev)
+    for part, do in (("status-sig", lambda: sign_status(a)),
+                     ("artifacts", lambda: got.update(artifacts=rejected_count(a))),
+                     ("tags", lambda: got.update(tags=tag_log_count(a)))):
+        try:
+            do()
+        except Exception as e:  # noqa: BLE001  one part failing is an alert, never a lost tick
+            print(f"monitorhost: tick: {part}: {type(e).__name__}: {e}", file=sys.stderr)
+            items.append(("cause", "other", f"cause:other:-:{part}", "-"))
+    if got["artifacts"] != prev["artifacts"]:
+        items.append(("cause", "artifact-refused", f"cause:artifact-refused:{got['artifacts']}", "-"))
+    if got["tags"] > prev["tags"]:
+        items.append(("cause", "tag-refused", f"cause:tag-refused:{got['tags']}", "-"))
+    return got
+
+
 def load_tick_state(a) -> dict:
     p = a.seam.p(TICK_STATE)
     if not p.exists():
@@ -1438,15 +2242,23 @@ def cmd_tick(a) -> int:
         print(f"monitorhost: tick-failed alert: {answer}")
         return 0 if ok else 1
     items, exit_code, prev, refused = [], "other", {"notified": [], "refused": 0}, None
+    linked = None
     ev = Evidence(a, items)
     ev.state(a, "state-before.json")
     try:
         prev = load_tick_state(a)
+        before = load_ingest_state(a)
         inbox(a, items, ev)
+        try:
+            ingest(a, items, ev)
+        except Exception as e:  # noqa: BLE001  the run still runs; the ingest's failure is an alert
+            print(f"monitorhost: tick: ingest: {type(e).__name__}: {e}", file=sys.stderr)
+            items.append(("cause", "other", "cause:other:-:ingest", "-"))
         refused = refusals(a)
         if refused != prev["refused"]:
             items.append(("cause", "inbox-refused", f"cause:inbox-refused:{refused}", "-"))
         exit_code = run_monitor(a, items, ev)
+        linked = link_side(a, items, ev, before)
         if exit_code == "0" and items:
             exit_code = "2"
     except Exception as e:  # noqa: BLE001  R4: the tick still ends in an alert
@@ -1467,6 +2279,9 @@ def cmd_tick(a) -> int:
     ev.write("notification", request + f"answer: {answer}\n".encode())
     print(f"monitorhost: tick: {'heartbeat' if exit_code == '0' else 'alert'} exit={exit_code} "
           f"items={len(request_items)}: {answer}")
+    # The counts move only once their alert was delivered, as tick.json's.
+    if ok and linked is not None:
+        save_ingest_state(a, linked)
     if not ok:
         return 1
     save_tick_state(a, {"notified": idents, "refused": prev["refused"] if refused is None else refused})
@@ -1510,16 +2325,29 @@ def deliver_http(seam: H.Seam, payload: bytes, timeout: float) -> tuple:
         return False, f"configuration: {e}"
     cls = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
     kw = {"context": ssl.create_default_context()} if url.scheme == "https" else {}
+    ping = f"{url.path.rstrip('/')}/{token}" + ("" if payload.startswith(HEARTBEAT_HEAD) else "/fail")
     previous = signal.signal(signal.SIGALRM, expire)
     signal.setitimer(signal.ITIMER_REAL, timeout)
-    conn = cls(url.hostname, url.port, timeout=timeout, **kw)
     try:
-        ping = f"{url.path.rstrip('/')}/{token}" + ("" if payload.startswith(HEARTBEAT_HEAD) else "/fail")
-        conn.request("POST", ping + (f"?{url.query}" if url.query else ""), body=payload,
-                     headers={"Content-Type": "text/plain; charset=us-ascii"})
-        r = conn.getresponse()
-        r.read(4096)
-        status = r.status
+        for attempt in range(1, NOTIFY_TRIES + 1):
+            conn = cls(url.hostname, url.port, timeout=timeout, **kw)
+            try:
+                conn.request("POST", ping + (f"?{url.query}" if url.query else ""), body=payload,
+                             headers={"Content-Type": "text/plain; charset=us-ascii"})
+                r = conn.getresponse()
+                r.read(4096)
+                status = r.status
+                if attempt > 1:
+                    # The tick's observable counts recoveries (plan C2); the
+                    # URL carries the check's token, so it is not printed.
+                    print(f"monitorhost: notify retried after {attempt - 1}", flush=True)
+                break
+            except DROPPED as e:
+                if attempt == NOTIFY_TRIES:
+                    return False, f"the service: {type(e).__name__} (try {attempt} of {NOTIFY_TRIES})"
+            finally:
+                conn.close()
+            time.sleep(NOTIFY_WAIT)
     except Expired:
         return False, f"the service gave no verdict within {timeout} s"
     except (OSError, http.client.HTTPException) as e:
@@ -1527,7 +2355,6 @@ def deliver_http(seam: H.Seam, payload: bytes, timeout: float) -> tuple:
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)
-        conn.close()
     return 200 <= status < 300, f"the service answered {status}"
 
 
@@ -1616,6 +2443,15 @@ def main(argv=None) -> int:
     i.add_argument("--prefix", default="")
     i.add_argument("--sshd-port", type=int)
     i.add_argument("--tick-monitor")
+    il = sub.add_parser("install-link")
+    il.add_argument("--uid", type=int, required=True)
+    il.add_argument("--link-key", nargs=3, required=True, metavar=("GATEWAY", "PUB", "FINGERPRINT"))
+    il.add_argument("--dry-run", action="store_true")
+    il.add_argument("--prefix", default="")
+    il.add_argument("--sshd-port", type=int)
+    lk = sub.add_parser("link")
+    lk.add_argument("gateway")
+    lk.add_argument("--now", type=int, help=argparse.SUPPRESS)
     r = sub.add_parser("receive")
     r.add_argument("gateway")
     r.add_argument("--test-hook", choices=("vanish",), help=argparse.SUPPRESS)
@@ -1625,10 +2461,13 @@ def main(argv=None) -> int:
     t.add_argument("--monitor-arg", action="append", default=[], help=argparse.SUPPRESS)
     t.add_argument("--notify-timeout", type=float, help=argparse.SUPPRESS)
     t.add_argument("--evidence-max", type=int, help=argparse.SUPPRESS)
+    t.add_argument("--now", type=int, help=argparse.SUPPRESS)
     n = sub.add_parser("notify")
     n.add_argument("--deliver-file", help=argparse.SUPPRESS)
     n.add_argument("--adapter-timeout", type=float, help=argparse.SUPPRESS)
-    for q in (i, r, t, n):
+    rp = sub.add_parser("repin")
+    rp.add_argument("--to", required=True)
+    for q in (i, il, lk, r, t, n, rp):
         q.add_argument("--root", default="/", help=argparse.SUPPRESS)
         q.add_argument("--trusted-uid", type=int, default=0, help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
@@ -1640,6 +2479,7 @@ def main(argv=None) -> int:
                                 ("--evidence-max", getattr(a, "evidence_max", None)),
                                 ("--deliver-file", getattr(a, "deliver_file", None)),
                                 ("--adapter-timeout", getattr(a, "adapter_timeout", None)),
+                                ("--now", getattr(a, "now", None)),
                                 ("--test-hook", getattr(a, "test_hook", None))) if v]
         if seams and not a.seam.seamed:
             raise Refused(f"monitorhost: {', '.join(seams)} are test seams; they need --root and --trusted-uid")
@@ -1654,6 +2494,26 @@ def main(argv=None) -> int:
                 print("monitorhost: dry run; nothing is written and no changing command runs")
             (install_loopback if a.prefix else cmd_install)(host, a)
             return 0
+        if a.cmd == "install-link":
+            host = Host(a)
+            if not host.seam.seamed and os.geteuid() != 0:
+                raise Refused("monitorhost: install-link: run it as root")
+            if not a.prefix and a.sshd_port is not None:
+                raise Refused("monitorhost: install-link --sshd-port is the loopback's; it needs --prefix")
+            check_tree(host.seam)
+            if a.dry_run:
+                print("monitorhost: dry run; nothing is written and no changing command runs")
+            (install_link_loopback if a.prefix else cmd_install_link)(host, a)
+            return 0
+        if a.cmd == "repin":
+            host = Host(a)
+            if not host.seam.seamed and os.geteuid() != 0:
+                raise Refused("monitorhost: repin: run it as root")
+            check_tree(host.seam)
+            cmd_repin(host, a)
+            return 0
+        if a.cmd == "link":
+            return cmd_link(a)
         if a.cmd == "receive":
             return cmd_receive(a.seam, a.gateway, a.test_hook)
         if a.cmd == "tick":
@@ -1662,7 +2522,7 @@ def main(argv=None) -> int:
             return cmd_tick(a)
         a.adapter_timeout = a.adapter_timeout or ADAPTER_TIMEOUT
         return cmd_notify(a)
-    except Refused as e:
+    except (Refused, xfer.Refused) as e:
         try:
             print(e, file=sys.stderr, flush=True)
         except BrokenPipeError:

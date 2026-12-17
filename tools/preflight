@@ -1,0 +1,330 @@
+#!/usr/bin/env python3
+"""What a role's host needs before its driver runs (ops automation plan
+C14, N3). A tripwire: it names what is missing and changes nothing.
+
+Usage: preflight ROLE [--mtu-target HOST]
+
+ROLE is gateway (gx10), keyhost (z1mn), rebuilder (mrx33) or monitor
+(ul9c). Checks, per role:
+
+  python        Linux: /usr/bin/python3 -I, the interpreter every forced
+                command, unit and driver step runs; macOS: the python3 on
+                PATH. 3.11 or later where the role's tools import tomllib
+                (gateway, keyhost, rebuilder), 3.10 on the monitor (P8)
+  sigsum        /opt/sigsum/bin's tools the role runs, executable; for
+                sigsum-verify, /opt/sigsum/SOURCE holding `v1.0.0`
+  clock         Linux: systemd-timesyncd's or chrony's NTPSynchronized=yes;
+                macOS: sntp's offset within CLOCK_SKEW seconds
+  wsl           (monitor) no WSLInterop binfmt entry; /mnt/wsl writable by
+                its owner alone (WSL makes it 1777, K4)
+  mtu           (monitor) a packet of the outgoing interface's full MTU
+                with DF set reaches --mtu-target: a smaller path MTU
+                blackholes large TLS records (K4)
+  credentials   (keyhost, rebuilder; macOS) every docker credential helper
+                ~/.docker/config.json names is on PATH
+  vm-disk       (keyhost, rebuilder; macOS) Docker Desktop's disk image has
+                VM_FREE_MIN bytes free, and so does the disk holding it
+  ssh-keygen    (keyhost) keyhost-ops' ssh_keygen (~/.config/kozane/
+                keyhost.conf, parsed by keyhost-ops' keys; absent,
+                ssh-keygen on PATH) runs: `-l -f` on the owner key's public
+                half reads its fingerprint
+  owner-key     (keyhost) owner_key's public half (owner_key.pub) is a FIDO
+                key (sk-ssh-ed25519@openssh.com or
+                sk-ecdsa-sha2-nistp256@openssh.com). Neither touches the
+                key: only a signature shows the binary's FIDO support
+
+Every driver calls it first. Prints one line per check, `ok <check>` or
+`missing <check>: <why>`; exits 1 when any is missing, 2 on a usage error.
+
+--root, --home, --os, --path and --vm-free-min are the test seam: fixed
+paths under --root, the owner's home, the platform, the commands' PATH.
+"""
+
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+import pathlib
+import platform
+import re
+import shutil
+import stat
+import subprocess
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+import hostspec as H  # noqa: E402
+
+ROLES = ("gateway", "keyhost", "rebuilder", "monitor")
+PYTHON_MIN = {"gateway": (3, 11), "keyhost": (3, 11), "rebuilder": (3, 11), "monitor": (3, 10)}
+SIGSUM_BIN = "/opt/sigsum/bin"
+SIGSUM_SOURCE = "/opt/sigsum/SOURCE"
+SIGSUM_VERSION = "v1.0.0"
+SIGSUM_TOOLS = {"gateway": ("sigsum-verify",), "keyhost": (), "rebuilder": ("sigsum-key", "sigsum-submit"),
+                "monitor": ("sigsum-verify",)}
+CLOCK_SKEW = 60.0
+SNTP_SERVER = "time.apple.com"
+VM_FREE_MIN = 32 << 30
+DOCKER_RAW = "Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw"
+COMMAND_TIMEOUT = 30
+KEYHOST_CONF = ".config/kozane/keyhost.conf"
+LINUX_PYTHON = "/usr/bin/python3"
+SSH_KEYGEN = "ssh-keygen"
+SK_TYPES = ("sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com")
+
+
+class Host:
+    def __init__(self, a):
+        self.root = pathlib.Path(a.root or "/")
+        self.home = pathlib.Path(a.home or os.path.expanduser("~"))
+        self.os = a.os or ("macos" if platform.system() == "Darwin" else "linux")
+        self.path = a.path or os.environ.get("PATH", "/usr/bin:/bin")
+        self.vm_free_min = VM_FREE_MIN if a.vm_free_min is None else a.vm_free_min
+        self.mtu_target = a.mtu_target
+
+    def p(self, fixed: str) -> pathlib.Path:
+        return self.root / fixed.lstrip("/")
+
+    def run(self, *argv):
+        """argv[0] from PATH; (exit, stdout), or None when it is not there."""
+        exe = shutil.which(argv[0], path=self.path)
+        if not exe:
+            return None
+        try:
+            r = subprocess.run([exe, *argv[1:]], capture_output=True, text=True, timeout=COMMAND_TIMEOUT,
+                               env={**os.environ, "PATH": self.path})
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return (-1, str(e))
+        return (r.returncode, r.stdout)
+
+
+def check_python(h: Host, role: str):
+    want = PYTHON_MIN[role]
+    # Linux: the interpreter the forced commands, units and gateway-ops run,
+    # never PATH's (R50).
+    exe, flags = (str(h.p(LINUX_PYTHON)), ("-I",)) if h.os == "linux" else ("python3", ())
+    shown = LINUX_PYTHON if h.os == "linux" else "python3"
+    got = h.run(exe, *flags, "-c", "import sys; print('%d.%d' % sys.version_info[:2])")
+    if got is None:
+        return f"{LINUX_PYTHON} is not an executable file" if h.os == "linux" else "python3 is not on PATH"
+    m = re.fullmatch(r"(\d+)\.(\d+)\n", got[1])
+    if got[0] != 0 or not m:
+        return f"{shown} does not report its version (exit {got[0]})"
+    if (int(m.group(1)), int(m.group(2))) < want:
+        return f"{shown} is {m.group(1)}.{m.group(2)}; the {role}'s tools need {want[0]}.{want[1]} or later"
+    return None
+
+
+def check_sigsum(h: Host, role: str):
+    problems = []
+    for tool in SIGSUM_TOOLS[role]:
+        p = h.p(f"{SIGSUM_BIN}/{tool}")
+        try:
+            st = p.stat()
+        except OSError as e:
+            problems.append(f"{SIGSUM_BIN}/{tool}: {e.strerror}")
+            continue
+        if not stat.S_ISREG(st.st_mode) or not st.st_mode & 0o111:
+            problems.append(f"{SIGSUM_BIN}/{tool} is not an executable file")
+    if "sigsum-verify" in SIGSUM_TOOLS[role]:
+        try:
+            source = h.p(SIGSUM_SOURCE).read_text()
+        except OSError as e:
+            source = f"({e.strerror})"
+        if source != SIGSUM_VERSION + "\n":
+            problems.append(f"{SIGSUM_SOURCE} is not the one line {SIGSUM_VERSION}: {source.strip()[:80]}")
+    return "; ".join(problems) or None
+
+
+def check_clock(h: Host, role: str):
+    if h.os == "linux":
+        got = h.run("timedatectl", "show", "--property=NTPSynchronized", "--value")
+        if got is None:
+            return "timedatectl is not on PATH"
+        if got[0] != 0 or got[1].strip() != "yes":
+            return f"the clock is not synchronised (NTPSynchronized={got[1].strip() or '?'})"
+        return None
+    got = h.run("sntp", "-t", "5", SNTP_SERVER)
+    if got is None:
+        return "sntp is not on PATH"
+    m = re.match(r"\s*([+-]?[0-9]+(?:\.[0-9]+)?)\s", got[1])
+    if got[0] != 0 or not m:
+        return f"sntp {SNTP_SERVER} gave no offset (exit {got[0]})"
+    if abs(float(m.group(1))) > CLOCK_SKEW:
+        return f"the clock is {m.group(1)} s off {SNTP_SERVER} (at most {CLOCK_SKEW:g})"
+    return None
+
+
+def check_wsl(h: Host, role: str):
+    problems = []
+    binfmt = h.p("/proc/sys/fs/binfmt_misc")
+    try:
+        entries = sorted(e for e in os.listdir(binfmt) if e.startswith("WSLInterop"))
+    except OSError:
+        entries = []
+    if entries:
+        problems.append(f"interop is registered ({', '.join(entries)} in /proc/sys/fs/binfmt_misc): "
+                        "set [interop] enabled=false and remove the entry")
+    try:
+        st = h.p("/mnt/wsl").lstat()
+        if stat.S_IMODE(st.st_mode) & 0o022:
+            problems.append(f"/mnt/wsl has mode {stat.S_IMODE(st.st_mode):04o}: writable by others")
+    except FileNotFoundError:
+        pass
+    return "; ".join(problems) or None
+
+
+def check_mtu(h: Host, role: str):
+    if not h.mtu_target:
+        return "no --mtu-target: the path MTU is not checked"
+    got = h.run("ip", "-o", "route", "get", h.mtu_target)
+    if got is None:
+        return "ip is not on PATH"
+    m = re.search(r"\bdev (\S+)", got[1])
+    if got[0] != 0 or not m:
+        return f"no route to {h.mtu_target}"
+    dev = m.group(1)
+    try:
+        mtu = int(h.p(f"/sys/class/net/{dev}/mtu").read_text())
+    except (OSError, ValueError) as e:
+        return f"{dev}'s MTU is not readable: {e}"
+    got = h.run("ping", "-c", "1", "-W", "3", "-M", "do", "-s", str(mtu - 28), h.mtu_target)
+    if got is None:
+        return "ping is not on PATH"
+    if got[0] != 0:
+        return (f"a {mtu}-byte packet with DF set does not reach {h.mtu_target}: the path MTU is below "
+                f"{dev}'s {mtu}; lower {dev}'s MTU to the path's")
+    return None
+
+
+def check_credentials(h: Host, role: str):
+    try:
+        conf = json.loads((h.home / ".docker/config.json").read_text())
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        return f"~/.docker/config.json: {e}"
+    helpers = set()
+    if isinstance(conf.get("credsStore"), str):
+        helpers.add(conf["credsStore"])
+    if isinstance(conf.get("credHelpers"), dict):
+        helpers.update(v for v in conf["credHelpers"].values() if isinstance(v, str))
+    missing = sorted(f"docker-credential-{x}" for x in helpers if not shutil.which(f"docker-credential-{x}", path=h.path))
+    if missing:
+        return (f"~/.docker/config.json names {', '.join(missing)}, not on PATH ({h.path}): docker pull fails "
+                "with `error getting credentials`")
+    return None
+
+
+def check_vm_disk(h: Host, role: str):
+    raw = h.home / DOCKER_RAW
+    try:
+        st = raw.stat()
+        fs = os.statvfs(raw.parent)
+    except OSError as e:
+        return f"Docker Desktop's disk image ~/{DOCKER_RAW}: {e.strerror}"
+    inside = st.st_size - st.st_blocks * 512
+    outside = fs.f_bavail * fs.f_frsize
+    free = min(inside, outside)
+    if free < h.vm_free_min:
+        return (f"Docker Desktop's VM has {free >> 20} MiB free (image {inside >> 20} MiB, host disk "
+                f"{outside >> 20} MiB); D18's build needs {h.vm_free_min >> 20} MiB")
+    return None
+
+
+def keyhost_ops():
+    """keyhost-ops as a module, for its config's keys."""
+    loader = importlib.machinery.SourceFileLoader("keyhost_ops", str(ROOT / "tools/keyhost-ops"))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+def keyhost_signer(h: Host) -> tuple:
+    """(ssh-keygen, the owner key's public half) from keyhost-ops'
+    config, parsed by keyhost-ops' own keys (its read_conf's rule), so a
+    config the driver refuses does not pass here; ValueError names why
+    not."""
+    try:
+        text = (h.home / KEYHOST_CONF).read_text()
+    except (OSError, UnicodeDecodeError) as e:
+        raise ValueError(f"~/{KEYHOST_CONF}: {e}")
+    ko = keyhost_ops()
+    try:
+        conf = H.parse_kv(text, ko.conf_keys(text))
+    except ValueError as e:
+        raise ValueError(f"~/{KEYHOST_CONF}: keyhost-ops refuses it: {e}")
+    exe, key = conf.get("ssh_keygen", SSH_KEYGEN), conf["owner_key"]
+    if exe != SSH_KEYGEN and not exe.startswith("/"):
+        raise ValueError(f"~/{KEYHOST_CONF}: ssh_keygen {exe!r} is neither an absolute path nor ssh-keygen")
+    if not key.startswith("/"):
+        raise ValueError(f"~/{KEYHOST_CONF}: owner_key is not an absolute path")
+    return exe, key + ".pub"
+
+
+def check_ssh_keygen(h: Host, role: str):
+    try:
+        exe, pub = keyhost_signer(h)
+    except ValueError as e:
+        return str(e)
+    got = h.run(exe, "-l", "-f", pub)
+    if got is None:
+        return f"{exe} is not an executable file" if exe.startswith("/") else f"{exe} is not on PATH ({h.path})"
+    if got[0] != 0 or not re.search(r"\bSHA256:", got[1]):
+        return f"{exe} -l -f {pub} exited {got[0]} without a fingerprint: it does not run or cannot read the key"
+    return None
+
+
+def check_owner_key(h: Host, role: str):
+    try:
+        pub = keyhost_signer(h)[1]
+        fields = pathlib.Path(pub).read_text().split()
+    except (ValueError, OSError, UnicodeDecodeError) as e:
+        return str(e)
+    if not fields or fields[0] not in SK_TYPES:
+        return f"{pub} is {fields[0] if fields else 'empty'}, not a FIDO key ({' or '.join(SK_TYPES)})"
+    return None
+
+
+CHECKS = {"python": check_python, "sigsum": check_sigsum, "clock": check_clock, "wsl": check_wsl,
+          "mtu": check_mtu, "credentials": check_credentials, "vm-disk": check_vm_disk,
+          "ssh-keygen": check_ssh_keygen, "owner-key": check_owner_key}
+ROLE_CHECKS = {"gateway": ("python", "sigsum", "clock"),
+               "keyhost": ("python", "clock", "credentials", "vm-disk", "ssh-keygen", "owner-key"),
+               "rebuilder": ("python", "sigsum", "clock", "credentials", "vm-disk"),
+               "monitor": ("python", "sigsum", "clock", "wsl", "mtu")}
+# Docker Desktop's: run on macOS only (C14's "macOS builders").
+MACOS_CHECKS = ("credentials", "vm-disk")
+
+
+def preflight(h: Host, role: str) -> list:
+    """(check, problem or None) for each of the role's checks this
+    platform has."""
+    return [(name, CHECKS[name](h, role)) for name in ROLE_CHECKS[role]
+            if h.os == "macos" or name not in MACOS_CHECKS]
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="preflight", description="A role's prerequisites (ops automation plan C14).")
+    ap.add_argument("role", choices=ROLES)
+    ap.add_argument("--mtu-target")
+    for flag in ("--root", "--home", "--os", "--path"):
+        ap.add_argument(flag, help=argparse.SUPPRESS)
+    ap.add_argument("--vm-free-min", type=int, help=argparse.SUPPRESS)
+    a = ap.parse_args(sys.argv[1:] if argv is None else argv)
+    if a.os not in (None, "linux", "macos"):
+        ap.error("--os is linux or macos")
+    results = preflight(Host(a), a.role)
+    for name, problem in results:
+        print(f"ok {name}" if problem is None else f"missing {name}: {problem}")
+    missing = [name for name, problem in results if problem is not None]
+    if missing:
+        print(f"preflight: {a.role}: missing {', '.join(missing)}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

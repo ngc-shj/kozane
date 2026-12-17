@@ -13,6 +13,7 @@ Usage:
   nodehost client-conf NODEDIR --peers P --wg-endpoint IP:PORT --rp-endpoint IP:PORT
                        --wg-listen-port N --rp-listen-port N --out DIR
   nodehost retire-package NODEDIR --status EXPORT [--prefix P]   (on the host, not in the container)
+  nodehost rebuild-inputs NODEDIR --out DIR
 
 `template` writes NODEDIR/gateway-template.toml: config/gateway.toml with
 the given addresses, the backend as its one inside neighbour, and no
@@ -42,18 +43,41 @@ client's address its allowed IP in --peers, the key host's peers.toml, the
 gateway's Rosenpass key at /etc/kozane/gw-rp.pub, where `client-setup
 configure` puts it) and --out/gateway.rp.pk.
 
+`rebuild-inputs` (M11 plan C5, D15) writes the rebuilder's --inputs to DIR:
+NODEDIR/node/image.toml, each value of NODE_FILE_KEYS rewritten from its
+path under NODEDIR/node to its bare name, and the files those values name,
+copied; nothing else of NODEDIR/node is read. A value that keeps a `/`, a
+key image.toml lacks, a link or anything but a regular file is refused;
+[transparency] policy (a checkout path) is left as it is. It runs as
+NODEDIR's owner only (root only over a NODEDIR of its own, the rehearsal's).
+
 `retire-package` (M11 plan D11): before release N+1 is packaged, N's
 NODEDIR/pkg and pkg-public are moved aside to pkg.old and pkg-public.old;
 retire-package removes those once the owner-signed status export
 (EXPORT and EXPORT.sig, kozane-evidence, /etc/kozane/allowed_signers' owner
 principal; not older than the last export it took, NODEDIR/status-seen)
-shows the fleet's node last accepted under this tree's release_seq, and a
-release of pkg-public/commit with a counted rebuild match. Otherwise it
-keeps them and exits 1. With --prefix (the rehearsal) hostspec's prefix
+shows the fleet's node last accepted under this tree's release_seq, a
+release of pkg-public/commit with a counted rebuild match, and that
+release's acceptance after its upgrade: host-setup upgrade's marker
+/var/lib/kozane/upgraded-<its manifest sha256> (root's, written after the
+restart) names the boot running right before the restart, read from the
+host's own console capture (`before_boot=<32 hex>`, or `none` when the
+capture held no checkpoint), every other boot of a checkpoint the capture
+held then (`held_boots=`), and the signed time of the newest status when
+the upgrade began (`status_before=<time>|none`); the export must be
+signed after status_before (the monitor's clock both sides; a tie keeps
+them) and its last acceptance must name a boot that is neither
+before_boot nor held (the same boot keeps them: an rc and its release
+share one release_seq, so the accepted release_seq alone proves
+nothing). Both directories must be there, pkg-public.old
+holding a commit other than pkg-public's (one alone is a set-aside or a
+retire stopped part way: refused, nothing removed). Otherwise it keeps
+them and exits 1; a marker that is not root's alone, unreadable or
+not naming its release and before_boot refuses. With --prefix (the rehearsal) hostspec's prefix
 gate runs first and the prefix's allowed_signers is read instead. It runs
 on the host, outside the container: /etc/kozane is never mounted there.
 
-Every directory handed on (fleet/, pkg-public/, client-conf's --out) passes
+Every directory handed on (fleet/, pkg-public/, client-conf's and rebuild-inputs' --out) passes
 tools/handoff.py with its own names; the secrets are the spans `mksecrets
 spans` reports in NODEDIR/node's four blobs. Nothing is overwritten.
 
@@ -69,6 +93,7 @@ import os
 import pathlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tomllib
@@ -96,6 +121,20 @@ PACKAGE_PUBLIC = ("published.img", "boot.desc", "u-boot.bin", "pcrs", "node.sha2
 # Where D11's upgrade sets N's package aside before N+1's is made (`mv pkg
 # pkg.old; mv pkg-public pkg-public.old`); retire-package removes these.
 RETIRING = ("pkg.old", "pkg-public.old")
+# The image.toml keys that name a node file: package's [policy] and
+# [transparency] lines below, and the two of mksecrets' gateway.toml that
+# <NAME>.toml copies (rp_pub_path, tls_cert). rebuild-inputs copies these.
+NODE_FILE_KEYS = (("gateway", "rp_pub_path"), ("gateway", "tls_cert"), ("policy", "mldsa65_pub"),
+                  ("transparency", "submitter"))
+BOOT_ID = re.compile(r"[0-9a-f]{32}")
+# host-setup upgrade's marker (upgraded_marker, BEFORE_TEXT).
+UPGRADE_MARKER = re.compile(r"manifest_sha256=(?P<digest>[0-9a-f]{64})\nbefore_boot=(?P<boot>none|[0-9a-f]{32})\n"
+                            r"held_boots=(?P<held>none|[0-9a-f]{32}(?:,[0-9a-f]{32})*)\n"
+                            r"status_before=(?P<status>none|0|[1-9][0-9]{0,18})\n")
+# host-setup's MARKER_MAX: the most a marker holds. One byte more is read:
+# a longer marker's first bytes never end where the grammar's fixed widths
+# would let them, so it is refused as not host-setup's.
+MARKER_MAX = 16384
 MAC = re.compile(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}")
 NV_NAME = re.compile(r"000b[0-9a-f]{64}")
 
@@ -463,13 +502,20 @@ def retire_package(a) -> None:
     nd = nodedir(a)
     _, _, gateway = fleet_node(nd)
     old = [nd / n for n in RETIRING]
-    if not any(os.path.lexists(p) for p in old):
+    missing = [p.name for p in old if not os.path.lexists(p)]
+    if len(missing) == len(old):
         raise Refused(f"nodehost: no package set aside ({', '.join(RETIRING)} in {nd}); nothing to retire")
+    if missing:
+        # A set-aside stopped between its two moves (pkg.old alone), or a
+        # retire between its two removals (pkg-public.old alone): pkg-public
+        # may still be N's, the package running.
+        raise Refused(f"nodehost: {missing[0]} is missing beside {' '.join(set(RETIRING) - set(missing))}; only the "
+                      "pair set aside is retired, and nothing was removed")
     for p in old:
-        if p.is_symlink() or (p.exists() and not p.is_dir()):
+        if p.is_symlink() or not p.is_dir():
             raise Refused(f"nodehost: {p} is not a directory")
     current = package_commit(nd / "pkg-public/commit")
-    if os.path.lexists(old[1] / "commit") and package_commit(old[1] / "commit") == current:
+    if package_commit(old[1] / "commit") == current:
         raise Refused(f"nodehost: {old[1]} is the package of {current}, the current one; it is never retired")
     signers = hostspec.read_root_only(seam.p(hostspec.prefixed(a.prefix, hostspec.ALLOWED_SIGNERS)), seam, tool)
     seen = nd / "status-seen"
@@ -495,12 +541,71 @@ def retire_package(a) -> None:
     if not matched:
         raise Refused(f"nodehost: the status export holds no release of commit {current} with a counted rebuild "
                       "match; the package set aside is kept")
+    up = upgraded(seam, a.prefix, [r.get("manifest_sha256") for r in export["releases"].values()
+                                   if isinstance(r, dict) and r.get("commit") == current], tool)
+    if up is None:
+        raise Refused(f"nodehost: no upgrade to commit {current} is recorded ({hostspec.VAR}/upgraded-<the manifest "
+                      "sha256 of a release of it>); the package set aside is kept")
+    # The upgrade's marker names the boot running right before its restart
+    # and every other boot gx10's console held then, and the newest signed
+    # status when the upgrade began: an export signed after it naming none
+    # of those boots is the upgraded gateway's acceptance.
+    digest, _, before_boot, held, status_before = up
+    boot = last.get("boot")
+    if not isinstance(boot, str) or not BOOT_ID.fullmatch(boot):
+        raise Refused(f"nodehost: the status export names no boot for gateway {gateway}'s last acceptance; the "
+                      "package set aside is kept")
+    if status_before is not None and export["time"] <= status_before:
+        raise Refused(f"nodehost: the status export of {export['time']} is not later than {status_before}, the newest "
+                      f"signed status when the upgrade to commit {current} began (upgraded-{digest}); the package set "
+                      "aside is kept")
+    if boot == before_boot:
+        raise Refused(f"nodehost: the status export shows boot {boot} last accepted, the boot running before the "
+                      f"upgrade to commit {current} (upgraded-{digest}); the package set aside is kept")
+    if boot in held:
+        raise Refused(f"nodehost: the status export shows boot {boot} last accepted, a boot the console held before "
+                      f"the upgrade to commit {current} (upgraded-{digest}); the package set aside is kept")
     for p in old:
         if os.path.lexists(p):
             shutil.rmtree(p)
     write_durable(seen, hostspec.render_kv({"time": export["time"]}).encode())
     print(f"nodehost: retired {', '.join(RETIRING)}: gateway {gateway} accepted release_seq {seq}, release "
           f"{matched[0]} of {current} rebuilt with a match")
+
+
+def upgraded(seam, prefix: str, digests: list, tool: str):
+    """The upgrade on record among the releases `digests` (manifest
+    sha256s): (digest, modification time, the boot running before its
+    restart or None for `none`, the other boots held then, status_before
+    or None for `none`) of the newest upgraded-<digest> host-setup
+    upgrade wrote after its restart, or None when there is none. A marker
+    that is there but unreadable, not a regular file of root's that only
+    root can write, or not naming its digest and before_boot refuses: it
+    never counts as absent."""
+    found = []
+    for d in sorted({d for d in digests if isinstance(d, str) and re.fullmatch(r"[0-9a-f]{64}", d)}):
+        fixed = hostspec.prefixed(prefix, f"{hostspec.VAR}/upgraded-{d}")
+        try:
+            fd = os.open(seam.p(fixed), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            raise Refused(f"{tool}: the upgrade marker {fixed}: {e.strerror}")
+        try:
+            st = os.fstat(fd)
+            ok = (stat.S_ISREG(st.st_mode) and st.st_uid in (0, seam.trusted_uid)
+                  and not stat.S_IMODE(st.st_mode) & 0o022)
+            data = os.read(fd, MARKER_MAX + 1) if ok else b""
+        finally:
+            os.close(fd)
+        m = UPGRADE_MARKER.fullmatch(data.decode("ascii", errors="replace")) if ok else None
+        if not m or m["digest"] != d:
+            raise Refused(f"{tool}: the upgrade marker {fixed} is not host-setup upgrade's (a regular file of root's "
+                          "that only root can write, naming its release and the boot before it)")
+        found.append((d, st.st_mtime, None if m["boot"] == "none" else m["boot"],
+                      frozenset() if m["held"] == "none" else frozenset(m["held"].split(",")),
+                      None if m["status"] == "none" else int(m["status"])))
+    return max(found, key=lambda f: f[1]) if found else None
 
 
 def write_durable(target: pathlib.Path, data: bytes) -> None:
@@ -534,8 +639,64 @@ def package_commit(path: pathlib.Path) -> str:
     return text.strip()
 
 
+def read_node_file(path: pathlib.Path) -> bytes:
+    """One named node file, opened without following a link or waiting on
+    a FIFO, and read only when it is a regular file."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as e:
+        raise Refused(f"nodehost: {path}: {e.strerror}; image.toml names it, a regular file of the node")
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise Refused(f"nodehost: {path} is not a regular file; image.toml names it")
+        return f.read()
+
+
+def rebuild_inputs(a) -> None:
+    """D15's --inputs for tools/rebuild: image.toml and the node files it
+    names, by name, judged by the TOML parser and handed on through
+    handoff with the node's secrets."""
+    nd = nodedir(a)
+    if nd.stat().st_uid != os.geteuid():
+        raise Refused(f"nodehost: NODEDIR {nd} is uid {nd.stat().st_uid}'s; run rebuild-inputs as its owner, "
+                      f"not uid {os.geteuid()}")
+    node = node_files(nd)
+    out = pathlib.Path(a.out).resolve()
+    if out == nd or nd in out.parents:
+        raise Refused(f"nodehost: --out {out} is inside NODEDIR; it is handed on")
+    text = read_node_file(node / "image.toml").decode(errors="replace")
+    try:
+        given = tomllib.loads(text)
+        moved = tomllib.loads(text.replace(f'"{node}/', '"'))
+    except tomllib.TOMLDecodeError as e:
+        raise Refused(f"nodehost: {node}/image.toml: {e}")
+    names = []
+    for table, key in NODE_FILE_KEYS:
+        value = given.get(table, {}).get(key)
+        name = value[len(f"{node}/"):] if isinstance(value, str) and value.startswith(f"{node}/") else value
+        if not isinstance(name, str) or not name or "/" in name or name in (".", ".."):
+            raise Refused(f"nodehost: {node}/image.toml's [{table}] {key} = {value!r} names no file of {node}")
+        given[table][key] = name
+        names.append(name)
+    # The text rewritten is the table rewritten, and nothing else changed.
+    if moved != given:
+        raise Refused(f"nodehost: {node}/image.toml names {node}/ outside {', '.join(k for _, k in NODE_FILE_KEYS)}")
+    files = {name: read_node_file(node / name) for name in dict.fromkeys(names)}
+    fresh_dir(out, "--out", 0o755)
+    try:
+        for name, data in {"image.toml": text.replace(f'"{node}/', '"').encode(), **files}.items():
+            fd = os.open(out / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+        handed_on(out, nd, ["image.toml", *files])
+    except (Refused, OSError) as e:
+        shutil.rmtree(out, ignore_errors=True)
+        raise Refused(f"{e}\nnodehost: {out} removed")
+    print(f"nodehost: rebuild inputs (image.toml, {', '.join(files)}) in {out}; hand on {out}")
+
+
 COMMANDS = {"template": template, "config": config, "package": package, "client-conf": client_conf,
-            "retire-package": retire_package}
+            "retire-package": retire_package, "rebuild-inputs": rebuild_inputs}
 
 
 def main(argv=None) -> int:
@@ -557,6 +718,7 @@ def main(argv=None) -> int:
     for flag in ("--wg-listen-port", "--rp-listen-port"):
         p["client-conf"].add_argument(flag, required=True, type=int, choices=range(1, 65536), metavar="N")
     p["retire-package"].add_argument("--status", required=True)
+    p["rebuild-inputs"].add_argument("--out", required=True)
     p["retire-package"].add_argument("--prefix", default="")
     p["retire-package"].add_argument("--root", default="/", help=argparse.SUPPRESS)
     p["retire-package"].add_argument("--trusted-uid", type=int, default=0, help=argparse.SUPPRESS)

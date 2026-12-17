@@ -5,19 +5,23 @@ command, run as root from a root-owned copy of the tree at commit X.
 Usage (every subcommand also takes --expect-commit X and --dry-run):
   host-setup install-system --uplink IF --cpuset CPUS --gateway-toml F --outside-host-address CIDR|none
   host-setup install-node [--prefix P]
-  host-setup build --pin-file F
+  host-setup build --pin-file F [--image sha256:<64 hex>]
   host-setup manufacture-tpm [--prefix P]
   host-setup provision clear  NODEDIR --expect-pin F [--prefix P]
   host-setup provision record NODEDIR --expect-pin F --node N --bundle DIR [--prefix P]
   host-setup provision nv     NODEDIR --expect-pin F --node N --bundle DIR [--prefix P]
              --record-sigs DIR --record-keys F --record-keys-sha256 H [--delete-keys-stdin]
   host-setup install-release HANDOFF_DIR --package PKG --expect-release-pub-sha256 F
-  host-setup upgrade HANDOFF_DIR --package PKG --expect-release-pub-sha256 F [--prefix P]
+  host-setup upgrade HANDOFF_DIR --package PKG --expect-release-pub-sha256 F --status-before TIME|none
+             --status-boot BOOT|none [--prefix P]
   host-setup write-slot FILE --status EXPORT --fleet F --keys-pub DIR (--expect-pin F | --prefix P)
   host-setup reseed-gen [--as-generation-0]
   host-setup install-ship --gateway NAME --island ADDR --island-port N --hop-user U --inbox-user U
              --inbox-port N --island-host-key F --island-fingerprint SHA256:B64
-             --monitor-host-key F --monitor-fingerprint SHA256:B64 [--prefix P]
+             --monitor-host-key F --monitor-fingerprint SHA256:B64 [--prefix P | --link-key]
+  host-setup link-ship [--prefix P] kozane-link-ship.service's (ops automation plan C8)
+  host-setup install-exchange --peer NAME PUB_FILE SHA256:B64 [--peer ...]
+  host-setup repin --to /opt/kozane/<tag>   kozane-repin.service's (ops automation A0 H3)
   host-setup teardown-rehearsal MANIFEST --confirm PREFIX
 
 Before anything else every subcommand refuses unless the tree it runs from
@@ -82,7 +86,31 @@ with `host-check start` against the same sha256 list. It takes no --prefix:
 one given is refused before anything else runs (M11 plan S79).
 upgrade (M11 plan D11): install-release's steps (the counter seeded, D3),
 then a restart of kozane-vm.service; health is never judged here, only by
-the monitor's status. With --prefix (the rehearsal) the prefix gate runs
+the monitor's status. Right before the restart, with the release
+installed, it reads the boot running now from this host's own console
+capture (/var/log/kozane: console.log, then console.log.<gen> newest
+first; the boot= of the last `audit: checkpoint` line of the newest that
+holds one, or `none` when none does), with every other boot ID of a
+checkpoint those files hold (one another PD's output landed inside
+counted too, and --status-boot, the boot that newest status last
+accepted, or `none`), and writes them, with --status-before (the time of
+the newest owner-signed status when the upgrade began, by the monitor's
+clock, or `none`), to /var/lib/kozane/upgrading-<the release manifest's
+sha256> (root's); after the restart the done-marker
+/var/lib/kozane/upgraded-<that sha256> (M11 ops plan C11):
+`manifest_sha256=<it>`, `before_boot=<32 hex>|none`,
+`held_boots=<32 hex>[,<32 hex>...]|none` and `status_before=<time>|none`.
+A rerun takes them from that note, never from the console again: after a
+restart it would name the upgraded boot. A marker already there (an
+upgrade done, installed again) is not reused: the console is read again
+and the marker replaced after the restart. Retiring N's package needs a
+status signed after status_before showing a boot last accepted that is
+neither before_boot nor held (nodehost retire-package). A log directory
+(root's, only root can write it, and in production mounted), a
+generation file or a note that cannot be read as root's refuses, before
+anything is installed (the note) or restarted (the console). tools/gateway-ops skips
+a release whose marker exists and whose launcher, media and envelopes are
+installed, and runs upgrade again otherwise. With --prefix (the rehearsal) the prefix gate runs
 first, before any write (hostspec.prefix_gate: the path down to the
 launcher already at the prefix root's alone, then that launcher run from
 its checked descriptor and reporting the seams build); the release and
@@ -126,7 +154,46 @@ prefix gate runs first; the conf, the pins, the key, the state directory
 and the program are the prefix's, and the one unit is
 kozane-rehearsal-capture-ship.service in /run/systemd/system, the same
 service running the prefix's copy with `--prefix P`: no timer, nothing
-enabled or started, nothing at a production path. teardown-rehearsal
+enabled or started, nothing at a production path. With --link-key (ops
+automation plan C8; production only): the monitor link's own key
+/etc/kozane/ship/link-id (made once, its public half and fingerprint
+printed for `monitorhost install-link --link-key`), and
+kozane-link-ship.service with its 5-minute timer, enabled; the service runs
+`link-ship --expect-commit` of the checkout install-ship ran from. link-ship
+(root): through ul9c-island's hop (the shipping key) to ul9c's kozane-link
+(the link key), both host keys pinned as capture-ship pins them, it puts
+each release, bundle, attestation and status-sig of the exchange's spool
+(xfer.LINK_KINDS), oldest
+arrival first, read through safecopy.copy_in with xfer's bounds, that the
+link has not acknowledged (`stored` or `exists`, kept in
+/var/lib/kozane/ship/link-acked.json); then it takes the link's `status`
+through xfer.unpack and stores it as status/<its time> by `exchange store`
+run as kozane-xchg (runuser). A put or status not done leaves the rest
+going and fails the run (the next timer run tries again). link-ship --prefix P
+(tools/rehearse-deploy's drivers, C15): past the prefix's gate, every fixed
+path under P (ship.conf, pins, keys, link-acked.json, the spool), the link
+reached as kozane-rehearsal-link and the status stored by `exchange store`
+under P's seam as kozane-rehearsal-xchg. install-exchange (M11
+plan C7): the exchange's account kozane-xchg (/bin/sh, a root-owned home,
+no group but its own), the spool (tools/xfer.py's) on a 4 GiB loop-image
+filesystem of its own, the root-owned AuthorizedKeysFile with one line per
+peer, `restrict,command="/usr/bin/python3 -I <this tree>/tools/exchange
+serve <peer>"`, each key's fingerprint compared with the one the owner was
+given out of band, and an sshd drop-in with the inbox's restrictions
+(hostspec.SSHD_RESTRICTIONS). The tree's path must be one a forced
+command names unquoted. Re-run with the same peers it changes nothing; a
+new peer's line is appended, the others kept byte-equal; run from a new
+verified checkout, the lines are re-pointed under hostspec's re-pin rule
+(each existing line equals the one rendered for the checkout it names,
+and only that path changes); anything else refuses. repin --to
+/opt/kozane/<tag> (ops automation A0 H3; kozane-repin.service runs it
+after verify-tag records a tag): the checkout must be the one verified.env
+names, with its verified-tags row and HEAD that row's commit; the
+exchange's key lines and the driver units (verify-tag, repin, retire,
+prepare, link-ship; repin_units) installed are moved to it under the same
+re-pin rule, a unit's old text rendered from its own ExecStart= checkout
+and --expect-commit; every file is decided before any is written, a file
+not installed stays so, and a second run changes nothing. teardown-rehearsal
 removes what rehearse-deploy's manifest lists: a root-owned manifest whose
 paths lie in --confirm's prefix (or are this tree's build/rehearsal) and
 whose units are kozane-rehearsal-*.service, removed by a walk that never
@@ -145,6 +212,8 @@ shipped invocation never passes them, and they are refused as root.
 import argparse
 import base64
 import hashlib
+import importlib.machinery
+import importlib.util
 import ipaddress
 import json
 import os
@@ -164,6 +233,7 @@ import hostspec as H  # noqa: E402
 import pin as gpin  # noqa: E402
 import safecopy  # noqa: E402
 import measure  # noqa: E402  (BUNDLE_MAX, a policy slot's size)
+import xfer  # noqa: E402  (the exchange's spool and peers)
 
 DOCKERFILE = ROOT / "docker/Dockerfile"
 POLICY_BIN = ROOT / "build/policy/target/release/policy"
@@ -173,6 +243,29 @@ MKSECRETS_BIN = ROOT / H.MKSECRETS_BIN_REL
 HOST_SEAMS = ROOT / "build/host-seams/target/release"
 SEAMS_LAUNCHER, SEAMS_RELEASE_BIN, SEAMS_POLICY_BIN = (HOST_SEAMS / n for n in ("kozane-vm", "release", "policy"))
 BUILD_COMMIT = ROOT / "build/host-setup/commit"
+# The image `build` ran in: --image's ID (verify-tag's KOZANE_IMAGE, as
+# keyhost-docker takes it: sha256:<64 hex>, never a tag), else IMAGE.
+BUILD_IMAGE = ROOT / "build/host-setup/image"
+IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
+# upgrade's done-marker, written after the restart (M11 ops plan C11),
+# and its note of the boot before the restart, written before it.
+UPGRADED = f"{H.VAR}/upgraded-"
+UPGRADING = f"{H.VAR}/upgrading-"
+BOOT_ID = re.compile(r"[0-9a-f]{32}")
+# The marker's and the note's text (nodehost's UPGRADE_MARKER reads it).
+STATUS_TIME = re.compile(r"none|0|[1-9][0-9]{0,18}")
+BEFORE_TEXT = re.compile(rf"manifest_sha256=([0-9a-f]{{64}})\nbefore_boot=(none|{BOOT_ID.pattern})\n"
+                         rf"held_boots=(none|{BOOT_ID.pattern}(?:,{BOOT_ID.pattern})*)\n"
+                         rf"status_before=({STATUS_TIME.pattern})\n")
+# audit-verify's SIGNED line up to the boot ID: the audit PD's checkpoint.
+CHECKPOINT_BOOT = re.compile(rb"^audit: checkpoint srk=[0-9a-f]{68} boot=([0-9a-f]{32}) reset=", re.M)
+# The same anywhere in a line: another PD's output can begin the line the
+# audit PD's checkpoint lands inside (the serial interleaves them).
+HELD_BOOT = re.compile(rb"audit: checkpoint srk=[0-9a-f]{68} boot=([0-9a-f]{32}) reset=")
+# The most boots the console capture may hold beside the running one, and
+# the note's and marker's size with them (nodehost reads as much).
+HELD_MAX = 256
+MARKER_MAX = 16384
 # The time of the last status export write-slot took (D13, T54).
 STATUS_SEEN = f"{H.VAR}/status-seen"
 PROVISION = ROOT / "tools/provision"
@@ -412,7 +505,7 @@ def check_prefix(prefix: str):
 # ---------------------------------------------------------------- preflight
 
 
-def check_tree(seam: H.Seam):
+def check_tree(seam: H.Seam, root: pathlib.Path = ROOT):
     """Refuses a tree a non-root user could change under root's feet: what
     this tool reads or runs from it (tools/, docker/, .git, build/host-setup
     and the built binaries) and the sources `build` compiles into them as
@@ -420,9 +513,13 @@ def check_tree(seam: H.Seam):
     target tree of each built binary, whose deps and fingerprints a later
     build reuses (about 7000 entries, an lstat each), through
     hostspec.check_tree. A top that is absent is skipped: ROOT itself is
-    checked, so none can appear."""
+    checked, so none can appear. `root` is ROOT, or the checkout repin
+    moves the units to: the same tops and files, below it."""
+    def check_rooted(top, tops, files, seam, tool):
+        at = lambda p: root / p.relative_to(top)  # noqa: E731
+        H.check_tree(root, [at(p) for p in tops], [at(p) for p in files], seam, tool)
     try:
-        H.check_tree(ROOT, [ROOT / "tools", ROOT / "docker", ROOT / ".git", ROOT / "build/host-setup",
+        check_rooted(ROOT, [ROOT / "tools", ROOT / "docker", ROOT / ".git", ROOT / "build/host-setup",
                             *(ROOT / s for s in CHECKED_SOURCES),
                             *(b.parents[1] for b in (POLICY_BIN, RELEASE_BIN, MKSECRETS_BIN, SEAMS_LAUNCHER))],
                      [POLICY_BIN, RELEASE_BIN, MKSECRETS_BIN, SEAMS_LAUNCHER, SEAMS_RELEASE_BIN, SEAMS_POLICY_BIN],
@@ -922,6 +1019,10 @@ def cmd_install_node(host: Host, a):
 
 
 def cmd_build(host: Host, a, commit: str):
+    if a.image is not None and not IMAGE_ID.fullmatch(a.image):
+        raise Refused(f"host-setup: --image {a.image!r} must be the ID of the image D18 built (sha256:<64 hex>), "
+                      "not a tag or a short ID")
+    image = a.image or IMAGE
     pin = pathlib.Path(a.pin_file).resolve()
     if not PIN_NAME.fullmatch(pin.name) or pin.name in (".", ".."):
         raise Refused(f"host-setup: --pin-file {pin.name!r}: the file's name must be [A-Za-z0-9._-]+")
@@ -931,7 +1032,7 @@ def cmd_build(host: Host, a, commit: str):
     host.change(["docker", "run", "--rm", "--user", "0:0", "--network", "host", *H.DEV_IMAGE_ROOT_ENV,
                  "--mount", f"type=bind,src={ROOT},dst=/work",
                  "--mount", f"type=bind,src={pin.parent},dst=/pin,readonly",
-                 "--env", f"GENESIS_PIN_FILE=/pin/{pin.name}", IMAGE,
+                 "--env", f"GENESIS_PIN_FILE=/pin/{pin.name}", image,
                  "make", "-s", "-C", "/work", "policy-tool", "release-tool", "mksecrets-tool", "host-seams"])
     if host.dry:
         print(f"dry-run: would record {commit} in {BUILD_COMMIT}")
@@ -945,8 +1046,33 @@ def cmd_build(host: Host, a, commit: str):
     for b in (SEAMS_LAUNCHER, SEAMS_RELEASE_BIN, SEAMS_POLICY_BIN):
         seams_build(host, b)
     BUILD_COMMIT.parent.mkdir(mode=0o755, exist_ok=True)
+    # The image first: a kill between the two leaves a commit record of an
+    # older build, which gateway-ops builds again.
+    write_durable(BUILD_IMAGE, (image + "\n").encode())
     BUILD_COMMIT.write_text(commit + "\n")
-    print(f"host-setup: built at {commit}")
+    print(f"host-setup: built at {commit} in {image}")
+
+
+def write_durable(path: pathlib.Path, data: bytes):
+    """`data` at `path`: a temp file written, fsynced and renamed, the
+    directory fsynced."""
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+        raise
+    dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
 
 
 # ---------------------------------------------------------------- manufacture-tpm
@@ -1199,6 +1325,12 @@ def check_args(a):
     if a.cmd in ("install-release", "upgrade") and not a.expect_release_pub_sha256:
         raise Refused(f"host-setup: {a.cmd} needs --expect-release-pub-sha256 FILE (`sha256sum` of "
                       f"{', '.join(H.RELEASE_KEY_FILES)}, from the key host apart from the hand-off)")
+    if a.cmd == "upgrade" and not STATUS_TIME.fullmatch(a.status_before or ""):
+        raise Refused("host-setup: upgrade needs --status-before, the time of the newest owner-signed status (the "
+                      "monitor's clock), or none")
+    if a.cmd == "upgrade" and not re.fullmatch(rf"none|{BOOT_ID.pattern}", a.status_boot or ""):
+        raise Refused("host-setup: upgrade needs --status-boot, the boot the newest owner-signed status last "
+                      "accepted, or none")
 
 
 def cmd_provision(host: Host, a, commit: str):
@@ -1655,8 +1787,183 @@ def cmd_upgrade(host: Host, a, commit: str):
     anything is written or run from the hand-off (S78, F98)."""
     if a.prefix:
         gate(host, a.prefix)
+    digest = manifest_digest(pathlib.Path(a.handoff) / "release/manifest")
+    kept = recorded_before(host, a.prefix, digest)
     install(host, a, commit, a.prefix)
+    before = kept or note_before(host, a.prefix, digest,
+                                 (*console_boot(host, a.prefix, a.status_boot), a.status_before))
     restart(host, a.prefix)
+    upgraded_marker(host, a.prefix, digest, before)
+
+
+def manifest_digest(manifest: pathlib.Path) -> str:
+    """The sha256 of a private copy of the hand-off's manifest: the name of
+    the note and the marker."""
+    work = pathlib.Path(tempfile.mkdtemp(prefix="kozane-upgraded-"))
+    try:
+        copy_in(manifest, work / "manifest")
+        return hashlib.sha256((work / "manifest").read_bytes()).hexdigest()
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def recorded_before(host: Host, prefix: str, digest: str):
+    """(before_boot, held_boots, status_before) of this release's note: an
+    earlier run's, read before its restart. None when there is none; one
+    that is not root's alone or not BEFORE_TEXT naming `digest` refuses.
+    The marker of an upgrade already done is never reused (S4-3): a
+    re-upgrade reads the console again and replaces it after its restart."""
+    fixed = prefixed(prefix, f"{UPGRADING}{digest}")
+    if not os.path.lexists(host.p(fixed)):
+        return None
+    try:
+        text = H.read_root_only(host.p(fixed), host.seam, "host-setup", MARKER_MAX).decode("ascii")
+    except (H.GateError, UnicodeDecodeError) as e:
+        raise Refused(f"host-setup: {fixed}: {e}; nothing was installed")
+    m = BEFORE_TEXT.fullmatch(text)
+    if not m or m[1] != digest:
+        raise Refused(f"host-setup: {fixed} is not upgrade's record of the boot before it; nothing was installed")
+    print(f"host-setup: the boot before this upgrade: {m[2]} ({fixed}, an earlier run's)")
+    print(f"host-setup: status_before {m[4]} ({fixed}, an earlier run's)")
+    return m[2], tuple(m[3].split(",")) if m[3] != "none" else (), m[4]
+
+
+def console_boot(host: Host, prefix: str, status_boot: str) -> tuple:
+    """The boot running now, from this host's console capture: the boot ID
+    of the last checkpoint line in console.log, else in the newest
+    console.log.<gen> holding one (`none` when no file holds one), and
+    every other boot ID of a checkpoint in any of them, sorted, with
+    `status_boot` (round 5 F35: the newest signed status's, which the
+    capture no longer holds once its generation was shipped). The log
+    directory must be root's, only root may write it and, in production,
+    it must be mounted; it or a generation that cannot be read as root's
+    refuses: never `none`."""
+    fixed = prefixed(prefix, H.LOG_DIR)
+    d = host.p(fixed)
+    try:
+        st = os.lstat(d)
+    except OSError as e:
+        raise Refused(f"host-setup: {fixed}, the console capture: {e.strerror}; nothing was restarted")
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid not in (0, host.seam.trusted_uid) or st.st_mode & 0o022:
+        raise Refused(f"host-setup: {fixed}, the console capture, is not a directory of root's that only root can "
+                      "write; nothing was restarted")
+    if not prefix and host.rc(["findmnt", "-n", "--mountpoint", d])[0] != 0:
+        raise Refused(f"host-setup: {fixed}, the console capture, is not mounted; nothing was restarted")
+    try:
+        names = os.listdir(d)
+    except OSError as e:
+        raise Refused(f"host-setup: {fixed}, the console capture: {e.strerror}; nothing was restarted")
+    gens = sorted((int(m[1]) for n in names if (m := GEN_RENAMED.fullmatch(n))), reverse=True)
+    last, held = None, set() if status_boot == "none" else {status_boot}
+    for name in ["console.log"] * ("console.log" in names) + [f"console.log.{g}" for g in gens]:
+        boot = checkpoint_boots(host, d / name, f"{fixed}/{name}", held)
+        if last is None and boot is not None:
+            last = boot
+            print(f"host-setup: the boot before this upgrade: {boot} (the last checkpoint in {fixed}/{name})")
+    if last is None:
+        print(f"host-setup: the boot before this upgrade: none ({fixed} holds no checkpoint)")
+    held.discard(last)
+    if len(held) > HELD_MAX:
+        raise too_many_held(fixed, len(held))
+    if status_boot not in ("none", last):
+        print(f"host-setup: the boot the newest signed status last accepted, held: {status_boot}")
+    if held:
+        print(f"host-setup: the other boots the console capture holds: {', '.join(sorted(held))}")
+    return last or "none", tuple(sorted(held))
+
+
+def too_many_held(fixed: str, others: int) -> Refused:
+    return Refused(f"host-setup: {fixed} holds checkpoints of {others} other boots, more than {HELD_MAX}; ship and "
+                   "remove the older generations first; nothing was restarted")
+
+
+def checkpoint_boots(host: Host, path: pathlib.Path, fixed: str, held: set):
+    """The boot ID of `path`'s last checkpoint line (None when it holds
+    none), every boot ID of a checkpoint anywhere in a line added to
+    `held`, read in pieces (a generation may be large); a line longer than
+    any checkpoint is skipped whole, so a piece never starts mid-line, but
+    its boots are held too (T5-4), one split across a piece's edge among
+    them. `held` past the running boot and HELD_MAX others refuses as it
+    grows (S5-1), never after a whole forged generation is read."""
+    def hold(data: bytes, end: int = None):
+        for m in HELD_BOOT.finditer(data, 0, len(data) if end is None else end):
+            held.add(m[1].decode())
+            if len(held) > HELD_MAX + 1:
+                raise too_many_held(os.path.dirname(fixed), len(held) - 1)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as e:
+        raise Refused(f"host-setup: {fixed}: {e.strerror}; nothing was restarted")
+    found, carry, midline = None, b"", False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid not in (0, host.seam.trusted_uid) or st.st_mode & 0o022:
+            raise Refused(f"host-setup: {fixed} is not a regular file of root's that only root can write; nothing "
+                          "was restarted")
+        while True:
+            try:
+                piece = os.read(fd, 1 << 20)
+            except OSError as e:
+                raise Refused(f"host-setup: {fixed}: {e.strerror}; nothing was restarted")
+            buf = carry + piece
+            if midline:
+                # The skipped line's rest, after the tail kept of it.
+                cut = buf.find(b"\n")
+                if cut < 0:
+                    hold(buf)
+                    if not piece:
+                        return found
+                    carry = buf[-CHECKPOINT_LINE_MAX:]
+                    continue
+                hold(buf, cut)
+                buf, midline = buf[cut + 1:], False
+            end = len(buf) if not piece else buf.rfind(b"\n") + 1
+            for m in CHECKPOINT_BOOT.finditer(buf, 0, end):
+                found = m[1].decode()
+            hold(buf, end)
+            carry = buf[end:]
+            if not piece:
+                return found
+            if len(carry) > CHECKPOINT_LINE_MAX:
+                hold(carry)
+                carry, midline = carry[-CHECKPOINT_LINE_MAX:], True
+    finally:
+        os.close(fd)
+
+
+# Longer than audit-verify's longest checkpoint line with its trailer.
+CHECKPOINT_LINE_MAX = 4096
+
+
+def note_before(host: Host, prefix: str, digest: str, before: tuple) -> tuple:
+    """`before` (the boot running, the other boots held, status_before) in
+    upgrading-<digest>, root's, before the restart: a rerun after the
+    restart takes it, not the console's new boot."""
+    fixed = prefixed(prefix, f"{UPGRADING}{digest}")
+    if host.dry:
+        print(f"dry-run: would write {fixed}")
+        return before
+    write_durable(host.p(fixed), before_text(digest, before))
+    return before
+
+
+def before_text(digest: str, before: tuple) -> bytes:
+    boot, held, status = before
+    return (f"manifest_sha256={digest}\nbefore_boot={boot}\nheld_boots={','.join(held) or 'none'}\n"
+            f"status_before={status}\n").encode()
+
+
+def upgraded_marker(host: Host, prefix: str, digest: str, before: tuple):
+    """C11's done-marker, after the restart: upgraded-<manifest sha256>,
+    naming the boots before it and status_before; the note is removed once
+    it is written."""
+    fixed = prefixed(prefix, f"{UPGRADED}{digest}")
+    if host.dry:
+        print(f"dry-run: would write {fixed}")
+        return
+    write_durable(host.p(fixed), before_text(digest, before))
+    host.remove(prefixed(prefix, f"{UPGRADING}{digest}"))
+    print(f"host-setup: wrote {fixed}")
 
 
 def ship_gateway(host: Host, prefix: str) -> str:
@@ -1903,10 +2210,6 @@ WantedBy=timers.target
 LOGROTATE = ("/etc/logrotate.conf", "/etc/logrotate.d")
 
 
-def ssh_fingerprint(blob: bytes) -> str:
-    return "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
-
-
 def host_key(path: str, fingerprint: str, flag: str) -> str:
     """`ssh-ed25519 <base64>` from a .pub file (one line, a comment
     allowed), refused unless its fingerprint is `fingerprint`."""
@@ -1917,7 +2220,7 @@ def host_key(path: str, fingerprint: str, flag: str) -> str:
         raise Refused(f"host-setup: {flag} {path}: {e}")
     if fields[:1] != ["ssh-ed25519"] or blob[:15] != b"\0\0\0\x0bssh-ed25519" or len(blob) != 51:
         raise Refused(f"host-setup: {flag} {path} is not one ssh-ed25519 public key")
-    got = ssh_fingerprint(blob)
+    got = H.ssh_fingerprint(blob)
     if got != fingerprint:
         raise Refused(f"host-setup: {flag} {path} has fingerprint {got}, not the compared {fingerprint}")
     return f"ssh-ed25519 {fields[1]}"
@@ -1968,7 +2271,9 @@ def ship_conf(a) -> bytes:
     return "".join(f"{k}={v}\n" for k, v in conf.items()).encode()
 
 
-def cmd_install_ship(host: Host, a):
+def cmd_install_ship(host: Host, a, commit: str):
+    if a.link_key and a.prefix:
+        raise Refused("host-setup: install-ship --link-key is production's; the rehearsal's link is not made here")
     # Under a prefix (the rehearsal's loopback) the gate comes first, before
     # the prefix is read or anything is written.
     prefix = a.prefix
@@ -2011,15 +2316,488 @@ def cmd_install_ship(host: Host, a):
     if not host.dry:
         try:
             pub = host.p(key + ".pub").read_text().split()
-            line = f"{pub[0]} {pub[1]} ({ssh_fingerprint(base64.b64decode(pub[1], validate=True))})"
+            line = f"{pub[0]} {pub[1]} ({H.ssh_fingerprint(base64.b64decode(pub[1], validate=True))})"
         except (OSError, IndexError, ValueError) as e:
             raise Refused(f"host-setup: {key}.pub: {e}")
         print(f"host-setup: the shipping key for monitorhost: {line}")
+    if a.link_key:
+        install_link_ship(host, a, commit)
     if prefix:
         print(f"host-setup: install-ship done under the prefix {prefix}: {REHEARSAL_SHIP_SERVICE} is written, "
               "not started")
     else:
         print("host-setup: install-ship done")
+
+
+# ---------------------------------------------------------------- the monitor link (gx10's side)
+
+
+# Ops automation plan C8: install-ship --link-key makes the link's own key
+# and kozane-link-ship's units; `link-ship` (the timer's) pushes the kinds the
+# monitor ingests and pulls its signed status.
+LINK_KEY = f"{H.ETC}/ship/link-id"
+LINK_ACKED = f"{H.VAR}/ship/link-acked.json"
+LINK_USER = "kozane-link"
+# Under a rehearsal prefix (tools/rehearse-deploy's drivers, C15): the
+# link's and the exchange's accounts by their rehearsal names.
+REHEARSAL_LINK_USER, REHEARSAL_XCHG_USER = "kozane-rehearsal-link", "kozane-rehearsal-xchg"
+LINK_SHIP_SERVICE = "kozane-link-ship.service"
+LINK_SHIP_TIMER = "kozane-link-ship.timer"
+LINK_SHIP_PERIOD = "5min"
+
+
+def link_ship_unit(commit: str, top=ROOT) -> str:
+    """The pusher: root (it reads the spool through copy_in and the link
+    key), its writes the ship state and, by `exchange store` run as the
+    spool's owner, the spool. `top`: the checkout it runs (repin's)."""
+    return f"""[Unit]
+Description=Kozane monitor link: push to ul9c, pull its signed status (ops automation plan C8)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I {top}/tools/host-setup link-ship --expect-commit {commit}
+ProtectSystem=strict
+ReadWritePaths={pathlib.PurePosixPath(H.SHIP_STATE).parent} {xfer.SPOOL}
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+TimeoutStartSec=1h
+"""
+
+
+LINK_SHIP_TIMER_UNIT = f"""[Unit]
+Description=Push to the Kozane monitor link every {LINK_SHIP_PERIOD}
+
+[Timer]
+OnBootSec={LINK_SHIP_PERIOD}
+OnUnitActiveSec={LINK_SHIP_PERIOD}
+
+[Install]
+WantedBy=timers.target
+"""
+
+
+def install_link_ship(host: Host, a, commit: str):
+    """install-ship --link-key: the link key (made once, its public half
+    printed for `monitorhost install-link --link-key`) and the units."""
+    key = LINK_KEY
+    if not os.path.lexists(host.p(key)):
+        host.change(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"kozane-link@{a.gateway}",
+                     "-f", host.p(key)])
+    changed = host.write(f"{H.UNIT_DIR}/{LINK_SHIP_SERVICE}", link_ship_unit(commit).encode(), 0o644)
+    changed |= host.write(f"{H.UNIT_DIR}/{LINK_SHIP_TIMER}", LINK_SHIP_TIMER_UNIT.encode(), 0o644)
+    if changed:
+        host.change(["systemctl", "daemon-reload"])
+    if host.unit_value(LINK_SHIP_TIMER, "UnitFileState") != "enabled" or changed:
+        host.change(["systemctl", "enable", "--now", LINK_SHIP_TIMER])
+    if not host.dry:
+        try:
+            pub = host.p(key + ".pub").read_text().split()
+            line = f"{pub[0]} {pub[1]} {H.ssh_fingerprint(base64.b64decode(pub[1], validate=True))}"
+        except (OSError, IndexError, ValueError) as e:
+            raise Refused(f"host-setup: {key}.pub: {e}")
+        print(f"host-setup: the link key for `monitorhost install-link --link-key {a.gateway}`: {line}")
+
+
+class Under:
+    """A host's fixed paths under a rehearsal prefix (link-ship --prefix):
+    the prefix's ship.conf, pins, keys, records and spool."""
+
+    def __init__(self, host: Host, prefix: str):
+        self.host, self.prefix, self.seam, self.dry = host, prefix, host.seam, host.dry
+        self.top = host.p(prefix)
+
+    def p(self, fixed: str) -> pathlib.Path:
+        return self.host.p(prefixed(self.prefix, fixed))
+
+
+def link_client(host: Host, ssh: str) -> xfer.Client:
+    """kozane-link on ul9c through ul9c-island's hop, both host keys pinned
+    as capture-ship pins them: the hop by the shipping key (the island
+    admits it alone), the link by its own key."""
+    try:
+        conf = H.parse_kv(host.p(H.SHIP_CONF).read_text(), H.SHIP_CONF_KEYS)
+    except (OSError, ValueError) as e:
+        raise Refused(f"host-setup: link-ship: {H.SHIP_CONF}: {e}")
+    problem = H.ship_conf_problem(conf)
+    if problem:
+        raise Refused(f"host-setup: link-ship: {H.SHIP_CONF}: {problem}")
+    known = host.p(H.SHIP_KNOWN_HOSTS)
+    hop = " ".join([H.SSH, "-F", "/dev/null", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o",
+                    "IdentityAgent=none", "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known}",
+                    "-o", "GlobalKnownHostsFile=/dev/null", "-o", "UpdateHostKeys=no", "-i", str(host.p(H.SHIP_KEY)),
+                    "-o", "HostKeyAlias=ul9c-island", "-p", conf["island_port"], "-W",
+                    f"127.0.0.1:{conf['inbox_port']}", f"{conf['hop_user']}@{conf['island']}"])
+    user = REHEARSAL_LINK_USER if isinstance(host, Under) else LINK_USER
+    return xfer.Client("127.0.0.1", user, known, host.p(LINK_KEY), port=int(conf["inbox_port"]), ssh=ssh,
+                       alias="ul9c", proxy=hop, parse=xfer.link_request)
+
+
+def spool_ids(spool: pathlib.Path, kind: str) -> list:
+    """The spool's IDs of `kind`, oldest arrival first (the order the
+    monitor's rules expect them in)."""
+    try:
+        names = [n for n in os.listdir(spool / kind) if re.fullmatch(xfer.IDS[kind], n)]
+    except FileNotFoundError:
+        return []
+    try:
+        arr = os.open(spool / xfer.ARRIVALS / kind, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return sorted(names)
+    try:
+        return sorted(names, key=lambda n: (xfer.read_count(arr, n), n))
+    finally:
+        os.close(arr)
+
+
+def write_acked(host: Host, acked: dict):
+    path = host.p(LINK_ACKED)
+    tmp = path.with_name(path.name + ".new")
+    with open(tmp, "w") as f:
+        f.write(json.dumps(acked, sort_keys=True))
+        f.flush()
+        os.fsync(f.fileno())
+    os.rename(tmp, path)
+    fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def cmd_link_ship(host: Host, a):
+    """Each release, bundle, attestation and status-sig in the spool the
+    link has not acknowledged (its answer `stored` or `exists`, recorded in
+    LINK_ACKED), in xfer.LINK_KINDS' order, each read through copy_in from
+    the spool down (R51: kozane-xchg can swap a kind's directory); then the newest status,
+    stored as status/<time> by `exchange store` as the spool's owner."""
+    if a.ssh and not host.seam.seamed:
+        raise Refused("host-setup: link-ship --ssh is a test seam; it needs --root and --trusted-uid")
+    if a.prefix:
+        # The rehearsal's link and exchange (C15): the gate first.
+        gate(host, a.prefix)
+        host = Under(host, a.prefix)
+    client = link_client(host, a.ssh or H.SSH)
+    spool = host.p(xfer.SPOOL)
+    try:
+        acked = json.loads(host.p(LINK_ACKED).read_text())
+    except FileNotFoundError:
+        acked = {}
+    except (OSError, ValueError) as e:
+        raise Refused(f"host-setup: link-ship: {LINK_ACKED}: {e}")
+    failed = []
+    for kind in xfer.LINK_KINDS:
+        ids = spool_ids(spool, kind)
+        acked[kind] = [i for i in acked.get(kind, []) if i in ids]
+        for ident in (i for i in ids if i not in acked[kind]):
+            with tempfile.TemporaryDirectory(prefix="link-ship-") as d:
+                try:
+                    copy = safecopy.copy_in(pathlib.Path(kind, ident), pathlib.Path(d) / ident, total=xfer.BYTES_MAX,
+                                            depth=xfer.DEPTH_MAX + 1, top=spool)
+                    answer = client.put(kind, ident, copy)
+                except (safecopy.CopyError, xfer.Refused) as e:
+                    print(f"host-setup: link-ship: put {kind} {ident}: {e}", file=sys.stderr)
+                    failed.append(f"{kind}/{ident}")
+                    continue
+            print(f"host-setup: link-ship: put {kind} {ident}: {answer}")
+            acked[kind].append(ident)
+            write_acked(host, acked)
+    try:
+        pull_status(host, client, spool)
+    except (xfer.Refused, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as e:
+        # `exchange store` not answering is a carrier fault like a dropped
+        # link: named, and the next run tries again.
+        print(f"host-setup: link-ship: status: {e}", file=sys.stderr)
+        failed.append("status")
+    if failed:
+        raise Refused(f"host-setup: link-ship: not done: {', '.join(failed)}; the next run tries again")
+
+
+def pull_status(host: Host, client: xfer.Client, spool: pathlib.Path):
+    with tempfile.TemporaryDirectory(prefix="link-ship-") as d:
+        dest = pathlib.Path(d) / "status"
+
+        def take(out):
+            # What a dropped attempt left is this call's own.
+            if os.path.lexists(dest):
+                shutil.rmtree(dest)
+            xfer.unpack(out, dest)
+            return b""
+        client.call("status", take=take)
+        t = json.loads((dest / "status.json").read_bytes())["time"]
+        if type(t) is not int or not re.fullmatch(xfer.TIME, str(t)):
+            raise ValueError("status.json's time is not a count of seconds")
+        if os.path.isdir(spool / "status") and str(t) in os.listdir(spool / "status"):
+            print(f"host-setup: link-ship: status {t} is stored already")
+            return
+        exchange = [sys.executable if host.seam.seamed else "/usr/bin/python3", "-I", str(ROOT / "tools/exchange"),
+                    "store", "status", str(t)]
+        if isinstance(host, Under):
+            # The prefix's spool, by its owner under the exchange's seam.
+            exchange += ["--root", str(host.top), "--trusted-uid", str(host.seam.trusted_uid)]
+            argv = exchange if host.seam.seamed else ["runuser", "-u", REHEARSAL_XCHG_USER, "--", *exchange]
+        else:
+            argv = [*exchange, "--root", str(host.seam.root), "--trusted-uid", str(host.seam.trusted_uid)] \
+                if host.seam.seamed else ["runuser", "-u", XCHG_USER, "--", *exchange]
+        with xfer.pack(dest) as stream:
+            r = subprocess.run(argv, stdin=stream, capture_output=True, timeout=600)
+        if r.returncode != 0:
+            raise ValueError(f"exchange store status {t}: {(r.stderr or r.stdout).decode(errors='replace').strip()}")
+        print(f"host-setup: link-ship: status {t}: {r.stdout.decode(errors='replace').strip()}")
+
+
+# ---------------------------------------------------------------- install-exchange
+
+
+XCHG_USER = "kozane-xchg"
+XCHG_HOME = "/var/lib/kozane-xchg"
+# 16 IDs of 8 kinds of a 25 MiB release-sized artifact is 3.2 GiB.
+EXCHANGE_IMAGE = "/var/lib/kozane-exchange.img"
+EXCHANGE_SIZE = "4G"
+# systemd's name for a mount at xfer.SPOOL (systemd-escape --path).
+EXCHANGE_MOUNT_UNIT = "var-lib-kozane\\x2dexchange.mount"
+EXCHANGE_KEYS = "/etc/kozane/exchange/authorized_keys"
+EXCHANGE_DROPIN = "/etc/ssh/sshd_config.d/60-kozane-exchange.conf"
+EXCHANGE_SSHD_TEXT = f"""# Kozane (tools/host-setup install-exchange): the exchange account (M11 plan C7).
+Match User {XCHG_USER}
+    AuthorizedKeysFile {EXCHANGE_KEYS}
+{H.SSHD_RESTRICTIONS}"""
+SERVED = re.compile(r'^restrict,command="[^"]*/tools/exchange serve ([a-z0-9-]+)" ', re.M)
+
+
+def exchange_line(top, peer: str, key: str) -> str:
+    return f'restrict,command="/usr/bin/python3 -I {top}/tools/exchange serve {peer}" {key} kozane-exchange@{peer}\n'
+
+
+def exchange_keys(host: Host, peers: dict) -> bytes:
+    """The AuthorizedKeysFile: the existing peers' lines re-rendered for
+    this checkout under hostspec's re-pin rule, then each new peer's."""
+    path = host.p(EXCHANGE_KEYS)
+    existing = None
+    if os.path.lexists(path):
+        if path.is_symlink() or not path.is_file():
+            raise Refused(f"host-setup: {EXCHANGE_KEYS} is not a regular file; remove it first")
+        existing = path.read_bytes()
+    held = SERVED.findall(existing.decode(errors="replace")) if existing is not None else []
+    gone = [p for p in held if p not in peers]
+    if gone:
+        raise Refused(f"host-setup: {EXCHANGE_KEYS} names {', '.join(gone)}, not given as --peer; remove the file "
+                      "first to drop a peer")
+    try:
+        kept = H.repinned(existing, lambda top: "".join(exchange_line(top, p, peers[p]) for p in held).encode(),
+                          str(ROOT))
+    except H.RepinError as e:
+        raise Refused(f"host-setup: {EXCHANGE_KEYS} {e}")
+    return kept + "".join(exchange_line(ROOT, p, k) for p, k in peers.items() if p not in held).encode()
+
+
+def check_xchg_account(host: Host) -> list:
+    """The account's changes to make; one of another shape refuses."""
+    try:
+        passwd = {f[0]: f for f in (line.split(":") for line in host.p("/etc/passwd").read_text().splitlines())}
+        group = {f[0]: f for f in (line.split(":") for line in host.p("/etc/group").read_text().splitlines())}
+    except OSError as e:
+        raise Refused(f"host-setup: the account tables: {e.strerror}")
+    for name, f in group.items():
+        if name != XCHG_USER and len(f) == 4 and XCHG_USER in f[3].split(","):
+            raise Refused(f"host-setup: {XCHG_USER} is a member of group {name}; it has no group but its own")
+    if XCHG_USER not in passwd:
+        return [["useradd", "--system", "--user-group", "--no-create-home", "--home-dir", XCHG_HOME,
+                 "--shell", "/bin/sh", XCHG_USER]]
+    f = passwd[XCHG_USER]
+    if len(f) != 7 or (f[5], f[6]) != (XCHG_HOME, "/bin/sh"):
+        raise Refused(f"host-setup: user {XCHG_USER} exists as {':'.join(f)}, not home {XCHG_HOME}, shell /bin/sh")
+    return []
+
+
+def install_exchange_fs(host: Host) -> bool:
+    """The spool's own filesystem, as monitorhost's inbox: the image made
+    beside its name and renamed once formatted, then mounted at the spool
+    before anything is made inside it."""
+    staged = EXCHANGE_IMAGE + ".new"
+    host.remove(staged)
+    if host.rc(["findmnt", "-n", "--mountpoint", host.p(xfer.SPOOL)])[0] == 0:
+        return False
+    if not os.path.lexists(host.p(EXCHANGE_IMAGE)):
+        host.change(["fallocate", "-l", EXCHANGE_SIZE, host.p(staged)])
+        host.change(["chmod", "0600", host.p(staged)])
+        host.change(["mkfs.ext4", "-q", "-F", host.p(staged)])
+        if not host.dry:
+            os.rename(host.p(staged), host.p(EXCHANGE_IMAGE))
+    host.write(f"{H.UNIT_DIR}/{EXCHANGE_MOUNT_UNIT}", (
+        "[Unit]\nDescription=Kozane exchange spool filesystem\n\n"
+        f"[Mount]\nWhat={EXCHANGE_IMAGE}\nWhere={xfer.SPOOL}\nType=ext4\nOptions=loop,nodev,nosuid,noexec\n\n"
+        "[Install]\nWantedBy=local-fs.target\n").encode(), 0o644)
+    host.mkdir(xfer.SPOOL, 0o755)
+    host.change(["systemctl", "daemon-reload"])
+    host.change(["systemctl", "enable", "--now", EXCHANGE_MOUNT_UNIT])
+    if not host.dry and host.rc(["findmnt", "-n", "--mountpoint", host.p(xfer.SPOOL)])[0] != 0:
+        raise Refused(f"host-setup: {xfer.SPOOL} is not mounted after {EXCHANGE_MOUNT_UNIT} started")
+    return True
+
+
+def cmd_install_exchange(host: Host, a):
+    # Everything decided before anything is written.
+    why = H.forced_path_problem(ROOT)
+    if why:
+        raise Refused(f"host-setup: {why}")
+    peers = {}
+    for name, path, fingerprint in a.peer:
+        if name not in xfer.PEERS:
+            raise Refused(f"host-setup: --peer {name!r} is no exchange peer ({', '.join(xfer.PEERS)})")
+        key = host_key(path, fingerprint, f"--peer {name}")
+        if name in peers or key in peers.values():
+            raise Refused(f"host-setup: --peer {name}: a peer or a key is named twice")
+        peers[name] = key
+    todo = check_xchg_account(host)
+    keys = exchange_keys(host, peers)
+
+    for cmd in todo:
+        host.change(cmd)
+    install_exchange_fs(host)
+    if host.dry and todo:
+        print(f"dry-run: would make {xfer.SPOOL} (0700, {XCHG_USER})")
+    else:
+        host.mkdir(xfer.SPOOL, 0o700, XCHG_USER)
+    host.mkdir(XCHG_HOME, 0o755)
+    host.mkdir(str(pathlib.PurePosixPath(EXCHANGE_KEYS).parent), 0o755)
+    ssh = host.write(EXCHANGE_KEYS, keys, 0o644)
+    if host.write(EXCHANGE_DROPIN, EXCHANGE_SSHD_TEXT.encode(), 0o644):
+        ssh = True
+        if not host.dry and host.rc(["sshd", "-t"])[0] != 0:
+            host.remove(EXCHANGE_DROPIN)
+            raise Refused(f"host-setup: sshd -t refuses the configuration with {EXCHANGE_DROPIN}; it was removed")
+    if ssh:
+        host.change(["systemctl", "reload", "ssh.service"])
+    print(f"host-setup: install-exchange done; peers {', '.join(peers)}; the forced command runs {ROOT}/tools/exchange")
+
+
+# ---------------------------------------------------------------- repin (ops automation A0, H3)
+
+
+# The gateway host's driver units (deploy.md 14.6), written once by the
+# owner from these texts: verify-tag, then repin, then retire, then
+# prepare, each started by the one before it on success. verify-tag's
+# exit 3 (a tag blocks) counts as success: what it verified before that
+# tag still moves on; exit 1 or 2 stops the chain.
+VERIFIED_BASE = "/opt/kozane"
+# verify-tag's BLOCKED (test_host_setup pins the two equal).
+VERIFY_TAG_BLOCKED = 3
+VERIFY_TAG_SERVICE = "kozane-verify-tag.service"
+REPIN_SERVICE = "kozane-repin.service"
+RETIRE_SERVICE = "kozane-gateway-retire.service"
+PREPARE_SERVICE = "kozane-gateway-prepare.service"
+EXCHANGE_LINE = re.compile(r'restrict,command="/usr/bin/python3 -I \S+/tools/exchange serve ([a-z0-9-]+)" '
+                           r'(ssh-ed25519 [A-Za-z0-9+/=]+) kozane-exchange@\1\n')
+
+
+def verify_tag_unit(top) -> str:
+    return f"""[Unit]
+Description=Kozane: verify every signed tag newer than the last (ops automation C13)
+OnSuccess={REPIN_SERVICE}
+
+[Service]
+Type=oneshot
+SuccessExitStatus={VERIFY_TAG_BLOCKED}
+ExecStart=/usr/bin/python3 -I {top}/tools/verify-tag --latest --build
+"""
+
+
+def repin_unit(top, commit: str) -> str:
+    """verified.env is read when the unit starts, after verify-tag wrote it."""
+    return f"""[Unit]
+Description=Kozane: move this host's forced commands and units to the verified tag (ops automation A0 H3)
+OnSuccess={RETIRE_SERVICE}
+
+[Service]
+Type=oneshot
+EnvironmentFile={VERIFIED_BASE}/verified.env
+ExecStart=/usr/bin/python3 -I {top}/tools/host-setup repin --to {VERIFIED_BASE}/${{TAG}} --expect-commit {commit}
+"""
+
+
+def retire_unit(top) -> str:
+    return f"""[Unit]
+Description=Kozane: retire the package set aside on the owner's signed status (ops automation C11, A0 H1)
+OnSuccess={PREPARE_SERVICE}
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I {top}/tools/gateway-ops retire
+"""
+
+
+def prepare_unit(top) -> str:
+    return f"""[Unit]
+Description=Kozane: prepare the verified tag's package (ops automation C11)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I {top}/tools/gateway-ops prepare
+"""
+
+
+def repin_units() -> dict:
+    """Every unit `repin` moves, by name: render(top, commit)."""
+    return {VERIFY_TAG_SERVICE: lambda top, commit: verify_tag_unit(top), REPIN_SERVICE: repin_unit,
+            RETIRE_SERVICE: lambda top, commit: retire_unit(top), PREPARE_SERVICE: lambda top, commit: prepare_unit(top),
+            LINK_SHIP_SERVICE: lambda top, commit: link_ship_unit(commit, top)}
+
+
+def installed(host: Host, fixed: str):
+    """A file's bytes, None when absent; anything but a regular file refuses."""
+    path = host.p(fixed)
+    if not os.path.lexists(path):
+        return None
+    if path.is_symlink() or not path.is_file():
+        raise Refused(f"host-setup: repin: {fixed} is not a regular file; nothing was moved")
+    return path.read_bytes()
+
+
+def cmd_repin(host: Host, a):
+    """The exchange's forced commands and the units above, moved to the
+    verified checkout --to under the re-pin rule (hostspec.repinned: each
+    file equal to what its own fields render for its old checkout, else
+    refused); every file decided before any is written; a file not
+    installed stays so."""
+    loader = importlib.machinery.SourceFileLoader("verify_tag", str(ROOT / "tools/verify-tag"))
+    vt = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(vt)
+    base = host.p(VERIFIED_BASE)
+    try:
+        to, commit = H.repin_target(a.to, base, vt.read_rows(base), vt.read_env(base))
+    except (H.RepinError, ValueError, OSError) as e:
+        raise Refused(f"host-setup: repin: {e}")
+    # The plan's re-pin rule: the new checkout passes check_tree, as the
+    # one the installers ran from did.
+    if not os.path.isdir(os.path.join(to, "tools")):
+        raise Refused(f"host-setup: repin: --to {to} holds no tools/; nothing was moved")
+    check_tree(host.seam, pathlib.Path(to))
+    todo = []
+    keys = installed(host, EXCHANGE_KEYS)
+    if keys is not None:
+        peers = EXCHANGE_LINE.findall(keys.decode(errors="replace"))
+        try:
+            todo.append((EXCHANGE_KEYS, H.repinned(
+                keys, lambda top: "".join(exchange_line(top, p, k) for p, k in peers).encode(), to)))
+        except H.RepinError as e:
+            raise Refused(f"host-setup: repin: {EXCHANGE_KEYS} {e}; nothing was moved")
+    for name, render in repin_units().items():
+        fixed = f"{H.UNIT_DIR}/{name}"
+        try:
+            text = H.repinned_unit(installed(host, fixed), lambda top, c: render(top, c).encode(), to, commit)
+        except H.RepinError as e:
+            raise Refused(f"host-setup: repin: {fixed} {e}; nothing was moved")
+        if text is not None:
+            todo.append((fixed, text))
+    moved = [fixed for fixed, data in todo if host.write(fixed, data, 0o644)]
+    if any(f.startswith(H.UNIT_DIR) for f in moved):
+        host.change(["systemctl", "daemon-reload"])
+    print(f"host-setup: repin: {', '.join(moved) if moved else 'nothing'} moved; every forced command and unit "
+          f"installed runs {to}")
 
 
 # ---------------------------------------------------------------- teardown-rehearsal
@@ -2077,6 +2855,15 @@ def cmd_teardown(host: Host, a):
             print(f"dry-run: would remove {fixed}")
         else:
             remove_at(host.seam.root, fixed.parts[1:], str(fixed))
+    # A runtime drop-in the rehearsal gave a unit (C15's tick) goes with it.
+    for unit in m["units"]:
+        drop = pathlib.PurePosixPath(H.RUNTIME_UNIT_DIR, f"{unit}.d")
+        if not os.path.lexists(host.p(str(drop))):
+            continue
+        if host.dry:
+            print(f"dry-run: would remove {drop}")
+        else:
+            remove_at(host.seam.root, drop.parts[1:], str(drop))
     # The loopback's accounts, users first: the parser admits only
     # kozane-rehearsal-* names, and one already gone (exit 6) is fine.
     for tool, names in (("userdel", m["users"]), ("groupdel", m["groups"])):
@@ -2118,6 +2905,7 @@ def main(argv=None) -> int:
     n = sub.add_parser("install-node")
     b = sub.add_parser("build")
     b.add_argument("--pin-file", required=True)
+    b.add_argument("--image")
     m = sub.add_parser("manufacture-tpm")
     mi = sub.add_parser("_manufacture")
     p = sub.add_parser("provision")
@@ -2140,6 +2928,8 @@ def main(argv=None) -> int:
     u.add_argument("handoff")
     u.add_argument("--package", required=True)
     u.add_argument("--expect-release-pub-sha256")
+    u.add_argument("--status-before", metavar="TIME|none")
+    u.add_argument("--status-boot", metavar="BOOT|none")
     ws = sub.add_parser("write-slot")
     ws.add_argument("file")
     for flag in ("--status", "--fleet", "--keys-pub"):
@@ -2151,12 +2941,20 @@ def main(argv=None) -> int:
     for flag in ("--gateway", "--island", "--island-port", "--hop-user", "--inbox-user", "--inbox-port",
                  "--island-host-key", "--island-fingerprint", "--monitor-host-key", "--monitor-fingerprint"):
         sh.add_argument(flag, required=True)
+    sh.add_argument("--link-key", action="store_true")
+    ls = sub.add_parser("link-ship")
+    ls.add_argument("--ssh", help=argparse.SUPPRESS)
+    ls.add_argument("--prefix", default="")
+    x = sub.add_parser("install-exchange")
+    x.add_argument("--peer", nargs=3, action="append", required=True, metavar=("NAME", "PUB", "FINGERPRINT"))
+    rp = sub.add_parser("repin")
+    rp.add_argument("--to", required=True)
     t = sub.add_parser("teardown-rehearsal")
     t.add_argument("manifest")
     t.add_argument("--confirm", required=True)
     for q in (n, m, mi, p, r, u, ws, sh):
         q.add_argument("--prefix", default="")
-    for q in (s, n, b, m, mi, nk, p, r, u, ws, rg, sh, t):
+    for q in (s, n, b, m, mi, nk, p, r, u, ws, rg, sh, x, t, ls, rp):
         if q not in (mi, nk):
             q.add_argument("--expect-commit", required=True)
             q.add_argument("--dry-run", action="store_true")
@@ -2187,7 +2985,10 @@ def main(argv=None) -> int:
          "upgrade": lambda: cmd_upgrade(host, a, commit),
          "write-slot": lambda: cmd_write_slot(host, a, commit),
          "reseed-gen": lambda: cmd_reseed_gen(host, a),
-         "install-ship": lambda: cmd_install_ship(host, a),
+         "install-ship": lambda: cmd_install_ship(host, a, commit),
+         "link-ship": lambda: cmd_link_ship(host, a),
+         "install-exchange": lambda: cmd_install_exchange(host, a),
+         "repin": lambda: cmd_repin(host, a),
          "teardown-rehearsal": lambda: cmd_teardown(host, a)}[a.cmd]()
     except (Refused, H.GateError) as e:
         print(e, file=sys.stderr)

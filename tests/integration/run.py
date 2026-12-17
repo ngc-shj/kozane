@@ -447,19 +447,41 @@ class Console:
 
 
 _handed_out = set()
+# Below the kernel's ephemeral range: a port bind(0) can hand to anyone
+# (another suite, another QEMU) between this probe and QEMU's own bind,
+# which is how a hostfwd rule once failed to bind (M11 rc.3 C17); a port
+# below the range is taken only by a process that names it.
+PORT_FLOOR = 20000
+
+
+def ephemeral_low() -> int:
+    try:
+        with open("/proc/sys/net/ipv4/ip_local_port_range") as f:
+            return int(f.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return 32768
 
 
 def free_udp_port() -> int:
-    """A currently free port never handed out before in this run (a port
-    released by bind/close can be offered again by the next call)."""
+    """A currently free port below the ephemeral range, never handed out
+    before in this run (a port released by bind/close can be offered again
+    by the next call)."""
+    top = ephemeral_low()
+    if top <= PORT_FLOOR:
+        raise Fail(f"the ephemeral range starts at {top}, at or below {PORT_FLOOR}: no port is safe from bind(0)")
     while True:
+        port = PORT_FLOOR + secrets.randbelow(top - PORT_FLOOR)
+        if port in _handed_out:
+            continue
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-        s.close()
-        if port not in _handed_out:
-            _handed_out.add(port)
-            return port
+        try:
+            s.bind(("127.0.0.1", port))
+        except OSError:
+            continue
+        finally:
+            s.close()
+        _handed_out.add(port)
+        return port
 
 
 # The accelerator every boot runs under (M9 plan C1, C6): `tcg` on every

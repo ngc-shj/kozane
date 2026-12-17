@@ -102,12 +102,24 @@ class World:
         test_policy.BIN = self.policy_bin
         (d / "fixture").mkdir()
         ctx = test_policy.Ctx(d / "fixture")
+        # The ingest's ledgers (ops automation plan C9): v0 alone, v0-v1 (every
+        # case's), v0-v2 (the next bundle), and a fork of v0: v1', v2'.
+        shutil.copytree(ctx.ledger, d / "ledger-v0")
+        self.ledger_v0 = d / "ledger-v0"
         rc, out = ctx.sign(ctx.draft1, [ctx.a1, ctx.b1], d / "slot1.bin")
         assert rc == 0, out
-        self.ledger, self.keys_pub = ctx.ledger, ctx.keys
+        shutil.copytree(ctx.ledger, d / "ledger-v1")
+        self.ledger, self.keys_pub = d / "ledger-v1", ctx.keys
         self.bundles = [bytes.fromhex(test_policy.run(self.policy_bin, "log-message", "--ledger", self.ledger,
                                                       "--keys-pub", self.keys_pub, "--version", v)[1].strip())
                         for v in (0, 1)]
+        extend_ledger(ctx, ctx.ledger, d / "v2", 2)
+        self.ledger_v2 = ctx.ledger
+        shutil.copytree(self.ledger_v0, d / "ledger-fork")
+        self.ledger_fork = d / "ledger-fork"
+        extend_ledger(ctx, self.ledger_fork, d / "fork1", 3)
+        extend_ledger(ctx, self.ledger_fork, d / "fork2", 4)
+        self.fleet_id = test_policy.FLEET_ID
         # A retired submitter key beside the current one (C4's rotation).
         (d / "keys-retired").mkdir()
         shutil.copytree(self.keys_pub, d / "keys-retired/keys-pub")
@@ -171,6 +183,27 @@ class World:
 W: World = None  # set in main()
 
 
+def extend_ledger(ctx, ledger: pathlib.Path, d: pathlib.Path, min_release: int):
+    """The next version of `ledger`, rendered, approved by alice and bob and
+    signed, as test_policy's fixture signs its own."""
+    d.mkdir()
+    peers = test_policy.default_peers_toml(d, min_release=min_release)
+    draft = d / "draft.bin"
+    rc, out = test_policy.run(test_policy.BIN, "render", "--input", peers, "--fleet", ctx.fleet, "--ledger", ledger,
+                              "--out", draft)
+    assert rc == 0, out
+    approvals = []
+    for who in ("alice", "bob"):
+        approvals.append(d / f"{who}.approval")
+        rc, out = test_policy.run(test_policy.BIN, "approve", "--ledger", ledger, "--draft", draft, "--diff-sha256",
+                                  test_policy.reviewed(ledger, draft), "--approver-key", ctx.approver_key[who],
+                                  "--approver-id", who, "--head", d / f"{who}.head", "--out", approvals[-1])
+        assert rc == 0, out
+    rc, out = test_policy.run(test_policy.BIN, "sign", "--ledger", ledger, "--draft", draft, "--approvals", *approvals,
+                              "--keys", ctx.keys, "--out", d / "slot.bin")
+    assert rc == 0, out
+
+
 def checksum(message: bytes) -> str:
     return hashlib.sha256(message).hexdigest()
 
@@ -189,7 +222,7 @@ class Case:
     tool = None  # MONITOR, as it is when the command runs
 
     def __init__(self, d: pathlib.Path, entries: list, keys_pub=None, policy=None, log=TL.LOG, release_keys=None,
-                 checkpoint=None, cosigners=(0, 1, 2), time=TL.TIME):
+                 checkpoint=None, cosigners=(0, 1, 2), time=TL.TIME, record_keys=None):
         self.d = d
         self.log_dir = d / "log"
         self.policy = policy
@@ -200,14 +233,14 @@ class Case:
         self.state = d / "state"
         extra = ["--checkpoint", checkpoint] if checkpoint else []
         rc, out = self.monitor("init", "--release-keys", release_keys or W.rel_dir / "keys", "--ack-signers", W.signers,
-                               "--record-keys", W.record_keys, "--roster-sha256", W.roster_sha256,
+                               "--record-keys", record_keys or W.record_keys, "--roster-sha256", W.roster_sha256,
                                "--fleet", "f1", keys_pub or W.keys_pub, self.ledger, *extra)
         assert rc == 0, out
 
-    def monitor(self, *args, env=None, now=NOW, seams=True, timeout=None, inbox_uid=None) -> tuple:
+    def monitor(self, *args, env=None, now=NOW, seams=True, timeout=None, inbox_uid=None, release_bin=None) -> tuple:
         flags = []
         if seams:
-            flags = ["--release-bin", test_release.SEAMS_BIN, "--policy-bin", W.policy_bin, "--now", now,
+            flags = ["--release-bin", release_bin or test_release.SEAMS_BIN, "--policy-bin", W.policy_bin, "--now", now,
                      "--inbox-uid", os.getuid() if inbox_uid is None else inbox_uid]
             flags += [x for log, path in self.urls.items() for x in ("--log-url", f"{log}=file://{path}")]
             flags += ["--policy", self.policy] if self.policy else []
@@ -1420,15 +1453,21 @@ def case_tool_within_its_timeout(d):
     return out == "within\n", out
 
 
-def served(c: Case, truncate: bool, delay: float = 0):
+def served(c: Case, truncate: bool, delay: float = 0, drops: int = 0):
     """Serves the case's log directory over HTTP, each body cut short when
-    `truncate`, each answer `delay` seconds late: (server, its base URL)."""
+    `truncate`, each answer `delay` seconds late, the first `drops` requests
+    closed before a status line: (server, its base URL). server.requests
+    counts the requests."""
     root = c.log_dir
 
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
         def do_GET(self):
+            server.requests += 1
+            if server.requests <= drops:
+                self.close_connection = True
+                return
             time.sleep(delay)
             path = root / self.path.lstrip("/")
             if not path.is_file():
@@ -1453,30 +1492,71 @@ def served(c: Case, truncate: bool, delay: float = 0):
 
     server = (http.server.ThreadingHTTPServer if delay else http.server.HTTPServer)(("127.0.0.1", 0), Handler)
     server.daemon_threads = True
+    server.requests = 0
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server, f"http://127.0.0.1:{server.server_port}"
 
 
-def over_http(d, truncate: bool):
+def over_http(d, truncate: bool, drops: int = 0):
     c = Case(d, bundles())
-    server, url = served(c, truncate)
+    server, url = served(c, truncate, drops=drops)
     try:
         c.urls = {}
         before = c.snapshot()
         rc, out = c.monitor("run", "--log-url", f"{TL.LOG.pub.hex()}={url}")
     finally:
         server.shutdown()
-    return c, before, rc, out
+    return c, before, rc, out, server.requests
 
 
 def case_log_over_http(d):
-    c, before, rc, out = over_http(d, truncate=False)
+    c, before, rc, out, _ = over_http(d, truncate=False)
     return rc == 0 and '"size": 2' in c.snapshot().decode(), out
 
 
 def case_log_body_cut_short_over_http(d):
-    c, before, rc, out = over_http(d, truncate=True)
-    return unchanged(c, before, rc, out, f"CAUSE log - log {TL.LOG.pub.hex()}: http://")
+    c, before, rc, out, requests = over_http(d, truncate=True)
+    ok, why = unchanged(c, before, rc, out, f"CAUSE log - log {TL.LOG.pub.hex()}: http://")
+    return ok and requests == 1, f"{requests} request(s)\n{why}"
+
+
+def case_log_dropped_connections_asked_again(d):
+    """C9: a log that drops FETCH_TRIES - 1 connections in a row is examined."""
+    c, before, rc, out, requests = over_http(d, truncate=False, drops=2)
+    return rc == 0 and '"size": 2' in c.snapshot().decode() and requests > 2, f"{requests} request(s)\n{out}"
+
+
+def case_recovered_retry_logs_one_line(d):
+    """C1: a fetch that succeeds after two dropped connections logs one
+    `retried <url> after 2` line, the P observable."""
+    c, before, rc, out, requests = over_http(d, truncate=False, drops=2)
+    lines = [x for x in out.splitlines() if x.startswith("retried ")]
+    return rc == 0 and len(lines) == 1 and re.fullmatch(r"retried http://\S+/get-tree-head after 2", lines[0]), out
+
+
+def case_first_try_success_logs_no_retried_line(d):
+    c, before, rc, out, _ = over_http(d, truncate=False)
+    return rc == 0 and "retried " not in out, out
+
+
+def case_file_log_not_asked_again(d):
+    """`replay` reads a record through file://: a missing answer is final."""
+    m = monitor_module()
+    m.FETCH_WAIT = 30
+    t = time.monotonic()
+    try:
+        m.fetch(f"file://{d}/absent", "get-tree-head", m.HEAD_MAX)
+    except m.Unexaminable as e:
+        t = time.monotonic() - t
+        return t < 10 and "(try" not in str(e), f"{t:.1f} s: {e}"
+    return False, "fetched"
+
+
+def case_log_dropping_every_connection_is_a_cause(d):
+    """The retries are bounded: FETCH_TRIES requests, then the log's cause."""
+    c, before, rc, out, requests = over_http(d, truncate=False, drops=1000)
+    ok, why = unchanged(c, before, rc, out, f"CAUSE log - log {TL.LOG.pub.hex()}: http://")
+    return ok and "(try 3 of 3)" in out and requests == 3, f"{requests} request(s)\n{why}"
 
 
 def case_log_side_past_its_deadline(d):
@@ -5068,6 +5148,757 @@ def case_reanchor_at_exactly_the_read_position(d):
             and gw["spool"]["streams"][0]["read"] == [g.gen, g.offset], out)
 
 
+# --- the ingest (ops automation plan C9) -------------------------------------
+
+_vt_loader = importlib.machinery.SourceFileLoader("verify_tag", str(ROOT / "tools/verify-tag"))
+VT = importlib.util.module_from_spec(importlib.util.spec_from_loader("verify_tag", _vt_loader))
+_vt_loader.exec_module(VT)
+X_COMMIT, Y_COMMIT = "a1" * 20, "b2" * 20
+OID = "0f" * 20
+OWNER_PRINCIPAL = hostspec.EVIDENCE_PRINCIPAL
+
+
+class Ingest(Case):
+    """A monitor state whose record-keys pin one fleet (the ledger's), with
+    the host's verify-tag record under d/opt (verify-tag's own writer,
+    record_tag) and the owner's allowed_signers."""
+
+    def __init__(self, d: pathlib.Path, entries: list = None, **kw):
+        keys = d / "record-keys-one"
+        keys.write_text("".join(line + "\n" for line in W.record_keys.read_text().splitlines()[:2])
+                        .replace(FLEET, W.fleet_id))
+        super().__init__(d, bundles() if entries is None else entries, record_keys=keys, **kw)
+        self.opt = d / "opt"
+        self.opt.mkdir()
+        self.signers = d / "allowed_signers"
+        self.signers.write_text(f"{OWNER_PRINCIPAL} " + pathlib.Path(f"{W.owner}.pub").read_text())
+        self.trusted = os.getuid()
+
+    def tag(self, tag: str, commit: str, seq: int):
+        assert VT.record_tag(self.opt, tag, OID, commit, seq)
+
+    def flags(self) -> list:
+        return ["--tags-base", self.opt, "--trusted-uid", self.trusted, "--allowed-signers", self.signers]
+
+    def ack(self, rel: pathlib.Path, sig: pathlib.Path = None, ident: str = None, **kw) -> tuple:
+        ident = ident or hashlib.sha256((rel / "manifest").read_bytes()).hexdigest()
+        return self.monitor("ack", rel, sig or release_sig(self.d, rel), "--ingest", "--id", ident, *self.flags(), **kw)
+
+    def releases(self) -> dict:
+        return json.loads(self.snapshot())["releases"]
+
+
+def release_at(d: pathlib.Path, commit: str, seq: int, variant: bytes = b"") -> pathlib.Path:
+    """A release signed at `commit` with `seq` (test_release's hand-signed
+    one); `variant`: another manifest at the same commit and seq."""
+    top = d / f"rel-{commit[:4]}-{seq}-{hashlib.sha256(variant).hexdigest()[:6]}"
+    top.mkdir()
+    for name in ("keys", "pkg"):
+        (top / name).symlink_to(W.rel_dir / name)
+    kw = {"launcher": test_release.LAUNCHER + variant} if variant else {}
+    assert test_release.signed_release(top, commit, seq=str(seq), **kw)
+    return top / "rel"
+
+
+def release_sig(d: pathlib.Path, rel: pathlib.Path, key=None) -> pathlib.Path:
+    msg = hashlib.sha256(b"kozane-release-v1\0" + (rel / "manifest").read_bytes() + (rel / "manifest.sig").read_bytes())
+    r = subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-f", str(key or W.owner), "-n", "kozane-release-ack"],
+                       input=hashlib.sha256(msg.digest()).digest(), capture_output=True, check=True)
+    out = rel.parent / f"ack-{len(list(rel.parent.glob('ack-*')))}.sig"
+    out.write_bytes(r.stdout)
+    return out
+
+
+def migrated(c: Case) -> str:
+    """Release rel acked as before C9: an ack holding no release_seq and no
+    tag (M10's, migrated), as the state held it then."""
+    rc, out = c.monitor("ack", W.releases["rel"], ack_sig(c.d, "rel"))
+    assert rc == 0, out
+    state = json.loads(c.snapshot())
+    for r in state["releases"].values():
+        r.pop("release_seq", None)
+    (c.state / "state.json").write_text(json.dumps(state, indent=1, sort_keys=True) + "\n")
+    return out
+
+
+def backfilled(c: Case) -> str:
+    migrated(c)
+    rc, out = c.monitor("backfill-acks", "--reason", "M10's acks: release_seq 2")
+    assert rc == 0, out
+    return out
+
+
+def case_ingest_release_acked_once(d):
+    c = Ingest(d)
+    c.tag("v0.4.0", X_COMMIT, 3)
+    rel = release_at(d, X_COMMIT, 3)
+    rc1, out1 = c.ack(rel)
+    entry = next(iter(c.releases().values()), {})
+    before = c.snapshot()
+    rc2, out2 = c.ack(rel)
+    return (rc1 == 0 and entry.get("tag") == "v0.4.0" and entry.get("release_seq") == 3 and entry.get("commit") == X_COMMIT
+            and rc2 == 0 and "nothing changed" in out2 and c.snapshot() == before, out1 + out2)
+
+
+def case_ingest_release_waits_for_its_tag(d):
+    c = Ingest(d)
+    rel = release_at(d, X_COMMIT, 3)
+    rc1, out1 = c.ack(rel)
+    waited = rc1 == 2 and "is not yet verified" in out1 and c.releases() == {}
+    c.tag("v0.4.0", X_COMMIT, 3)
+    rc2, out2 = c.ack(rel)
+    return waited and rc2 == 0, out1 + out2
+
+
+def case_ingest_release_wrong_seq(d):
+    c = Ingest(d)
+    c.tag("v0.4.0", X_COMMIT, 3)
+    rc, out = c.ack(release_at(d, X_COMMIT, 4))
+    return rc == 3 and "(b)" in out and c.releases() == {}, out
+
+
+def case_ingest_second_manifest_at_a_commit(d):
+    c = Ingest(d)
+    c.tag("v0.4.0", X_COMMIT, 3)
+    rc1, out1 = c.ack(release_at(d, X_COMMIT, 3))
+    rc2, out2 = c.ack(release_at(d, X_COMMIT, 3, b"another"))
+    return rc1 == 0 and rc2 == 3 and "(c)" in out2 and len(c.releases()) == 1, out1 + out2
+
+
+def case_ingest_older_tag_at_a_higher_seq(d):
+    c = Ingest(d)
+    c.tag("v0.5.0", Y_COMMIT, 3)
+    c.tag("v0.4.0", X_COMMIT, 4)
+    rc1, out1 = c.ack(release_at(d, Y_COMMIT, 3))
+    rc2, out2 = c.ack(release_at(d, X_COMMIT, 4))
+    return rc1 == 0 and rc2 == 3 and "(a)" in out2 and len(c.releases()) == 1, out1 + out2
+
+
+def case_ingest_equal_seq_newer_tag(d):
+    c = Ingest(d)
+    c.tag("v0.4.0-rc.3", X_COMMIT, 3)
+    c.tag("v0.4.0", Y_COMMIT, 3)
+    rc1, out1 = c.ack(release_at(d, X_COMMIT, 3))
+    rc2, out2 = c.ack(release_at(d, Y_COMMIT, 3))
+    return rc1 == 0 and rc2 == 0 and len(c.releases()) == 2, out1 + out2
+
+
+def case_ingest_equal_seq_tag_not_newer(d):
+    c = Ingest(d)
+    c.tag("v0.4.0-rc.3", X_COMMIT, 3)
+    c.tag("v0.4.0", Y_COMMIT, 3)
+    rc1, out1 = c.ack(release_at(d, Y_COMMIT, 3))
+    rc2, out2 = c.ack(release_at(d, X_COMMIT, 3))
+    return rc1 == 0 and rc2 == 3 and "(a)" in out2 and len(c.releases()) == 1, out1 + out2
+
+
+def case_ingest_two_tags_on_one_commit(d):
+    c = Ingest(d)
+    c.tag("v0.4.0-rc.3", X_COMMIT, 2)
+    c.tag("v0.4.0", X_COMMIT, 3)
+    rc, out = c.ack(release_at(d, X_COMMIT, 3))
+    return rc == 0 and next(iter(c.releases().values()), {}).get("tag") == "v0.4.0", out
+
+
+def case_ingest_after_backfilled_release_2(d):
+    c = Ingest(d)
+    backfilled(c)
+    c.tag("v0.4.0", X_COMMIT, 3)
+    rc, out = c.ack(release_at(d, X_COMMIT, 3))
+    return rc == 0 and len(c.releases()) == 2, out
+
+
+def case_ingest_seq_below_the_backfilled(d):
+    c = Ingest(d)
+    backfilled(c)
+    c.tag("v0.4.0", X_COMMIT, 1)
+    rc, out = c.ack(release_at(d, X_COMMIT, 1))
+    return rc == 3 and "(d)" in out and len(c.releases()) == 1, out
+
+
+def case_ingest_waits_without_backfill(d):
+    c = Ingest(d)
+    migrated(c)
+    c.tag("v0.4.0", X_COMMIT, 3)
+    rc, out = c.ack(release_at(d, X_COMMIT, 3))
+    return rc == 2 and "backfill-acks" in out and len(c.releases()) == 1, out
+
+
+def case_ingest_release_2_again_is_a_no_op(d):
+    c = Ingest(d)
+    rc1, out1 = c.monitor("ack", W.releases["rel"], ack_sig(d, "rel"))
+    before = c.snapshot()
+    rc2, out2 = c.ack(W.releases["rel"], ack_sig(d, "rel", name="again.sig"))
+    return rc1 == 0 and rc2 == 0 and "acked already" in out2 and c.snapshot() == before, out1 + out2
+
+
+def case_ingest_tags_record_not_roots(d):
+    c = Ingest(d)
+    c.tag("v0.4.0", X_COMMIT, 3)
+    c.trusted = os.getuid() + 1
+    rc, out = c.ack(release_at(d, X_COMMIT, 3))
+    return rc == 2 and "waiting" in out and c.releases() == {}, out
+
+
+def case_ingest_bad_ack_sig(d):
+    c = Ingest(d)
+    c.tag("v0.4.0", X_COMMIT, 3)
+    rel = release_at(d, X_COMMIT, 3)
+    rc, out = c.ack(rel, sig=release_sig(d, rel, key=W.stranger))
+    return rc == 3 and "is not the owner ack key's" in out and c.releases() == {}, out
+
+
+def case_ingest_ack_keygen_killed_waits(d):
+    c = Ingest(d)
+    c.tag("v0.4.0", X_COMMIT, 3)
+    rel = release_at(d, X_COMMIT, 3)
+    sig = release_sig(d, rel)
+    fake = d / "fake-bin"
+    fake.mkdir()
+    (fake / "ssh-keygen").write_text("#!/bin/sh\nkill -9 $$\n")
+    (fake / "ssh-keygen").chmod(0o755)
+    rc, out = c.ack(rel, sig=sig, env={**os.environ, "PATH": f"{fake}:{os.environ['PATH']}"})
+    return rc == 2 and "ack: ssh-keygen ended by signal 9; waiting" in out and c.releases() == {}, out
+
+
+def case_ingest_release_missing_a_file(d):
+    c = Ingest(d)
+    c.tag("v0.4.0", X_COMMIT, 3)
+    rel = release_at(d, X_COMMIT, 3)
+    sig = release_sig(d, rel)
+    (rel / "boot.desc").unlink()
+    rc, out = c.ack(rel, sig=sig)
+    return rc == 3 and "boot.desc" in out and c.releases() == {}, out
+
+
+def case_ingest_release_file_unreadable_waits(d):
+    c = Ingest(d)
+    c.tag("v0.4.0", X_COMMIT, 3)
+    rel = release_at(d, X_COMMIT, 3)
+    sig = release_sig(d, rel)
+    (rel / "boot.desc").chmod(0)
+    try:
+        rc, out = c.ack(rel, sig=sig)
+    finally:
+        (rel / "boot.desc").chmod(0o644)
+    return rc == 2 and "boot.desc" in out and "waiting" in out and c.releases() == {}, out
+
+
+def case_ingest_release_id_off_its_manifest(d):
+    c = Ingest(d)
+    c.tag("v0.4.0", X_COMMIT, 3)
+    rc, out = c.ack(release_at(d, X_COMMIT, 3), ident="ee" * 32)
+    return rc == 3 and "the link stored this release as" in out and c.releases() == {}, out
+
+
+def case_ingest_busy_waits(d):
+    c = Ingest(d)
+    c.tag("v0.4.0", X_COMMIT, 3)
+    rel = release_at(d, X_COMMIT, 3)
+    fd = os.open(c.state / "lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        rc, out = c.ack(rel)
+    finally:
+        os.close(fd)
+    return rc == 2 and "holds the monitor state's lock" in out and c.releases() == {}, out
+
+
+def case_backfill_twice_changes_nothing(d):
+    c = Ingest(d)
+    backfilled(c)
+    before = c.snapshot()
+    rc, out = c.monitor("backfill-acks", "--reason", "again")
+    return (rc == 0 and "nothing changed" in out and c.snapshot() == before
+            and [r.get("release_seq") for r in c.releases().values()] == [2], out)
+
+
+def case_backfill_leaves_an_ack_holding_its_seq(d):
+    c = Ingest(d)
+    migrated(c)
+    c.tag("v0.4.0", X_COMMIT, 3)
+    rel = release_at(d, X_COMMIT, 3)
+    rc0, out0 = c.monitor("ack", rel, release_sig(d, rel))
+    rc, out = c.monitor("backfill-acks", "--reason", "M10's acks")
+    seqs = sorted(r.get("release_seq") for r in c.releases().values())
+    return rc0 == 0 and rc == 0 and seqs == [2, 3] and "1 ack(s)" in out, out0 + out
+
+
+def case_backfill_named_in_the_cleared_log(d):
+    c = Ingest(d)
+    backfilled(c)
+    rc, out = c.run()
+    return "cleared backfill-acks at" in out and "M10's acks: release_seq 2" in out, out
+
+
+def bundle_dir(c: Case, ledger: pathlib.Path, version: int, fleet: str = None, key=None, sig: bool = True,
+               message: str = None) -> pathlib.Path:
+    """The bundle as the link stores it: ledger/ and the owner's bundle.sig
+    over the statement keyhost-ops signs (`message`: the sha256 of what
+    log-message prints, its v<v>.message file)."""
+    out = c.d / f"bundle-{len(list(c.d.glob('bundle-*')))}"
+    shutil.copytree(ledger, out / "ledger")
+    if message is None:
+        rc, printed = test_policy.run(W.policy_bin, "log-message", "--ledger", ledger, "--keys-pub", W.keys_pub,
+                                      "--version", version)
+        assert rc == 0, printed
+        message = hashlib.sha256(f"{printed.strip()}\n".encode()).hexdigest()
+    statement = f"kozane-bundle v1 fleet={fleet or W.fleet_id} version={version} message={message}\n"
+    if sig:
+        r = subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-f", str(key or W.owner), "-n", "kozane-bundle"],
+                           input=statement.encode(), capture_output=True, check=True)
+        (out / "bundle.sig").write_bytes(r.stdout)
+    return out
+
+
+def ledger_ingest(c: Ingest, bundle: pathlib.Path, version, **kw) -> tuple:
+    return c.monitor("ledger", "--ingest", bundle, "--id", version, *c.flags(), **kw)
+
+
+def ledger_of(c: Case) -> str:
+    return json.loads(c.snapshot())["fleets"]["f1"]["ledger"]
+
+
+def bundle_refused(d, needle, ledger=None, version=2, **kw) -> tuple:
+    c = Ingest(d)
+    bundle = bundle_dir(c, ledger or W.ledger_v2, version, **kw)
+    before = c.snapshot()
+    rc, out = ledger_ingest(c, bundle, version)
+    return rc == 3 and needle in out and c.snapshot() == before and not list((c.state / "ledgers").rglob("*.bin")), out
+
+
+def case_bundle_next_version_accepted(d):
+    c = Ingest(d)
+    rc, out = ledger_ingest(c, bundle_dir(c, W.ledger_v2, 2), 2)
+    now = ledger_of(c)
+    rc2, out2 = c.run()
+    return (rc == 0 and now == str(c.state / "ledgers/f1/2") and (pathlib.Path(now) / "entries/0000000002.bin").is_file()
+            and rc2 == 0, out + out2)
+
+
+def case_bundle_equal_is_a_no_op(d):
+    c = Ingest(d)
+    before = c.snapshot()
+    rc, out = ledger_ingest(c, bundle_dir(c, W.ledger, 1), 1)
+    return rc == 0 and "nothing changed" in out and c.snapshot() == before, out
+
+
+def case_bundle_without_sig(d):
+    return bundle_refused(d, "holds no bundle.sig", sig=False)
+
+
+def case_bundle_sig_by_another_key(d):
+    return bundle_refused(d, "is not the owner's signature", key=W.stranger)
+
+
+def case_bundle_sig_over_another_fleet(d):
+    return bundle_refused(d, "is not the owner's signature", fleet=OTHER_FLEET)
+
+
+def case_bundle_sig_over_another_message(d):
+    return bundle_refused(d, "is not the owner's signature", message="00" * 32)
+
+
+def case_bundle_skipped_version(d):
+    c = Ingest(d)
+    shutil.rmtree(c.ledger)
+    shutil.copytree(W.ledger_v0, c.ledger)
+    bundle = bundle_dir(c, W.ledger_v2, 2)
+    before = c.snapshot()
+    rc, out = ledger_ingest(c, bundle, 2)
+    return rc == 3 and "is not the next after the copy's head 0" in out and c.snapshot() == before, out
+
+
+def case_bundle_forked_ledger(d):
+    return bundle_refused(d, "a forked prefix", ledger=W.ledger_fork)
+
+
+def case_bundle_changed_prefix(d):
+    """The current copy holds v1's proof; the new ledger lacks it."""
+    c = Ingest(d)
+    test_policy.attach_proof(W.keys_pub, c.ledger, 1, d / "slot1.bin")
+    bundle = bundle_dir(c, W.ledger_v2, 2)
+    before = c.snapshot()
+    rc, out = ledger_ingest(c, bundle, 2)
+    return rc == 3 and "a forked prefix" in out and c.snapshot() == before, out
+
+
+def case_bundle_failing_verify_keeps_the_old_copy(d):
+    c = Ingest(d)
+    bundle = bundle_dir(c, W.ledger_v2, 2)
+    entry = bundle / "ledger/entries/0000000002.bin"
+    data = bytearray(entry.read_bytes())
+    data[200] ^= 1
+    entry.write_bytes(bytes(data))
+    before = c.snapshot()
+    rc, out = ledger_ingest(c, bundle, 2)
+    return (rc == 3 and "policy verify --ledger" in out and c.snapshot() == before
+            and os.listdir(c.state / "ledgers/f1") == [], out)
+
+
+def case_bundle_id_off_its_version(d):
+    c = Ingest(d)
+    before = c.snapshot()
+    rc, out = ledger_ingest(c, bundle_dir(c, W.ledger_v2, 2), 3)
+    return rc == 3 and "as version 3" in out and c.snapshot() == before, out
+
+
+def case_bundle_kill_before_the_repoint(d):
+    c = Ingest(d)
+    bundle = bundle_dir(c, W.ledger_v2, 2)
+    old = ledger_of(c)
+    rc1, out1 = c.monitor("ledger", "--ingest", bundle, "--id", 2, "--test-hook", "ledger-kill", *c.flags())
+    kept = rc1 == -9 and ledger_of(c) == old and (c.state / "ledgers/f1/2").is_dir()
+    rc2, out2 = ledger_ingest(c, bundle, 2)
+    return kept and rc2 == 0 and ledger_of(c) == str(c.state / "ledgers/f1/2"), f"{rc1} {out1}\n{rc2} {out2}"
+
+
+def case_bundle_signers_unreadable_waits(d):
+    c = Ingest(d)
+    bundle = bundle_dir(c, W.ledger_v2, 2)
+    c.signers.unlink()
+    before = c.snapshot()
+    rc, out = ledger_ingest(c, bundle, 2)
+    return rc == 2 and "waiting" in out and c.snapshot() == before, out
+
+
+def case_bundle_keygen_killed_waits(d):
+    c = Ingest(d)
+    bundle = bundle_dir(c, W.ledger_v2, 2)
+    fake = d / "fake-bin"
+    fake.mkdir()
+    (fake / "ssh-keygen").write_text("#!/bin/sh\nkill -9 $$\n")
+    (fake / "ssh-keygen").chmod(0o755)
+    env = {**os.environ, "PATH": f"{fake}:{os.environ['PATH']}"}
+    before = c.snapshot()
+    rc, out = ledger_ingest(c, bundle, 2, env=env)
+    return rc == 2 and "ended by signal" in out and c.snapshot() == before, out
+
+
+def v2_leaf() -> bytes:
+    rc, message = test_policy.run(W.policy_bin, "log-message", "--ledger", W.ledger_v2, "--keys-pub", W.keys_pub,
+                                  "--version", 2)
+    assert rc == 0, message
+    return bytes.fromhex(message.strip())
+
+
+def case_bundle_leaf_seen_first_is_cleared_by_the_ingest(d):
+    c = Ingest(d, bundles() + [(v2_leaf(), TL.SUBMITTER)])
+    rc1, out1 = c.run()
+    rc2, out2 = ledger_ingest(c, bundle_dir(c, W.ledger_v2, 2), 2)
+    left = json.loads(c.snapshot())["findings"]
+    rc3, out3 = c.run()
+    return rc1 == 1 and "unaccounted" in out1 and rc2 == 0 and left == [] and rc3 == 0, out1 + out2 + out3
+
+
+def case_custodian_ledger_clears_the_leaf_it_accounts(d):
+    c = Case(d, bundles() + [(v2_leaf(), TL.SUBMITTER)])
+    rc1, out1 = c.run()
+    copy = d / "ledger-v2"
+    shutil.copytree(W.ledger_v2, copy)
+    rc2, out2 = c.monitor("ledger", "f1", copy, "--reason", "the v2 bundle")
+    return rc1 == 1 and rc2 == 0 and json.loads(c.snapshot())["findings"] == [], out1 + out2
+
+
+def attestation_ingest(c: Case, files: list, ident: str = None) -> tuple:
+    return c.monitor("receive-attestation", *files, "--ingest", "--id", ident or manifest_of("rb"))
+
+
+def case_ingest_attestation_counted(d):
+    c = rebuild_case(d)
+    rc, out = attestation_ingest(c, rebuild_files(c, attestation()))
+    return rc == 0 and "counted" in out, out
+
+
+def case_ingest_attestation_before_its_release_waits(d):
+    c = Case(d, bundles())
+    rc0, out0 = enrol_rebuilder(c, "a", RB_A, RB_A_SUB)
+    before = c.snapshot()
+    rc, out = attestation_ingest(c, rebuild_files(c, attestation()))
+    return rc0 == 0 and rc == 2 and "is no acked release's" in out and c.snapshot() == before, out0 + out
+
+
+def case_ingest_attestation_malformed(d):
+    c = rebuild_case(d)
+    before = c.snapshot()
+    rc, out = attestation_ingest(c, rebuild_files(c, b"not an attestation\n"))
+    return rc == 3 and c.snapshot() == before, out
+
+
+def case_ingest_attestation_mismatch_recorded(d):
+    c = rebuild_case(d)
+    rc, out = attestation_ingest(c, rebuild_files(c, attestation(result="mismatch:pcrs")))
+    return rc == 1 and "FINDING" in out and len(json.loads(c.snapshot())["attestations"]) == 1, out
+
+
+def case_ingest_attestation_id_off_its_manifest(d):
+    c = rebuild_case(d)
+    before = c.snapshot()
+    rc, out = attestation_ingest(c, rebuild_files(c, attestation()), ident="ee" * 32)
+    return rc == 3 and "the link stored this attestation as" in out and c.snapshot() == before, out
+
+
+def case_ingest_attestation_unenrolled_signer(d):
+    c = rebuild_case(d)
+    before = c.snapshot()
+    rc, out = attestation_ingest(c, rebuild_files(c, attestation(), signer=TL.Key("stranger-rebuilder")))
+    return rc == 3 and "verifies under no enrolled rebuilder's" in out and c.snapshot() == before, out
+
+
+def killed_verb(d: pathlib.Path, verb: str) -> pathlib.Path:
+    """The seams `release`, but `verb` ends by SIGKILL (as a timeout's
+    kill would): a verifier that examined nothing."""
+    p = d / f"release-killed-{verb}"
+    p.write_text(f'#!/bin/sh\nif [ "$1" = "{verb}" ]; then kill -9 $$; fi\nexec {test_release.SEAMS_BIN} "$@"\n')
+    p.chmod(0o755)
+    return p
+
+
+def case_ingest_release_verify_killed_waits(d):
+    c = Ingest(d)
+    c.tag("v0.4.0", X_COMMIT, 3)
+    rc, out = c.ack(release_at(d, X_COMMIT, 3), release_bin=killed_verb(d, "verify"))
+    return rc == 2 and "release-killed-verify verify" in out and c.releases() == {}, out
+
+
+def case_ingest_release_verify_refusal_definite(d):
+    c = Ingest(d, release_keys=W.rel_dir / "other")
+    c.tag("v0.4.0", X_COMMIT, 3)
+    rc, out = c.ack(release_at(d, X_COMMIT, 3))
+    return rc == 3 and "release verify" in out and c.releases() == {}, out
+
+
+def case_ingest_rebuild_proof_killed_waits(d):
+    c = rebuild_case(d)
+    before = c.snapshot()
+    rc, out = c.monitor("receive-attestation", *rebuild_files(c, attestation()), "--ingest", "--id", manifest_of("rb"),
+                        release_bin=killed_verb(d, "check-rebuild-proof"))
+    return rc == 2 and "check-rebuild-proof" in out and c.snapshot() == before, out
+
+
+def case_ingest_rebuild_proof_refusal_definite(d):
+    c = rebuild_case(d)
+    before = c.snapshot()
+    rc, out = attestation_ingest(c, rebuild_files(c, attestation(), submitter=RB_B_SUB))
+    return rc == 3 and "check-rebuild-proof" in out and c.snapshot() == before, out
+
+
+# ---- A0 H2: the owner's signed status clears a restart's unverified-tail
+
+
+def owner_signers(d: pathlib.Path) -> pathlib.Path:
+    p = d / "owner_signers"
+    p.write_text(f"{OWNER_PRINCIPAL} " + pathlib.Path(f"{W.owner}.pub").read_text())
+    return p
+
+
+def status_sig(d: pathlib.Path, data: bytes, key=None, namespace=hostspec.EVIDENCE_NAMESPACE) -> pathlib.Path:
+    """status-sig/<t> as keyhost-ops puts it: status.json and the owner's
+    status.json.sig."""
+    top = d / f"status-sig-{len(list(d.glob('status-sig-*')))}"
+    top.mkdir()
+    (top / "status.json").write_bytes(data)
+    r = subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-f", str(key or W.owner), "-n", namespace], input=data,
+                       capture_output=True, check=True)
+    (top / "status.json.sig").write_bytes(r.stdout)
+    return top
+
+
+def tails_case(d) -> tuple:
+    """ended_boot's state (gw1 with one standing unverified-tail), the
+    status that run wrote as the monitor's outbox copy, and the owner's
+    allowed_signers: (case, the cause's key, the outbox copy, signers)."""
+    c, g, nxt, key, rc, out = ended_boot(d)
+    mine = d / "outbox-status.json"
+    shutil.copyfile(c.state / "status.json", mine)
+    return c, key, mine, owner_signers(d)
+
+
+def clear_tails(c: Case, top: pathlib.Path, mine: pathlib.Path, signers: pathlib.Path, ident=None, **kw) -> tuple:
+    ident = ident or json.loads((top / "status.json").read_text())["time"]
+    return c.monitor("clear-tails", "--ingest", top, "--monitor-status", mine, "--id", ident, "--allowed-signers",
+                     signers, **kw)
+
+
+def causes_of(c: Case) -> list:
+    return [x["key"] for x in c.gateway("gw1")["causes"]]
+
+
+def case_tails_cleared_by_the_owners_status(d):
+    c, key, mine, signers = tails_case(d)
+    listed = json.loads(mine.read_text())["gateways"]["gw1"].get("unverified_tail")
+    rc, out = clear_tails(c, status_sig(d, mine.read_bytes()), mine, signers)
+    cleared = [x for x in json.loads(c.snapshot())["cleared"] if x["id"] == key]
+    rc2, out2 = c.run()
+    return (listed == [key] and rc == 0 and key not in causes_of(c) and len(cleared) == 1
+            and f"the owner's signed status of {NOW}" in cleared[0]["reason"] and rc2 == 0
+            and "CAUSE unverified-tail" not in out2, out + out2)
+
+
+def case_tails_second_ingest_no_op(d):
+    c, key, mine, signers = tails_case(d)
+    top = status_sig(d, mine.read_bytes())
+    rc, out = clear_tails(c, top, mine, signers)
+    before = c.snapshot()
+    rc2, out2 = clear_tails(c, top, mine, signers)
+    return rc == 0 and rc2 == 0 and "nothing changed" in out2 and c.snapshot() == before, out + out2
+
+
+def case_tails_not_listed_stand(d):
+    """The status signed before the restart lists no tail: the cause the
+    restart raised later stands."""
+    c, g, dev = tail_case(d)
+    mine = d / "outbox-status.json"
+    shutil.copyfile(c.state / "status.json", mine)
+    nxt = boot(g.key, 2, AV.RESET_AT_PROVISION + 2, group(bundles()), tail=0)
+    g.receive(nxt)
+    c.run()
+    key = tail_key(2, AV.RESET_AT_PROVISION + 2)
+    before = c.snapshot()
+    rc, out = clear_tails(c, status_sig(d, mine.read_bytes()), mine, owner_signers(d))
+    return ("unverified_tail" not in json.loads(mine.read_text())["gateways"]["gw1"] and rc == 0
+            and causes_of(c) == [key] and c.snapshot() == before, out)
+
+
+def case_tails_raised_after_the_status_stand(d):
+    c, key, mine, signers = tails_case(d)
+    state = json.loads(c.snapshot())
+    for x in state["gateways"]["gw1"]["causes"]:
+        x["time"] = NOW + 1
+    (c.state / "state.json").write_text(json.dumps(state))
+    before = c.snapshot()
+    rc, out = clear_tails(c, status_sig(d, mine.read_bytes()), mine, signers)
+    return rc == 0 and causes_of(c) == [key] and c.snapshot() == before, out
+
+
+def tails_refused(d, code: int, needle: str, sign=None, mine_bytes=None, ident=None, signers=None, **kw) -> tuple:
+    c, key, mine, owner = tails_case(d)
+    top = status_sig(d, mine.read_bytes(), **(sign or {}))
+    if callable(mine_bytes):
+        mine.write_bytes(mine_bytes(mine.read_bytes()))
+    before = c.snapshot()
+    rc, out = clear_tails(c, top, mine if mine_bytes is not False else d / "no-such-status.json",
+                          signers or owner, ident=ident, **kw)
+    return rc == code and needle in out and causes_of(c) == [key] and c.snapshot() == before, out
+
+
+def case_tails_stranger_signature(d):
+    return tails_refused(d, 3, "is not the owner's signature", sign={"key": W.stranger})
+
+
+def case_tails_other_namespace(d):
+    return tails_refused(d, 3, "is not the owner's signature", sign={"namespace": "kozane-bundle"})
+
+
+def case_tails_not_the_monitors_status(d):
+    return tails_refused(d, 3, "is not the status this monitor signed", mine_bytes=lambda b: b.replace(b"{", b"{ ", 1))
+
+
+def case_tails_no_status_in_the_outbox(d):
+    return tails_refused(d, 3, "signed no status at", mine_bytes=False)
+
+
+def case_tails_id_off_the_time(d):
+    return tails_refused(d, 3, "its time is", ident=str(NOW + 1))
+
+
+def case_tails_signers_unreadable(d):
+    return tails_refused(d, 2, "waiting", signers=d / "no-such-signers")
+
+
+def case_tails_keygen_killed(d):
+    fake = d / "fake-bin"
+    fake.mkdir()
+    (fake / "ssh-keygen").write_text("#!/bin/sh\nkill -9 $$\n")
+    (fake / "ssh-keygen").chmod(0o755)
+    env = {**os.environ, "PATH": f"{fake}:{os.environ['PATH']}"}
+    c, key, mine, signers = tails_case(d)
+    top = status_sig(d, mine.read_bytes())
+    before = c.snapshot()
+    rc, out = clear_tails(c, top, mine, signers, env=env)
+    return rc == 2 and "ended by signal" in out and c.snapshot() == before, out
+
+
+def case_tails_without_ingest(d):
+    c, key, mine, signers = tails_case(d)
+    top = status_sig(d, mine.read_bytes())
+    rc, out = c.monitor("clear-tails", top, "--monitor-status", mine, "--allowed-signers", signers)
+    return rc == 2 and "clear-tails goes with --ingest" in out and causes_of(c) == [key], out
+
+
+INGEST_CASES = [
+    ("ingest: release verify ended by a signal waits (2)", case_ingest_release_verify_killed_waits),
+    ("ingest deny: release verify's own refusal is definite (3)", case_ingest_release_verify_refusal_definite),
+    ("ingest: check-rebuild-proof ended by a signal waits (2)", case_ingest_rebuild_proof_killed_waits),
+    ("ingest deny: check-rebuild-proof's own refusal is definite (3)", case_ingest_rebuild_proof_refusal_definite),
+    ("ingest: a release at a verified commit with its seq is acked once; a second arrival is a no-op",
+     case_ingest_release_acked_once),
+    ("ingest: a release before its tag is verified waits (2), then is acked", case_ingest_release_waits_for_its_tag),
+    ("ingest deny (b): a release_seq other than its tag's is refused (3)", case_ingest_release_wrong_seq),
+    ("ingest deny (c): a second manifest at one commit is refused (3)", case_ingest_second_manifest_at_a_commit),
+    ("ingest deny (a): an older tag at a higher seq is refused (3)", case_ingest_older_tag_at_a_higher_seq),
+    ("ingest allow (d): an equal seq from a newer tag at another commit (rc.3, then the release)",
+     case_ingest_equal_seq_newer_tag),
+    ("ingest deny (a): an equal seq from a tag not newer, at another commit, is refused (3)",
+     case_ingest_equal_seq_tag_not_newer),
+    ("ingest: two tags on one commit use the newer one's release_seq", case_ingest_two_tags_on_one_commit),
+    ("ingest allow: seq 3 after the backfilled release 2 ack; the migrated ack does not block (a)",
+     case_ingest_after_backfilled_release_2),
+    ("ingest deny (d): seq 1 below the backfilled release 2 is refused (3)", case_ingest_seq_below_the_backfilled),
+    ("ingest: an ack without release_seq and no backfill waits (2)", case_ingest_waits_without_backfill),
+    ("ingest: release 2 arriving again is a no-op before (a)", case_ingest_release_2_again_is_a_no_op),
+    ("ingest: a verified-tags record not root's waits (2)", case_ingest_tags_record_not_roots),
+    ("ingest deny: a bad ack.sig is refused (3)", case_ingest_bad_ack_sig),
+    ("ingest: ssh-keygen ended by a signal during the ack check waits (2)", case_ingest_ack_keygen_killed_waits),
+    ("ingest deny: a release missing a file is refused (3)", case_ingest_release_missing_a_file),
+    ("ingest: a release file the monitor cannot read waits (2)", case_ingest_release_file_unreadable_waits),
+    ("ingest deny: a release stored under another ID than its manifest's sha256 (3)",
+     case_ingest_release_id_off_its_manifest),
+    ("ingest: busy (the lock held) waits (2)", case_ingest_busy_waits),
+    ("backfill-acks: a second run changes nothing", case_backfill_twice_changes_nothing),
+    ("backfill-acks: an ack already holding its release_seq is untouched", case_backfill_leaves_an_ack_holding_its_seq),
+    ("backfill-acks: the cleared log names the backfill", case_backfill_named_in_the_cleared_log),
+    ("bundle ingest allow: v+1 with the owner's bundle.sig re-points the ledger", case_bundle_next_version_accepted),
+    ("bundle ingest: the current version again is a no-op", case_bundle_equal_is_a_no_op),
+    ("bundle ingest deny: no bundle.sig (3)", case_bundle_without_sig),
+    ("bundle ingest deny: bundle.sig by another key (3)", case_bundle_sig_by_another_key),
+    ("bundle ingest deny: bundle.sig over another fleet (3)", case_bundle_sig_over_another_fleet),
+    ("bundle ingest deny: bundle.sig over another message (3)", case_bundle_sig_over_another_message),
+    ("bundle ingest deny: a skipped version (3)", case_bundle_skipped_version),
+    ("bundle ingest deny: a forked ledger under a valid sig (3)", case_bundle_forked_ledger),
+    ("bundle ingest deny: a changed prefix under a valid sig (3)", case_bundle_changed_prefix),
+    ("bundle ingest: a ledger failing verify is refused, the old copy kept", case_bundle_failing_verify_keeps_the_old_copy),
+    ("bundle ingest deny: a bundle stored under another version (3)", case_bundle_id_off_its_version),
+    ("bundle ingest: a kill between extract and re-point leaves the old copy in use; the next run re-points",
+     case_bundle_kill_before_the_repoint),
+    ("bundle ingest: allowed_signers unreadable waits (2)", case_bundle_signers_unreadable_waits),
+    ("bundle ingest: ssh-keygen ended by a signal waits (2)", case_bundle_keygen_killed_waits),
+    ("bundle ingest: a bundle leaf seen first by run is cleared by the ingest",
+     case_bundle_leaf_seen_first_is_cleared_by_the_ingest),
+    ("ledger (custodian): a leaf the new copy accounts is cleared", case_custodian_ledger_clears_the_leaf_it_accounts),
+    ("ingest: an attestation of an acked release is counted (0)", case_ingest_attestation_counted),
+    ("ingest: an attestation before its release is acked waits (2)", case_ingest_attestation_before_its_release_waits),
+    ("ingest deny: a malformed attestation (3)", case_ingest_attestation_malformed),
+    ("ingest: a recorded mismatch exits 1 (ingested)", case_ingest_attestation_mismatch_recorded),
+    ("ingest deny: an attestation stored under another ID (3)", case_ingest_attestation_id_off_its_manifest),
+    ("ingest deny: an attestation by no enrolled rebuilder (3)", case_ingest_attestation_unenrolled_signer),
+    ("clear-tails allow: the owner's signed status clears the unverified-tail it lists (H2)",
+     case_tails_cleared_by_the_owners_status),
+    ("clear-tails allow: a second ingest of the same status changes nothing", case_tails_second_ingest_no_op),
+    ("clear-tails deny: a status signed before the restart lists no tail; the later cause stands",
+     case_tails_not_listed_stand),
+    ("clear-tails deny: a listed cause raised after the status's time stands", case_tails_raised_after_the_status_stand),
+    ("clear-tails deny: a status signed by another key (3)", case_tails_stranger_signature),
+    ("clear-tails deny: a status signed under another namespace (3)", case_tails_other_namespace),
+    ("clear-tails deny: a status not byte-equal to the monitor's own (3)", case_tails_not_the_monitors_status),
+    ("clear-tails deny: no status of that time in the monitor's outbox (3)", case_tails_no_status_in_the_outbox),
+    ("clear-tails deny: an ID other than the status's time (3)", case_tails_id_off_the_time),
+    ("clear-tails wait: allowed_signers unreadable (2)", case_tails_signers_unreadable),
+    ("clear-tails wait: ssh-keygen ended by a signal (2)", case_tails_keygen_killed),
+    ("clear-tails deny: without --ingest", case_tails_without_ingest),
+]
+
+
 CASES = [
     # First: a cause added to a run with no gateway fails every such case, this one by name (T207).
     ("a whole zero-item result: no cause (T121)", case_spool_child_zero_items),
@@ -5177,7 +6008,13 @@ CASES = [
     ("a tool past its timeout is not examinable", case_tool_timeout_is_unexaminable),
     ("a tool within its timeout returns its output", case_tool_within_its_timeout),
     ("a log served over HTTP is examined", case_log_over_http),
-    ("an HTTP body cut short is not examinable", case_log_body_cut_short_over_http),
+    ("an HTTP body cut short is not examinable, and not asked again", case_log_body_cut_short_over_http),
+    ("a log that drops connections is asked again (C9)", case_log_dropped_connections_asked_again),
+    ("a log dropping every connection is asked FETCH_TRIES times, then a cause",
+     case_log_dropping_every_connection_is_a_cause),
+    ("a recovered retry logs exactly one retried line (C1)", case_recovered_retry_logs_one_line),
+    ("a first-try success logs no retried line (C1)", case_first_try_success_logs_no_retried_line),
+    ("a file:// log is not asked again", case_file_log_not_asked_again),
     ("a log answering past ACCOUNT_DEADLINE stops the log side, not the spool", case_log_side_past_its_deadline),
     ("an entry under a retired release submitter key is a finding", case_retired_release_key_watched),
     ("an unwatched entry beside a retired release key is not", case_unwatched_key_beside_a_retired_release_key),
@@ -5547,6 +6384,7 @@ CASES = [
     ("waiting is absent at exactly WAIT (TB12-3)", case_waiting_at_exactly_wait),
     ("reanchor takes a --to of exactly the read position (TR12-7)", case_reanchor_at_exactly_the_read_position),
 ]
+CASES += INGEST_CASES
 
 
 def main() -> int:

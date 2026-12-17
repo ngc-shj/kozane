@@ -19,6 +19,7 @@ preflight has passed):
   rehearse-deploy loopback    --log LOG    leg 5: the monitor host's accounts, sshd and units, deny probes
   rehearse-deploy ship        --log LOG    leg 4: install-ship's unit over the loopback
   rehearse-deploy ticks       --log LOG    leg 7: the tick's notifications
+  rehearse-deploy drivers     --log LOG    ops automation C15: the drivers over the exchange and the link
   rehearse-deploy reprovision --log LOG
   rehearse-deploy seams0      --log LOG
   rehearse-deploy teardown    --log LOG
@@ -110,17 +111,34 @@ the journal's). Root writes nothing under an account's directory and
 reads that account's files only as data (S1). The accounts and units are manifest
 items.
 
+The drivers (ops automation plan C15): `drivers` installs the exchange
+under the prefix (kozane-rehearsal-xchg, a 64 MiB loop image mounted by
+kozane-rehearsal-exchange-fs.service, its own sshd on 127.0.0.1:51824) and
+the monitor link (monitorhost install-link --prefix, behind the loopback's
+hop), puts X's pkg-public and inputs as gx10-node, and runs keyhost-ops
+release, rebuild-ops run, host-setup link-ship and the tick over real ssh:
+a dropped connection per carrier (a forwarder that cuts the first
+connection), a kill at each driver step boundary and inside the exchange's
+rename, a clean second run, a full spool and a corrupted release. The
+drivers' key operations stand in (copies of what legs 1-3 made with the
+real tools); their client is given the rehearsal's account and port. It
+writes c15-<run>.txt for the normal run and each named mutant run
+(C15_MUTANTS, applied to a copy of tools/ under the prefix, never to this
+tree); teardown writes c15-teardown.txt. Copy those eight files to
+tests/rehearsal/c15/<run>.txt: test_rehearse_deploy judges them, and
+tools/check-selftest refuses them once a driver file or this tool changes.
+
 The production tools serve every step they can: keyhost (with the test
-seams the test log needs), nodehost config, package and retire-package,
-host-setup install-node, manufacture-tpm, upgrade and write-slot under
---prefix, and the real `nodehost package` and `keyhost release` in the
-SEAMS=0 leg. The rehearsal-only paths, each because a production tool
-refuses the test log by design: provisioning (host-setup provision takes
-only the shipped policy build), the seams package (nodehost package with
-the test trust policy and the pinned seams policy build swapped into its
-module), the seams release (release.py make --release-bin) and N's
-install under the prefix (install-release has no prefix), run as its own
-transient unit.
+seams the test log needs), nodehost config, package, rebuild-inputs and
+retire-package, host-setup install-node, manufacture-tpm, upgrade and
+write-slot under --prefix, and the real `nodehost package` and `keyhost
+release` in the SEAMS=0 leg. The rehearsal-only paths, each because a
+production tool refuses the test log by design: provisioning (host-setup
+provision takes only the shipped policy build), the seams package
+(nodehost package with the test trust policy and the pinned seams policy
+build swapped into its module), the seams release (release.py make
+--release-bin) and N's install under the prefix (install-release has no
+prefix), run as its own transient unit.
 
 The builds (keys, nodehost, images) run in the dev image as root over this
 tree, as `host-setup build` does. They leave the shipped policy build
@@ -142,6 +160,7 @@ import socket
 import stat
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
@@ -149,6 +168,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import hostspec as H  # noqa: E402
 import safecopy  # noqa: E402
+import xfer  # noqa: E402
 
 
 def load(name: str, tree: pathlib.Path = ROOT):
@@ -162,6 +182,7 @@ def load(name: str, tree: pathlib.Path = ROOT):
 
 HS = load("host-setup")
 MH = load("monitorhost")
+VT = load("verify-tag")
 Refused = HS.Refused
 
 HOST_SETUP = ROOT / "tools/host-setup"
@@ -258,14 +279,14 @@ CLIENT_STATE = H.CLIENT_STATE
 # Which host each phase runs on; `prepare` makes the log.
 PHASES = {"prepare": "gateway", "gateway": "gateway", "upgrade": "gateway", "fence": "gateway",
           "below-floor": "gateway", "rebuild": "gateway", "migrate": "gateway", "loopback": "gateway",
-          "ship": "gateway", "ticks": "gateway", "reprovision": "gateway", "seams0": "gateway",
+          "ship": "gateway", "ticks": "gateway", "drivers": "gateway", "reprovision": "gateway", "seams0": "gateway",
           "teardown": "gateway", "finish": "gateway"}
 FRESH = ("prepare",)
 # The order the phases pass in, each once: a phase run again, or before the
 # one it follows, would meet what it set aside or miss what it reads.
 # teardown runs whenever a phase failed; finish reads its verdict.
 ORDER = ("prepare", "gateway", "upgrade", "fence", "below-floor", "rebuild", "migrate", "loopback", "ship", "ticks",
-         "reprovision", "seams0", "teardown", "finish")
+         "drivers", "reprovision", "seams0", "teardown", "finish")
 # What every later phase reads from the log, each root's alone; results.txt
 # too once a check has run.
 LOG_FILES = {"gateway": ("state.json", "manifest", "inventory-before.json")}
@@ -471,13 +492,25 @@ UPGRADE_LINES = ("host-setup: --prefix {prefix}: the gate passed (the seams laun
                  "host-setup: started " + H.REHEARSAL_VM_UNIT + " on the prefix's launcher")
 
 
-def assert_upgrade(text: str, rc: int, prefix: str):
+BEFORE_LINE = re.compile(r"host-setup: the boot before this upgrade: (\S+) \(the last checkpoint in .*\)")
+
+
+def assert_upgrade(text: str, rc: int, prefix: str, boot: str):
     """D11 under the prefix: exit 0, the gate passed first, the seams
     launcher installed, and the rehearsal's transient unit started again
-    (F102), in that order."""
+    (F102), in that order; the boot read before the restart is the one
+    N's status (exports/n.json) last accepted, `boot`, read from the
+    console's last checkpoint (never `none`). N's checkpoint printed inside
+    another PD's line (the serial interleaves them; T5-5) is no line-start
+    checkpoint: host-setup reads another boot or `none` and this judge
+    fails, loudly; a false alarm to rerun, never a false pass."""
     if rc != 0:
         raise Failed(f"host-setup upgrade exited {rc}: {text.strip()[-300:]!r}")
     lines = text.splitlines()
+    read = [m[1] for line in lines if (m := BEFORE_LINE.fullmatch(line))]
+    if read != [boot]:
+        raise Failed(f"host-setup upgrade read the boot before it as {read}, not {boot}, the one N's status last "
+                     "accepted")
     at = []
     for want in (w.format(prefix=prefix) for w in UPGRADE_LINES):
         if want not in lines:
@@ -1037,6 +1070,286 @@ def rehearsal_ok_commit(text: str) -> str:
     if len(hits) != 1 or not HEX40.fullmatch(hits[0]):
         raise Failed(f"the log holds {len(hits)} REHEARSAL-OK lines ({hits[:3]}), not one naming a commit")
     return hits[0]
+
+
+# ---------------------------------------------------------------- C15: the drivers on the loopback (judges)
+#
+# The drivers phase writes one transcript per run: `normal`, every verdict
+# from the drivers as they are, and one named mutant run per verdict,
+# whose transcript that verdict's judge must refuse (ops automation plan
+# C15). Each transcript names the digest of C15_SOURCES it was recorded
+# over; tools/check-selftest refuses a recorded transcript whose digest is
+# not the tree's (a driver changed: record both again). Lines:
+#
+#   c15 v1
+#   run <name>
+#   source <sha256 over C15_SOURCES>
+#   commit <the tree's>
+#   drop <carrier> dropped=<n> exit=<n> retried=<n> delivered=yes|no
+#   kill <driver> <boundary> killed=yes|no exit=<n> rerun=<n> ids=equal|differ|missing leaves=<n>
+#   rename killed=yes|no exit=<n> debris=<n> rerun=<n> debris_after=<n> stored=yes|no
+#   second <driver> exit=<n> rerun=<n> spool=same|changed records=same|changed
+#   full exit=<n> enospc=yes|no spool=same|changed
+#   corrupt put=<exit> ship=<exit> verdict=<n> rejected=<n> alerted=yes|no
+#   left mounts=<n> loops=<n> accounts=<n> dropins=<n> key_lines=<n>     (teardown's)
+
+# Every file of tools/ the listed ones import, load or run, transitively:
+# test_check_selftest walks them and fails on one missing here.
+C15_SOURCES = ("tools/rehearse-deploy", "tools/audit-verify", "tools/capture-ship", "tools/ct-shape",
+               "tools/ct_record.py", "tools/exchange", "tools/gateway-ops", "tools/handoff.py", "tools/host-check", "tools/host-setup",
+               "tools/hostspec.py", "tools/keyhost", "tools/keyhost-docker", "tools/keyhost-ops", "tools/measure.py",
+               "tools/monitorhost", "tools/nodehost", "tools/nodehost-docker", "tools/oplock.py", "tools/package",
+               "tools/pin.py", "tools/preflight", "tools/provision", "tools/provision-record-keys", "tools/rebuild",
+               "tools/rebuild-ops", "tools/rebuild_attestation.py", "tools/release.py", "tools/safecopy.py",
+               "tools/sigsum-monitor", "tools/sigsum-submit", "tools/sigsum-testlog", "tools/timer-scan",
+               "tools/verify-tag", "tools/waivers.py", "tools/xfer.py")
+# The boundary of that digest: the directories of tools/ the sources name
+# are compiled tools' crates (built by make from them and crates/, each
+# pinned by its own suite in make check), outside it; a change to one does
+# not stale the transcripts. test_check_selftest refuses a directory the
+# walk finds that is not listed here.
+C15_OUTSIDE = ("tools/ct-harness/", "tools/laws/", "tools/mksecrets/", "tools/policy/", "tools/release/")
+# The runs, each with the verdict its mutant must fail (the normal run's,
+# every one), and where the recorded transcripts are kept: <run>.txt, and
+# teardown.txt from the teardown of the rehearsal that recorded them.
+C15_RUNS = {"normal": None, "no-retry": "drop", "no-skip-kill": "kill", "no-debris": "rename",
+            "no-skip-second": "second", "no-unwind": "full", "no-alert": "corrupt"}
+# A literal: tools/check-selftest reads it, C15_SOURCES and C15_RECORDED from this source.
+C15_FILES = ("normal", "no-retry", "no-skip-kill", "no-debris", "no-skip-second", "no-unwind", "no-alert", "teardown")
+assert C15_FILES == (*C15_RUNS, "teardown")
+C15_RECORDED = "tests/rehearsal/c15"
+C15_VERDICTS = ("drop", "kill", "rename", "second", "full", "corrupt")
+C15_CARRIERS = ("exchange", "link")
+C15_DRIVERS = ("keyhost-ops", "rebuild-ops", "link-ship")
+# Each driver's step boundaries: the line after which the killed run dies
+# (SIGKILL, its own), in the driver's own source.
+C15_KILLS = {
+    ("keyhost-ops", "fetched"): ("tools/keyhost-ops", '        pkg = self.fetch("pkg-public", commit, top / "pkg")\n'),
+    ("keyhost-ops", "made"): ("tools/keyhost-ops", '            mark(top / f"{made.name}.done")\n'),
+    ("keyhost-ops", "logged"): ("tools/keyhost-ops", '            mark(top / f"{logged.name}.done")\n'),
+    ("rebuild-ops", "built"): ("tools/rebuild-ops", '            mark(top / f"{build.name}.done")\n'),
+    ("rebuild-ops", "submitted"): ("tools/rebuild-ops", "            os.rename(part, proof)\n"),
+    ("rebuild-ops", "packed"): ("tools/rebuild-ops", "            os.rename(part, put)\n"),
+    ("rebuild-ops", "put"): ("tools/rebuild-ops",
+                             '        print(f"rebuild-ops: put attestation/{rid}: '
+                             "{self.client.put('attestation', rid, put)}\")\n"),
+    ("link-ship", "pushed"): ("tools/host-setup", '            print(f"host-setup: link-ship: put {kind} {ident}: '
+                                                  '{answer}")\n'),
+    ("link-ship", "acked"): ("tools/host-setup", "            write_acked(host, acked)\n"),
+}
+# The kill inside the exchange's rename: before it, the tree unpacked and
+# its arrival counted.
+C15_RENAME = ("tools/xfer.py", "            os.rename(temp, ident, src_dir_fd=spool.fd, dst_dir_fd=fd)\n")
+C15_KILL = "os.kill(os.getpid(), 9)"
+# The named mutant runs: what each removes, in the tree that run's drivers,
+# exchange, link-ship and tick run from.
+C15_MUTANTS = {
+    "no-retry": ("tools/xfer.py", "                if attempt == TRIES:\n", "                if True:\n"),
+    "no-skip-kill": ("tools/rebuild-ops", "        if not put.is_dir():\n", "        if True:\n"),
+    "no-debris": ("tools/xfer.py", "            if name.startswith(TEMP):\n                remove_at(self.fd, name)\n",
+                  "            if name.startswith(TEMP):\n                pass\n"),
+    # All three of keyhost-ops' records of what is done forgotten: the put
+    # marker alone would be masked by the attempts' .done markers and by
+    # the high-water mark (set back to the owner's first `tag=-`: an absent
+    # mark refuses).
+    "no-skip-second": ("tools/keyhost-ops",
+                       '        todo = [c for c in offered if c in verified and not (self.work / "release" / c / "put").is_file()]\n',
+                       '        todo = [c for c in offered if c in verified]\n'
+                       '        for p in [p for c in todo for p in (self.work / "release" / c).glob("*.done")]:\n'
+                       '            p.unlink()\n'
+                       '        mark(self.work / "release" / "high-water", "tag=-\\n")\n'),
+    "no-unwind": ("tools/xfer.py", "        if made:\n            remove_at(parent_fd, dest)\n",
+                  "        if made:\n            pass\n"),
+    "no-alert": ("tools/monitorhost", '    if got["artifacts"] != prev["artifacts"]:\n', "    if False:\n"),
+}
+assert set(C15_MUTANTS) == {r for r in C15_RUNS if C15_RUNS[r]}
+
+
+def c15_source_digest(root: pathlib.Path = ROOT) -> str:
+    """One sha256 over C15_SOURCES' bytes (tools/check-selftest's twin,
+    pinned equal by its suite); a source that is not there counts as
+    `absent`."""
+    h = hashlib.sha256()
+    for rel in C15_SOURCES:
+        path = root / rel
+        h.update(f"{rel}\0{hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else 'absent'}\n".encode())
+    return h.hexdigest()
+
+
+def c15_edit(text: str, rel: str, old: str, new: str) -> str:
+    """`old`, which must occur once in `rel`'s text, replaced by `new`."""
+    if text.count(old) != 1:
+        raise Refused(f"rehearse-deploy: C15's anchor in {rel} occurs {text.count(old)} times: {old!r}")
+    return text.replace(old, new)
+
+
+def c15_killed_at(text: str, rel: str, anchor: str, before: bool = False) -> str:
+    """`rel`'s text with C15_KILL on its own line after `anchor` (or
+    before it), at the anchor's indentation."""
+    line = anchor[:len(anchor) - len(anchor.lstrip())] + C15_KILL + "\n"
+    return c15_edit(text, rel, anchor, line + anchor if before else anchor + line)
+
+
+def c15_parse(text: str) -> list:
+    """A transcript's lines as (verb, args, fields): words, then key=value
+    fields; any other shape, or a field given twice, is refused."""
+    out = []
+    for line in text.splitlines():
+        words = line.split(" ")
+        if not re.fullmatch(r"[a-z0-9]+", words[0]) or not all(words):
+            raise Failed(f"c15: line {line!r} is not `verb [args] [key=value ...]`")
+        args = []
+        while len(args) + 1 < len(words) and "=" not in words[len(args) + 1]:
+            args.append(words[len(args) + 1])
+        fields = {}
+        for w in words[1 + len(args):]:
+            k, eq, v = w.partition("=")
+            if not eq or not re.fullmatch(r"[a-z_]+", k) or k in fields:
+                raise Failed(f"c15: line {line!r}: field {w!r}")
+            fields[k] = v
+        out.append((words[0], tuple(args), fields))
+    return out
+
+
+def c15_header(lines: list) -> dict:
+    """The four head lines: the format, the run, the sources' digest and
+    the commit."""
+    head = [(v, a) for v, a, f in lines[:4] if not f]
+    if len(head) != 4 or head[0] != ("c15", ("v1",)) or head[1][0] != "run" or head[2][0] != "source" \
+            or head[3][0] != "commit" or any(len(a) != 1 for _, a in head[1:]):
+        raise Failed(f"c15: the transcript does not open with c15 v1, run, source and commit: {lines[:4]}")
+    run, source, commit = (a[0] for _, a in head[1:])
+    if run not in C15_FILES or not HEX64.fullmatch(source) or not HEX40.fullmatch(commit):
+        raise Failed(f"c15: run {run!r}, source {source!r} or commit {commit!r} is not one")
+    return {"run": run, "source": source, "commit": commit}
+
+
+def c15_rows(text: str, verb: str, fields: tuple) -> list:
+    """The transcript's `verb` lines, each with exactly `fields`."""
+    lines = c15_parse(text)
+    c15_header(lines)
+    rows = [(a, f) for v, a, f in lines[4:] if v == verb]
+    for a, f in rows:
+        if tuple(sorted(f)) != tuple(sorted(fields)):
+            raise Failed(f"c15: {verb} {' '.join(a)} has the fields {sorted(f)}, not {sorted(fields)}")
+    return rows
+
+
+def c15_count(value: str, what: str) -> int:
+    if not re.fullmatch(r"-?(0|[1-9][0-9]*)", value):
+        raise Failed(f"c15: {what} is {value!r}, not a number")
+    return int(value)
+
+
+def c15_one_each(rows: list, keys: list, verb: str) -> dict:
+    """{key: fields}, one row per key and no other."""
+    got = [a for a, _ in rows]
+    if sorted(got) != sorted(keys):
+        raise Failed(f"c15: {verb} lines for {sorted(' '.join(a) for a in got)}, not one each for "
+                     f"{sorted(' '.join(k) for k in keys)}")
+    return dict(rows)
+
+
+def assert_c15_drop(text: str):
+    """A dropped connection per carrier: cut, retried, delivered (N2)."""
+    rows = c15_one_each(c15_rows(text, "drop", ("dropped", "exit", "retried", "delivered")),
+                        [(c,) for c in C15_CARRIERS], "drop")
+    for (carrier,), f in sorted(rows.items()):
+        if c15_count(f["dropped"], "dropped") < 1:
+            raise Failed(f"c15: drop {carrier}: no connection was cut")
+        if f["exit"] != "0" or f["delivered"] != "yes":
+            raise Failed(f"c15: drop {carrier}: exit {f['exit']}, delivered {f['delivered']}: a dropped connection "
+                         "was not carried through")
+        if c15_count(f["retried"], "retried") != 1:
+            raise Failed(f"c15: drop {carrier}: {f['retried']} retried lines, not the one recovery")
+
+
+def assert_c15_kill(text: str):
+    """A kill at each driver step boundary, finished by the next run (N1):
+    the put trees' ID-bearing part equal an uninterrupted run's, at most one
+    extra leaf."""
+    rows = c15_one_each(c15_rows(text, "kill", ("killed", "exit", "rerun", "ids", "leaves")), list(C15_KILLS), "kill")
+    for (driver, step), f in sorted(rows.items()):
+        if f["killed"] != "yes":
+            raise Failed(f"c15: kill {driver} {step}: the run was not killed there (exit {f['exit']})")
+        if f["rerun"] != "0" or f["ids"] != "equal":
+            raise Failed(f"c15: kill {driver} {step}: the next run exited {f['rerun']} with ids {f['ids']}: not "
+                         "finished")
+        if c15_count(f["leaves"], "leaves") > 1:
+            raise Failed(f"c15: kill {driver} {step}: {f['leaves']} extra leaves; a killed log step may add one")
+
+
+def assert_c15_rename(text: str):
+    """A kill inside the exchange's rename: debris left, removed by the next
+    request, the put stored."""
+    rows = c15_rows(text, "rename", ("killed", "exit", "debris", "rerun", "debris_after", "stored"))
+    if len(rows) != 1:
+        raise Failed(f"c15: {len(rows)} rename lines, not one")
+    f = rows[0][1]
+    if f["killed"] != "yes" or c15_count(f["debris"], "debris") < 1:
+        raise Failed(f"c15: rename: the put was not killed inside the rename (killed {f['killed']}, "
+                     f"{f['debris']} temporary trees)")
+    if f["rerun"] != "0" or f["debris_after"] != "0" or f["stored"] != "yes":
+        raise Failed(f"c15: rename: the next put exited {f['rerun']}, left {f['debris_after']} temporary trees, "
+                     f"stored {f['stored']}")
+
+
+def assert_c15_second(text: str):
+    """A clean second run of every driver changes neither the spool nor its
+    records."""
+    rows = c15_one_each(c15_rows(text, "second", ("exit", "rerun", "spool", "records")),
+                        [(d,) for d in C15_DRIVERS], "second")
+    for (driver,), f in sorted(rows.items()):
+        if f["exit"] != "0" or f["rerun"] != "0":
+            raise Failed(f"c15: second {driver}: the runs exited {f['exit']} and {f['rerun']}")
+        if f["spool"] != "same" or f["records"] != "same":
+            raise Failed(f"c15: second {driver}: the second run changed the spool ({f['spool']}) or the records "
+                         f"({f['records']})")
+
+
+def assert_c15_full(text: str):
+    """A full exchange: the put refused by the filesystem's own error, the
+    spool as it was."""
+    rows = c15_rows(text, "full", ("exit", "enospc", "spool"))
+    if len(rows) != 1:
+        raise Failed(f"c15: {len(rows)} full lines, not one")
+    f = rows[0][1]
+    if f["exit"] in ("0", "") or f["enospc"] != "yes":
+        raise Failed(f"c15: full: the put exited {f['exit']} (no space said: {f['enospc']}); not refused by a full "
+                     "filesystem")
+    if f["spool"] != "same":
+        raise Failed("c15: full: the refused put changed the spool")
+
+
+def assert_c15_corrupt(text: str):
+    """A corrupted artifact carried to the monitor: refused for good, kept
+    in rejected/, alerted."""
+    rows = c15_rows(text, "corrupt", ("put", "ship", "verdict", "rejected", "alerted"))
+    if len(rows) != 1:
+        raise Failed(f"c15: {len(rows)} corrupt lines, not one")
+    f = rows[0][1]
+    if f["put"] != "0":
+        raise Failed(f"c15: corrupt: the exchange did not take it (exit {f['put']}); the monitor never saw it")
+    if f["verdict"] != "3" or c15_count(f["rejected"], "rejected") < 1:
+        raise Failed(f"c15: corrupt: the ingest's verdict {f['verdict']} with {f['rejected']} rejected, not refused")
+    if f["alerted"] != "yes":
+        raise Failed("c15: corrupt: refused without an artifact-refused alert")
+
+
+def assert_c15_left(text: str):
+    """The teardown, also after a failed phase: no mount, loop device,
+    account, sshd drop-in or key line of the rehearsal's left."""
+    rows = c15_rows(text, "left", ("mounts", "loops", "accounts", "dropins", "key_lines"))
+    if len(rows) != 1:
+        raise Failed(f"c15: {len(rows)} left lines, not one")
+    left = {k: v for k, v in rows[0][1].items() if c15_count(v, k) != 0}
+    if left:
+        raise Failed(f"c15: the teardown left {', '.join(f'{k}={v}' for k, v in sorted(left.items()))}")
+
+
+C15_JUDGES = {"drop": assert_c15_drop, "kill": assert_c15_kill, "rename": assert_c15_rename,
+              "second": assert_c15_second, "full": assert_c15_full, "corrupt": assert_c15_corrupt}
+assert tuple(C15_JUDGES) == C15_VERDICTS
 
 
 # ---------------------------------------------------------------- the C9 evidence block (T26)
@@ -1825,10 +2138,18 @@ def pin_refusal(run: Run) -> str:
 # ---------------------------------------------------------------- the test signer and the prefix's trust files (T51)
 
 
+def signer_namespaces() -> list:
+    """What the tools verify the owner's signatures under, the doc's
+    allowed_signers line's twin (test_deploy_doc derives it the same way):
+    verify-tag's `verify(...)` namespaces, the evidence's and the bundle's."""
+    found = re.findall(r'\bverify\("([a-z0-9-]+)"', (ROOT / "tools/verify-tag").read_text())
+    return sorted({*found, H.EVIDENCE_NAMESPACE, load("sigsum-monitor").BUNDLE_NAMESPACE})
+
+
 def install_trust(run: Run):
     """The test signer, a throwaway Ed25519 key in the work directory, as
-    the prefix's allowed_signers for the owner's principal under
-    kozane-evidence, and the prefix's ship.conf naming this gateway: both
+    the prefix's allowed_signers for the owner's principal under every
+    namespace the tools verify the owner under, and the prefix's ship.conf naming this gateway: both
     root's, where retire-package's and write-slot's prefix gate reads them
     in place of /etc/kozane's (D11, D13). The shipper's state directory
     too, for feed()."""
@@ -1837,7 +2158,7 @@ def install_trust(run: Run):
     key = work / "signer/id"
     run.host.change(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "kozane-rehearsal-signer", "-f", key])
     kind, blob = key.with_name("id.pub").read_text().split()[:2]
-    line = f'{H.EVIDENCE_PRINCIPAL} namespaces="{H.EVIDENCE_NAMESPACE}" {kind} {blob}\n'
+    line = f'{H.EVIDENCE_PRINCIPAL} namespaces="{",".join(signer_namespaces())}" {kind} {blob}\n'
     run.host.write(pp(run, H.ALLOWED_SIGNERS), line.encode(), 0o644, new=True)
     conf = "".join(f"{k}={SHIP_CONF[k]}\n" for k in H.SHIP_CONF_KEYS)
     run.host.write(pp(run, H.SHIP_CONF), conf.encode(), 0o600, new=True)
@@ -2114,8 +2435,12 @@ class Probe:
         if LEGS_MON_ID in ids:
             return f"monitorhost's accounts take the id {LEGS_MON_ID}, which is {LEGS_MON}'s"
         ids.add(LEGS_MON_ID)
+        # The drivers' exchange and link accounts (C15).
+        ids |= {XCHG_ID, LINK_ID}
         for table in ("/etc/passwd", "/etc/group"):
             for name, f in mh.table(table).items():
+                if name in (XCHG_USER_R, MH.REHEARSAL_LINK):
+                    return f"{table} holds {name}, left by an earlier rehearsal; tear that down first"
                 if name == LEGS_MON:
                     return f"{table} holds {LEGS_MON}, left by an earlier rehearsal; tear that down first"
                 if int(f[2]) in ids and name not in MH.REHEARSAL_GROUPS:
@@ -2227,12 +2552,14 @@ def prerequisite_problems(p: Probe, prefix: str) -> list:
             except ValueError as e:
                 out.append(f"{H.SWTPM_APPARMOR_LOCAL} holds a rule this check cannot read: {e}")
     out += [f"127.0.0.1:{port} is taken; the loopback's {what} listens there"
-            for port, what in ((LOOP_PORT, "sshd"), (STUB_PORT, "notification stub")) if not p.port_free(port)]
+            for port, what in ((LOOP_PORT, "sshd"), (STUB_PORT, "notification stub"), (XCHG_PORT, "exchange's sshd"),
+                               (DROP_PORT, "dropped-connection forwarder")) if not p.port_free(port)]
     why = p.accounts(prefix)
     if why:
         out.append(why)
     out += [f"{unit} is active, left by an earlier rehearsal; tear that down first"
-            for unit in (VM_UNIT, SWTPM_UNIT, STUB_UNIT, HS.REHEARSAL_SHIP_SERVICE, *MH.REHEARSAL_UNITS)
+            for unit in (VM_UNIT, SWTPM_UNIT, STUB_UNIT, HS.REHEARSAL_SHIP_SERVICE, *MH.REHEARSAL_UNITS, XCHG_FS_UNIT,
+                         XCHG_SSHD_UNIT, MH.REHEARSAL_LINK_FS_UNIT)
             if p.unit_active(unit)]
     out += [f"{name}:{port} cannot be reached; the rebuild phase's fetch container needs it"
             for name, port in PREREQ_NET if not p.reachable(name, port)]
@@ -2579,6 +2906,15 @@ def retire(run: Run, check: str, export_name: str, needle: str):
               tree_digest(*old) == before)
 
 
+def upgrade_argv(h: pathlib.Path, node: pathlib.Path, sums: pathlib.Path, status_before: str, status_boot: str,
+                 prefix: str, commit: str) -> list:
+    """leg 1's host-setup upgrade: the arguments gateway-ops passes, and the
+    prefix."""
+    return ["upgrade", h / "release", "--package", node / "pkg", "--expect-release-pub-sha256", sums,
+            "--status-boot", status_boot,
+            "--status-before", status_before, "--prefix", prefix, "--expect-commit", commit]
+
+
 def cmd_upgrade(a):
     run = Run(a, a.cmd)
     refuse_production_active(run)
@@ -2594,10 +2930,17 @@ def cmd_upgrade(a):
     pub = h / "release/release-pub"
     sums = work / "release-pub.sha256"
     sums.write_text("".join(f"{sha256_of(pub / n)}  {n}\n" for n in sorted(H.RELEASE_KEY_FILES)))
+    # C11's marker: host-setup reads N's boot from the prefix's console
+    # right before its restart, N's status (the newest signed) its
+    # status_before; retire-at-3 then needs a later status showing another
+    # boot (N+1's) last accepted.
+    n = json.loads((work / "exports/n.json").read_text())
+    boot = n["gateways"][NODE]["last_accepted"]["boot"]
     since = console_size(run)
-    r = tool(HOST_SETUP, "upgrade", h / "release", "--package", node / "pkg", "--expect-release-pub-sha256", sums,
-             "--prefix", prefix, "--expect-commit", commit, *run.seam_args(), capture=True, check=False)
-    run.judge("upgrade", assert_upgrade, run.transcript("upgrade.txt", r.stdout + r.stderr), r.returncode, prefix)
+    r = tool(HOST_SETUP, *upgrade_argv(h, node, sums, str(n["time"]), boot, prefix, commit), *run.seam_args(),
+             capture=True, check=False)
+    run.judge("upgrade", assert_upgrade, run.transcript("upgrade.txt", r.stdout + r.stderr), r.returncode, prefix,
+              boot)
     wait_console(run, "console-n1", X_SEQ, "0", "A", since)
     run.judge("generations", assert_generations, run.transcript("generations.txt", generations(run)))
     monitor_step(run, "ack", h / "release/release", h / "release/ack.sig")
@@ -2790,20 +3133,8 @@ def rebuilder_submitter(work: pathlib.Path) -> pathlib.Path:
     return work / f"{REBUILDER_SUBMITTER}.pub"
 
 
-def rebuild_inputs(node: pathlib.Path, dest: pathlib.Path):
-    """D15 for the build container: image.toml with the node directory's
-    files named beside it, and those files alone; nothing else of the node
-    directory (its secrets) goes."""
-    text = (node / "image.toml").read_text().replace(f'"{node}/', '"')
-    dest.mkdir()
-    (dest / "image.toml").write_text(text)
-    for name in dict.fromkeys(re.findall(r'= "([A-Za-z0-9._-]+)"', text)):
-        if (node / name).is_file() and not (node / name).is_symlink():
-            shutil.copyfile(node / name, dest / name)
-
-
 def key_fingerprint(pub: pathlib.Path) -> str:
-    return HS.ssh_fingerprint(base64.b64decode(pub.read_text().split()[1]))
+    return H.ssh_fingerprint(base64.b64decode(pub.read_text().split()[1]))
 
 
 def rebuilder_key(keys: pathlib.Path):
@@ -2836,7 +3167,10 @@ def cmd_rebuild(a):
     for name in load("rebuild").RELEASE_FILES:
         shutil.copyfile(h / "release/release" / name, rb / "release" / name)
     shutil.copytree(h / "release/release-pub", rb / "release-pub")
-    rebuild_inputs(node / "node", rb / "inputs")
+    # D15's inputs by nodehost rebuild-inputs itself, in the dev image as the
+    # node directory's owner (root there, as every dev step).
+    dev(run, "rebuild-inputs", {})
+    shutil.copytree(work / "rebuild-inputs", rb / "inputs")
     rebuilder_key(rb / "keys")
     sh(["git", "clone", "--quiet", "--no-hardlinks", ROOT, rb / "x"])
     sh(["chown", "-R", "-h", f"{ids[0]}:{ids[1]}", rb])
@@ -3676,7 +4010,775 @@ def cmd_ticks(a):
                      tick_result=host.unit_value(MH.REHEARSAL_TICK_UNIT, "Result"))
     run.judge("tick-onfailure", assert_onfailure, run.transcript("tick-onfailure.txt", text))
     run.passed()
-    print(f"rehearse-deploy: the ticks notified. Next: sudo tools/rehearse-deploy reprovision --log {run.log}")
+    print(f"rehearse-deploy: the ticks notified. Next: sudo tools/rehearse-deploy drivers --log {run.log}")
+
+
+# ---------------------------------------------------------------- gx10: drivers (C15)
+#
+# The exchange under the prefix (an account, a loop-image filesystem
+# mounted by a unit of the rehearsal's, its own sshd on the loopback, the
+# key lines `exchange serve PEER --root <prefix>`), the monitor link
+# (monitorhost install-link --prefix, on the loopback sshd behind the
+# island's hop) and the drivers over both: keyhost-ops release and
+# rebuild-ops run as the invoking user (z1mn's and mrx33's account
+# stand in), host-setup link-ship and the tick as root and the loopback's
+# monitor. Every byte on the wire is real ssh into a real forced command;
+# the drivers' own code runs, from the run's tree, with its client given
+# the rehearsal's account and port and its key operations (keyhost-docker,
+# rebuild, sigsum-submit) standing in by copying what legs 1-3 made with the
+# real tools (their real-path proof). Each run's tree is this tree's tools/
+# (normal) or a copy with the run's mutant; a kill is the run's tree with
+# C15_KILL at a boundary.
+
+XCHG_USER_R, XCHG_ID = "kozane-rehearsal-xchg", LOOP_UID_BASE + 6
+LINK_ID = LOOP_UID_BASE + 7
+assert H.REHEARSAL_ACCOUNT.fullmatch(XCHG_USER_R) and HS.REHEARSAL_XCHG_USER == XCHG_USER_R
+assert HS.REHEARSAL_LINK_USER == MH.REHEARSAL_LINK
+XCHG_PORT, DROP_PORT = 51824, 51825
+XCHG_FS_MIB = 64
+XCHG_FS_UNIT, XCHG_SSHD_UNIT = "kozane-rehearsal-exchange-fs.service", "kozane-rehearsal-xchg-sshd.service"
+XCHG_SSHD_CONF, XCHG_HOST_KEY = "/etc/ssh/kozane-rehearsal-xchg.conf", "/etc/ssh/xchg_host_ed25519_key"
+C15_DIR = "/c15"
+C15_PEERS = xfer.PEERS
+# A name verify-tag orders (its TAG), below every real tag.
+C15_TAG = "v0.0.0-rc.0"
+# The drop-in that points the loopback's tick at a run's tree.
+TICK_DROPIN = f"{H.RUNTIME_UNIT_DIR}/{MH.REHEARSAL_TICK_UNIT}.d/c15.conf"
+C15_FILL = ".c15-fill"
+C15_FULL_BYTES = 4 << 20
+C15_RETRIED = re.compile(r"^xfer: retried ", re.M)
+ENOSPC = "No space left on device"
+
+
+class Dropper:
+    """127.0.0.1:`port` forwarded to 127.0.0.1:`target`, the first `drop`
+    connections closed as soon as they are accepted: C15's dropped
+    connection, before ssh's banner, which ssh reports as its own failure
+    (exit 255)."""
+
+    def __init__(self, port: int, target: int, drop: int = 1):
+        self.port, self.target, self.drop, self.dropped = port, target, drop, 0
+        self.threads = []
+
+    def __enter__(self):
+        self.sock = socket.socket()
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", self.port))
+        self.sock.listen(8)
+        t = threading.Thread(target=self.serve, daemon=True)
+        t.start()
+        self.threads.append(t)
+        return self
+
+    def __exit__(self, *exc):
+        self.sock.close()
+
+    def serve(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            if self.dropped < self.drop:
+                self.dropped += 1
+                conn.close()
+                continue
+            try:
+                far = socket.create_connection(("127.0.0.1", self.target))
+            except OSError:
+                conn.close()
+                continue
+            for a, b in ((conn, far), (far, conn)):
+                threading.Thread(target=self.pump, args=(a, b), daemon=True).start()
+
+    @staticmethod
+    def pump(src, dst):
+        try:
+            while data := src.recv(1 << 16):
+                dst.sendall(data)
+        except OSError:
+            pass
+        finally:
+            for s, how in ((dst, socket.SHUT_WR), (src, socket.SHUT_RD)):
+                try:
+                    s.shutdown(how)
+                except OSError:
+                    pass
+
+
+RUNNER = r'''import argparse, importlib.machinery, importlib.util, json, pathlib, shutil, subprocess, sys
+p = json.loads(sys.argv[1])
+tools = pathlib.Path(p["tree"]) / "tools"
+sys.path.insert(0, str(tools))
+import xfer
+
+
+def load(name):
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), str(tools / name))
+    m = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(m)
+    return m
+
+
+def client():
+    return xfer.client("127.0.0.1", p["user"], p["known_hosts"], p["key"], port=p["port"])
+
+
+def after(args, flag):
+    return pathlib.Path(args[args.index(flag) + 1])
+
+
+src = {k: pathlib.Path(v) for k, v in p.get("src", {}).items()}
+
+
+def docker(argv, capture=False):
+    """keyhost-docker's stand-in: what legs 1-3's keyhost made."""
+    args = [str(a) for a in argv]
+    if args[1] == "release":
+        out = after(args, "--out")
+        out.mkdir(mode=0o700)
+        shutil.copytree(src["release_raw"], out / "release")
+    elif args[1] == "log-release":
+        shutil.copytree(src["logged"], after(args, "--out"))
+    elif args[1] != "release-pub-sums":
+        raise SystemExit(f"rehearse-deploy: the keyhost-docker stand-in has no {args[1]}")
+    return b""
+
+
+def tool(name, *args, checkout=None):
+    """rebuild-ops' tools, answering exit statuses: rebuild's and
+    sigsum-submit's stand-ins copy what leg 3 made; `rebuild verify` is
+    this tree's own, run by rebuild-ops' own run_tool (-I -B; a signal or
+    no such file is Later); a tool with no stand-in is Later, as run_tool's
+    absent tool is."""
+    args = [str(a) for a in args]
+    if name == "rebuild" and args[:1] == ["verify"]:
+        return ops.run_tool(name, *args, checkout=pathlib.Path(p["rebuild"]).parents[1])
+    if name == "rebuild":
+        work = after(args, "--work")
+        work.mkdir(mode=0o700)
+        for f in ("attestation", "attestation.sig"):
+            shutil.copyfile(src["rebuild"] / f, work / f)
+        return 0
+    if name == "sigsum-submit":
+        shutil.copyfile(src["rebuild"] / "proof", after(args, "--out"))
+        return 0
+    raise m.Later(f"rehearse-deploy: rebuild-ops' {name} has no stand-in")
+
+
+what = p["what"]
+try:
+    if what == "put":
+        print(client().put(p["kind"], p["id"], p["dir"]), flush=True)
+    elif what == "keyhost-ops":
+        m = load("keyhost-ops")
+        try:
+            m.Ops(m.read_conf(pathlib.Path(p["conf"])), p["env"], client(), docker=docker).release()
+        except (m.Refused, m.keyhost.Refused) as e:
+            raise SystemExit(str(e))
+    elif what == "rebuild-ops":
+        m = load("rebuild-ops")
+        try:
+            ops = m.Ops(m.read_conf(pathlib.Path(p["conf"])), p["env"], client(), tool=tool)
+            sys.exit(ops.run())
+        except m.Refused as e:
+            raise SystemExit(str(e))
+    elif what == "link-ship":
+        hs = load("host-setup")
+        try:
+            hs.cmd_link_ship(hs.Host(argparse.Namespace(root="/", trusted_uid=0, dry_run=False)),
+                             argparse.Namespace(prefix=p["prefix"], ssh=None))
+        except hs.Refused as e:
+            raise SystemExit(str(e))
+    else:
+        raise SystemExit(f"rehearse-deploy: no runner {what}")
+except xfer.Refused as e:
+    raise SystemExit(str(e))
+'''
+
+
+def c15_top(run: Run) -> pathlib.Path:
+    return under(run, C15_DIR)
+
+
+def c15_user_dir(run: Run) -> pathlib.Path:
+    """The invoking user's directory: their keys, the stand-ins' sources,
+    the drivers' configs and work directories."""
+    return c15_top(run) / "user"
+
+
+def c15_tree(run: Run, name: str, edits: list) -> pathlib.Path:
+    """This tree's tools/ with `edits` ((rel, function of the text)) as a
+    tree of its own under the prefix, root's and readable by every
+    account that runs from it; with no edit, this tree."""
+    if not edits:
+        return ROOT
+    dst = c15_top(run) / "trees" / name
+    clear_path(dst)
+    root_dir(dst.parent, 0o755)
+    shutil.copytree(ROOT / "tools", dst / "tools", ignore=shutil.ignore_patterns("__pycache__"))
+    for rel, fn in edits:
+        path = dst / rel
+        path.write_text(fn(path.read_text()))
+    for q in [dst, *dst.rglob("*")]:
+        os.chmod(q, 0o755 if q.is_dir() else 0o644)
+    return dst
+
+
+def c15_mutant(name: str) -> list:
+    rel, old, new = C15_MUTANTS[name]
+    return [(rel, lambda text: c15_edit(text, rel, old, new))]
+
+
+def c15_kill_edit(rel: str, anchor: str, before: bool = False) -> tuple:
+    return rel, lambda text: c15_killed_at(text, rel, anchor, before)
+
+
+def c15_runner(run: Run, what: str, tree: pathlib.Path, ids: tuple = None, **p) -> subprocess.CompletedProcess:
+    """RUNNER as `ids` (the invoking user's, or root's with None)."""
+    u = c15_user_dir(run)
+    p = {"what": what, "tree": str(tree), "user": XCHG_USER_R, "known_hosts": str(u / "known_hosts"),
+         "port": XCHG_PORT, **p}
+    cmd = [sys.executable, "-I", "-c", RUNNER, json.dumps(p)]
+    if ids is None:
+        return sh(cmd, capture=True, check=False, detached=True)
+    return sh(["setpriv", f"--reuid={ids[0]}", f"--regid={ids[1]}", "--init-groups", "--", *cmd],
+              env={"PATH": CONFINED_PATH, "HOME": str(u), "LANG": "C.UTF-8"}, capture=True, check=False, detached=True)
+
+
+def c15_fs_unit(image: pathlib.Path, mount: pathlib.Path, what: str) -> str:
+    """A loop-image filesystem mounted for as long as the unit is active;
+    its stop unmounts it, which frees the loop device (autoclear)."""
+    return f"""[Unit]
+Description=Kozane rehearsal {what} filesystem (ops automation plan C15)
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/mount -o loop,nodev,nosuid,noexec {image} {mount}
+ExecStop=/usr/bin/umount {mount}
+"""
+
+
+def c15_sshd_text(top: str) -> str:
+    """The rehearsal exchange's sshd: the loopback, its one account by
+    public key, under install-exchange's restrictions (hostspec's)."""
+    return f"""# Kozane (tools/rehearse-deploy drivers): the rehearsal exchange's sshd (ops automation plan C15).
+Port {XCHG_PORT}
+ListenAddress 127.0.0.1
+HostKey {top}{XCHG_HOST_KEY}
+PidFile none
+UsePAM yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AuthenticationMethods publickey
+AllowUsers {XCHG_USER_R}
+Match User {XCHG_USER_R}
+    AuthorizedKeysFile {top}{HS.EXCHANGE_KEYS}
+{H.SSHD_RESTRICTIONS}"""
+
+
+def c15_point_exchange(run: Run, tree: pathlib.Path):
+    """The exchange's key lines, each peer's forced command `exchange
+    serve` from `tree` under the prefix's seam (sshd reads them at each
+    connection)."""
+    top = str(run.host.p(run.state["prefix"]))
+    keys = c15_user_dir(run) / "keys"
+    lines = "".join(f'restrict,command="/usr/bin/python3 -I {tree}/tools/exchange serve {peer} --root {top} '
+                    f'--trusted-uid 0" {" ".join((keys / f"{peer}.pub").read_text().split()[:2])} '
+                    f"kozane-exchange@{peer}\n" for peer in C15_PEERS)
+    run.host.write(pp(run, HS.EXCHANGE_KEYS), lines.encode(), 0o644)
+
+
+def c15_mounted(run: Run, fixed: str) -> bool:
+    return run.host.rc(["findmnt", "-n", "--mountpoint", run.host.p(pp(run, fixed))])[0] == 0
+
+
+def c15_keygen(path: pathlib.Path, comment: str):
+    sh(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", comment, "-f", path])
+
+
+def c15_install_exchange(run: Run, manifest: Manifest, ids: tuple):
+    host, prefix = run.host, run.state["prefix"]
+    top = str(host.p(prefix))
+    for kind in ("user", "group"):
+        manifest.add(kind, XCHG_USER_R)
+    for unit in (XCHG_FS_UNIT, XCHG_SSHD_UNIT):
+        manifest.add("unit", unit)
+    host.change(["groupadd", "--system", "--gid", XCHG_ID, XCHG_USER_R])
+    host.change(["useradd", "--system", "--uid", XCHG_ID, "--gid", XCHG_ID, "--no-create-home", "--home-dir",
+                 prefix + HS.XCHG_HOME, "--shell", "/bin/sh", XCHG_USER_R])
+    host.mkdir(pp(run, HS.XCHG_HOME), 0o755)
+    image = host.p(pp(run, HS.EXCHANGE_IMAGE))
+    host.change(["fallocate", "-l", f"{XCHG_FS_MIB}M", image])
+    host.change(["chmod", "0600", image])
+    host.change(["mkfs.ext4", "-q", "-F", image])
+    host.mkdir(pp(run, xfer.SPOOL), 0o755)
+    host.write(f"{H.RUNTIME_UNIT_DIR}/{XCHG_FS_UNIT}", c15_fs_unit(image, host.p(pp(run, xfer.SPOOL)),
+                                                                     "exchange").encode(), 0o644)
+    host.change(["systemctl", "daemon-reload"])
+    host.change(["systemctl", "start", XCHG_FS_UNIT])
+    if not c15_mounted(run, xfer.SPOOL):
+        raise Refused(f"rehearse-deploy: {prefix}{xfer.SPOOL} is not mounted after {XCHG_FS_UNIT} started")
+    spool = host.p(pp(run, xfer.SPOOL))
+    os.chown(spool, XCHG_ID, XCHG_ID)
+    os.chmod(spool, 0o700)
+    # The peers' keys, the invoking user's (every peer's account is theirs here).
+    keys = c15_user_dir(run) / "keys"
+    root_dir(keys, 0o700)
+    for peer in C15_PEERS:
+        c15_keygen(keys / peer, f"kozane-rehearsal-{peer}")
+    hk = host.p(pp(run, XCHG_HOST_KEY))
+    c15_keygen(hk, "kozane-rehearsal-xchg")
+    pub = " ".join(hk.with_name(hk.name + ".pub").read_text().split()[:2])
+    (c15_user_dir(run) / "known_hosts").write_text("".join(f"[127.0.0.1]:{port} {pub}\n"
+                                                             for port in (XCHG_PORT, DROP_PORT)))
+    host.mkdir(str(pathlib.PurePosixPath(pp(run, HS.EXCHANGE_KEYS)).parent), 0o755)
+    c15_point_exchange(run, ROOT)
+    conf = pp(run, XCHG_SSHD_CONF)
+    host.write(conf, c15_sshd_text(top).encode(), 0o644)
+    host.change(["sshd", "-t", "-f", host.p(conf)])
+    host.write(f"{H.RUNTIME_UNIT_DIR}/{XCHG_SSHD_UNIT}", (
+        f"[Unit]\nDescription=Kozane rehearsal exchange sshd on 127.0.0.1:{XCHG_PORT} (ops automation plan C15)\n\n"
+        f"[Service]\nType=simple\nExecStart=/usr/sbin/sshd -D -e -f {host.p(conf)}\n").encode(), 0o644)
+    host.change(["systemctl", "daemon-reload"])
+    host.change(["systemctl", "start", XCHG_SSHD_UNIT])
+    wait_for("the exchange's sshd does not listen",
+             lambda: subprocess.run(["ssh-keyscan", "-p", str(XCHG_PORT), "127.0.0.1"], capture_output=True).stdout)
+
+
+def c15_install_link(run: Run, manifest: Manifest):
+    """install-link under the prefix, behind the loopback's hop: the link
+    key made where install-ship --link-key makes it, monitorhost's own
+    install, the loopback sshd started again on its new configuration."""
+    host, prefix = run.host, run.state["prefix"]
+    for kind in ("user", "group"):
+        manifest.add(kind, MH.REHEARSAL_LINK)
+    manifest.add("unit", MH.REHEARSAL_LINK_FS_UNIT)
+    key = host.p(pp(run, HS.LINK_KEY))
+    if not os.path.lexists(key):
+        c15_keygen(key, f"kozane-link@{NODE}")
+    pub = key.with_name(key.name + ".pub")
+    tool(MONITORHOST, "install-link", "--uid", LINK_ID, "--link-key", NODE, pub, key_fingerprint(pub), "--prefix",
+         prefix, "--sshd-port", LOOP_PORT, *run.seam_args())
+    host.change(["systemctl", "restart", MH.REHEARSAL_SSHD_UNIT])
+    wait_for("the loopback sshd does not listen",
+             lambda: subprocess.run(["ssh-keyscan", "-p", str(LOOP_PORT), "127.0.0.1"], capture_output=True).stdout)
+
+
+def c15_copy_for(src: pathlib.Path, dst: pathlib.Path, ids: tuple):
+    """Root's copy of `src` for the invoking user: theirs, no link followed."""
+    clear_path(dst)
+    copy_in(src, dst)
+    sh(["chown", "-R", "-h", f"{ids[0]}:{ids[1]}", dst])
+
+
+class C15:
+    """One rehearsal's drivers: the paths, the configs and the steps every
+    scenario takes."""
+
+    def __init__(self, run: Run, ids: tuple):
+        self.run, self.ids, self.host = run, ids, run.host
+        self.work = pathlib.Path(run.state["work"])
+        self.u = c15_user_dir(run)
+        self.spool = self.host.p(pp(run, xfer.SPOOL))
+        self.link = self.host.p(pp(run, MH.LINK))
+        self.n = 0
+        h = self.work / "h"
+        self.rid = hashlib.sha256((h / "release/release/manifest").read_bytes()).hexdigest()
+        self.image = sh(["docker", "image", "inspect", "--format", "{{.Id}}", IMAGE], capture=True).stdout.strip()
+
+    def setup(self):
+        """The stand-ins' sources and the two keys directories as the
+        invoking user's copies; X's pkg-public and inputs put as gx10-node."""
+        u, w = self.u, self.work
+        for name, src in (("release_raw", w / "release-raw"), ("logged", w / "h/release"), ("rebuild", w / "rebuild"),
+                          ("kd", w / "keys"), ("pkg-public", w / "node/pkg-public"), ("inputs", w / "rebuild-inputs")):
+            c15_copy_for(src, u / "src" / name, self.ids)
+        rb = self.host.p(f"{self.run.state['prefix']}/rebuild")
+        c15_copy_for(rb / "keys", u / "src/rkd", self.ids)
+        # The hand-off check reads the submitter key its config names: the
+        # user's copy, named in each KEYDIR copy's config.
+        for key, toml in (("submitter", w / "keys/sigsum-submit.toml"),
+                          (REBUILDER_SUBMITTER, w / "rebuild/submit.toml")):
+            for name in (key, f"{key}.pub"):
+                c15_copy_for(w / name, u / "src" / name, self.ids)
+            kd = "kd" if key == "submitter" else "rkd"
+            text = re.sub(r'(?m)^key = ".*"$', f'key = "{u / "src" / key}"', toml.read_text())
+            (u / "src" / kd / "sigsum-submit.toml").write_text(text)
+            os.chown(u / "src" / kd / "sigsum-submit.toml", *self.ids)
+        for kind, ident, d in (("pkg-public", self.run.state["commit"], "pkg-public"),
+                               ("inputs", self.run.state["commit"], "inputs")):
+            r = c15_runner(self.run, "put", ROOT, self.ids, key=str(u / "keys/gx10-node"), kind=kind, id=ident,
+                           dir=str(u / "src" / d))
+            if r.returncode != 0:
+                raise Refused(f"rehearse-deploy: gx10-node's put {kind}/{ident}: {flat(r)}")
+        sh(["chown", "-R", "-h", f"{self.ids[0]}:{self.ids[1]}", u])
+
+    # ------------------------------------------------------------ state
+
+    def fresh(self, stem: str) -> pathlib.Path:
+        """A new directory of the invoking user's for one run's records."""
+        self.n += 1
+        d = self.u / "runs" / f"{self.n:03d}-{stem}"
+        d.mkdir(mode=0o700, parents=True)
+        sh(["chown", "-R", f"{self.ids[0]}:{self.ids[1]}", self.u / "runs"])
+        return d
+
+    def spool_digest(self) -> str:
+        return tree_digest(self.spool)
+
+    def held(self, kind: str, ident: str) -> str:
+        """The stored tree's digest; "" when absent."""
+        d = self.spool / kind / ident
+        return tree_digest(d) if d.is_dir() and not d.is_symlink() else ""
+
+    def debris(self) -> int:
+        return sum(n.startswith(xfer.TEMP) for n in os.listdir(self.spool))
+
+    def prune(self, kind: str, ident: str):
+        """`exchange prune` as the spool's owner, under the prefix's seam."""
+        if not self.held(kind, ident):
+            return
+        sh(["setpriv", f"--reuid={XCHG_ID}", f"--regid={XCHG_ID}", "--clear-groups", "--", sys.executable, "-I",
+            ROOT / "tools/exchange", "prune", kind, ident, "--root", self.host.p(self.run.state["prefix"]),
+            "--trusted-uid", XCHG_ID], capture=True)
+
+    def leaves(self) -> int:
+        return len(json.loads((self.work / "testlog/entries.json").read_text()))
+
+    def link_reset(self):
+        """link-ship's records and the link's stored entries removed: its
+        next run pushes everything again."""
+        self.host.remove(pp(self.run, HS.LINK_ACKED))
+        arts = self.link / "artifacts"
+        for kind in xfer.LINK_KINDS:
+            for top in (arts / kind, arts / MH.ARRIVED / kind):
+                for name in os.listdir(top) if top.is_dir() else []:
+                    clear_path(top / name)
+
+    def link_digest(self) -> str:
+        return tree_digest(self.link / "artifacts", skip=(MH.ARRIVED,))
+
+    def link_records(self) -> str:
+        acked = self.host.p(pp(self.run, HS.LINK_ACKED))
+        return hashlib.sha256((acked.read_bytes() if acked.exists() else b"") + self.link_digest().encode()).hexdigest()
+
+    # ------------------------------------------------------------ the drivers
+
+    def conf(self, d: pathlib.Path, driver: str) -> pathlib.Path:
+        u = self.u
+        common = {"keydir": str(d / "kd"), "work": str(d / "work"), "verified": str(u / "verified"),
+                  "exchange_host": "127.0.0.1", "exchange_known_hosts": str(u / "known_hosts")}
+        if driver == "keyhost-ops":
+            conf = {**common, "exchange_key": str(u / "keys/z1mn"), "owner_key": str(u / "keys/z1mn"),
+                    "gateway": NODE, "status_key": key_fingerprint(u / "keys/z1mn.pub")}
+        else:
+            conf = {**common, "exchange_key": str(u / "keys/mrx33")}
+        path = d / f"{driver}.conf"
+        # In the tool's own order (its CONF_KEYS): a key it adds is missed here by name.
+        keys = load(driver).CONF_KEYS
+        missing = [k for k in keys if k not in conf]
+        if missing or len(keys) != len(conf):
+            raise Refused(f"rehearse-deploy: {driver}'s config keys are {', '.join(keys)}; C15 writes {', '.join(conf)}")
+        path.write_text(H.render_kv({k: conf[k] for k in keys}))
+        return path
+
+    def prepared(self, d: pathlib.Path, driver: str) -> pathlib.Path:
+        """`d` holding the driver's config, its copy of its KEYDIR and its
+        work directory."""
+        if not (d / f"{driver}.conf").exists():
+            copy_in(self.u / "src" / ("kd" if driver == "keyhost-ops" else "rkd"), d / "kd")
+            (d / "work").mkdir(mode=0o700)
+            if driver == "keyhost-ops":
+                # The owner's one write (deploy.md 14.7): nothing released by hand.
+                (d / "work/release").mkdir(mode=0o700)
+                (d / "work/release/high-water").write_text("tag=-\n")
+            self.conf(d, driver)
+            (self.u / "verified").mkdir(mode=0o700, exist_ok=True)
+            # keyhost-ops releases a pkg-public only at a verified-tags row's
+            # commit, from that row's checkout <verified>/<tag>.
+            VT.record_tag(self.u / "verified", C15_TAG, "0" * 40, self.run.state["commit"], X_SEQ)
+            (self.u / "verified" / C15_TAG).mkdir(mode=0o700, exist_ok=True)
+            sh(["chown", "-R", "-h", f"{self.ids[0]}:{self.ids[1]}", d, self.u / "verified"])
+        return d / f"{driver}.conf"
+
+    def drive(self, driver: str, tree: pathlib.Path, d: pathlib.Path, port: int = XCHG_PORT) -> subprocess.CompletedProcess:
+        if driver == "link-ship":
+            return c15_runner(self.run, "link-ship", tree, None, prefix=self.run.state["prefix"])
+        env = {"TAG": C15_TAG, "COMMIT": self.run.state["commit"], "RELEASE_SEQ": X_SEQ, "KOZANE_IMAGE": self.image,
+               "KOZANE_TAG_OID": "0" * 40}
+        peer = "z1mn" if driver == "keyhost-ops" else "mrx33"
+        return c15_runner(self.run, driver, tree, self.ids, conf=str(self.prepared(d, driver)), env=env,
+                          key=str(self.u / "keys" / peer), port=port, rebuild=str(REBUILD),
+                          src={k: str(self.u / "src" / k) for k in ("release_raw", "logged", "rebuild")})
+
+    def output(self, driver: str) -> str:
+        """The digest of what the driver puts: the exchange's tree, or the
+        link's stored entries."""
+        if driver == "keyhost-ops":
+            return self.held("release", self.rid)
+        if driver == "rebuild-ops":
+            return self.held("attestation", self.rid)
+        return self.link_digest()
+
+    def reset(self, driver: str):
+        """What the driver puts removed, so its next run puts it again."""
+        if driver == "keyhost-ops":
+            self.prune("release", self.rid)
+        elif driver == "rebuild-ops":
+            self.prune("attestation", self.rid)
+        else:
+            self.link_reset()
+
+    def tick(self, tree: pathlib.Path) -> dict:
+        """The loopback's tick, its monitorhost from `tree`."""
+        if tree == ROOT:
+            return tick(self.run)
+        unit = self.host.p(f"{H.RUNTIME_UNIT_DIR}/{MH.REHEARSAL_TICK_UNIT}").read_text()
+        start = [line for line in unit.splitlines() if line.startswith("ExecStart=")]
+        if len(start) != 1 or f"{ROOT}/tools/monitorhost " not in start[0]:
+            raise Refused(f"rehearse-deploy: {MH.REHEARSAL_TICK_UNIT}'s ExecStart= does not run {ROOT}'s monitorhost")
+        # teardown-rehearsal removes a manifest unit's drop-in directory with it.
+        self.host.write(TICK_DROPIN, f"[Service]\nExecStart=\n{start[0].replace(str(ROOT), str(tree))}\n".encode(),
+                        0o644)
+        self.host.change(["systemctl", "daemon-reload"])
+        try:
+            return tick(self.run)
+        finally:
+            self.host.remove(TICK_DROPIN)
+            self.host.change(["systemctl", "daemon-reload"])
+
+
+def c15_retried(r: subprocess.CompletedProcess) -> int:
+    return len(C15_RETRIED.findall(r.stdout + r.stderr))
+
+
+def c15_drop(c: C15, base: pathlib.Path) -> list:
+    """A dropped connection per carrier: the exchange's (keyhost-ops' get and
+    put) and the link's (link-ship through the island's hop)."""
+    out = []
+    c.reset("keyhost-ops")
+    with Dropper(DROP_PORT, XCHG_PORT) as d:
+        r = c.drive("keyhost-ops", base, c.fresh("drop-exchange"), port=DROP_PORT)
+    out.append(f"drop exchange dropped={d.dropped} exit={r.returncode} retried={c15_retried(r)} "
+               f"delivered={'yes' if c.held('release', c.rid) else 'no'}")
+    c.link_reset()
+    conf = pp(c.run, H.SHIP_CONF)
+    good = c.host.p(conf).read_bytes()
+    c.host.write(conf, good.replace(f"island_port={LOOP_PORT}\n".encode(), f"island_port={DROP_PORT}\n".encode()),
+                 0o600)
+    try:
+        with Dropper(DROP_PORT, LOOP_PORT) as d:
+            r = c.drive("link-ship", base, None)
+    finally:
+        c.host.write(conf, good, 0o600)
+    stored = (c.link / "artifacts/release" / c.rid).is_dir()
+    out.append(f"drop link dropped={d.dropped} exit={r.returncode} retried={c15_retried(r)} "
+               f"delivered={'yes' if stored else 'no'}")
+    return out
+
+
+def c15_kill(c: C15, base: pathlib.Path) -> list:
+    """Each driver killed at each of its step boundaries, then run again
+    from `base`: what it puts against an uninterrupted run's."""
+    out = []
+    for driver in C15_DRIVERS:
+        c.reset(driver)
+        ref_run = c.drive(driver, base, c.fresh(f"ref-{driver}"))
+        ref = c.output(driver)
+        if ref_run.returncode != 0 or not ref:
+            raise Refused(f"rehearse-deploy: C15: {driver}'s uninterrupted run exited {ref_run.returncode}: "
+                          f"{flat(ref_run)}")
+        for (name, step), (rel, anchor) in C15_KILLS.items():
+            if name != driver:
+                continue
+            tree = c15_tree(c.run, f"kill-{driver}-{step}", [*c15_edits_of(base), c15_kill_edit(rel, anchor)])
+            c.reset(driver)
+            d, leaves = c.fresh(f"kill-{driver}-{step}"), c.leaves()
+            first = c.drive(driver, tree, d)
+            again = c.drive(driver, base, d)
+            got = c.output(driver)
+            out.append(f"kill {driver} {step} killed={'yes' if first.returncode == -9 else 'no'} "
+                       f"exit={first.returncode} rerun={again.returncode} "
+                       f"ids={'equal' if got == ref else 'missing' if not got else 'differ'} leaves={c.leaves() - leaves}")
+    return out
+
+
+def c15_rename(c: C15, base: pathlib.Path) -> list:
+    """keyhost-ops' put killed inside the exchange's rename, then put again."""
+    rel, anchor = C15_RENAME
+    tree = c15_tree(c.run, "rename", [*c15_edits_of(base), c15_kill_edit(rel, anchor, before=True)])
+    c.reset("keyhost-ops")
+    d = c.fresh("rename")
+    c15_point_exchange(c.run, tree)
+    try:
+        first = c.drive("keyhost-ops", base, d)
+        debris = c.debris()
+    finally:
+        c15_point_exchange(c.run, base)
+    again = c.drive("keyhost-ops", base, d)
+    return [f"rename killed={'yes' if first.returncode != 0 else 'no'} exit={first.returncode} debris={debris} "
+            f"rerun={again.returncode} debris_after={c.debris()} stored={'yes' if c.held('release', c.rid) else 'no'}"]
+
+
+def c15_second(c: C15, base: pathlib.Path) -> list:
+    """Each driver run twice over the same records: the second changes
+    neither the spool nor them."""
+    out = []
+    for driver in C15_DRIVERS:
+        d = None if driver == "link-ship" else c.fresh(f"second-{driver}")
+        first = c.drive(driver, base, d)
+        spool = c.spool_digest()
+        records = c.link_records() if d is None else tree_digest(d)
+        again = c.drive(driver, base, d)
+        same_records = (c.link_records() if d is None else tree_digest(d)) == records
+        out.append(f"second {driver} exit={first.returncode} rerun={again.returncode} "
+                   f"spool={'same' if c.spool_digest() == spool else 'changed'} "
+                   f"records={'same' if same_records else 'changed'}")
+    return out
+
+
+def c15_full(c: C15, base: pathlib.Path) -> list:
+    """The spool's filesystem filled to a MiB of the accounts' room, then a
+    put larger than that: refused, the spool as it was."""
+    fill = c.spool / C15_FILL
+    st = os.statvfs(c.spool)
+    sh(["fallocate", "-l", str(max(st.f_bavail * st.f_frsize - (1 << 20), 1 << 20)), fill])
+    try:
+        d = c.fresh("full")
+        (d / "tree").mkdir(mode=0o700)
+        (d / "tree/blob").write_bytes(os.urandom(C15_FULL_BYTES))
+        sh(["chown", "-R", f"{c.ids[0]}:{c.ids[1]}", d])
+        before = c.spool_digest()
+        r = c15_runner(c.run, "put", base, c.ids, key=str(c.u / "keys/z1mn"), kind="release", id=uuid.uuid4().hex * 2,
+                       dir=str(d / "tree"))
+        after = c.spool_digest()
+    finally:
+        fill.unlink(missing_ok=True)
+    return [f"full exit={r.returncode} enospc={'yes' if ENOSPC in r.stdout + r.stderr else 'no'} "
+            f"spool={'same' if after == before else 'changed'}"]
+
+
+def c15_corrupt(c: C15, base: pathlib.Path) -> list:
+    """X's release with one byte of its manifest changed, put as z1mn under
+    its new digest, carried to the link and ingested by the tick."""
+    d = c.fresh("corrupt")
+    tree = d / "tree"
+    copy_in(c.u / "src/logged", tree)
+    m = tree / "release/manifest"
+    data = bytearray(m.read_bytes())
+    data[len(data) // 2] ^= 1
+    m.write_bytes(bytes(data))
+    cid = hashlib.sha256(bytes(data)).hexdigest()
+    sh(["chown", "-R", "-h", f"{c.ids[0]}:{c.ids[1]}", d])
+    put = c15_runner(c.run, "put", base, c.ids, key=str(c.u / "keys/z1mn"), kind="release", id=cid, dir=str(tree))
+    ship = c.drive("link-ship", base, None)
+    t = c.tick(base)
+    said = t["journal"]
+    verdict = ("3" if f"release/{cid} refused" in said else "2" if f"release/{cid} waits" in said
+               else "0" if f"release/{cid} ingested" in said else "")
+    rej = c.link / "rejected"
+    rejected = sum(n.endswith(f".release.{cid}") for n in os.listdir(rej)) if rej.is_dir() else 0
+    alerted = any("artifact-refused" in x["payload"] for x in t["new"])
+    c.prune("release", cid)
+    return [f"corrupt put={put.returncode} ship={ship.returncode} verdict={verdict} rejected={rejected} "
+            f"alerted={'yes' if alerted else 'no'}"]
+
+
+C15_SCENARIOS = {"drop": c15_drop, "kill": c15_kill, "rename": c15_rename, "second": c15_second, "full": c15_full,
+                 "corrupt": c15_corrupt}
+assert tuple(C15_SCENARIOS) == C15_VERDICTS
+# Which run each base tree is: kill and rename trees carry the base's mutant.
+_C15_BASES = {}
+
+
+def c15_edits_of(base: pathlib.Path) -> list:
+    return _C15_BASES.get(base, [])
+
+
+def c15_head(run: Run, name: str) -> str:
+    return f"c15 v1\nrun {name}\nsource {c15_source_digest()}\ncommit {run.state['commit']}\n"
+
+
+def c15_record(c: C15, name: str) -> str:
+    """One run's transcript: every scenario for `normal`, the mutant's
+    verdict's alone for a mutant run."""
+    edits = c15_mutant(name) if C15_RUNS[name] else []
+    base = c15_tree(c.run, f"base-{name}", edits)
+    _C15_BASES[base] = edits
+    c15_point_exchange(c.run, base)
+    try:
+        verdicts = C15_VERDICTS if C15_RUNS[name] is None else (C15_RUNS[name],)
+        lines = [line for v in verdicts for line in C15_SCENARIOS[v](c, base)]
+    finally:
+        c15_point_exchange(c.run, ROOT)
+    return c.run.transcript(f"c15-{name}.txt", c15_head(c.run, name) + "".join(f"{x}\n" for x in lines))
+
+
+DRIVER_CHECKS = (*(f"c15-{v}" for v in C15_VERDICTS), *(f"c15-red-{r}" for r in C15_RUNS if C15_RUNS[r]),
+                 "c15-teardown")
+# REHEARSAL-OK needs the drivers' checks too.
+REQUIRED_CHECKS = (*REQUIRED_CHECKS, *DRIVER_CHECKS)
+
+
+def cmd_drivers(a):
+    run = Run(a, a.cmd)
+    refuse_production_active(run)
+    HS.check_commit(run.state["commit"])
+    run.begin()
+    ids = run.user()
+    manifest = Manifest(run.log / "manifest")
+    root_dir(c15_top(run), 0o755)
+    root_dir(c15_user_dir(run), 0o700)
+    c15_install_exchange(run, manifest, ids)
+    c15_install_link(run, manifest)
+    c = C15(run, ids)
+    c.setup()
+    # A status in the link's outbox before link-ship asks for one.
+    tick(run)
+    text = c15_record(c, "normal")
+    for v in C15_VERDICTS:
+        run.judge(f"c15-{v}", C15_JUDGES[v], text)
+    for name, v in C15_RUNS.items():
+        if v is None:
+            continue
+        text = c15_record(c, name)
+        run.judge(f"c15-red-{name}", c15_refuses, C15_JUDGES[v], text, name)
+    run.passed()
+    print(f"rehearse-deploy: the drivers ran. Next: sudo tools/rehearse-deploy reprovision --log {run.log}")
+
+
+def c15_refuses(judge, text: str, name: str):
+    """The mutant run `name`'s transcript, which its verdict's judge must
+    refuse."""
+    try:
+        judge(text)
+    except Failed:
+        return
+    raise Failed(f"c15: the mutant run {name}'s transcript passes {judge.__name__}; the mutant was not caught")
+
+
+def c15_left(run: Run) -> str:
+    """What the rehearsal may have left once torn down: mounts and loop
+    devices under the prefix, its accounts, sshd drop-ins and key lines
+    naming it."""
+    prefix = run.state["prefix"]
+    top = str(run.seam.p(prefix))
+    mounts = run.host.rc(["findmnt", "-rn", "-o", "TARGET"])[1].splitlines()
+    loops = run.host.rc(["losetup", "-n", "-l", "-O", "BACK-FILE"])[1].splitlines()
+    tables = [run.seam.p(f).read_text() if run.seam.p(f).exists() else "" for f in ("/etc/passwd", "/etc/group")]
+    accounts = [line for t in tables for line in t.splitlines() if line.startswith("kozane-rehearsal-")]
+    d = run.seam.p("/etc/ssh/sshd_config.d")
+    dropins = [p for p in sorted(d.iterdir()) if p.is_file() and (prefix in p.read_text(errors="replace")
+                                                                    or "kozane-rehearsal" in p.read_text(errors="replace"))] \
+        if d.is_dir() else []
+    keyfiles = (HS.EXCHANGE_KEYS, MH.LINK_KEYS, MH.INBOX_KEYS, "/root/.ssh/authorized_keys")
+    key_lines = [line for f in keyfiles if run.seam.p(f).is_file()
+                 for line in run.seam.p(f).read_text(errors="replace").splitlines() if prefix in line]
+    return (f"left mounts={sum(m.strip().startswith(top) for m in mounts)} "
+            f"loops={sum(x.strip().startswith(top) for x in loops)} accounts={len(accounts)} dropins={len(dropins)} "
+            f"key_lines={len(key_lines)}\n")
 
 
 # ---------------------------------------------------------------- gx10: reprovision, seams0
@@ -3724,6 +4826,10 @@ def cmd_teardown(a):
               run.transcript("worktree-list.txt", HS.git("worktree", "list", "--porcelain")), run.state["work"])
     tables = [run.seam.p(f).read_text() if run.seam.p(f).exists() else "" for f in ("/etc/passwd", "/etc/group")]
     run.judge("accounts-removed", assert_accounts_removed, *tables, m["users"], m["groups"])
+    # C15: also after a failed phase, nothing of the exchange's, the link's
+    # or any other account's, mount or key line is left.
+    run.judge("c15-teardown", assert_c15_left, run.transcript("c15-teardown.txt",
+                                                              c15_head(run, "teardown") + c15_left(run)))
     r = tool(HOST_CHECK, "clean", "--manifest", run.log / "manifest", *run.seam_args(), capture=True, check=False)
     run.judge("host-clean", assert_host_clean, run.transcript("host-check-clean.txt", r.stdout), r.returncode)
     before = json.loads((run.log / "inventory-before.json").read_text())
@@ -3898,6 +5004,8 @@ def dev_main(step: str, p: dict) -> int:
             tool(KEYHOST, "log-release", kd, "--release", work / "release-raw", "--out", h / "release", *seams, env=env)
         elif step == "floor":
             dev_floor(work, kd, h, node, seams, env)
+        elif step == "rebuild-inputs":
+            tool(NODEHOST, "rebuild-inputs", node, "--out", work / "rebuild-inputs")
         elif step == "attest":
             # The attestation on the rehearsal's test log, under the
             # rebuilder's own submitter key.
@@ -4047,7 +5155,8 @@ def cmd_check_evidence(a):
 COMMANDS = {"preflight": cmd_preflight, "prepare": cmd_prepare, "gateway": cmd_gateway, "upgrade": cmd_upgrade,
             "fence": cmd_fence,
             "below-floor": cmd_below_floor, "rebuild": cmd_rebuild, "migrate": cmd_migrate, "loopback": cmd_loopback,
-            "ship": cmd_ship, "ticks": cmd_ticks, "reprovision": cmd_reprovision, "seams0": cmd_seams0, "teardown": cmd_teardown,
+            "ship": cmd_ship, "ticks": cmd_ticks, "drivers": cmd_drivers, "reprovision": cmd_reprovision,
+            "seams0": cmd_seams0, "teardown": cmd_teardown,
             "finish": cmd_finish, "check-evidence": cmd_check_evidence}
 
 

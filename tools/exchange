@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""The exchange on gx10 (M11 plan C7): a spool of artifacts on its own
+filesystem, reached by the other hosts through kozane-xchg's forced
+command; gx10 is the hub. tools/xfer.py (C7a) validates every request, tar
+member and bound, and keeps the spool.
+
+Usage:
+  exchange serve PEER        kozane-xchg's forced command, one line per peer key
+  exchange store KIND ID     root's local put, run as kozane-xchg (runuser); the tar on stdin
+  exchange prune KIND ID     root (the owner): an abandoned ID removed
+
+serve PEER: one request per connection, SSH_ORIGINAL_COMMAND by xfer's
+fullmatch: `list KIND` (the newest 1000 IDs, newest first), `get KIND ID`
+(the tree as a tar stream on stdout) or `put KIND ID` (a tar stream on
+stdin). PEER is fixed by the key line. A peer puts only the kinds it
+writes (xfer.WRITES) and gets or lists only the kinds it reads (xfer.READS);
+anything else is refused before the spool is opened. Each kind's ID has
+its kind's syntax; the consumer checks it equals the verified artifact's
+field.
+
+store KIND ID: root writes `status` (its pull from ul9c) through the same
+put, as the spool's owner: refused for another kind, for another account
+than the spool's owner, and inside an ssh session.
+
+prune KIND ID: root only, never through serve; removes `KIND/ID` and its
+arrival.
+
+Every refusal names itself on stderr and exits 1; nothing here exits 255
+(ssh's own failure code, which the client retries). Each request holds the
+spool's lock, and first removes what a killed put left.
+
+--root PATH and --trusted-uid N are the test seam, as in tools/host-setup:
+the spool is read under PATH, and root means uid N. Refused as root.
+"""
+
+import argparse
+import os
+import pathlib
+import signal
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+import hostspec as H  # noqa: E402
+import xfer  # noqa: E402
+
+SPOOL, WRITES, READS, PEERS, ROOT_WRITES = xfer.SPOOL, xfer.WRITES, xfer.READS, xfer.PEERS, xfer.ROOT_WRITES
+# One request's whole time: a peer that stalls never holds the spool's
+# lock for longer.
+REQUEST_DEADLINE = 1800
+
+
+class Expired(Exception):
+    pass
+
+
+def expire(signum, frame):
+    raise Expired()
+
+
+def allowed(peer: str, verb: str, kind: str) -> bool:
+    return kind in (WRITES if verb == "put" else READS).get(peer, ())
+
+
+def cmd_serve(seam: H.Seam, peer: str) -> int:
+    if peer not in PEERS:
+        raise xfer.Refused(f"exchange: {peer!r} is no peer ({', '.join(PEERS)})")
+    text = os.environ.get("SSH_ORIGINAL_COMMAND")
+    if text is None:
+        raise xfer.Refused("exchange: serve answers an ssh request; SSH_ORIGINAL_COMMAND is not set")
+    verb, kind, ident = xfer.request(text)
+    if not allowed(peer, verb, kind):
+        raise xfer.Refused(f"exchange: {peer} may not {verb} {kind}")
+    with xfer.Spool(seam.p(SPOOL)) as spool:
+        if verb == "put":
+            print(xfer.put(spool, kind, ident, sys.stdin.buffer), flush=True)
+        elif verb == "get":
+            xfer.get(spool, kind, ident, sys.stdout.buffer)
+            sys.stdout.buffer.flush()
+        else:
+            sys.stdout.write("".join(f"{i}\n" for i in xfer.listing(spool, kind)))
+            sys.stdout.flush()
+    return 0
+
+
+def cmd_store(seam: H.Seam, kind: str, ident: str) -> int:
+    if kind not in ROOT_WRITES:
+        raise xfer.Refused(f"exchange: store writes {', '.join(ROOT_WRITES)} only, not {kind}")
+    if "SSH_ORIGINAL_COMMAND" in os.environ or "SSH_CONNECTION" in os.environ:
+        raise xfer.Refused("exchange: store is root's local put; refused inside an ssh session")
+    xfer.check_id(kind, ident)
+    top = seam.p(SPOOL)
+    try:
+        owner = os.lstat(top).st_uid
+    except OSError as e:
+        raise xfer.Refused(f"exchange: {SPOOL}: {e.strerror}")
+    if owner != os.geteuid():
+        raise xfer.Refused(f"exchange: store runs as the spool's owner (uid {owner}), through runuser; not as uid "
+                           f"{os.geteuid()}")
+    with xfer.Spool(top) as spool:
+        print(xfer.put(spool, kind, ident, sys.stdin.buffer), flush=True)
+    return 0
+
+
+def cmd_prune(seam: H.Seam, kind: str, ident: str) -> int:
+    if os.geteuid() != seam.trusted_uid:
+        raise xfer.Refused("exchange: prune is root's; run it as root")
+    if "SSH_ORIGINAL_COMMAND" in os.environ:
+        raise xfer.Refused("exchange: prune is root's local command; refused inside an ssh session")
+    if kind not in xfer.KINDS:
+        raise xfer.Refused(f"exchange: {kind!r} is no kind ({', '.join(xfer.KINDS)})")
+    xfer.check_id(kind, ident)
+    with xfer.Spool(seam.p(SPOOL)) as spool:
+        if not xfer.prune(spool, kind, ident):
+            raise xfer.Refused(f"exchange: no {kind}/{ident}")
+    print(f"exchange: pruned {kind}/{ident}")
+    return 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="exchange", description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("serve")
+    s.add_argument("peer")
+    st = sub.add_parser("store")
+    p = sub.add_parser("prune")
+    for q in (st, p):
+        q.add_argument("kind")
+        q.add_argument("id")
+    for q in (s, st, p):
+        q.add_argument("--root", default="/", help=argparse.SUPPRESS)
+        q.add_argument("--trusted-uid", type=int, default=0, help=argparse.SUPPRESS)
+    try:
+        a = ap.parse_args(argv)
+    except SystemExit as e:
+        # argparse's own exit 2 for a malformed command line: never 255.
+        return 1 if e.code else 0
+    signal.signal(signal.SIGALRM, expire)
+    signal.alarm(REQUEST_DEADLINE)
+    try:
+        seam = H.Seam(a.root, a.trusted_uid)
+        if os.geteuid() == 0 and seam.seamed:
+            raise xfer.Refused("exchange: --root and --trusted-uid are the test seam; refused as root")
+        if a.cmd == "serve":
+            return cmd_serve(seam, a.peer)
+        if a.cmd == "store":
+            return cmd_store(seam, a.kind, a.id)
+        return cmd_prune(seam, a.kind, a.id)
+    except xfer.Refused as e:
+        print(e, file=sys.stderr, flush=True)
+        return 1
+    except Expired:
+        print(f"exchange: the request took longer than {REQUEST_DEADLINE} s", file=sys.stderr, flush=True)
+        return 1
+    except (OSError, ValueError) as e:
+        print(f"exchange: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

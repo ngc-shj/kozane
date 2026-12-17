@@ -484,6 +484,15 @@ pins: release-tool release-seams policy-tool policy-seams mksecrets-tool host-la
 	@# M10 deploy code review F7: deploy.md's commands against the tools' parsers and wrapper guards.
 	python3 -B tests/tools/test_deploy_doc.py >> $(counts)/pins.log || { cat $(counts)/pins.log; exit 1; }
 	python3 -B tests/tools/test_safecopy.py >> $(counts)/pins.log || { cat $(counts)/pins.log; exit 1; }
+	@# M11 ops-automation plan C13, C14, C7a, C7: verify-tag, preflight, the exchange and its validator.
+	python3 -B tests/tools/test_verify_tag.py >> $(counts)/pins.log || { cat $(counts)/pins.log; exit 1; }
+	python3 -B tests/tools/test_preflight.py >> $(counts)/pins.log || { cat $(counts)/pins.log; exit 1; }
+	python3 -B tests/tools/test_xfer.py >> $(counts)/pins.log || { cat $(counts)/pins.log; exit 1; }
+	python3 -B tests/tools/test_exchange.py >> $(counts)/pins.log || { cat $(counts)/pins.log; exit 1; }
+	@# M11 ops-automation plan C10, C11, C12: the three drivers.
+	python3 -B tests/tools/test_keyhost_ops.py >> $(counts)/pins.log || { cat $(counts)/pins.log; exit 1; }
+	python3 -B tests/tools/test_rebuild_ops.py >> $(counts)/pins.log || { cat $(counts)/pins.log; exit 1; }
+	python3 -B tests/tools/test_gateway_ops.py >> $(counts)/pins.log || { cat $(counts)/pins.log; exit 1; }
 	python3 tests/tools/test_mkcert.py >> $(counts)/pins.log || { cat $(counts)/pins.log; exit 1; }
 	python3 tests/tools/test_policy.py >> $(counts)/pins.log || { cat $(counts)/pins.log; exit 1; }
 	python3 tests/tools/test_audit_verify.py >> $(counts)/pins.log || { cat $(counts)/pins.log; exit 1; }
@@ -503,7 +512,7 @@ pins: release-tool release-seams policy-tool policy-seams mksecrets-tool host-la
 	@# M10 plan C11: no suite leaves a test-seams build at a shipped path.
 	@for b in $(release_bin) $(policy_bin); do $$b --build-info | grep -qx 'SEAMS=0' \
 		|| { echo "pins: $$b is not the shipped build after the tool suites"; exit 1; }; done
-	grep -E '^(CHECK-(PINS-RULES|PINS-FIXTURES|SELFTEST-FIXTURES)|PACKAGE-FIXTURES|SECCOMP-FIXTURES|CONFIG-BUILD-FIXTURES|CHECK-MANIFEST-FIXTURES|HARNESS-SIGNAL-FIXTURES|AUDIT-GATE-FIXTURES|RP-COOKIE-TWIN-FIXTURES|CT-RECORD-FIXTURES|CT-SHAPE-FIXTURES|STACK-HEADROOM-FIXTURES|UNIT-COUNTS-FIXTURES|PROOF-LOCK-FIXTURES|SELFTEST-SPLIT-FIXTURES|SELFTEST-WORKER-CASES|KANI-GUARD-FIXTURES|VERUS-PAIRING-FIXTURES|VERUS-PAIRED|MIR-GATE-FIXTURES|MEASURE-FIXTURES|VM-FIXTURES|TIMER-SCAN-FIXTURES|KERNEL-CONFIG-FIXTURES|SDK-REPRO-FIXTURES|RELEASE-FIXTURES|IMAGE-CHECK-FIXTURES|PROVISION-FIXTURES|HOST-CHECK-CASES|HOST-SETUP-CASES|CAPTURE-SHIP-CASES|MONITORHOST-CASES|REBUILD-CASES|CLIENT-SETUP-CASES|REHEARSE-CASES|DEPLOY-DOC-CASES|SAFECOPY-CASES|MKCERT-FIXTURES|POLICY-FIXTURES|AUDIT-VERIFY-FIXTURES|UNIT-RELEASE-TOOL|UNIT-POLICY-TOOL)' $(counts)/pins.log > $(counts)/pins
+	grep -E '^(CHECK-(PINS-RULES|PINS-FIXTURES|SELFTEST-FIXTURES)|PACKAGE-FIXTURES|SECCOMP-FIXTURES|CONFIG-BUILD-FIXTURES|CHECK-MANIFEST-FIXTURES|HARNESS-SIGNAL-FIXTURES|AUDIT-GATE-FIXTURES|RP-COOKIE-TWIN-FIXTURES|CT-RECORD-FIXTURES|CT-SHAPE-FIXTURES|STACK-HEADROOM-FIXTURES|UNIT-COUNTS-FIXTURES|PROOF-LOCK-FIXTURES|SELFTEST-SPLIT-FIXTURES|SELFTEST-WORKER-CASES|KANI-GUARD-FIXTURES|VERUS-PAIRING-FIXTURES|VERUS-PAIRED|MIR-GATE-FIXTURES|MEASURE-FIXTURES|VM-FIXTURES|TIMER-SCAN-FIXTURES|KERNEL-CONFIG-FIXTURES|SDK-REPRO-FIXTURES|RELEASE-FIXTURES|IMAGE-CHECK-FIXTURES|PROVISION-FIXTURES|HOST-CHECK-CASES|HOST-SETUP-CASES|CAPTURE-SHIP-CASES|MONITORHOST-CASES|REBUILD-CASES|CLIENT-SETUP-CASES|REHEARSE-CASES|DEPLOY-DOC-CASES|SAFECOPY-CASES|VERIFY-TAG-CASES|PREFLIGHT-CASES|XFER-CASES|EXCHANGE-CASES|KEYHOST-OPS-CASES|REBUILD-OPS-CASES|GATEWAY-OPS-CASES|MKCERT-FIXTURES|POLICY-FIXTURES|AUDIT-VERIFY-FIXTURES|UNIT-RELEASE-TOOL|UNIT-POLICY-TOOL)' $(counts)/pins.log > $(counts)/pins
 
 # Builds its own deployment (fresh keys, generated config, release package);
 # see run.py. Packaging a release kernel needs the C9 pass record, hence

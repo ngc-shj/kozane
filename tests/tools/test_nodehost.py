@@ -32,6 +32,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import traceback
 import tomllib
 
@@ -605,12 +606,173 @@ TREE_SEQ = int(re.search(r"^pub const RELEASE_SEQ: u32 = (\d+);$",
 OLD_COMMIT, NEW_COMMIT = "1" * 40, "2" * 40
 
 
+def load_tool(name: str, path: pathlib.Path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+    loader.exec_module(mod)
+    return mod
+
+
+def fifo_opened(fifo: pathlib.Path, run) -> tuple:
+    """run()'s result, and whether anything opened `fifo` to read while it
+    ran: a writer thread waits on it, and is let go after run() returns by
+    an open of this suite's own, so the case is bounded either way."""
+    opened = threading.Event()
+
+    def writer():
+        os.close(os.open(fifo, os.O_WRONLY))
+        opened.set()
+
+    t = threading.Thread(target=writer, daemon=True)
+    t.start()
+    result = run()
+    seen = opened.is_set()
+    fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+    t.join(timeout=10)
+    os.close(fd)
+    return result, seen
+
+
+def rebuild_inputs_cases(w: World) -> list:
+    """rebuild-inputs (M11 C5) over a packaged node: the named files only,
+    their values bare names, and the hand-off check with the node's blobs."""
+    out = []
+    nh = load_tool("nodehost_c5", ROOT / "tools/nodehost")
+    nd = w.configured("ri")
+    rc, text, _ = w.package(nd, NH_CT_RECORDED="1")
+    assert rc == 0, text
+    node = nd / "node"
+    image = node / "image.toml"
+    given = image.read_text()
+    runs = iter(range(1000))
+
+    def inputs(text=None, **env) -> tuple:
+        """rebuild-inputs into a new --out, image.toml holding `text` for
+        this run only."""
+        o = w.base / f"ri-out-{next(runs)}"
+        if text is not None:
+            image.write_text(text)
+        try:
+            rc, said, _ = w.nodehost("rebuild-inputs", nd, "--out", o, **env)
+        finally:
+            image.write_text(given)
+        return rc, said, o
+
+    named = {"rp_pub_path": "gateway.rp.pk", "tls_cert": "tls.der", "mldsa65_pub": nh.MLDSA65_PUB,
+             "submitter": nh.SUBMITTER}
+    rc, text, o = inputs()
+    ok = rc == 0 and sorted(p.name for p in o.iterdir()) == sorted(["image.toml", *named.values()])
+    if ok:
+        got, want = tomllib.loads((o / "image.toml").read_text()), tomllib.loads(given)
+        for table, key in nh.NODE_FILE_KEYS:
+            want[table][key] = named[key]
+        ok = (got == want and str(node) not in (o / "image.toml").read_text()
+              and got["transparency"]["policy"] == str(w.tree / "crates/sigsum-wire/policy/sigsum-generic-2025-1.policy")
+              and all((o / f).read_bytes() == (node / f).read_bytes() for f in named.values()))
+    out.append(("allow: rebuild-inputs writes image.toml with bare names and the four files it names, the trust "
+                "policy's checkout path as it was", ok, text))
+    try:
+        load_tool("rebuild_c5", ROOT / "tools/rebuild").stage_inputs(o, w.base / "ri-staged")
+        staged = sorted(p.name for p in (w.base / "ri-staged").iterdir())
+        ok, why = staged == sorted(p.name for p in o.iterdir()), repr(staged)
+    except Exception as e:  # noqa: BLE001 - rebuild's refusal is the failure shown
+        ok, why = False, repr(e)
+    out.append(("allow: rebuild's --inputs check accepts rebuild-inputs' output", ok, why))
+
+    # Each secrets blob named as a node file is copied, then refused by the
+    # hand-off check, and nothing is left: the cases come from BLOBS itself.
+    for blob in nh.BLOBS:
+        rc, text, o = inputs(given.replace('rp_pub_path = "gateway.rp.pk"', f'rp_pub_path = "{blob}"'))
+        out.append((f"deny: rebuild-inputs with image.toml naming the secrets blob {blob}", rc == 1
+                    and "holds a secret's bytes" in text and not o.exists(), text))
+
+    keep = (node / "gateway.rp.pk").read_bytes()
+    (node / "gateway.rp.pk").unlink()
+    (node / "gateway.rp.pk").symlink_to(node / "secrets.bin")
+    try:
+        rc, text, o = inputs()
+    finally:
+        (node / "gateway.rp.pk").unlink()
+        (node / "gateway.rp.pk").write_bytes(keep)
+    out.append(("deny: rebuild-inputs with a named node file that is a link", rc == 1
+                and "a regular file of the node" in text and not o.exists(), text))
+    # A FIFO image.toml names: opened without waiting, refused unread.
+    os.mkfifo(node / "named.fifo")
+    try:
+        rc, text, o = inputs(given.replace('rp_pub_path = "gateway.rp.pk"', 'rp_pub_path = "named.fifo"'))
+    finally:
+        (node / "named.fifo").unlink()
+    out.append(("deny: rebuild-inputs with a named node file that is a FIFO", rc == 1
+                and "named.fifo is not a regular file" in text and not o.exists(), text))
+    (node / "sub").mkdir()
+    shutil.copyfile(node / "tls.der", node / "sub/tls.der")
+    for name, text_, needle in (
+            ("a name with / below the node directory", given.replace('tls_cert = "tls.der"', 'tls_cert = "sub/tls.der"'),
+             "[gateway] tls_cert = 'sub/tls.der' names no file"),
+            ("a path outside the node directory", given.replace(f'submitter = "{node}/{nh.SUBMITTER}"',
+                                                                 f'submitter = "{w.keys_pub}/{nh.SUBMITTER}"'),
+             "[transparency] submitter"),
+            ("no tls_cert", given.replace('tls_cert = "tls.der"\n', ""), "[gateway] tls_cert = None names no file"),
+            ("the trust policy below the node directory",
+             given.replace(f'policy = "{w.tree}/crates/sigsum-wire/policy/sigsum-generic-2025-1.policy"',
+                           f'policy = "{node}/gw1.toml"'), "outside rp_pub_path")):
+        rc, text, o = inputs(text_)
+        out.append((f"deny: rebuild-inputs with image.toml holding {name}", text_ != given and rc == 1
+                    and needle in text and not o.exists(), text))
+    shutil.rmtree(node / "sub")
+
+    keep = (node / "tls.der").read_bytes()
+    (node / "tls.der").unlink()
+    try:
+        rc, text, o = inputs()
+    finally:
+        (node / "tls.der").write_bytes(keep)
+    out.append(("deny: rebuild-inputs with a named node file missing", rc == 1 and "tls.der: No such file" in text
+                and not o.exists(), text))
+
+    mk = w.tree / "build/mksecrets/target/release/mksecrets"
+    mk.rename(mk.with_name("mksecrets.away"))
+    try:
+        rc, text, o = inputs()
+    finally:
+        mk.with_name("mksecrets.away").rename(mk)
+    out.append(("deny: rebuild-inputs when mksecrets cannot run", rc == 1 and "mksecrets spans" in text
+                and not o.exists(), text))
+
+    # An unnamed FIFO beside the node files: reading it would wait on a
+    # writer; the writer here reports whether anything opened it.
+    fifo = node / "sentinel"
+    os.mkfifo(fifo)
+    try:
+        (rc, text, o), seen = fifo_opened(fifo, inputs)
+    finally:
+        fifo.unlink()
+    out.append(("deny: rebuild-inputs opens no file image.toml does not name (an unnamed FIFO beside them)",
+                rc == 0 and not seen and not (o / "sentinel").exists(), f"opened={seen} {text}"))
+    (node / "notes.txt").write_text("SYNTHETIC\n")
+    rc, text, o = inputs(given + '# notes = "notes.txt"\n')
+    (node / "notes.txt").unlink()
+    out.append(("deny: rebuild-inputs copies no name that is only in a TOML comment", rc == 0
+                and not (o / "notes.txt").exists(), text))
+
+    o = w.base / "ri-root"
+    r = subprocess.run([sys.executable, "-B", "-c", AS_ROOT, str(w.tree / "tools/nodehost"), "rebuild-inputs", str(nd),
+                        "--out", str(o)], capture_output=True, text=True, env=git_env())
+    out.append(("deny: rebuild-inputs run by another uid than NODEDIR's owner (root)", r.returncode == 1
+                and "run rebuild-inputs as its owner" in r.stderr and not o.exists(), r.stdout + r.stderr))
+    rc, text, _ = w.nodehost("rebuild-inputs", nd, "--out", nd / "inputs")
+    out.append(("deny: rebuild-inputs with --out inside NODEDIR", rc == 1 and "is inside NODEDIR" in text
+                and not (nd / "inputs").exists(), text))
+    return out
+
+
 def retire_world(w: World, name: str, launcher="marker") -> tuple:
     """(NODEDIR, seam root): N's package set aside (pkg.old, pkg-public.old
     of OLD_COMMIT), N+1's in pkg/ and pkg-public/ (NEW_COMMIT); the
     owner's allowed_signers root's under the seam; with a prefix, its own
     allowed_signers (the test signer) and its launcher (`launcher` as
-    test_host_setup's prefix_world takes it)."""
+    test_host_setup's prefix_world takes it); host-setup upgrade's marker
+    for matched()'s release, before the exports' time 100, at both."""
     nd, root = w.base / f"{name}-node", w.base / f"{name}-root"
     for d, commit in (("pkg", None), ("pkg-public", NEW_COMMIT), ("pkg.old", None), ("pkg-public.old", OLD_COMMIT)):
         (nd / d).mkdir(parents=True)
@@ -625,7 +787,38 @@ def retire_world(w: World, name: str, launcher="marker") -> tuple:
     GF.put(root, H.ALLOWED_SIGNERS, w.owner.allowed)
     GF.put(root, H.prefixed(GF.PREFIX, H.ALLOWED_SIGNERS), w.test_signer.allowed)
     GF.place_launcher(root, GF.launcher(marker=w.base / f"{name}-marker") if launcher == "marker" else launcher)
+    for prefix in ("", GF.PREFIX):
+        upgrade_marker(root, prefix)
     return nd, root
+
+
+UPGRADED = "ef" * 32
+# The boot running before the upgrade's restart (the marker's), and the
+# one after it (the exports' by default).
+BEFORE_BOOT, AFTER_BOOT = "a1" * 16, "b2" * 16
+
+
+def upgrade_marker(root: pathlib.Path, prefix: str = "", mtime: int = 50, digest: str = UPGRADED,
+                   boot: str = BEFORE_BOOT, text: str = None, held: str = "none",
+                   status: str = "none") -> pathlib.Path:
+    """host-setup upgrade's done-marker for the release of manifest sha256
+    `digest`, modified at `mtime`, naming the boot running before its
+    restart (or none), the other boots held and status_before."""
+    body = text if text is not None else (f"manifest_sha256={digest}\nbefore_boot={boot}\nheld_boots={held}\n"
+                                          f"status_before={status}\n")
+    path = GF.put(root, H.prefixed(prefix, f"{H.VAR}/upgraded-{UPGRADED}"), body.encode())
+    os.utime(path, (mtime, mtime))
+    return path
+
+
+def export(path: pathlib.Path, signer, boot=AFTER_BOOT, namespace: str = H.EVIDENCE_NAMESPACE, **kw) -> pathlib.Path:
+    """gate_fixture's export with its last acceptance's boot set."""
+    GF.export(path, signer, namespace=namespace, **kw)
+    data = json.loads(path.read_text())
+    for g in data["gateways"].values():
+        g["last_accepted"]["boot"] = boot
+    path.write_text(json.dumps(data))
+    return signer.sign(path, namespace)
 
 
 def retire(w: World, nd, root, status, prefix: str = "") -> tuple:
@@ -656,14 +849,14 @@ def retire_cases(w: World) -> list:
                     and (marker is None or not marker.exists()), text))
 
     nd, root = retire_world(w, "r1")
-    GF.export(status, w.owner, release_seq=TREE_SEQ - 1, releases=matched())
+    export(status, w.owner, release_seq=TREE_SEQ - 1, releases=matched())
     deny(f"an export showing release_seq {TREE_SEQ - 1}", nd, root, f"not this tree's {TREE_SEQ}")
-    GF.export(status, w.owner, releases=matched(match="no"))
+    export(status, w.owner, releases=matched(match="no"))
     deny("no counted rebuild match", nd, root, "with a counted rebuild match")
-    GF.export(status, w.owner, releases=matched(OLD_COMMIT))
+    export(status, w.owner, releases=matched(OLD_COMMIT))
     deny("a match for another commit only", nd, root, "with a counted rebuild match")
     # S10-5: one release of the commit matched, another of it disputed.
-    GF.export(status, w.owner, releases={**matched(), "ab" * 32: {"manifest_sha256": "ef" * 32, "commit": NEW_COMMIT,
+    export(status, w.owner, releases={**matched(), "ab" * 32: {"manifest_sha256": "ef" * 32, "commit": NEW_COMMIT,
                                                                   "time": 1, "match": "mismatch"}})
     before = GF.snapshot(nd)
     rc, text = retire(w, nd, root, status)
@@ -673,24 +866,24 @@ def retire_cases(w: World) -> list:
     # TA11-5: the allow beside it: a mismatch standing for another commit
     # does not keep the current commit's package from retiring.
     nd2, root2 = retire_world(w, "r-other")
-    GF.export(status, w.owner, releases={**matched(), "ab" * 32: {"manifest_sha256": "ef" * 32, "commit": OLD_COMMIT,
+    export(status, w.owner, releases={**matched(), "ab" * 32: {"manifest_sha256": "ef" * 32, "commit": OLD_COMMIT,
                                                                   "time": 1, "match": "mismatch"}})
     rc, text = retire(w, nd2, root2, status)
     out.append(("retire-package allow TA11-5: a standing rebuild mismatch for another commit beside a counted match "
                 "for the current one retires", rc == 0 and not (nd2 / "pkg.old").exists()
                 and not (nd2 / "pkg-public.old").exists(), text))
-    GF.export(status, w.owner, releases=matched(), namespace="kozane-tags")
+    export(status, w.owner, releases=matched(), namespace="kozane-tags")
     deny("an export signed under another namespace", nd, root, "is not signed by")
-    GF.export(status, w.test_signer, releases=matched())
+    export(status, w.test_signer, releases=matched())
     deny("the test signer's export without a prefix (S77)", nd, root, "is not signed by")
-    GF.export(status, w.owner, releases=matched(), gateway="gw2")
+    export(status, w.owner, releases=matched(), gateway="gw2")
     deny("an export for another gateway", nd, root, "holds no acceptance for the gateway gw1")
     # A deny that wrongly removed the set-aside copies has already failed;
     # the rest still run.
     for d in ("pkg.old", "pkg-public.old"):
         (nd / d).mkdir(exist_ok=True)
     (nd / "pkg-public.old/commit").write_text(NEW_COMMIT + "\n")
-    GF.export(status, w.owner, releases=matched())
+    export(status, w.owner, releases=matched())
     deny("a set-aside package of the current commit", nd, root, "it is never retired")
     for d in ("pkg.old", "pkg-public.old"):
         (nd / d).mkdir(exist_ok=True)
@@ -709,11 +902,15 @@ def retire_cases(w: World) -> list:
                 rc == 0 and (nd / "status-seen").read_text() == "time=100\n" and not (nd / "status-seen.new").exists(),
                 text))
     (nd / "pkg.old").mkdir()
+    (nd / "pkg-public.old").mkdir()
+    (nd / "pkg-public.old/commit").write_text(OLD_COMMIT + "\n")
     rc, text = retire(w, nd, root, status)
     out.append(("retire-package allow F10-6: a rerun with the export last taken retires again",
                 rc == 0 and not (nd / "pkg.old").exists() and (nd / "status-seen").read_text() == "time=100\n", text))
     (nd / "pkg.old").mkdir()
-    GF.export(status, w.owner, releases=matched(), time=99)
+    (nd / "pkg-public.old").mkdir()
+    (nd / "pkg-public.old/commit").write_text(OLD_COMMIT + "\n")
+    export(status, w.owner, releases=matched(), time=99)
     deny("an export older than the last one taken (T54)", nd, root, "older than the export of 100")
 
     for name, launcher, setup, needle in (
@@ -731,7 +928,7 @@ def retire_cases(w: World) -> list:
             local = root / H.prefixed(GF.PREFIX, "/usr/local").lstrip("/")
             local.rename(local.with_name("local.real"))
             local.symlink_to("local.real")
-        GF.export(status, w.test_signer, releases=matched())
+        export(status, w.test_signer, releases=matched())
         deny(f"gate: {name}", nd, root, needle, GF.PREFIX, w.base / f"{tag}-marker" if setup else None)
     # Review 1 T5, T13: the trust file and retire-package's own guards.
     def aside(path: pathlib.Path, make):
@@ -760,10 +957,10 @@ def retire_cases(w: World) -> list:
              "does not name one fleet_id and one node")):
         nd, root = retire_world(w, f"t5-{len(out)}")
         fault(nd, root / H.ALLOWED_SIGNERS.lstrip("/"))
-        GF.export(status, w.owner, releases=matched())
+        export(status, w.owner, releases=matched())
         deny(f"T5: {name}", nd, root, needle)
     nd, root = retire_world(w, "t5-root")
-    GF.export(status, w.owner, releases=matched())
+    export(status, w.owner, releases=matched())
     before = GF.snapshot(nd)
     r = subprocess.run([sys.executable, "-B", "-c", AS_ROOT, str(w.tree / "tools/nodehost"), "retire-package", str(nd),
                         "--status", str(status), "--root", str(root), "--trusted-uid", str(os.getuid())],
@@ -776,11 +973,124 @@ def retire_cases(w: World) -> list:
                 rc == 0 and not (nd / "pkg.old").exists(), text))
 
     nd, root = retire_world(w, "g-ok")
-    GF.export(status, w.test_signer, releases=matched())
+    export(status, w.test_signer, releases=matched())
     rc, text = retire(w, nd, root, status, GF.PREFIX)
     out.append(("retire-package allow: under the prefix past the gate, the test signer's export in the prefix's "
                 "allowed_signers",
                 rc == 0 and not (nd / "pkg.old").exists() and (w.base / "g-ok-marker").exists(), text))
+    return out + upgraded_cases(w)
+
+
+def upgraded_cases(w: World) -> list:
+    """Func F3: an rc and its release share one release_seq, so the export
+    retires N's package only once host-setup upgrade's marker for a release
+    of pkg-public's commit is there, root's alone, and the export's last
+    acceptance names another boot than the marker's (round 3: gx10's own
+    console, read before the restart; no time is compared)."""
+    out = []
+    status = w.base / "status.json"
+    export(status, w.owner, releases=matched())
+
+    def kept(name: str, fault, needle: str, prefix: str = ""):
+        nd, root = retire_world(w, f"up-{len(out)}")
+        fault(root)
+        if prefix:
+            export(status, w.test_signer, releases=matched())
+        before = GF.snapshot(nd)
+        rc, text = retire(w, nd, root, status, prefix)
+        if prefix:
+            export(status, w.owner, releases=matched())
+        out.append((f"retire-package keep/deny F3: {name}: refused, NODEDIR byte-identical",
+                    rc == 1 and needle in text and GF.snapshot(nd) == before, text))
+
+    def marker_path(root, prefix=""):
+        return root / H.prefixed(prefix, f"{H.VAR}/upgraded-{UPGRADED}").lstrip("/")
+    kept("no upgrade marker for the commit's release", lambda root: marker_path(root).unlink(),
+         f"no upgrade to commit {NEW_COMMIT} is recorded")
+    kept("a marker without before_boot",
+         lambda root: upgrade_marker(root, text=f"manifest_sha256={UPGRADED}\n"), "is not host-setup upgrade's")
+    kept("a marker in round 2's grammar (boot=, status_time=)",
+         lambda root: upgrade_marker(root, text=f"manifest_sha256={UPGRADED}\nboot={BEFORE_BOOT}\nstatus_time=50\n"),
+         "is not host-setup upgrade's")
+    kept("a marker whose before_boot is not 32 hex digits",
+         lambda root: upgrade_marker(root, boot="A1" * 16), "is not host-setup upgrade's")
+    kept("the boot running before the upgrade still last accepted",
+         lambda root: upgrade_marker(root, boot=AFTER_BOOT), f"shows boot {AFTER_BOOT} last accepted, the boot "
+                                                             "running before the upgrade")
+    kept("a marker in round 3's grammar (no held_boots, no status_before)",
+         lambda root: upgrade_marker(root, text=f"manifest_sha256={UPGRADED}\nbefore_boot={BEFORE_BOOT}\n"),
+         "is not host-setup upgrade's")
+    kept("a marker longer than host-setup writes one",
+         # 16384: nodehost's MARKER_MAX (test_host_setup's twin pins host-setup's to it).
+         lambda root: upgrade_marker(root, held=",".join([AFTER_BOOT] * (16384 // 33 + 1))),
+         "is not host-setup upgrade's")
+    # Round 4 (a), (b): the export signed at or before status_before (the
+    # monitor's clock both sides), or naming a boot the console held.
+    kept("an export signed at status_before (a tie)", lambda root: upgrade_marker(root, status="100"),
+         "is not later than 100, the newest signed status")
+    kept("an export signed before status_before", lambda root: upgrade_marker(root, status="101"),
+         "is not later than 101")
+    kept("an export naming a boot the console held", lambda root: upgrade_marker(root, held=f"{'c3' * 16},{AFTER_BOOT}"),
+         f"shows boot {AFTER_BOOT} last accepted, a boot the console held")
+    kept("a group-writable upgrade marker", lambda root: marker_path(root).chmod(0o664), "is not host-setup upgrade's")
+    kept("an upgrade marker naming another release",
+         lambda root: upgrade_marker(root, digest="ab" * 32), "is not host-setup upgrade's")
+
+    def linked(root):
+        m = marker_path(root)
+        m.rename(m.with_name("elsewhere"))
+        m.symlink_to(m.with_name("elsewhere"))
+    kept("an upgrade marker that is a symbolic link", linked, "the upgrade marker")
+    kept("an unreadable upgrade marker", lambda root: marker_path(root).chmod(0o200), "Permission denied")
+    kept("under the prefix, the marker only outside it", lambda root: marker_path(root, GF.PREFIX).unlink(),
+         f"no upgrade to commit {NEW_COMMIT} is recorded", GF.PREFIX)
+
+    nd, root = retire_world(w, "up-allow")
+    upgrade_marker(root, mtime=500)
+    rc, text = retire(w, nd, root, status)
+    out.append(("retire-package allow: another boot than the marker's accepted retires (the marker's mtime, "
+                "beyond the export's time, is not compared)",
+                rc == 0 and not (nd / "pkg.old").exists() and not (nd / "pkg-public.old").exists(), text))
+
+    nd, root = retire_world(w, "up-r4")
+    upgrade_marker(root, held=",".join(f"{i:032x}" for i in range(256)), status="99")
+    rc, text = retire(w, nd, root, status)
+    out.append(("retire-package allow round 4: an export signed after status_before naming a boot neither "
+                "before_boot nor one of 256 held retires",
+                rc == 0 and not (nd / "pkg.old").exists() and not (nd / "pkg-public.old").exists(), text))
+
+    nd, root = retire_world(w, "up-none")
+    upgrade_marker(root, boot="none")
+    rc, text = retire(w, nd, root, status)
+    out.append(("retire-package allow: before_boot=none (no checkpoint in the console): any boot named retires",
+                rc == 0 and not (nd / "pkg.old").exists() and not (nd / "pkg-public.old").exists(), text))
+
+    for label, boot, mark in (("an export naming no boot for the last acceptance", None, BEFORE_BOOT),
+                              ("an export naming no boot, the marker's before_boot none", None, "none"),
+                              ("an export naming a boot that is not 32 hex digits", "B2" * 16, BEFORE_BOOT)):
+        nd, root = retire_world(w, f"up-noboot-{len(out)}")
+        upgrade_marker(root, boot=mark)
+        export(status, w.owner, releases=matched(), boot=boot)
+        before = GF.snapshot(nd)
+        rc, text = retire(w, nd, root, status)
+        export(status, w.owner, releases=matched())
+        out.append((f"retire-package keep/deny S2-2: {label}: refused, NODEDIR byte-identical",
+                    rc == 1 and "names no boot" in text and GF.snapshot(nd) == before, text))
+
+    # Func F15: only the pair set aside is retired.
+    for name, fault, needle in (
+            ("pkg.old alone (a set-aside stopped between its moves)",
+             lambda nd: shutil.rmtree(nd / "pkg-public.old"), "pkg-public.old is missing beside pkg.old"),
+            ("pkg-public.old alone (a retire stopped between its removals)",
+             lambda nd: shutil.rmtree(nd / "pkg.old"), "pkg.old is missing beside pkg-public.old"),
+            ("a pkg-public.old without its commit", lambda nd: (nd / "pkg-public.old/commit").unlink(),
+             "pkg-public.old/commit")):
+        nd, root = retire_world(w, f"f15-{len(out)}")
+        fault(nd)
+        before = GF.snapshot(nd)
+        rc, text = retire(w, nd, root, status)
+        out.append((f"retire-package keep/deny F15: {name}: refused, NODEDIR byte-identical",
+                    rc == 1 and needle in text and GF.snapshot(nd) == before, text))
     return out
 
 
@@ -788,7 +1098,8 @@ def main() -> int:
     bad, count, broken = 0, 0, False
     with tempfile.TemporaryDirectory(prefix="nodehost-") as d:
         w = World(pathlib.Path(d))
-        for cases in (template_cases, config_cases, package_cases, client_conf_cases, docker_cases, retire_cases):
+        for cases in (template_cases, config_cases, package_cases, client_conf_cases, docker_cases, retire_cases,
+                      rebuild_inputs_cases):
             # A group that raises, or a fixture of it that exits, is a
             # failing case and not a crash: the groups before and after it
             # still report, each as it ends.

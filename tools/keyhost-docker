@@ -41,6 +41,9 @@
 #   here before `submit` runs, into the current directory, and named to
 #   `submit` and `finish` (KOZANE_CHECKED_FILE), so the networked phase
 #   cannot rewrite it.
+# - `render` (M11 plan C6) alone of KEYDIR sees public/, read-only, with
+#   --network none and the current directory, which holds its inputs and
+#   receives the draft: no key is mounted.
 # Every dev container drops every capability and runs with
 # no-new-privileges; the root container that hands a build volume to the
 # dev user sees that volume alone, with no network and no capability but
@@ -66,7 +69,11 @@ cmd=$1
 keydir=$2
 shift 2
 online=
-case "$cmd" in log-bundle | log-release) online=1 ;; esac
+keyless=
+case "$cmd" in
+log-bundle | log-release) online=1 ;;
+render) keyless=1 ;;
+esac
 # GNU `realpath -m`, portably: a macOS key host's realpath has no -m.
 # The deepest existing ancestor goes through realpath (links resolved);
 # the missing rest is appended as given and may hold no . or .., which
@@ -101,16 +108,16 @@ esac
 apart "the current directory" "$here"
 keydir=$(canon "$keydir") || { echo "keyhost-docker: KEYDIR: . or .. below a missing directory" >&2; exit 2; }
 apart KEYDIR "$keydir"
-# The submit phase mounts the current directory whole (read-only): it may
+# The submit phase and render mount the current directory whole: it may
 # neither be KEYDIR or below it, nor hold KEYDIR.
 case "$here/" in
 "$keydir"/*)
-	[ -z "$online" ] \
+	[ -z "$online$keyless" ] \
 		|| { echo "keyhost-docker: $cmd sees only the keys it uses; run it from outside KEYDIR" >&2; exit 2; } ;;
 esac
 case "$keydir/" in
 "$here"/*)
-	[ -z "$online" ] || { echo "keyhost-docker: $cmd sees only the keys it uses; run it from a directory that does" \
+	[ -z "$online$keyless" ] || { echo "keyhost-docker: $cmd sees only the keys it uses; run it from a directory that does" \
 		"not hold KEYDIR" >&2; exit 2; } ;;
 esac
 # Only KEYDIR and the current directory are mounted: a path outside them
@@ -137,7 +144,7 @@ for arg; do
 		[ "$prev" != --out ] || out=$p
 		case "$p/" in
 		"$keydir"/*)
-			[ -z "$online" ] || { echo "keyhost-docker: $cmd sees only the keys it uses: $prev $arg is inside KEYDIR;" \
+			[ -z "$online$keyless" ] || { echo "keyhost-docker: $cmd sees only the keys it uses: $prev $arg is inside KEYDIR;" \
 				"copy it to the current directory" >&2; exit 2; } ;;
 		"$here"/*) ;;
 		*) echo "keyhost-docker: $prev $arg is outside KEYDIR and the current directory; copy it here" >&2; exit 2 ;;
@@ -403,12 +410,16 @@ fi
 
 # One keyhost container. Built from the end: keyhost's arguments, then the
 # image before them, then this step's mounts before it. `submit` is the
-# log phase: the network, and of KEYDIR only what it uses.
+# log phase: the network, and of KEYDIR only what it uses; `render` sees
+# public/ alone.
 keyhost() {
 	mode=$1
 	shift
 	set -- "$image" python3 -B /work/tools/keyhost "$cmd" "$keydir" "$@"
-	if [ "$mode" = submit ]; then
+	if [ "$mode" = render ]; then
+		set -- --network none --mount "type=bind,src=$keydir/public,dst=$keydir/public,readonly" \
+			--mount "type=bind,src=$here,dst=$here" "$@"
+	elif [ "$mode" = submit ]; then
 		set -- --mount "type=bind,src=$keydir/public,dst=$keydir/public,readonly" \
 			--mount "type=bind,src=$keydir/sigsum-submit.toml,dst=$keydir/sigsum-submit.toml,readonly" \
 			--mount "type=bind,src=$key,dst=$key,readonly" \
@@ -447,6 +458,8 @@ if [ -n "$online" ]; then
 	cp "$out/checked" "$carried/checked"
 	keyhost submit "$@" --phase submit
 	keyhost offline "$@" --phase finish
+elif [ -n "$keyless" ]; then
+	keyhost render "$@"
 else
 	keyhost offline "$@"
 fi

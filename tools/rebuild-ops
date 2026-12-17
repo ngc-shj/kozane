@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+"""The rebuilder's driver (mrx33; ops automation plan C12): every release
+on the exchange whose inputs are there and that this host has not attested
+yet is rebuilt, verified, logged and put back as its attestation.
+
+Usage:
+  rebuild-ops [--config FILE] run
+
+For each release/<id> (newest last) with inputs/<commit of its manifest>:
+`rebuild` from a checkout verify-tag verified, `rebuild verify --authentic`
+against the release's manifest, `sigsum-submit --rebuild`, and a put of
+attestation/<id> holding `attestation`, `attestation.sig` and
+`attestation.proof`, once tools/handoff.py passes it with KEYDIR's secrets.
+The release's ID must be its manifest's sha256. The exchange is reached
+only through tools/xfer.py's client.
+
+`rebuild` runs from the verified checkout of the manifest's commit, with
+that tag's image: the newest verified-tags row whose commit is the
+manifest's, its <verified>/<tag> and its KOZANE_IMAGE (verified.env's for
+the newest tag, <verified>/.image-<oid> for an older one, as verify-tag
+--build kept it). A tag at a later commit may have changed the Dockerfile
+or the identity set, which `rebuild` refuses. Without such a row, or
+without that tag's image (an .image-<oid> that cannot be read is none,
+named on stderr), it is the newest tag's checkout and image
+(verified.env), which `rebuild` accepts for any ancestor of it; a checkout
+and an image always come from the same row, and only from verify-tag's
+record. `rebuild verify` and `sigsum-submit` are the newest tag's.
+
+`rebuild verify --authentic` exits 0 for a match with ct=pass and 3 for an
+authentic attestation of this manifest that is not one (a mismatch,
+ct=fail): the finding the rebuild exists to make. That attestation is
+logged and put like a match, and only after the put does failed/<id>
+record it, so it is not rebuilt again and nothing it found is lost to a
+kill between the two.
+
+A deterministic refusal records work/failed/<id> (why, one line), and that
+release is not tried again until the release changes (a new ID): the
+manifest's sha256 not its ID, `rebuild verify` refusing what rebuild
+wrote (any other exit: a bad signature, another manifest or commit;
+nothing is logged or put), or `rebuild` failing twice in a row (once may
+be docker or the network; the count is work/<id>/rebuild.failures).
+A release without inputs waits. A failed submit or put is retried by the
+next run, as is any step whose tool cannot run or is ended by a signal (it
+answered nothing).
+
+The config (~/.config/kozane/rebuild.conf, written once, key=value in this
+order): keydir (rebuild init's KEYDIR), work, verified (verify-tag's base),
+exchange_host, exchange_known_hosts, exchange_key (peer mrx33).
+
+Step table (done-marker: resume):
+  rebuild   build.<k>.done and `rebuild verify` exits 0 or 3: skip; else a new build.<k>
+  submit    build.<k>/attestation.proof: skip; else submit again (at most one extra leaf)
+  put       <id>/put.done: skip; else put (the exchange keeps an equal tree)
+
+Exits: 0 every release done or waiting, 1 a refusal or a step left for the
+next run. --config and --lock are the test seam.
+"""
+
+import argparse
+import hashlib
+import importlib.machinery
+import importlib.util
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+import hostspec as H  # noqa: E402
+import oplock  # noqa: E402
+import xfer  # noqa: E402
+
+
+def load(name: str):
+    """A tool of this checkout that has no .py suffix, as a module."""
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), str(ROOT / "tools" / name))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+keyhost = load("keyhost")
+verify_tag = load("verify-tag")
+
+CONFIG = "~/.config/kozane/rebuild.conf"
+CONF_KEYS = ("keydir", "work", "verified", "exchange_host", "exchange_known_hosts", "exchange_key")
+XCHG_USER = "kozane-xchg"
+PUT_FILES = ("attestation", "attestation.sig", "attestation.proof")
+FAILURES_MAX = 2
+COMMIT = re.compile(rb"^commit=([0-9a-f]{40})$", re.M)
+IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
+NOT_COUNTED = 3
+
+
+class Refused(Exception):
+    pass
+
+
+class Failed(Exception):
+    """This release is refused for good: recorded in failed/<id>."""
+
+
+class Later(Exception):
+    """This step is left for the next run."""
+
+
+def sha256(path: pathlib.Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def read_conf(path: pathlib.Path) -> dict:
+    try:
+        conf = H.parse_kv(path.read_text(), CONF_KEYS)
+    except (OSError, UnicodeDecodeError, ValueError) as e:
+        raise Refused(f"rebuild-ops: {path}: {e}")
+    for k in ("keydir", "work", "verified", "exchange_known_hosts", "exchange_key"):
+        if not conf[k].startswith("/"):
+            raise Refused(f"rebuild-ops: {path}: {k} is not an absolute path")
+        conf[k] = pathlib.Path(conf[k])
+    kd, work, base = conf["keydir"], conf["work"], conf["verified"]
+    for a, b in ((work, kd), (kd, work), (work, base), (base, work)):
+        if a == b or b in a.parents:
+            raise Refused(f"rebuild-ops: {path}: the work directory, KEYDIR and the verified base lie apart")
+    return conf
+
+
+def attempts(parent: pathlib.Path, stem: str) -> list:
+    found = []
+    for name in os.listdir(parent) if parent.is_dir() else []:
+        m = re.fullmatch(re.escape(stem) + r"\.([1-9][0-9]{0,5})", name)
+        if m:
+            found.append((int(m[1]), parent / name))
+    return sorted(found)
+
+
+def mark(path: pathlib.Path, text: str = ""):
+    verify_tag.write_atomic(path, text)
+
+
+class Ops:
+    def __init__(self, conf: dict, env: dict, client, *, tool=None):
+        self.conf, self.env, self.client = conf, env, client
+        self.kd, self.work = conf["keydir"], conf["work"]
+        self.tool = tool or self.run_tool
+        for k in ("TAG", "KOZANE_IMAGE"):
+            if k not in env:
+                raise Refused(f"rebuild-ops: {conf['verified']}/verified.env names no {k}; run verify-tag --build")
+        self.checkout = conf["verified"] / env["TAG"]
+
+    def run_tool(self, name: str, *args, checkout=None) -> int:
+        """A verified checkout's tools/<name> (`checkout`, else the newest):
+        its exit status (any exit >= 1 is its answer). One that cannot run,
+        or ended by a signal, answered nothing: Later, never a verdict."""
+        path = (checkout or self.checkout) / "tools" / name
+        if not path.is_file():
+            raise Later(f"{path} is not a file")
+        try:
+            r = subprocess.run([sys.executable, "-I", "-B", str(path), *map(str, args)])
+        except OSError as e:
+            raise Later(f"{name} did not run: {e}")
+        if r.returncode < 0:
+            raise Later(f"{name} ended by signal {-r.returncode}")
+        return r.returncode
+
+    def x_for(self, commit: str) -> tuple:
+        """The verified checkout and image `rebuild` runs from for `commit`:
+        those of the newest verified-tags row at `commit`, else the newest
+        tag's. Both come from one row; an .image-<oid> that cannot be read
+        (a link, not a regular file, too large) is no image of that tag's."""
+        base = self.conf["verified"]
+        try:
+            rows = [r for r in verify_tag.read_rows(base) if r[2] == commit]
+        except (OSError, ValueError) as e:
+            raise Later(f"{base}: {e}")
+        if rows:
+            tag, oid = max(rows, key=lambda r: verify_tag.order(r[0]))[:2]
+            try:
+                image = (self.env["KOZANE_IMAGE"] if tag == self.env["TAG"]
+                         else verify_tag.read_record(base / f".image-{oid}").strip())
+            except (OSError, ValueError) as e:
+                print(f"rebuild-ops: {e}; {self.env['TAG']}'s checkout and image rebuild it", file=sys.stderr)
+                image = ""
+        if rows and IMAGE_ID.fullmatch(image) and (base / tag).is_dir() and not (base / tag).is_symlink():
+            return base / tag, image
+        return self.checkout, self.env["KOZANE_IMAGE"]
+
+    def fetch(self, kind: str, ident: str, dest: pathlib.Path) -> pathlib.Path:
+        if dest.is_dir() and not dest.is_symlink():
+            return dest
+        part = dest.with_name(dest.name + ".part")
+        if os.path.lexists(part):
+            shutil.rmtree(part)
+        self.client.get(kind, ident, part)
+        os.rename(part, dest)
+        return dest
+
+    def run(self) -> int:
+        (self.work / "failed").mkdir(mode=0o700, parents=True, exist_ok=True)
+        inputs = set(self.client.list("inputs"))
+        status = 0
+        for rid in reversed(self.client.list("release")):
+            try:
+                self.one(rid, inputs)
+            except Failed as e:
+                mark(self.work / "failed" / rid, f"{e}\n")
+                print(f"rebuild-ops: release {rid} failed for good: {e}", file=sys.stderr)
+                status = 1
+            except (Later, xfer.Refused) as e:
+                print(f"rebuild-ops: release {rid}: {e}; the next run goes on", file=sys.stderr)
+                status = 1
+        return status
+
+    def one(self, rid: str, inputs: set):
+        top = self.work / rid
+        if (self.work / "failed" / rid).exists():
+            print(f"rebuild-ops: release {rid} failed before ({self.work / 'failed' / rid}); not tried again")
+            return
+        if (top / "put.done").is_file():
+            return
+        top.mkdir(mode=0o700, exist_ok=True)
+        rel = self.fetch("release", rid, top / "release")
+        manifest = rel / "release/manifest"
+        try:
+            data = manifest.read_bytes()
+        except OSError as e:
+            raise Failed(f"{manifest}: {e.strerror}")
+        if hashlib.sha256(data).hexdigest() != rid:
+            raise Failed(f"its manifest's sha256 is {hashlib.sha256(data).hexdigest()}, not its ID")
+        commit = COMMIT.findall(data)
+        if len(commit) != 1:
+            raise Failed("its manifest names no single commit")
+        commit = commit[0].decode()
+        if commit not in inputs:
+            print(f"rebuild-ops: release {rid} waits for inputs/{commit}")
+            return
+        build, counted = self.rebuilt(rid, top, manifest, commit, self.fetch("inputs", commit, top / "inputs"))
+        proof = build / "attestation.proof"
+        if not proof.is_file():
+            part = build / "attestation.proof.part"
+            part.unlink(missing_ok=True)
+            if self.tool("sigsum-submit", "--rebuild", build, "--keys-pub", self.kd / "rebuilder.pub",
+                         "--config", self.kd / "sigsum-submit.toml", "--out", part) != 0:
+                raise Later("sigsum-submit --rebuild failed")
+            os.rename(part, proof)
+        put = top / "put"
+        if not put.is_dir():
+            part = top / "put.part"
+            if os.path.lexists(part):
+                shutil.rmtree(part)
+            part.mkdir(mode=0o700)
+            for name in PUT_FILES:
+                shutil.copyfile(build / name, part / name)
+            os.rename(part, put)
+        try:
+            keyhost.handed_on(put, self.kd, self.kd / "sigsum-submit.toml", list(PUT_FILES))
+        except keyhost.Refused as e:
+            raise Failed(f"{put} fails the hand-off check: {e}")
+        print(f"rebuild-ops: put attestation/{rid}: {self.client.put('attestation', rid, put)}")
+        mark(top / "put.done")
+        if not counted:
+            raise Failed(f"{build / 'attestation'} is authentic but no match with ct=pass; "
+                         f"logged and put as attestation/{rid}")
+
+    def rebuilt(self, rid: str, top: pathlib.Path, manifest: pathlib.Path, commit: str, inp: pathlib.Path) -> tuple:
+        """A build whose attestation is authentic and this manifest's, and
+        whether it is a counted match."""
+        done = [d for _, d in attempts(top, "build") if (top / f"{d.name}.done").is_file()]
+        build = done[-1] if done else None
+        if build is None:
+            got = attempts(top, "build")
+            build = top / f"build.{got[-1][0] + 1 if got else 1}"
+            rel = top / "release"
+            x, image = self.x_for(commit)
+            try:
+                built = self.tool("rebuild", "--release", rel / "release", "--release-pub", rel / "release-pub",
+                                  "--inputs", inp, "--image", image, "--keys", self.kd, "--work", build, checkout=x)
+            except Later:
+                # A rebuild that did not run or was killed is no failure.
+                shutil.rmtree(build, ignore_errors=True)
+                raise
+            if built != 0:
+                if os.path.lexists(build):
+                    shutil.rmtree(build)
+                failures = top / "rebuild.failures"
+                n = int(failures.read_text()) + 1 if failures.is_file() else 1
+                mark(failures, f"{n}\n")
+                if n >= FAILURES_MAX:
+                    raise Failed(f"rebuild refused it {n} times")
+                raise Later("rebuild failed")
+            mark(top / f"{build.name}.done")
+        verdict = self.tool("rebuild", "verify", "--authentic", "--attestation", build / "attestation", "--sig",
+                            build / "attestation.sig", "--pub", self.kd / "rebuilder.pub", "--manifest", manifest)
+        if verdict not in (0, NOT_COUNTED):
+            raise Failed(f"rebuild verify refuses {build / 'attestation'} (exit {verdict})")
+        return build, verdict == 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="rebuild-ops", description=__doc__.split("\n\n")[0], allow_abbrev=False)
+    ap.add_argument("--config", default=os.path.expanduser(CONFIG), help=argparse.SUPPRESS)
+    ap.add_argument("--lock", help=argparse.SUPPRESS)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("run")
+    a = ap.parse_args(argv)
+    pre = subprocess.run([sys.executable, "-I", str(ROOT / "tools/preflight"), "rebuilder"])
+    if pre.returncode != 0:
+        print("rebuild-ops: refused: preflight rebuilder names what is missing", file=sys.stderr)
+        return 1
+    try:
+        conf = read_conf(pathlib.Path(a.config))
+        with oplock.held(pathlib.Path(a.lock) if a.lock else oplock.default_path(), "rebuild-ops run"):
+            client = xfer.client(conf["exchange_host"], XCHG_USER, conf["exchange_known_hosts"], conf["exchange_key"])
+            return Ops(conf, verify_tag.read_env(conf["verified"]), client).run()
+    except (Refused, oplock.Busy, xfer.Refused) as e:
+        print(e, file=sys.stderr)
+        return 1
+    except (OSError, ValueError) as e:
+        print(f"rebuild-ops: refused: {type(e).__name__}: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

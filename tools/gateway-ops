@@ -1,0 +1,859 @@
+#!/usr/bin/env python3
+"""The gateway host's driver (M11 ops automation plan C11): one command per
+step of a release on gx10, each resumable from its done-marker.
+
+Usage (as root):
+  gateway-ops prepare    the new package: set N's aside, build, package, put
+  gateway-ops upgrade    the one release of this tag's commit, installed
+  gateway-ops retire     N's package set aside, removed on the newest signed status
+  gateway-ops fence      the bundle above the last accepted, written into its slot
+
+Every command runs tools/preflight gateway first, then holds the host's
+docker lock (tools/oplock.py, N6) for its whole run, so no two of them
+(nor verify-tag --build) overlap. The tag, its commit and KOZANE_IMAGE come
+from verify-tag's record (/opt/kozane/verified.env, C13); the host's values
+from /etc/kozane/gateway-ops.conf, root's, written once (N5):
+
+  nodedir=<NODEDIR>            the node directory, the session account's
+  work=<DIR>                   that account's: package/ is nodehost-docker's
+                               current directory (keys-pub/, roster.sha256,
+                               provisioned/, as the first package had them),
+                               checkout/<commit> its checkouts
+  keys_pub=<DIR>               root's: the v0 hand-off's keys-pub/
+  fleet=<FILE>                 root's: the fleet.toml recorded at install
+  pin=<FILE>                   root's: the roster pin `host-setup build` takes
+  xchg_host=<HOST>             the exchange (this host), reached as gx10-node
+  xchg_port=<N>
+  xchg_known_hosts=<FILE>      the session account's pinned host key
+  xchg_key=<FILE>              the session account's gx10-node key
+
+Accounts: root runs host-setup, from the verified checkout
+/opt/kozane/<tag>, with --expect-commit the record's commit. Every nodehost
+step, and every put of what nodehost wrote, runs as NODEDIR's owner
+(runuser), from a checkout that account clones from the verified one
+(`git -c safe.directory=<verified> clone --no-local`), its HEAD checked
+equal to the record's commit. Root reads NODEDIR, and the exchange's
+spool, only through safecopy.copy_in (the spool with total and depth set).
+
+prepare: the four directories pkg, pkg-public, pkg.old and pkg-public.old
+of NODEDIR decide where it resumes (prepare's state order):
+  no .old, pkg-public complete at N    N's inputs saved (rebuild-inputs on
+                                       the node as it is, put inputs/<N>;
+                                       a failure refuses before anything
+                                       moves), then set-aside, build, package
+  pkg.old, pkg-public at N, no pkg     the set-aside's second move finished
+                                       (N's inputs saved first)
+  .old pair, no package or a partial   build, package; a partial package is
+                                       removed only when pkg-public.old is
+                                       complete (else nothing is removed)
+  .old pair, pkg-public complete at X  the package is done
+  .old pair, pkg-public complete at    waiting (exit 0): that commit's release
+    another commit                     goes on; its retire frees the pair
+Once the target is decided (not while it waits), /var/lib/kozane/prepared
+is written (root's: tag=, oid=, commit= of the record; kept when it
+already names them), so a run stopped anywhere later leaves upgrade and
+retire judging X's package, partial or whole. Then `host-setup build
+--image` (done when build/host-setup holds the commit and the image), the
+package checked complete at X, then X's puts: inputs/<X>
+(unless the spool holds it), pkg-public/<X> and fleet/<sha256 of
+fleet.toml> (the exchange stores an equal tree once: a second put of it
+changes nothing). The fleet put is root's fleet.toml (the config's
+`fleet`), refused when NODEDIR's differs.
+
+upgrade and retire judge the package prepared, not the record's newest
+tag nor NODEDIR's say: the tag, oid and commit /var/lib/kozane/prepared
+names, the verified-tags row that holds them (its tag's checkout runs
+host-setup and nodehost) and that row's release_seq. pkg-public at
+another commit, or prepared absent, refuses upgrade; retire waits on
+either while the .old pair is set aside (exit 0: prepare, next in the
+chain, records the package or waits on it). prepared not root's alone or
+malformed refuses both. A tag recorded while that package is not yet
+retired waits for the retire.
+
+upgrade: the candidates are the spool's releases whose manifest names the
+package's commit and whose release_seq is at or above firmware.pin's; none
+is nothing to do, two or more refuse, naming them. /etc/kozane/release-keys
+must exist: --expect-release-pub-sha256 is its files' sums. The candidate
+is done when the installed launcher, media and envelopes equal the
+release's and NODEDIR/pkg's and /var/lib/kozane/upgraded-<manifest sha256>
+exists (host-setup upgrade writes it after the restart); otherwise
+`host-setup upgrade` runs again, with --status-before the signed time of
+the newest status-sig in the spool (verified as retire verifies it) and
+--status-boot the boot it last accepted (`none` when it names none), or
+`none` for both when the spool holds none, so upgrade needs no
+status-sig. It installs, reads the boot running and every other boot
+held (that status's boot among them) from gx10's
+own console capture right before it restarts (its note,
+upgrading-<manifest sha256>, keeps them and status_before for a rerun),
+restarts and writes the marker naming them (before_boot=, held_boots=,
+status_before=).
+
+retire and fence take the newest status-sig in the spool by its signed time
+(verified under /etc/kozane/allowed_signers, kozane-evidence, for the
+fleet's node; its time must be its ID). retire runs from a timer: with no
+.old left it has nothing to do; pkg-public.old alone (a retire stopped
+after pkg.old went) is removed; and with pkg.old alone (a set-aside
+stopped part way, prepare's to finish), no status-sig yet, pkg or
+pkg-public not complete, the newest showing another release_seq accepted
+than the package's or no rebuild match for its commit, no upgrade to it
+recorded (/var/lib/kozane/upgraded-<manifest sha256> of a release of that
+commit, root's), or that status naming no boot for the last acceptance,
+signed at or before the marker's status_before (the monitor's clock both
+sides; a tie waits), or naming the boot the marker names (the one running
+before the restart) or one of its held_boots (any other boot the console
+held then), it waits; each exits 0. A
+pkg-public.old that is not a complete package of another commit, or an
+upgrade marker that is not root's alone or names no before_boot, refuses.
+Otherwise `nodehost
+retire-package` runs as NODEDIR's owner. fence is done when the slot the
+export did not last accept holds bundle/<last accepted + 1>'s slot and
+/var/lib/kozane/status-seen holds that time; otherwise `host-setup
+write-slot` runs with the fleet, keys-pub and pin of the config.
+
+Every refusal names itself on stderr and exits 1.
+
+--root, --trusted-uid, --runuser, --ssh, --preflight and --lock are the
+test seam (refused as root): fixed paths under --root, root's files of uid
+--trusted-uid, and stand-ins for runuser, ssh and preflight.
+"""
+
+import argparse
+import hashlib
+import importlib.machinery
+import importlib.util
+import os
+import pathlib
+import pwd
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import tomllib
+import types
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+import hostspec as H  # noqa: E402
+import oplock  # noqa: E402
+import safecopy  # noqa: E402
+import xfer  # noqa: E402
+
+
+def load(name: str):
+    """A tool of this tree without a .py suffix, as a module."""
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), str(ROOT / "tools" / name))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+VT = load("verify-tag")
+NH = load("nodehost")
+HS = load("host-setup")
+
+CONF = f"{H.ETC}/gateway-ops.conf"
+CONF_KEYS = ("nodedir", "work", "keys_pub", "fleet", "pin", "xchg_host", "xchg_port", "xchg_known_hosts", "xchg_key")
+XCHG_USER = "kozane-xchg"
+PYTHON = "/usr/bin/python3"
+RUNUSER = "/usr/sbin/runuser"
+GIT = "/usr/bin/git"
+# What the session account's commands see: nothing of root's environment.
+OWNER_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
+COMMANDS = ("prepare", "upgrade", "retire", "fence")
+SEAMS = ("root", "trusted_uid", "runuser", "ssh", "preflight", "lock")
+PKG, PUB = "pkg", "pkg-public"
+PKG_OLD, PUB_OLD = NH.RETIRING
+STATUS_SEEN = f"{H.VAR}/status-seen"
+# What prepare makes (root's, written once its target is decided): the
+# tag, its oid and commit.
+PREPARED = f"{H.VAR}/prepared"
+PREPARED_KEYS = ("tag", "oid", "commit")
+BOOT_ID = re.compile(r"[0-9a-f]{32}")
+TOOL = "gateway-ops"
+
+
+class Refused(Exception):
+    pass
+
+
+class Ops:
+    def __init__(self, a):
+        self.seam = H.Seam(a.root, a.trusted_uid)
+        self.runuser = a.runuser or RUNUSER
+        self.ssh = a.ssh or H.SSH
+        self.lock = pathlib.Path(a.lock) if a.lock else oplock.default_path()
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="gateway-ops-"))
+        self.copies = 0
+        self.shared = []
+
+    def p(self, fixed: str) -> pathlib.Path:
+        return self.seam.p(fixed)
+
+    # ------------------------------------------------------------ records
+
+    def read_conf(self):
+        try:
+            text = H.read_root_only(self.p(CONF), self.seam, TOOL).decode()
+            self.conf = H.parse_kv(text, CONF_KEYS)
+        except (H.GateError, UnicodeDecodeError, ValueError) as e:
+            raise Refused(f"gateway-ops: {CONF}: {e}")
+        self.nodedir = pathlib.Path(self.conf["nodedir"])
+        self.work = pathlib.Path(self.conf["work"])
+        try:
+            st = os.lstat(self.nodedir)
+        except OSError as e:
+            raise Refused(f"gateway-ops: NODEDIR {self.nodedir}: {e.strerror}")
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid == 0:
+            raise Refused(f"gateway-ops: NODEDIR {self.nodedir} is not a directory of the session account's")
+        try:
+            self.owner = pwd.getpwuid(st.st_uid).pw_name
+        except KeyError:
+            raise Refused(f"gateway-ops: NODEDIR {self.nodedir} belongs to uid {st.st_uid}, which has no account")
+
+    def read_record(self, image: bool = False):
+        base = self.p(VT.LINUX_BASE)
+        try:
+            VT.check_base(types.SimpleNamespace(base=base, os="linux", seam=self.seam, owner_uid=None))
+        except VT.Transient as e:
+            raise Refused(f"gateway-ops: {e}")
+        try:
+            env = VT.read_env(base)
+        except ValueError as e:
+            raise Refused(f"gateway-ops: {VT.LINUX_BASE}/verified.env: {e}")
+        if not env:
+            raise Refused(f"gateway-ops: {VT.LINUX_BASE}/verified.env names no tag; run verify-tag first")
+        if image and "KOZANE_IMAGE" not in env:
+            raise Refused(f"gateway-ops: {VT.LINUX_BASE}/verified.env carries no KOZANE_IMAGE; run verify-tag "
+                          "--latest --build")
+        self.tag, self.oid, self.commit = env["TAG"], env["KOZANE_TAG_OID"], env["COMMIT"]
+        self.image = env.get("KOZANE_IMAGE")
+        self.release_seq = int(env["RELEASE_SEQ"])
+        self.verified = base / self.tag
+        if self.verified.is_symlink() or not self.verified.is_dir():
+            raise Refused(f"gateway-ops: {VT.LINUX_BASE}/{self.tag}, the verified checkout, is missing")
+
+    def read_prepared(self) -> dict:
+        """PREPARED: root's alone, PREPARED_KEYS; absent or anything else
+        refuses."""
+        try:
+            text = H.read_root_only(self.p(PREPARED), self.seam, TOOL).decode()
+            return H.parse_kv(text, PREPARED_KEYS)
+        except (H.GateError, UnicodeDecodeError, ValueError) as e:
+            raise Refused(f"gateway-ops: {PREPARED}, prepare's record: {e}; run `gateway-ops prepare`")
+
+    def write_prepared(self, rec: dict):
+        try:
+            VT.write_atomic(self.p(PREPARED), H.render_kv(rec))
+        except OSError as e:
+            raise Refused(f"gateway-ops: {PREPARED}: {e}")
+
+    def at_package(self, wait: bool = False):
+        """upgrade's and retire's release: the package prepare recorded in
+        PREPARED (root's), not the record's newest tag (a tag recorded
+        before retire would otherwise wait on a package never made) nor
+        NODEDIR's say (the session account's). The tag, commit and
+        release_seq of the verified-tags row PREPARED names; None when
+        pkg-public is no complete package. pkg-public at another commit
+        than PREPARED's, or PREPARED absent, refuses; with `wait`
+        (retire's) it is None too: prepare, which records the package or
+        waits on it, is the next step either way."""
+        commit = self.public_commit(PUB) if self.present(PUB) else None
+        if commit is None:
+            return None
+        if wait and not os.path.lexists(self.p(PREPARED)):
+            print(f"gateway-ops: retire: waiting: {PUB} is at {commit} and {PREPARED} is absent; `gateway-ops "
+                  "prepare` records it")
+            return None
+        rec = self.read_prepared()
+        if commit != rec["commit"] and wait:
+            print(f"gateway-ops: retire: waiting: {PUB} is at {commit}, not {rec['commit']}, the commit {PREPARED} "
+                  "names; nothing is retired until `gateway-ops prepare` records it")
+            return None
+        if commit != rec["commit"]:
+            raise Refused(f"gateway-ops: {PUB} is at {commit}, not {rec['commit']}, the commit {PREPARED} names; "
+                          "nothing is installed or retired (run `gateway-ops prepare`)")
+        base = self.p(VT.LINUX_BASE)
+        try:
+            rows = [r for r in VT.read_rows(base) if r[:3] == (rec["tag"], rec["oid"], rec["commit"])]
+        except ValueError as e:
+            raise Refused(f"gateway-ops: {e}")
+        if not rows:
+            raise Refused(f"gateway-ops: {PREPARED} names {rec['tag']} ({rec['oid']}) at {commit}, which no row of "
+                          f"{VT.LINUX_BASE}/verified-tags holds")
+        self.tag, self.oid, self.commit, self.release_seq = rows[0]
+        self.prepared = rec
+        self.verified = base / self.tag
+        if self.verified.is_symlink() or not self.verified.is_dir():
+            raise Refused(f"gateway-ops: {VT.LINUX_BASE}/{self.tag}, the package's verified checkout, is missing")
+        return commit
+
+    def share(self, files: dict) -> pathlib.Path:
+        """A directory of root's the session account reads and cannot
+        change: `files` (name: bytes), each 0644."""
+        shared = pathlib.Path(tempfile.mkdtemp(prefix="gateway-ops-shared-"))
+        self.shared.append(shared)
+        os.chmod(shared, 0o755)
+        for name, data in files.items():
+            (shared / name).write_bytes(data)
+            os.chmod(shared / name, 0o644)
+        return shared
+
+    # ------------------------------------------------------------ copies (root's reads)
+
+    def copy(self, src: pathlib.Path, spool: bool = False) -> pathlib.Path:
+        """`src`, a path in NODEDIR or the spool, copied into this run's
+        private directory without following a link, from that top down
+        (R51: the session account or kozane-xchg can swap any directory
+        between); the spool's with its bounds."""
+        self.copies += 1
+        dst = self.tmp / f"c{self.copies}"
+        top = self.p(xfer.SPOOL) if spool else self.nodedir
+        try:
+            if spool:
+                return safecopy.copy_in(src.relative_to(top), dst, total=xfer.BYTES_MAX, depth=xfer.DEPTH_MAX,
+                                        top=top)
+            return safecopy.copy_in(src.relative_to(top), dst, top=top)
+        except safecopy.CopyError as e:
+            raise Refused(f"gateway-ops: {e}")
+
+    def node(self, name: str) -> pathlib.Path:
+        return self.nodedir / name
+
+    def present(self, name: str) -> bool:
+        return os.path.lexists(self.node(name))
+
+    def public_commit(self, name: str):
+        """The commit of NODEDIR/`name` when it is a complete package's
+        public part (each file nodehost package writes, and `commit`), else
+        None."""
+        copy = self.copy(self.node(name))
+        if not copy.is_dir() or not all((copy / f).is_file() for f in (*NH.PACKAGE_PUBLIC, "commit")):
+            return None
+        text = (copy / "commit").read_bytes()
+        return text.decode().strip() if re.fullmatch(rb"[0-9a-f]{40}\n", text) else None
+
+    def spool(self, kind: str, ident: str = None) -> pathlib.Path:
+        top = self.p(xfer.SPOOL) / kind
+        return top if ident is None else top / ident
+
+    def spool_has(self, kind: str, ident: str) -> bool:
+        try:
+            return stat.S_ISDIR(os.lstat(self.spool(kind, ident)).st_mode)
+        except FileNotFoundError:
+            return False
+
+    def spool_ids(self, kind: str) -> list:
+        try:
+            names = os.listdir(self.spool(kind))
+        except FileNotFoundError:
+            return []
+        return [n for n in names if re.fullmatch(xfer.IDS[kind], n)]
+
+    # ------------------------------------------------------------ the session account
+
+    def as_owner(self, argv: list, what: str, cwd: pathlib.Path = None, capture: bool = False, **env) -> str:
+        cmd = [self.runuser, "-u", self.owner, "--", *map(str, argv)]
+        try:
+            r = subprocess.run(cmd, cwd=cwd, capture_output=capture, text=True,
+                               env={"PATH": OWNER_PATH, "LANG": "C.UTF-8", **env})
+        except OSError as e:
+            raise Refused(f"gateway-ops: {what}: {e}")
+        if r.returncode != 0:
+            detail = (r.stderr or "").strip() if capture else ""
+            raise Refused(f"gateway-ops: {what} exited {r.returncode}" + (f": {detail}" if detail else ""))
+        return r.stdout or ""
+
+    def checkout(self) -> pathlib.Path:
+        """The session account's checkout at the record's commit: cloned from
+        the verified one, HEAD checked equal, clean."""
+        top = self.work / "checkout"
+        dest, new = top / self.commit, top / f".new-{self.commit}"
+        if not os.path.lexists(dest):
+            self.as_owner(["mkdir", "-p", "--", top], "mkdir the checkouts' directory")
+            self.as_owner(["rm", "-rf", "--", new], "remove a killed clone")
+            self.as_owner([GIT, "-c", f"safe.directory={self.verified}", "-c", "core.hooksPath=/dev/null", "clone",
+                           "-q", "--no-local", "--", self.verified, new], f"clone {self.verified}")
+            self.head_is_commit(new)
+            self.as_owner(["mv", "-T", "--", new, dest], "move the clone into place")
+        self.head_is_commit(dest)
+        return dest
+
+    def head_is_commit(self, tree: pathlib.Path):
+        head = self.as_owner([GIT, "-C", tree, "rev-parse", "HEAD"], f"git rev-parse in {tree}", capture=True).strip()
+        if head != self.commit:
+            raise Refused(f"gateway-ops: the checkout {tree} is at {head}, not the verified tag {self.tag}'s commit "
+                          f"{self.commit}; remove it to clone again")
+        dirty = self.as_owner([GIT, "-C", tree, "status", "--porcelain"], f"git status in {tree}", capture=True)
+        if dirty.strip():
+            raise Refused(f"gateway-ops: the checkout {tree} has changes:\n{dirty.rstrip()}")
+
+    def nodehost_docker(self, tree: pathlib.Path, *args):
+        self.as_owner([tree / "tools/nodehost-docker", args[0], self.nodedir, *args[1:]], f"nodehost-docker {args[0]}",
+                      cwd=self.work / "package", KOZANE_IMAGE=self.image)
+
+    def put(self, kind: str, ident: str, src: pathlib.Path):
+        """`src` put as gx10-node (C7's writer), by the session account."""
+        c = self.conf
+        seam = ["--ssh", self.ssh] if self.ssh != H.SSH else []
+        self.as_owner([PYTHON, "-I", ROOT / "tools/gateway-ops", "_put", kind, ident, src, "--host", c["xchg_host"],
+                       "--port", c["xchg_port"], "--known-hosts", c["xchg_known_hosts"], "--key", c["xchg_key"], *seam],
+                      f"put {kind}/{ident}")
+
+    def save_inputs(self, tree: pathlib.Path, commit: str):
+        """inputs/<commit>: rebuild-inputs of the node as it is now (its
+        image.toml still that package's), put, unless the spool holds it."""
+        if self.spool_has("inputs", commit):
+            print(f"gateway-ops: inputs/{commit}: in the exchange")
+            return
+        out = self.work / "package" / f"inputs-{commit}"
+        self.as_owner(["rm", "-rf", "--", out], "remove a killed rebuild-inputs")
+        self.nodehost_docker(tree, "rebuild-inputs", "--out", out)
+        self.put("inputs", commit, out)
+        self.as_owner(["rm", "-rf", "--", out], "remove the put inputs")
+        print(f"gateway-ops: inputs/{commit}: put")
+
+    # ------------------------------------------------------------ host-setup (root)
+
+    def host_setup(self, *args):
+        cmd = [PYTHON, "-I", self.verified / "tools/host-setup", *map(str, args), "--expect-commit", self.commit]
+        r = subprocess.run(cmd)
+        if r.returncode != 0:
+            raise Refused(f"gateway-ops: host-setup {args[0]} exited {r.returncode}")
+
+    def built(self) -> bool:
+        def line(name):
+            path = self.verified / "build/host-setup" / name
+            try:
+                return path.read_text().strip() if not path.is_symlink() else None
+            except OSError:
+                return None
+        return line("commit") == self.commit and line("image") == self.image
+
+
+# ---------------------------------------------------------------- prepare
+
+
+def set_aside(o: Ops):
+    for src, dst in ((PKG, PKG_OLD), (PUB, PUB_OLD)):
+        if o.present(src):
+            o.as_owner(["mv", "-T", "--", o.node(src), o.node(dst)], f"set aside {src}")
+    print(f"gateway-ops: set-aside: {PKG_OLD}, {PUB_OLD}")
+
+
+def resume_point(o: Ops, tree: pathlib.Path) -> bool:
+    """prepare's state order over NODEDIR's four directories: makes the
+    set-aside whole and returns whether X's package is still to be made,
+    or None while another commit's package waits for its retire."""
+    pkg, pub, pkg_old, pub_old = (o.present(n) for n in (PKG, PUB, PKG_OLD, PUB_OLD))
+    states = f"{PKG}={pkg} {PUB}={pub} {PKG_OLD}={pkg_old} {PUB_OLD}={pub_old}"
+    if not pkg_old and not pub_old:
+        current = o.public_commit(PUB) if pub else None
+        if current is None or not pkg:
+            raise Refused(f"gateway-ops: NODEDIR holds no complete package to set aside ({states}); the first "
+                          "package is nodehost's (deploy.md)")
+        if current == o.commit:
+            print(f"gateway-ops: package: {PUB} is complete at {o.commit}, nothing set aside")
+            return False
+        o.save_inputs(tree, current)
+        set_aside(o)
+        return True
+    if pkg_old and not pub_old and not pkg and pub:
+        current = o.public_commit(PUB)
+        if current is None or current == o.commit:
+            raise Refused(f"gateway-ops: a half set-aside whose {PUB} is not N's complete package ({states})")
+        o.save_inputs(tree, current)
+        set_aside(o)
+        return True
+    if not (pkg_old and pub_old):
+        raise Refused(f"gateway-ops: NODEDIR's package directories are in no state prepare resumes ({states})")
+    done = o.public_commit(PUB) if pub else None
+    if done == o.commit and pkg:
+        print(f"gateway-ops: package: {PUB} is complete at {o.commit}")
+        return False
+    if done is not None and done != o.commit:
+        # F33: a package neither prepare recorded nor the record names was
+        # never prepare's: nothing waits on it.
+        rec = o.read_prepared() if os.path.lexists(o.p(PREPARED)) else None
+        if rec is not None and done != rec["commit"]:
+            raise Refused(f"gateway-ops: {PUB} is complete at {done}, neither {rec['commit']} ({PREPARED}) nor "
+                          f"{o.commit} (the verified record) while {PKG_OLD} and {PUB_OLD} are set aside; nothing "
+                          "moves until the owner finds out who wrote it")
+        # The release of `done` is under way: its retire frees the pair.
+        print(f"gateway-ops: prepare: waiting: {PUB} is complete at {done} while {PKG_OLD} and {PUB_OLD} are set "
+              f"aside; `gateway-ops retire` frees them, then {o.commit} is prepared")
+        return None
+    if pkg or pub:
+        previous = o.public_commit(PUB_OLD)
+        if previous is None:
+            raise Refused(f"gateway-ops: a partial package beside an incomplete {PUB_OLD} ({states}); nothing was "
+                          "removed")
+        o.as_owner(["rm", "-rf", "--", o.node(PKG), o.node(PUB)], "remove the partial package")
+        print(f"gateway-ops: package: the partial package removed ({PUB_OLD} holds {previous})")
+    return True
+
+
+def record_prepared(o: Ops):
+    """PREPARED for the package prepare makes: kept when it names this tag,
+    else written anew. Written before the build and package, so a run
+    stopped part way leaves upgrade and retire judging this package (each
+    waits or refuses on a partial one), never the one before it."""
+    rec = {"tag": o.tag, "oid": o.oid, "commit": o.commit}
+    try:
+        have = o.read_prepared() if os.path.lexists(o.p(PREPARED)) else None
+    except Refused:
+        # Replaced whole, root's (write_atomic): what was there is not read.
+        have = None
+    if have != rec:
+        o.write_prepared(rec)
+        print(f"gateway-ops: {PREPARED}: {o.tag} ({o.oid}) at {o.commit}")
+
+
+def cmd_prepare(o: Ops):
+    o.read_record(image=True)
+    tree = o.checkout()
+    print(f"gateway-ops: prepare {o.tag} ({o.commit}) in {o.image}")
+    make = resume_point(o, tree)
+    if make is None:
+        return
+    record_prepared(o)
+    if o.built():
+        print(f"gateway-ops: build: done at {o.commit} in {o.image}")
+    else:
+        o.host_setup("build", "--pin-file", o.conf["pin"], "--image", o.image)
+    if make:
+        o.nodehost_docker(tree, "package", "--keys-pub", "keys-pub", "--pin-file", "roster.sha256",
+                          "--provisioned", "provisioned")
+    if o.public_commit(PUB) != o.commit or not o.present(PKG):
+        raise Refused(f"gateway-ops: nodehost-docker package left no complete {PUB} at {o.commit}")
+    o.save_inputs(tree, o.commit)
+    o.put("pkg-public", o.commit, o.node(PUB))
+    fleet = root_fleet(o)
+    if o.copy(o.node("fleet/fleet.toml")).read_bytes() != fleet:
+        raise Refused(f"gateway-ops: NODEDIR's fleet/fleet.toml is not {o.conf['fleet']}, root's record of the fleet; "
+                      "nothing of it is put")
+    # Root's copy: NODEDIR's is the session account's to change after the
+    # comparison.
+    o.put("fleet", hashlib.sha256(fleet).hexdigest(), o.share({"fleet.toml": fleet}))
+    print(f"gateway-ops: prepared {o.commit}: inputs, pkg-public and fleet in the exchange")
+
+
+# ---------------------------------------------------------------- upgrade
+
+
+def release_keys_sums(o: Ops) -> pathlib.Path:
+    keys = o.p(H.RELEASE_KEYS)
+    if keys.is_symlink() or not keys.is_dir():
+        raise Refused(f"gateway-ops: {H.RELEASE_KEYS} is absent; the first release is install-release's (host.md)")
+    lines = []
+    for name in H.RELEASE_KEY_FILES:
+        try:
+            data = H.read_root_only(keys / name, o.seam, TOOL)
+        except H.GateError as e:
+            raise Refused(str(e))
+        lines.append(f"{hashlib.sha256(data).hexdigest()}  {name}\n")
+    sums = o.tmp / "release-pub.sha256"
+    sums.write_text("".join(lines))
+    return sums
+
+
+def seq_of(text: str, what: str) -> int:
+    try:
+        return HS.release_seq(text, what)
+    except HS.Refused as e:
+        raise Refused(str(e).replace("host-setup:", "gateway-ops:", 1))
+
+
+def candidates(o: Ops) -> list:
+    pin = o.p(H.PIN)
+    try:
+        pinned = seq_of(H.read_root_only(pin, o.seam, TOOL).decode(), H.PIN)
+    except (H.GateError, UnicodeDecodeError) as e:
+        raise Refused(f"gateway-ops: {e}; the first release is install-release's")
+    out = []
+    for ident in sorted(o.spool_ids("release")):
+        manifest = o.copy(o.spool("release", ident) / "release/manifest", spool=True).read_bytes()
+        if hashlib.sha256(manifest).hexdigest() != ident:
+            raise Refused(f"gateway-ops: release/{ident}'s manifest has another sha256; `exchange prune release "
+                          f"{ident}`")
+        text = manifest.decode(errors="replace")
+        commits = re.findall(r"^commit=([0-9a-f]{40})$", text, re.M)
+        if commits == [o.commit] and seq_of(text, f"release/{ident}'s manifest") >= pinned:
+            out.append(ident)
+    return out
+
+
+def upgraded(o: Ops, ident: str, rel: pathlib.Path, pkg: pathlib.Path) -> bool:
+    """upgrade's done-marker: the installed launcher, media and envelopes
+    equal the release's and the package's, and upgraded-<id> exists."""
+    pairs = [(H.LAUNCHER, rel / "kozane-vm"), *((f"{H.NODE}/{m}", rel / m) for m in H.MEDIA),
+             *((f"{H.NODE}/{e}", pkg / e) for e in H.ENVELOPES)]
+    for fixed, want in pairs:
+        have = o.p(fixed)
+        if have.is_symlink() or not have.is_file() or have.read_bytes() != want.read_bytes():
+            return False
+    return os.path.lexists(o.p(f"{HS.UPGRADED}{ident}"))
+
+
+def cmd_upgrade(o: Ops):
+    o.read_record()
+    if o.at_package() is None or not o.present(PKG):
+        raise Refused("gateway-ops: NODEDIR holds no complete package to upgrade to; run `gateway-ops prepare`")
+    sums = release_keys_sums(o)
+    found = candidates(o)
+    if not found:
+        print(f"gateway-ops: upgrade: no release of {o.commit} at or above the pin; nothing to do")
+        return
+    if len(found) > 1:
+        raise Refused(f"gateway-ops: {len(found)} releases of {o.commit}: {', '.join(found)}; `exchange prune` "
+                      "all but one")
+    ident = found[0]
+    handoff = o.copy(o.spool("release", ident), spool=True)
+    if hashlib.sha256((handoff / "release/manifest").read_bytes()).hexdigest() != ident:
+        raise Refused(f"gateway-ops: release/{ident} changed while it was read")
+    pkg = o.tmp / "pkg"
+    pkg.mkdir()
+    for name in H.ENVELOPES:
+        shutil.move(o.copy(o.node(f"{PKG}/{name}")), pkg / name)
+    if upgraded(o, ident, handoff / "release", pkg):
+        print(f"gateway-ops: upgrade: release {ident} is installed and upgraded-{ident} written; nothing to do")
+        return
+    # Round 4 (a): retire takes only a status signed after the newest one
+    # there is now. None yet (the first upgrade from release 2): `none`.
+    # Round 5 F35: the boot that status last accepted is held too, though
+    # the console capture no longer holds it (its generation shipped).
+    newest = newest_status(o) if o.spool_ids("status-sig") else None
+    status_before = str(newest[0]) if newest else "none"
+    boot = newest[2]["last_accepted"].get("boot") if newest else None
+    status_boot = boot if isinstance(boot, str) and BOOT_ID.fullmatch(boot) else "none"
+    o.host_setup("upgrade", handoff, "--package", pkg, "--expect-release-pub-sha256", sums,
+                 "--status-before", status_before, "--status-boot", status_boot)
+    if not upgraded(o, ident, handoff / "release", pkg):
+        raise Refused(f"gateway-ops: host-setup upgrade ended, but release {ident} is not installed with its marker")
+    print(f"gateway-ops: upgraded to release {ident} of {o.commit}")
+
+
+# ---------------------------------------------------------------- retire, fence
+
+
+def root_fleet(o: Ops) -> bytes:
+    try:
+        return H.read_root_only(pathlib.Path(o.conf["fleet"]), o.seam, TOOL)
+    except H.GateError as e:
+        raise Refused(str(e))
+
+
+def fleet_node(o: Ops) -> str:
+    try:
+        fleet = tomllib.loads(root_fleet(o).decode())
+        nodes = fleet.get("node", [])
+        if len(nodes) != 1 or not H.GATEWAY_NAME.fullmatch(str(nodes[0].get("name"))):
+            raise ValueError("not one fleet node")
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError, ValueError, AttributeError) as e:
+        raise Refused(f"gateway-ops: {o.conf['fleet']}: {e}")
+    return nodes[0]["name"]
+
+
+def newest_status(o: Ops) -> tuple:
+    """The newest status-sig by its signed time: (time, its copy's
+    status.json, the export)."""
+    ids = o.spool_ids("status-sig")
+    if not ids:
+        raise Refused("gateway-ops: the exchange holds no status-sig; `keyhost-ops sign-status` first")
+    ident = max(ids, key=int)
+    copy = o.copy(o.spool("status-sig", ident), spool=True)
+    try:
+        signers = H.read_root_only(o.p(H.ALLOWED_SIGNERS), o.seam, TOOL)
+        export = H.verified_status(copy / "status.json", signers, fleet_node(o), None, TOOL)
+    except H.GateError as e:
+        raise Refused(str(e))
+    if export["time"] != int(ident):
+        raise Refused(f"gateway-ops: status-sig/{ident} holds an export of time {export['time']}; refused")
+    # The session account reads its own copy (retire-package's --status).
+    shared = o.share({name: (copy / name).read_bytes() for name in ("status.json", "status.json.sig")})
+    return export["time"], shared / "status.json", export
+
+
+def seen_time(o: Ops, path: pathlib.Path, nodedir: bool):
+    if not os.path.lexists(path):
+        return None
+    try:
+        return H.read_seen(o.copy(path) if nodedir else path, TOOL)
+    except H.GateError as e:
+        raise Refused(str(e))
+
+
+def cmd_retire(o: Ops):
+    """Timer-safe (A0, H1): nothing set aside, a set-aside not yet whole,
+    or no status-sig that shows the package's release_seq accepted, its
+    commit rebuilt with a match and another boot accepted after the upgrade
+    to it, exits 0 saying so; only an owner-signed status-sig retires, and
+    only the whole prepared state (pkg.old, pkg-public.old complete at
+    another commit than pkg-public, pkg) is retired."""
+    o.read_record()
+    pkg_old, pub_old = o.present(PKG_OLD), o.present(PUB_OLD)
+    if not pkg_old and not pub_old:
+        seen = seen_time(o, o.node("status-seen"), True)
+        print(f"gateway-ops: retire: no package set aside; nothing to do (status-seen {seen})")
+        return
+    if not pkg_old:
+        # retire-package removes pkg.old first: killed before pkg-public.old
+        # went, only that public part is left.
+        o.as_owner(["rm", "-rf", "--", o.node(PUB_OLD)], f"remove {PUB_OLD}")
+        print(f"gateway-ops: retire: {PUB_OLD} removed, left by a retire stopped after {PKG_OLD} went")
+        return
+    if not pub_old:
+        print(f"gateway-ops: retire: waiting: {PKG_OLD} without {PUB_OLD} is a set-aside stopped part way; "
+              "`gateway-ops prepare` finishes it")
+        return
+    if not o.spool_ids("status-sig"):
+        print("gateway-ops: retire: waiting: the exchange holds no status-sig yet")
+        return
+    when, status, export = newest_status(o)
+    commit = o.at_package(wait=True)
+    if commit is None or not o.present(PKG):
+        print(f"gateway-ops: retire: waiting: {PUB} and {PKG} are no prepared complete package yet")
+        return
+    previous = o.public_commit(PUB_OLD)
+    if previous is None or previous == commit:
+        raise Refused(f"gateway-ops: {PUB_OLD} is not a complete package of another commit than {PUB}'s {commit}; "
+                      "nothing is retired")
+    rows = [r for r in export["releases"].values() if isinstance(r, dict) and r.get("commit") == commit]
+    last = export["last_accepted"]
+    if last["release_seq"] != o.release_seq:
+        print(f"gateway-ops: retire: waiting: the status of {when} shows release_seq {last['release_seq']} "
+              f"accepted, not {o.release_seq}")
+        return
+    # A standing mismatch is no wait: retire-package refuses it, loudly.
+    if not any(r.get("match") in ("yes", "mismatch") for r in rows):
+        print(f"gateway-ops: retire: waiting: the status of {when} counts no rebuild match for {commit}")
+        return
+    # An rc and its release share one release_seq: the seq accepted proves
+    # nothing until the upgrade to this package is on record (host-setup
+    # upgrade's marker, root's, written after the restart, naming the boot
+    # gx10's console showed running right before it) and a status signed
+    # after the newest one there was when the upgrade began shows a boot
+    # last accepted that the console did not hold then. No boot, an older
+    # status, that boot or a held one waits (nodehost refuses each).
+    if not any(r.get("match") == "mismatch" for r in rows):
+        try:
+            up = NH.upgraded(o.seam, "", [r.get("manifest_sha256") for r in rows], TOOL)
+        except NH.Refused as e:
+            raise Refused(str(e))
+        if up is None:
+            print(f"gateway-ops: retire: waiting: no upgrade to {commit} is recorded (upgraded-<manifest sha256>)")
+            return
+        digest, _, before_boot, held, status_before = up
+        boot = last.get("boot")
+        if not isinstance(boot, str) or not BOOT_ID.fullmatch(boot):
+            print(f"gateway-ops: retire: waiting: the status of {when} names no boot for the last acceptance")
+            return
+        if status_before is not None and when <= status_before:
+            print(f"gateway-ops: retire: waiting: the status of {when} is not later than {status_before}, the newest "
+                  f"signed status when the upgrade to {commit} began (upgraded-{digest}); a status signed after it "
+                  "retires")
+            return
+        if boot == before_boot:
+            print(f"gateway-ops: retire: waiting: the status of {when} shows boot {boot} last accepted, the boot "
+                  f"running before the upgrade to {commit} (upgraded-{digest}); a status of the upgraded boot's "
+                  "acceptance retires")
+            return
+        if boot in held:
+            print(f"gateway-ops: retire: waiting: the status of {when} shows boot {boot} last accepted, a boot "
+                  f"gx10's console held before the upgrade to {commit} (upgraded-{digest}); a status of the upgraded "
+                  "boot's acceptance retires")
+            return
+    tree = o.checkout()
+    o.as_owner([PYTHON, "-I", tree / "tools/nodehost", "retire-package", o.nodedir, "--status", status],
+               "nodehost retire-package")
+    print(f"gateway-ops: retired {PKG_OLD}, {PUB_OLD} on the status of {when}")
+
+
+def cmd_fence(o: Ops):
+    o.read_record()
+    when, status, export = newest_status(o)
+    last = export["last_accepted"]
+    version = last["version"] + 1
+    target = "slot-b.bin" if last["slot"] == "A" else "slot-a.bin"
+    if not o.spool_has("bundle", str(version)):
+        raise Refused(f"gateway-ops: the exchange holds no bundle/{version} (the last accepted {last['version']} + 1)")
+    bundle = o.copy(o.spool("bundle", str(version)), spool=True)
+    slot = bundle / f"v{version}.slot"
+    if slot.is_symlink() or not slot.is_file():
+        raise Refused(f"gateway-ops: bundle/{version} holds no v{version}.slot")
+    have = o.p(f"{H.NODE}/{target}")
+    if (seen_time(o, o.p(STATUS_SEEN), False) == when and not have.is_symlink() and have.is_file()
+            and have.read_bytes() == slot.read_bytes()):
+        print(f"gateway-ops: fence: version {version} is in {target}, written on the status of {when}")
+        return
+    o.host_setup("write-slot", slot, "--status", status, "--fleet", o.conf["fleet"], "--keys-pub", o.conf["keys_pub"],
+                 "--expect-pin", o.conf["pin"])
+    print(f"gateway-ops: fenced: version {version} written on the status of {when}")
+
+
+# ---------------------------------------------------------------- the session account's put
+
+
+def cmd_put(a) -> int:
+    """`_put KIND ID DIR`: run by prepare as NODEDIR's owner, the holder of
+    gx10-node's key."""
+    try:
+        c = xfer.client(a.host, XCHG_USER, a.known_hosts, a.key, port=int(a.port), ssh=a.ssh or H.SSH)
+        print(f"gateway-ops: {a.kind}/{a.id}: {c.put(a.kind, a.id, a.dir)}", flush=True)
+    except (xfer.Refused, ValueError, OSError) as e:
+        print(f"gateway-ops: put {a.kind}/{a.id}: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog=TOOL, description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    cmds = {c: sub.add_parser(c) for c in COMMANDS}
+    pu = sub.add_parser("_put")
+    for name in ("kind", "id", "dir"):
+        pu.add_argument(name)
+    for flag in ("--host", "--port", "--known-hosts", "--key"):
+        pu.add_argument(flag, required=True)
+    pu.add_argument("--ssh", help=argparse.SUPPRESS)
+    for q in cmds.values():
+        q.add_argument("--root", default="/", help=argparse.SUPPRESS)
+        q.add_argument("--trusted-uid", type=int, default=0, help=argparse.SUPPRESS)
+        for seam in ("--runuser", "--ssh", "--preflight", "--lock"):
+            q.add_argument(seam, help=argparse.SUPPRESS)
+    a = ap.parse_args(argv)
+    if a.cmd == "_put":
+        return cmd_put(a)
+    seamed = a.root != "/" or a.trusted_uid != 0 or any(getattr(a, s) for s in SEAMS[2:])
+    if os.geteuid() == 0 and seamed:
+        print("gateway-ops: --root, --trusted-uid, --runuser, --ssh, --preflight and --lock are the test seam; "
+              "refused as root", file=sys.stderr)
+        return 1
+    if os.geteuid() != 0 and not seamed:
+        print("gateway-ops: run it as root", file=sys.stderr)
+        return 1
+    r = subprocess.run([sys.executable, "-I", a.preflight or str(ROOT / "tools/preflight"), "gateway"])
+    if r.returncode != 0:
+        print(f"gateway-ops: preflight gateway exited {r.returncode}; nothing was done", file=sys.stderr)
+        return 1
+    o = Ops(a)
+    try:
+        o.read_conf()
+        with oplock.held(o.lock, f"gateway-ops {a.cmd}"):
+            {"prepare": cmd_prepare, "upgrade": cmd_upgrade, "retire": cmd_retire, "fence": cmd_fence}[a.cmd](o)
+    except oplock.Busy as e:
+        print(f"gateway-ops: {e}", file=sys.stderr)
+        return 1
+    except Refused as e:
+        print(e, file=sys.stderr)
+        return 1
+    finally:
+        shutil.rmtree(o.tmp, ignore_errors=True)
+        for shared in o.shared:
+            shutil.rmtree(shared, ignore_errors=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

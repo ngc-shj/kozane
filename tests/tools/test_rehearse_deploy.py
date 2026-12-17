@@ -92,6 +92,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import types
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -122,23 +123,23 @@ REAL = {'attestation': 'kozane-rebuild-v1\n'
                 'image=sha256:5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e\n'
                 'ct=pass\n',
  'below': [1,
-           'FINDING 60ec72c5cc4dde7c below-floor: boot boot=7d1d6f4ed3046463845bd4aead9306af reset=5 restart=0 '
-           'seq=13: policy refused a bundle below its floor (BelowFloor)\n'],
+           'FINDING 60ec72c5cc4dde7c below-floor: boot boot=7d1d6f4ed3046463845bd4aead9306af reset=5 restart=0 seq=13: '
+           'policy refused a bundle below its floor (BelowFloor)\n'],
  'cut': {'after': ['5a3dfdbc725d2432d745ca8000aab797', 2],
          'before': ['7d1d6f4ed3046463845bd4aead9306af', 1],
          'clear': [0, 'sigsum-monitor: cleared gw1:5a3dfdbc725d2432d745ca8000aab797:6:0\n'],
          'drop': [0, "sigsum-monitor: gateway gw1's spool is read from 0:2727 (was 0:2619)\n"],
          'key': 'gw1:5a3dfdbc725d2432d745ca8000aab797:6:0',
          'run1': [2,
-                  "CAUSE unverified-tail gw1:5a3dfdbc725d2432d745ca8000aab797:6:0 gateway gw1: the anchor's boot "
-                  'ended with lines no signed checkpoint covers; the cut starts at the next boot; the next boot is '
+                  "CAUSE unverified-tail gw1:5a3dfdbc725d2432d745ca8000aab797:6:0 gateway gw1: the anchor's boot ended "
+                  'with lines no signed checkpoint covers; the cut starts at the next boot; the next boot is '
                   'gw1:5a3dfdbc725d2432d745ca8000aab797:6:0\n'],
          'run2': [0,
-                  "cleared gw1:5a3dfdbc725d2432d745ca8000aab797:6:0 at 1700003600: rehearsal: the restart's "
-                  'unverified tail\n'],
+                  "cleared gw1:5a3dfdbc725d2432d745ca8000aab797:6:0 at 1700003600: rehearsal: the restart's unverified "
+                  'tail\n'],
          'run3': [2,
-                  "cleared gw1:5a3dfdbc725d2432d745ca8000aab797:6:0 at 1700003600: rehearsal: the restart's "
-                  'unverified tail\n'
+                  "cleared gw1:5a3dfdbc725d2432d745ca8000aab797:6:0 at 1700003600: rehearsal: the restart's unverified "
+                  'tail\n'
                   'cleared gw1@0:2727 at 1700003600: rehearsal: drop-spool\n'
                   "CAUSE unverified-tail gw1:01a268ab87ac3aa9b9f10b0f6c393d70:7:0 gateway gw1: the anchor's boot "
                   'ended, and no signed checkpoint covers its end; the next boot is '
@@ -149,10 +150,10 @@ REAL = {'attestation': 'kozane-rebuild-v1\n'
                      'SHA256:uhtWqhwzNEk32fVApfdKwz8PoZCIofh2e4DAxMPxPpc, submitter key '
                      'SHA256:kBPgITUyMqCnd6shTC6PnXkWMQaDKiR9VBgZ2Dumgdg\n'],
  'known': 'exit 1\n'
-          "capture-ship: the inbox did not acknowledge (exit 255): b'o get rid of this message.\\r\\nOffending "
-          'ED25519 key in /opt/kozane-rehearsal/etc/kozane/ship/known_hosts:1\\r\\nHost key for ul9c-island has '
-          'changed and you have requested strict checking.\\r\\nHost key verification failed.\\r\\nConnection closed '
-          "by UNKNOWN port 65535\\r\\n'\n",
+          "capture-ship: the inbox did not acknowledge (exit 255): b'o get rid of this message.\\r\\nOffending ED25519 "
+          'key in /opt/kozane-rehearsal/etc/kozane/ship/known_hosts:1\\r\\nHost key for ul9c-island has changed and '
+          'you have requested strict checking.\\r\\nHost key verification failed.\\r\\nConnection closed by UNKNOWN '
+          "port 65535\\r\\n'\n",
  'migrate': [2,
              'sigsum-monitor: the monitor state BASE/monitor/m10/state/state.json is M10-shaped; run `sigsum-monitor '
              'migrate` first\n',
@@ -165,8 +166,8 @@ REAL = {'attestation': 'kozane-rebuild-v1\n'
              0,
              'gateway gw1: floor=2\n'
              'last_accepted: none\n'
-             'release 440d4ceee69092edbd1725bfe08be5bc0dd7b0923f2fcdc7f4800d8e49b1b28d: '
-             'manifest_sha256=de6b20f9f234fb659dfacfece6579efba8e8893ee7ae26d53f79afb0897c2a87 match=no\n'],
+             'release 90f68e8ff8e9048e7b595df8c41661ac9ce80e0dd40a47198d5f1950b1bd86f9: '
+             'manifest_sha256=a9b3f3bfa7e61bd233fa7b2141bd1c0787088f0577b83427d6724304dfdb9043 match=no\n'],
  'migrate_changed': ['yes', 'no'],
  'payloads': {'finding': 'kozane-monitor v1 kind=alert exit=1 items=1 dropped=0\nfinding 60ec72c5cc4dde7c new -\n',
               'heartbeat': 'kozane-monitor v1 kind=heartbeat exit=0 items=0 dropped=0\n',
@@ -178,8 +179,8 @@ REAL = {'attestation': 'kozane-rebuild-v1\n'
              'clear': [[0, 'sigsum-monitor: cleared abababababababab\n']],
              'keys': ['abababababababab'],
              'run': [2,
-                     'CAUSE pending abababababababab gateway gw1: boot boot=... seq=40: an acceptance after its '
-                     "boot's last signed checkpoint, and that boot ended unsigned\n"]},
+                     "CAUSE pending abababababababab gateway gw1: boot boot=... seq=40: an acceptance after its boot's "
+                     'last signed checkpoint, and that boot ended unsigned\n']},
  'reanchor': ['0:1009',
               2,
               'CAUSE gap - gateway gw1: the spool from 0:1009 does not resume at the chain anchor (gap after the '
@@ -192,7 +193,7 @@ REAL = {'attestation': 'kozane-rebuild-v1\n'
               '(boot=5a3dfdbc725d2432d745ca8000aab797 reset=7 restart=0): rehearsal: N booted outside the capture\n'],
  'rebuild': [0,
              'sigsum-monitor: attestation 0d24ef16bb40750040cdf5db563c298c208b927d7907b37382dd242dc3e04e2d from '
-             'rebuilder a for release 62fb94f8c8b56efa3de849148706e99a707c24ded8083e6724bc993e9e0b4e28: counted\n',
+             'rebuilder a for release 236e5d5e1eada239713b09d26d13cdb6108d372f1170d5f40eb146d1faebfe55: counted\n',
              '{\n'
              ' "gateways": {\n'
              '  "gw1": {\n'
@@ -201,18 +202,19 @@ REAL = {'attestation': 'kozane-rebuild-v1\n'
              '  }\n'
              ' },\n'
              ' "releases": {\n'
-             '  "62fb94f8c8b56efa3de849148706e99a707c24ded8083e6724bc993e9e0b4e28": {\n'
+             '  "236e5d5e1eada239713b09d26d13cdb6108d372f1170d5f40eb146d1faebfe55": {\n'
              '   "commit": "0123456789012345678901234567890123456789",\n'
              '   "manifest_sha256": "d546e1cf6beb8603aff757a48cea78113d816bd96f9a5a5296f2fdb123a8b034",\n'
              '   "match": "yes",\n'
+             '   "release_seq": 3,\n'
              '   "time": 1700003600\n'
              '  }\n'
              ' },\n'
              ' "time": 1700003600\n'
              '}\n'],
  'retire': {'at_n': [1,
-                     'nodehost: the status export shows gateway gw1 last accepted under release_seq 2, not this '
-                     "tree's 3; the package set aside is kept\n"],
+                     "nodehost: the status export shows gateway gw1 last accepted under release_seq 2, not this tree's "
+                     '3; the package set aside is kept\n'],
             'retired': [0,
                         'nodehost: retired pkg.old, pkg-public.old: gateway gw1 accepted release_seq 3, release '
                         'cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd of '
@@ -246,12 +248,11 @@ REAL = {'attestation': 'kozane-rebuild-v1\n'
            ' "time": 1700003600\n'
            '}\n',
  'submit': [0,
-            'sigsum-submit: proof for message 22eed5a2b83853dc38f44282de718bc891e2c3d93b8ed03a41cd1fdba8126d87 in '
+            'sigsum-submit: proof for message f18b2c37ab8b1916ee769f4c2717f944e88e044283ae55095bc790650d7fc201 in '
             'BASE/submit/1.proof\n'],
  'upgrade': [0,
-             'host-setup: commit 1431cc20a7b1f3c661542b0c84721d215457b1ef\n'
-             'host-setup: --prefix /srv/kozane-rehearsal: the gate passed (the seams launcher already at the '
-             'prefix)\n'
+             'host-setup: commit e2611b6b0c66df8f2341c9648377820b21ed85d7\n'
+             'host-setup: --prefix /srv/kozane-rehearsal: the gate passed (the seams launcher already at the prefix)\n'
              'host-setup: release-pub ed25519.pub sha256 '
              '8fe7036a1367eafe210eefd14bac8273af48b4b6d3eeed2589090dd389bdfc2d\n'
              'host-setup: release-pub ml-dsa-65.pub sha256 '
@@ -260,20 +261,23 @@ REAL = {'attestation': 'kozane-rebuild-v1\n'
              '2a1d8d38ac06eeba633b063c016933cda688a702456489adcbe003bd7f5f0b98\n'
              'kozane-vm: pinned release_seq=3\n'
              'host-setup: installed the seams launcher at /srv/kozane-rehearsal/usr/local/sbin/kozane-vm\n'
-             "host-setup: started kozane-rehearsal-vm.service on the prefix's launcher\n"],
+             'host-setup: the boot before this upgrade: 8c3d9e02ea3f11f5847d19e6cb37a9fc (the last checkpoint in '
+             '/srv/kozane-rehearsal/var/log/kozane/console.log)\n'
+             "host-setup: started kozane-rehearsal-vm.service on the prefix's launcher\n"
+             'host-setup: wrote '
+             '/srv/kozane-rehearsal/var/lib/kozane/upgraded-7f61db20601694fd3976022053ca14111fd400b944cbbf3cbac8c5ec5b0f47e6\n'],
  'waiting': [2,
-             'CAUSE waiting - gateway gw1: no signed checkpoint verified for 18960 s (the last received at '
-             '1700003600; WAIT is 15360 s)\n'
+             'CAUSE waiting - gateway gw1: no signed checkpoint verified for 18960 s (the last received at 1700003600; '
+             'WAIT is 15360 s)\n'
              'CAUSE lagging - gateway gw1: 0 lines verified in the last 18960 s, below half the heartbeat rate '
              '(158)\n'],
  'write_slot': [0,
-                'host-setup: commit ee3b699952ac17148bd92b5b50949e8261a8891c\n'
+                'host-setup: commit ad35c1383d2d2821965ebc4a6ec108515fceec1e\n'
                 'host-setup: --prefix /srv/kozane-rehearsal: the gate passed (the seams launcher already at the '
                 'prefix)\n'
                 'host-setup: gateway gw1 last accepted version 4 in slot A (body '
-                'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa); '
-                'BASE/host-setup/write-slot/new.bin is version 5, prev '
-                'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n'
+                'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa); BASE/host-setup/write-slot/new.bin '
+                'is version 5, prev aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n'
                 'host-setup: wrote version 5 into /srv/kozane-rehearsal/var/lib/kozane/node/slot-b.bin\n'
                 "host-setup: started kozane-rehearsal-vm.service on the prefix's launcher\n"],
  'x_verify': [1, 'release: refused: release_seq: crates/release-seq says 3, the signed manifest says 2\n']}
@@ -299,6 +303,8 @@ CONSOLE_HEAD = ("audit: ready seq=0\r\r\neth_out: ready seq=1\r\r\neth_in: ready
                 "audit: src=hs KeyWaitHighWater us=666 lost=0 seq=13\r\r\n"
                 "audit: src=pq KeyStackHighWater bytes=103120 lost=0 seq=14\r\r\npq: ready seq=15\r\r\n")
 CONSOLE_REAL = CONSOLE_HEAD + CHECKPOINT_REAL + "audit: src=pq StackHighWater bytes=22592 lost=0 seq=17\r\r\n"
+# N's boot: CHECKPOINT_REAL's, what exports/n.json's last acceptance names.
+N_BOOT = "8c3d9e02ea3f11f5847d19e6cb37a9fc"
 CONSOLE_OK = ("hs: ready seq=3\r\r\npolicy: accepted versaudit: ready seq=1\r\r\nion=0 slot=A lost=0 seq=41\r\r\n"
               "policy: release_seq=2 lost=0 seq=42\r\r\npolicy: ready seq=43\r\r\n")
 HALTED = "audit: src=tls Halted reason=3 lost=0 seq=44\r\r\n"
@@ -565,6 +571,8 @@ def real_host_setup(base: pathlib.Path) -> dict:
     host-setup suite's world."""
     base.mkdir()
     w = THS.prefix_world(base, "upgrade")
+    # N's boot, the real console's lines, as leg 1's console holds it.
+    THS.GF.put(w.root, H.prefixed(THS.GF.PREFIX, f"{H.LOG_DIR}/console.log"), CONSOLE_REAL.encode(), 0o600)
     out = {"upgrade": list(THS.upgrade(w))}
     logs = w.p(H.prefixed(THS.GF.PREFIX, H.LOG_DIR))
     out["seed"] = (logs / "console.gen").read_text()
@@ -747,7 +755,7 @@ def real_retire(base: pathlib.Path) -> dict:
     status, out = base / "status.json", {}
     for name, seq, releases in (("at_n", TN.TREE_SEQ - 1, TN.matched()), ("unmatched", TN.TREE_SEQ, TN.matched(match="no")),
                                 ("retired", TN.TREE_SEQ, TN.matched())):
-        TN.GF.export(status, w.owner, release_seq=seq, releases=releases)
+        TN.export(status, w.owner, release_seq=seq, releases=releases)
         out[name] = list(TN.retire(w, nd, root, status))
     return out
 
@@ -794,6 +802,333 @@ def regenerate(base: pathlib.Path) -> dict:
         "manifest_sha256": "ab" * 32, "commit": COMMIT, "result": "match", "image": "sha256:" + "5e" * 32,
         "ct": "pass"}).decode()
     return json.loads(json.dumps(out).replace(str(base), "BASE"))
+
+
+
+# ---------------------------------------------------------------- C15: the drivers (ops automation plan C15)
+#
+# Each verdict's judge on a transcript in the drivers phase's own form:
+# SYNTHETIC allow and deny here, one deny per clause; the real rehearsal's
+# recorded transcripts (tests/rehearsal/c15, the normal run and each named
+# mutant run, REAL's pattern) once recorded: the normal run passes every
+# judge, each mutant run's is refused by its verdict's, the teardown's
+# passes. tools/check-selftest refuses a recorded transcript whose source
+# digest is not this tree's.
+
+C15_SOURCE, C15_COMMIT = "5" * 64, "6" * 40
+
+
+def c15_text(run: str = "normal", drop: dict = None, kill: dict = None, rename: dict = None, second: dict = None,
+             full: dict = None, corrupt: dict = None, extra: str = "", head: str = None) -> str:
+    """A drivers transcript that every judge passes, each scenario's
+    fields overridden by the dict given (a key of `kill` is (driver, step);
+    of `drop`, a carrier; of `second`, a driver; the value None drops it)."""
+    def fields(base: dict, over: dict) -> str:
+        return " ".join(f"{k}={v}" for k, v in {**base, **(over or {})}.items() if v is not None)
+    lines = []
+    for carrier in RD.C15_CARRIERS:
+        over = (drop or {}).get(carrier, {})
+        if over is not None:
+            lines.append(f"drop {carrier} " + fields({"dropped": 1, "exit": 0, "retried": 1, "delivered": "yes"}, over))
+    for key in RD.C15_KILLS:
+        over = (kill or {}).get(key, {})
+        if over is not None:
+            lines.append(f"kill {key[0]} {key[1]} " + fields({"killed": "yes", "exit": -9, "rerun": 0, "ids": "equal",
+                                                              "leaves": 0}, over))
+    if rename is not False:
+        lines.append("rename " + fields({"killed": "yes", "exit": 1, "debris": 1, "rerun": 0, "debris_after": 0,
+                                        "stored": "yes"}, rename))
+    for driver in RD.C15_DRIVERS:
+        over = (second or {}).get(driver, {})
+        if over is not None:
+            lines.append(f"second {driver} " + fields({"exit": 0, "rerun": 0, "spool": "same", "records": "same"}, over))
+    if full is not False:
+        lines.append("full " + fields({"exit": 1, "enospc": "yes", "spool": "same"}, full))
+    if corrupt is not False:
+        lines.append("corrupt " + fields({"put": 0, "ship": 0, "verdict": 3, "rejected": 1, "alerted": "yes"}, corrupt))
+    top = f"c15 v1\nrun {run}\nsource {C15_SOURCE}\ncommit {C15_COMMIT}\n" if head is None else head
+    return top + "".join(f"{x}\n" for x in lines) + extra
+
+
+C15_LEFT = f"c15 v1\nrun teardown\nsource {C15_SOURCE}\ncommit {C15_COMMIT}\n"
+
+
+def c15_judges(text: str) -> dict:
+    """{verdict: the Failed message, or None}."""
+    return {v: fails(RD.C15_JUDGES[v], text) for v in RD.C15_VERDICTS}
+
+
+def c15_cases(base: pathlib.Path) -> list:
+    out = []
+    first_kill = next(iter(RD.C15_KILLS))
+    got = c15_judges(c15_text())
+    out.append(("c15 allow: a transcript of every verdict passes every judge", got == dict.fromkeys(got), repr(got)))
+    for name, verdict, text, needle in (
+        ("c15 deny drop: a carrier with no connection cut", "drop", c15_text(drop={"link": {"dropped": 0}}),
+         "no connection was cut"),
+        ("c15 deny drop: a carrier not delivered after the drop", "drop",
+         c15_text(drop={"exchange": {"exit": 1, "delivered": "no"}}), "not carried through"),
+        ("c15 deny drop: no retried line said for the recovery", "drop", c15_text(drop={"link": {"retried": 0}}),
+         "not the one recovery"),
+        ("c15 deny drop: a carrier missing", "drop", c15_text(drop={"link": None}), "not one each"),
+        ("c15 deny kill: a boundary where the run was not killed", "kill",
+         c15_text(kill={first_kill: {"killed": "no", "exit": 0}}), "was not killed there"),
+        ("c15 deny kill: the run after the kill not finished", "kill",
+         c15_text(kill={("rebuild-ops", "packed"): {"rerun": 1}}), "not finished"),
+        ("c15 deny kill: the put's ID-bearing part differs from the uninterrupted run's", "kill",
+         c15_text(kill={("keyhost-ops", "made"): {"ids": "differ"}}), "not finished"),
+        ("c15 deny kill: two extra leaves", "kill", c15_text(kill={("keyhost-ops", "logged"): {"leaves": 2}}),
+         "a killed log step may add one"),
+        ("c15 deny kill: a boundary not rehearsed", "kill", c15_text(kill={("link-ship", "acked"): None}),
+         "not one each"),
+        ("c15 deny rename: no debris, so not killed inside the rename", "rename", c15_text(rename={"debris": 0}),
+         "not killed inside the rename"),
+        ("c15 deny rename: debris left after the next request", "rename", c15_text(rename={"debris_after": 1}),
+         "left 1 temporary trees"),
+        ("c15 deny rename: the put not stored on the rerun", "rename", c15_text(rename={"stored": "no"}),
+         "stored no"),
+        ("c15 deny second: the second run changed the spool", "second",
+         c15_text(second={"link-ship": {"spool": "changed"}}), "changed the spool"),
+        ("c15 deny second: the second run changed the records", "second",
+         c15_text(second={"keyhost-ops": {"records": "changed"}}), "changed the spool"),
+        ("c15 deny second: a driver's second run failed", "second", c15_text(second={"rebuild-ops": {"rerun": 1}}),
+         "exited 0 and 1"),
+        ("c15 deny full: the put into a full exchange accepted", "full", c15_text(full={"exit": 0}),
+         "not refused by a full filesystem"),
+        ("c15 deny full: refused but not for want of space", "full", c15_text(full={"enospc": "no"}),
+         "not refused by a full filesystem"),
+        ("c15 deny full: the refused put changed the spool", "full", c15_text(full={"spool": "changed"}),
+         "changed the spool"),
+        ("c15 deny corrupt: the ingest waited instead of refusing", "corrupt", c15_text(corrupt={"verdict": 2}),
+         "not refused"),
+        ("c15 deny corrupt: refused, nothing kept in rejected/", "corrupt", c15_text(corrupt={"rejected": 0}),
+         "not refused"),
+        ("c15 deny corrupt: refused without an alert", "corrupt", c15_text(corrupt={"alerted": "no"}),
+         "without an artifact-refused alert"),
+        ("c15 deny corrupt: the exchange never took it", "corrupt", c15_text(corrupt={"put": 1}),
+         "the monitor never saw it"),
+    ):
+        got = c15_judges(text)
+        out.append((name, needle in (got[verdict] or "") and all(got[v] is None for v in got if v != verdict),
+                    repr(got)))
+    for name, text, needle in (
+        ("c15 deny: a transcript of another format", c15_text(head="c15 v2\nrun normal\nsource x\ncommit y\n"),
+         "does not open with"),
+        ("c15 deny: a run that is none of C15's", c15_text(run="other"), "is not one"),
+        ("c15 deny: a field given twice", c15_text(extra="full exit=1 exit=1\n"), "field 'exit=1'"),
+        ("c15 deny: a scenario line with a field missing", c15_text(full={"spool": None}), "has the fields"),
+    ):
+        got = fails(RD.assert_c15_full, text)
+        out.append((name, needle in (got or ""), repr(got)))
+    got = fails(RD.assert_c15_left, C15_LEFT + "left mounts=0 loops=0 accounts=0 dropins=0 key_lines=0\n")
+    out.append(("c15 allow: a teardown that left nothing", got is None, repr(got)))
+    for what, name in (("mounts", "c15 deny teardown: a mount left"), ("loops", "c15 deny teardown: a loop device left"),
+                       ("accounts", "c15 deny teardown: an account left"),
+                       ("dropins", "c15 deny teardown: an sshd drop-in left"),
+                       ("key_lines", "c15 deny teardown: a key line left")):
+        line = " ".join(f"{k}={1 if k == what else 0}" for k in ("mounts", "loops", "accounts", "dropins", "key_lines"))
+        got = fails(RD.assert_c15_left, C15_LEFT + f"left {line}\n")
+        out.append((name, f"{what}=1" in (got or ""), repr(got)))
+    # The mutant runs' judge: a transcript its verdict passes is not a caught mutant.
+    got = fails(RD.c15_refuses, RD.assert_c15_full, c15_text(run="no-unwind"), "no-unwind")
+    out.append(("c15 deny: a mutant run whose transcript passes its verdict's judge is not caught",
+                "was not caught" in (got or ""), repr(got)))
+    got = fails(RD.c15_refuses, RD.assert_c15_full, c15_text(run="no-unwind", full={"spool": "changed"}), "no-unwind")
+    out.append(("c15 allow: a mutant run its verdict's judge refuses is caught", got is None, repr(got)))
+    return out
+
+
+def c15_piece_cases(base: pathlib.Path) -> list:
+    """The producer's own pieces that run without root: the anchors, the
+    source digest, the dropped connection, the runner's source."""
+    out = []
+    texts = {rel: (ROOT / rel).read_text() for rel in {r for r, _ in RD.C15_KILLS.values()}
+             | {RD.C15_RENAME[0]} | {m[0] for m in RD.C15_MUTANTS.values()}}
+    counts = {f"{k}": texts[rel].count(a) for k, (rel, a) in RD.C15_KILLS.items()}
+    counts["rename"] = texts[RD.C15_RENAME[0]].count(RD.C15_RENAME[1])
+    counts |= {name: texts[rel].count(old) for name, (rel, old, _) in RD.C15_MUTANTS.items()}
+    out.append(("c15 allow: every kill boundary, the rename's kill and each mutant anchors once in its file",
+                set(counts.values()) == {1}, repr(counts)))
+    rel, anchor = RD.C15_RENAME
+    killed = RD.c15_killed_at(texts[rel], rel, anchor, before=True)
+    at = killed.index(anchor)
+    out.append(("c15 allow: the rename's kill is its own line just before the rename, at its indentation",
+                killed[:at].endswith("\n            " + RD.C15_KILL + "\n"), killed[at - 80:at + 40]))
+    got = refusal(RD.c15_edit, "a\na\n", "x", "a\n", "b\n")
+    out.append(("c15 deny: an anchor that occurs twice is refused", "occurs 2 times" in got, got))
+    tree = base / "c15-digest"
+    for rel in RD.C15_SOURCES:
+        (tree / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tree / rel).write_text(rel)
+    before = RD.c15_source_digest(tree)
+    (tree / RD.C15_SOURCES[-1]).write_text("changed")
+    out.append(("c15 allow: the source digest follows a change to any source",
+                RD.c15_source_digest(tree) != before and RD.c15_source_digest() == RD.c15_source_digest(ROOT),
+                before))
+    try:
+        compile(RD.RUNNER, "RUNNER", "exec")
+        why = ""
+    except SyntaxError as e:
+        why = str(e)
+    out.append(("c15 allow: the runner the drivers run under compiles", why == "", why))
+    out += c15_contract_cases(base)
+
+    # The dropped connection: the first connection closed at once, the next forwarded.
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+
+    def echo():
+        for _ in range(2):
+            conn, _ = srv.accept()
+            with conn:
+                conn.sendall(conn.recv(64))
+    import threading
+    threading.Thread(target=echo, daemon=True).start()
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+
+    def ask(word: bytes) -> bytes:
+        """`word` sent through the dropper; what came back (b"" when cut)."""
+        with socket.create_connection(("127.0.0.1", port), timeout=30) as s:
+            try:
+                s.sendall(word)
+                return s.recv(64)
+            except ConnectionError:
+                return b""
+    with RD.Dropper(port, srv.getsockname()[1]) as d:
+        first, second = ask(b"first"), ask(b"kozane")
+    srv.close()
+    out.append(("c15 allow: the dropper cuts the first connection and forwards the next",
+                first == b"" and second == b"kozane" and d.dropped == 1, repr((first, second, d.dropped))))
+    return out
+
+
+def c15_contract_cases(base: pathlib.Path) -> list:
+    """Testing T3-5: what the C15 phase hands the real tools, pinned in the
+    fast suite: C15_TAG as verify-tag orders and records it, the row
+    C15.prepared writes, the runner's tool() through rebuild-ops' own
+    run_tool (Later for a tool with no stand-in), and leg 1's host-setup
+    upgrade argv as host-setup's own parser takes it."""
+    out = []
+    VT = RD.VT if hasattr(RD, "VT") else load_rehearse(ROOT / "tools/verify-tag")
+    out.append(("c15 contract T3-5: C15_TAG is a tag verify-tag orders, below every real tag",
+                VT.order(RD.C15_TAG) is not None and VT.order(RD.C15_TAG) < VT.order("v0.1.0"),
+                repr(VT.order(RD.C15_TAG))))
+    # C15.prepared as the phase calls it, its chown stood in for.
+    c = RD.C15.__new__(RD.C15)
+    c.u, c.ids = base / "c15-u", (os.getuid(), os.getgid())
+    c.run = types.SimpleNamespace(state={"commit": COMMIT})
+    (c.u / "src/rkd").mkdir(parents=True)
+    (c.u / "src/rkd/SYNTHETIC").write_text("x\n")
+    d = base / "c15-d"
+    d.mkdir()
+    chowns = []
+    real_sh = RD.sh
+    RD.sh = lambda cmd, **kw: chowns.append(cmd)
+    try:
+        conf = c.prepared(d, "rebuild-ops")
+    finally:
+        RD.sh = real_sh
+    rows = VT.read_rows(c.u / "verified")
+    out.append(("c15 contract T3-5: C15.prepared records C15_TAG's row at the run's commit and X_SEQ, its checkout "
+                "beside it, the config in the driver's own keys",
+                rows == [(RD.C15_TAG, "0" * 40, COMMIT, int(RD.X_SEQ))] and (c.u / "verified" / RD.C15_TAG).is_dir()
+                and conf.is_file() and bool(chowns), repr(rows)))
+    # The runner's tool(), defined by running RUNNER up to its dispatch
+    # (an unknown `what` ends it), with rebuild-ops' module and a recording
+    # Ops in place.
+    RO = load_rehearse(ROOT / "tools/rebuild-ops")
+    ns = {"__name__": "runner"}
+    argv, path = sys.argv, list(sys.path)
+    sys.argv = ["runner", json.dumps({"what": "none", "tree": str(ROOT), "rebuild": str(base / "rb/x/rebuild")})]
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            exec(compile(RD.RUNNER, "RUNNER", "exec"), ns)
+    except SystemExit:
+        pass
+    finally:
+        sys.argv = argv
+        sys.path[:] = path
+    seen = []
+    ns["m"] = RO
+    ns["ops"] = types.SimpleNamespace(run_tool=lambda name, *args, checkout=None: seen.append((name, args, checkout))
+                                      or 3)
+    got = ns["tool"]("rebuild", "verify", "--authentic", "a")
+    out.append(("c15 contract T3-5: the runner's `rebuild verify` goes through rebuild-ops' own run_tool from the "
+                "rebuild's checkout", got == 3 and seen == [("rebuild", ("verify", "--authentic", "a"), base / "rb")],
+                repr(seen)))
+    try:
+        ns["tool"]("tool-with-no-stand-in")
+        later = "returned"
+    except RO.Later:
+        later = "Later"
+    except Exception as e:  # noqa: BLE001 (the case names what it was)
+        later = type(e).__name__
+    out.append(("c15 contract T3-5: the runner's tool() with no stand-in is rebuild-ops' Later", later == "Later",
+                later))
+    # Leg 1's argv, through host-setup's own parser (it exits 2 on an
+    # argument it does not take).
+    argv = RD.upgrade_argv(pathlib.Path("/h"), pathlib.Path("/n"), pathlib.Path("/s"), "1700000000", N_BOOT, "/srv/p",
+                           COMMIT)
+    parsed = {}
+    HS = RD.HS
+    try:
+        import argparse as _ap
+        real_parse = _ap.ArgumentParser.parse_args
+
+        def capture(self, args=None, namespace=None):
+            a = real_parse(self, args, namespace)
+            parsed["a"] = a
+            raise SystemExit(0)
+        _ap.ArgumentParser.parse_args = capture
+        try:
+            HS.main([str(x) for x in argv])
+        except SystemExit as e:
+            parsed["exit"] = e.code
+        finally:
+            _ap.ArgumentParser.parse_args = real_parse
+    except Exception as e:  # noqa: BLE001
+        parsed["error"] = repr(e)
+    a = parsed.get("a")
+    out.append(("c15 contract T3-5: leg 1's host-setup upgrade argv is the handoff, --package, "
+                "--expect-release-pub-sha256, --status-before, --status-boot, --prefix and --expect-commit, and "
+                "host-setup's parser takes it",
+                a is not None and a.cmd == "upgrade" and a.handoff == "/h/release" and a.package == "/n/pkg"
+                and a.expect_release_pub_sha256 == "/s" and a.status_before == "1700000000"
+                and a.status_boot == N_BOOT and a.prefix == "/srv/p"
+                and a.expect_commit == COMMIT and not hasattr(a, "accepted_boot"), repr(parsed)))
+    # T4-7: test_host_setup's console fixtures are this suite's real ones.
+    out.append(("c15 contract T4-7: test_host_setup's CHECKPOINT_REAL and CONSOLE_HEAD are the real console's",
+                THS.CHECKPOINT_REAL == CHECKPOINT_REAL and THS.CONSOLE_HEAD == CONSOLE_HEAD
+                and THS.REAL_BOOT == N_BOOT and f"boot={N_BOOT} " in CHECKPOINT_REAL, ""))
+    return out
+
+
+def c15_recorded_cases() -> list:
+    """The real rehearsal's recorded transcripts (REAL's pattern): the
+    normal run passes every judge, each mutant run is refused by its
+    verdict's judge, the teardown left nothing. Until they are recorded
+    there are none to judge (tools/check-selftest refuses that state)."""
+    top = ROOT / RD.C15_RECORDED
+    if not top.is_dir():
+        print(f"c15: {RD.C15_RECORDED} is not recorded yet; its cases are not run")
+        return []
+    out = []
+    texts = {name: (top / f"{name}.txt").read_text() if (top / f"{name}.txt").is_file() else ""
+             for name in RD.C15_FILES}
+    got = c15_judges(texts["normal"])
+    out.append(("c15 recorded: the normal run passes every verdict", got == dict.fromkeys(got), repr(got)))
+    for name, verdict in RD.C15_RUNS.items():
+        if verdict:
+            got = fails(RD.C15_JUDGES[verdict], texts[name])
+            ok = got is not None and not got.startswith("c15: the transcript does not open") and texts[name] != ""
+            out.append((f"c15 recorded: the mutant run {name} is refused by the {verdict} verdict", ok, repr(got)))
+    got = fails(RD.assert_c15_left, texts["teardown"])
+    out.append(("c15 recorded: the teardown left nothing", got is None and texts["teardown"] != "", repr(got)))
+    return out
 
 
 def real_cases(base: pathlib.Path) -> list:
@@ -945,17 +1280,25 @@ def leg_cases() -> list:
                                  ("not JSON", "status", "no last acceptance for gw1")):
         deny(f"status: {name}", needle, RD.assert_status, export, "gw1", 3, 1, "B")
 
-    allow("upgrade: the gate, the seams launcher, the rehearsal unit, in order (D11, F102)", RD.assert_upgrade,
-          UPGRADE_OK, 0, PREFIX_HS)
-    deny("upgrade: exit 1", "exited 1", RD.assert_upgrade, UPGRADE_OK, 1, PREFIX_HS)
+    allow("upgrade: the gate, the seams launcher, the rehearsal unit, in order (D11, F102), the boot read before "
+          "the restart N's status's", RD.assert_upgrade, UPGRADE_OK, 0, PREFIX_HS, N_BOOT)
+    deny("upgrade: exit 1", "exited 1", RD.assert_upgrade, UPGRADE_OK, 1, PREFIX_HS, N_BOOT)
     deny("upgrade: no gate line", "the gate passed", RD.assert_upgrade,
-         UPGRADE_OK.replace("the gate passed", "the gate"), 0, PREFIX_HS)
+         UPGRADE_OK.replace("the gate passed", "the gate"), 0, PREFIX_HS, N_BOOT)
+    # T4-3: the boot read before the restart is the one N's status
+    # (exports/n.json) last accepted, from the console, never none.
+    deny("upgrade T4-3: the boot read is not the one N's status last accepted", "read the boot before it as",
+         RD.assert_upgrade, UPGRADE_OK, 0, PREFIX_HS, "c3" * 16)
+    deny("upgrade T4-3: no boot read (round 3's `none (… holds no checkpoint)`)", "read the boot before it as []",
+         RD.assert_upgrade, re.sub(r"the boot before this upgrade: \S+ \(the last checkpoint in [^)]*\)",
+                                   "the boot before this upgrade: none (/srv/kozane-rehearsal/var/log/kozane holds no "
+                                   "checkpoint)", UPGRADE_OK), 0, PREFIX_HS, N_BOOT)
     lines = UPGRADE_OK.splitlines()
     installed = next(i for i, line in enumerate(lines) if "installed the seams launcher" in line)
     deny("upgrade: the launcher installed before the gate", "out of order", RD.assert_upgrade,
-         "\n".join([lines[installed], *lines[:installed], *lines[installed + 1:]]) + "\n", 0, PREFIX_HS)
+         "\n".join([lines[installed], *lines[:installed], *lines[installed + 1:]]) + "\n", 0, PREFIX_HS, N_BOOT)
     deny("upgrade: production's unit started", "started kozane-vm.service", RD.assert_upgrade,
-         UPGRADE_OK + "+ systemctl restart kozane-vm.service\n", 0, PREFIX_HS)
+         UPGRADE_OK + "+ systemctl restart kozane-vm.service\n", 0, PREFIX_HS, N_BOOT)
 
     allow("generations: the launcher's first start keeps the seed and makes generation 0 alone (D3, F6)",
           RD.assert_generations, GEN_FIRST)
@@ -1364,22 +1707,23 @@ def later_piece_cases(base: pathlib.Path) -> list:
     container's inputs, N's boot under its own root, the generation a boot
     starts, the tick's monitor stand-in and the notification stub."""
     out = []
-    node = base / "inputs-node"
-    node.mkdir()
-    (node / "image.toml").write_text(f'[gateway]\nrp_pub_path = "gateway.rp.pk"\nlisten_port = 51820\n[policy]\n'
-                                     f'mldsa65_pub = "{node}/policy-mldsa65.pub"\n[transparency]\n'
-                                     f'policy = "/work/crates/sigsum-wire/policy/test.policy"\n'
-                                     f'submitter = "{node}/sigsum-submitter.pub"\n')
-    for name in ("gateway.rp.pk", "policy-mldsa65.pub", "sigsum-submitter.pub", "secrets.blob", "gw1.toml"):
-        (node / name).write_text(f"SYNTHETIC {name}\n")
-    RD.rebuild_inputs(node, base / "inputs")
-    text = (base / "inputs/image.toml").read_text()
-    out.append(("allow: rebuild inputs: image.toml names the node's files beside it, the tree's policy by its path",
-                'mldsa65_pub = "policy-mldsa65.pub"' in text and 'submitter = "sigsum-submitter.pub"' in text
-                and 'policy = "/work/crates/sigsum-wire/policy/test.policy"' in text and str(node) not in text, text))
-    got = sorted(p.name for p in (base / "inputs").iterdir())
-    out.append(("deny: rebuild inputs: nothing of the node directory but the files image.toml names",
-                got == ["gateway.rp.pk", "image.toml", "policy-mldsa65.pub", "sigsum-submitter.pub"], str(got)))
+    # The build container's inputs are nodehost rebuild-inputs' (M11 C5,
+    # test_nodehost's cases), run in the dev image over the node directory;
+    # the rehearsal keeps no copy of its own.
+    (base / "dev-inputs").mkdir()
+    ran = []
+    real_tool = RD.tool
+    RD.tool = lambda *args, **kw: ran.append([str(a) for a in args])
+    try:
+        rc = RD.dev_main("rebuild-inputs", {"work": str(base / "dev-inputs")})
+    finally:
+        RD.tool = real_tool
+    want = [[str(RD.NODEHOST), "rebuild-inputs", str(base / "dev-inputs/node"), "--out",
+             str(base / "dev-inputs/rebuild-inputs")]]
+    out.append(("allow: rebuild inputs: the dev step runs nodehost rebuild-inputs over the node directory",
+                rc == 0 and ran == want, repr(ran)))
+    out.append(("deny: rebuild inputs: the rehearsal holds no rebuild_inputs of its own (no twin of nodehost's)",
+                not hasattr(RD, "rebuild_inputs"), repr(getattr(RD, "rebuild_inputs", None))))
 
     # N's boot: the prefix's directories under N's root for the boot only.
     root = base / "nboot"
@@ -2543,7 +2887,8 @@ def trust_cases(base: pathlib.Path) -> list:
         signers, gateway, got = b"", "", str(e)
     out.append(("allow: the prefix's allowed_signers and ship.conf, root's, read as the gate reads them",
                 got == "" and gateway == "gw1"
-                and signers.startswith(f'{H.EVIDENCE_PRINCIPAL} namespaces="{H.EVIDENCE_NAMESPACE}" ssh-ed25519 '.encode()),
+                and signers.startswith(f'{H.EVIDENCE_PRINCIPAL} namespaces="git,kozane-bundle,kozane-evidence,kozane-tags" '
+                                       'ssh-ed25519 '.encode()),
                 got + signers.decode(errors="replace")))
     status = top / RD.MONITOR_DIR.lstrip("/") / "state/status.json"
     status.parent.mkdir(parents=True)
@@ -2967,7 +3312,8 @@ def teardown_cases(base: pathlib.Path) -> list:
     rc, text = w.rehearse("teardown", "--log", log)
     res = (log / "results.txt").read_text() if (log / "results.txt").exists() else ""
     out.append(("allow: teardown removes every item and the prefix; host-check clean, inventory, git status ok",
-                rc == 0 and res == "ok worktree-pruned\nok accounts-removed\nok host-clean\nok inventory\nok git-clean\n"
+                rc == 0 and res == "ok worktree-pruned\nok accounts-removed\nok c15-teardown\nok host-clean\nok inventory\n"
+                                   "ok git-clean\n"
                 and RD.MH.REHEARSAL_INBOX not in (w.root / "etc/passwd").read_text()
                 and not (w.root / "run/systemd/system" / RD.MH.REHEARSAL_TICK_UNIT).exists()
                 and f"systemctl stop {RD.MH.REHEARSAL_TICK_UNIT}" in w.calls()
@@ -2978,7 +3324,8 @@ def teardown_cases(base: pathlib.Path) -> list:
 
     with open(log / "results.txt", "a") as f:
         f.write("".join(f"ok {c}\n" for c in RD.REQUIRED_CHECKS if c not in ("worktree-pruned", "accounts-removed",
-                                                                         "host-clean", "inventory", "git-clean")))
+                                                                         "c15-teardown", "host-clean", "inventory",
+                                                                         "git-clean")))
     rc, text = w.rehearse("finish", "--log", log)
     out.append(("allow: finish prints REHEARSAL-OK and the commit, no client results read (F100)",
                 rc == 0 and text.strip() == f"REHEARSAL-OK {w.commit}"
@@ -2995,6 +3342,17 @@ def teardown_cases(base: pathlib.Path) -> list:
     rc, text = w.rehearse("teardown", "--log", log)
     out.append(("deny: teardown when a production path changed during the rehearsal", rc == 1
                 and "FAIL inventory: production paths changed: /etc/kozane/host.conf" in text, text))
+
+    # C15: a key line naming the prefix left in a production key file.
+    log = staged("log-key-line")
+    keys = w.root / "etc/kozane/exchange/authorized_keys"
+    keys.parent.mkdir(parents=True, exist_ok=True)
+    keys.write_text('restrict,command="/usr/bin/python3 -I /opt/kozane-rehearsal/c15/x serve z1mn" ssh-ed25519 AAAA k\n')
+    rc, text = w.rehearse("teardown", "--log", log)
+    left = (log / "c15-teardown.txt").read_text() if (log / "c15-teardown.txt").exists() else ""
+    out.append(("deny: teardown that leaves a key line naming the prefix (C15)", rc == 1
+                and "FAIL c15-teardown: c15: the teardown left key_lines=1" in text
+                and left.startswith("c15 v1\nrun teardown\nsource "), text + left))
     return out
 
 
@@ -3765,7 +4123,7 @@ def prerequisite_cases(base: pathlib.Path) -> list:
                     needle in got, got))
     for table, line, needle in (
             ("passwd", f"games:x:{RD.LEGS_MON_ID}:60::/:/bin/sh\n", f"/etc/passwd gives id {RD.LEGS_MON_ID} to games; "
-             f"the rehearsal's accounts take {RD.LOOP_UID_BASE}-{RD.LEGS_MON_ID}"),
+             f"the rehearsal's accounts take {RD.LOOP_UID_BASE}-{RD.LINK_ID}"),
             ("group", f"video:x:{RD.LEGS_MON_ID}:\n", f"/etc/group gives id {RD.LEGS_MON_ID} to video"),
             ("passwd", f"{RD.LEGS_MON}:x:{RD.LEGS_MON_ID}:{RD.LEGS_MON_ID}::/:/usr/sbin/nologin\n",
              f"/etc/passwd holds {RD.LEGS_MON}, left by an earlier rehearsal"),
@@ -3776,6 +4134,17 @@ def prerequisite_cases(base: pathlib.Path) -> list:
         (root / "etc" / table).write_text(kept)
         out.append((f"deny: prerequisites: /etc/{table} holds {line.split(':')[0]}, the id or the name of the account "
                     "of the monitor of legs 1-3 (S202)", needle in got, got))
+    for name, line, needle in (
+            ("deny: prerequisites: an id the drivers' exchange account takes (C15)",
+             f"games:x:{RD.XCHG_ID}:60::/:/bin/sh\n", f"/etc/passwd gives id {RD.XCHG_ID} to games"),
+            ("deny: prerequisites: the drivers' link account left by an earlier rehearsal (C15)",
+             f"{RD.MH.REHEARSAL_LINK}:x:1234:1234::/:/bin/sh\n",
+             f"/etc/passwd holds {RD.MH.REHEARSAL_LINK}, left by an earlier rehearsal")):
+        kept = (root / "etc/passwd").read_text()
+        (root / "etc/passwd").write_text(kept + line)
+        got = real.accounts(PREFIX_)
+        (root / "etc/passwd").write_text(kept)
+        out.append((name, needle in got, got))
     with socket.socket() as s:
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         s.bind(("127.0.0.1", 0))
@@ -4426,7 +4795,8 @@ def main() -> int:
               dev_step_cases, console_verdict_cases, inventory_cases, manifest_cases, log_cases, order_cases, testlog_cases,
               feed_cases, trust_cases, verdict_cases, evidence_cases, own_cases, guard_cases, swtpm_cases,
               seam_root_cases, teardown_cases, generation_cases, account_file_cases, monitor_user_cases,
-              prerequisite_cases, custodian_cases, notifier_cases, ship_sandbox_cases, real_cases]
+              prerequisite_cases, custodian_cases, notifier_cases, ship_sandbox_cases, real_cases,
+              c15_cases, c15_piece_cases, c15_recorded_cases]
     bad, count, broken = 0, 0, False
     with tempfile.TemporaryDirectory(prefix="rehearse-") as d:
         base = pathlib.Path(d)
