@@ -1015,7 +1015,16 @@ def inventory(seam: H.Seam) -> dict:
     return out
 
 
+# Production's shipper keeps running while the rehearsal stops the gateway:
+# its timer renames its state into place each tick, so that file and its
+# directory are held to type, mode and owner alone.
+INVENTORY_LIVE = (H.SHIP_STATE, str(pathlib.PurePosixPath(H.SHIP_STATE).parent))
+
+
 def inventory_diff(before: dict, after: dict) -> list:
+    def held(d: dict, k: str) -> dict:
+        return {f: v for f, v in d[k].items() if f not in ("mtime_ns", "sha256")} if k in INVENTORY_LIVE else d[k]
+    before, after = ({k: held(d, k) for k in d} for d in (before, after))
     out = []
     for k in sorted(set(before) | set(after)):
         if k not in after:
@@ -4392,6 +4401,7 @@ class C15:
         """The stand-ins' sources and the two keys directories as the
         invoking user's copies; X's pkg-public and inputs put as gx10-node."""
         u, w = self.u, self.work
+        root_dir(u / "src", 0o700)
         for name, src in (("release_raw", w / "release-raw"), ("logged", w / "h/release"), ("rebuild", w / "rebuild"),
                           ("kd", w / "keys"), ("pkg-public", w / "node/pkg-public"), ("inputs", w / "rebuild-inputs")):
             c15_copy_for(src, u / "src" / name, self.ids)

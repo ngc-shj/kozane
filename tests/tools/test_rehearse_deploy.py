@@ -2108,6 +2108,9 @@ def inventory_cases(base: pathlib.Path) -> list:
     (root / "etc/kozane/release-keys/ed25519.pub").write_text("SYNTHETIC\n")
     (root / "var/lib/kozane").mkdir(parents=True)
     os.symlink("/dev/null", root / "var/lib/kozane/link")
+    state = root / H.SHIP_STATE.lstrip("/")
+    state.parent.mkdir()
+    state.write_text("generation=1\n")
     before = RD.inventory(seam)
     out.append(("inventory: every production path is recorded, absent ones as absent",
                 all(p in before for p in H.PRODUCTION) and before["/opt/kozane-qemu"] == {"type": "absent"}
@@ -2149,6 +2152,16 @@ def inventory_cases(base: pathlib.Path) -> list:
          lambda: ((base / "moved").rename(key), os.utime(key.parent, ns=(keys_st.st_atime_ns, keys_st.st_mtime_ns))))
     deny("a production path created", "/opt/kozane-qemu appeared", lambda: (root / "opt/kozane-qemu").mkdir(parents=True),
          lambda: shutil.rmtree(root / "opt"))
+    # Production's shipper renames its state into place each tick.
+    state_st = state.stat()
+    fresh = state.parent / "state.new"
+    fresh.write_text("generation=2\n")
+    fresh.chmod(state_st.st_mode & 0o777)
+    fresh.rename(state)
+    why = fails(RD.assert_inventory, before, RD.inventory(seam))
+    out.append(("allow: inventory with production's ship state rewritten by its shipper", why is None, why or ""))
+    deny("the ship state's mode", f"{H.SHIP_STATE}: mode changed", lambda: state.chmod(0o666),
+         lambda: state.chmod(state_st.st_mode & 0o777))
     why = fails(RD.assert_inventory, before, RD.inventory(seam))
     out.append(("allow: inventory unchanged after every undo", why is None, why or ""))
     return out

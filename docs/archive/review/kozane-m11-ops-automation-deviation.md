@@ -659,3 +659,20 @@ verify` helper, a shared preflight launcher, `BOOT_ID = NH.BOOT_ID` in
 gateway-ops (each copy has its own mutant), one durable-write helper, and
 nodehost's marker read over `read_root_only` (its absent case would need a
 second lookup).
+
+## C15 real run at 2a66330 — fixes
+
+The first real run of the rehearsal at X passed every phase through `ticks`,
+then:
+
+- `drivers` refused at its first copy: `C15.setup` copied the stand-ins'
+  sources into `c15/user/src`, which nothing made (the unit suite's
+  stand-ins never reach it). setup now makes it first, root's 0700, before
+  handing the tree to the invoking user.
+- teardown's inventory failed on `/var/lib/kozane/ship` and its `state`:
+  production's own shipper (installed in C9 A) keeps its one-minute timer
+  while the rehearsal stops the gateway, and renames its state into place
+  each tick. That file and its directory are now held to type, mode and
+  owner (INVENTORY_LIVE); every other production path keeps the full
+  comparison. Cases: allow a rewritten ship state, deny its mode;
+  mutants `rehearse-inventory-live-off` and `rehearse-inventory-live-mode`.

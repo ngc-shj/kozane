@@ -754,7 +754,8 @@ CASES_FOR_GATE = {
              "gateway-ops-retire-boot-form", "gateway-ops-retire-boot-same-e2e", "gateway-ops-retire-prepared-absent", "gateway-ops-retire-prepared-other", "gateway-ops-prepared-not-on-wait", "gateway-ops-upgrade-argv", "gateway-ops-upgrade-no-status", "gateway-ops-prepared-late", "host-setup-note", "host-setup-kept", "host-setup-gen-order", "host-setup-midline", "host-setup-unterminated", "host-setup-console-mode", "host-setup-note-digest",
              "keyhost-ops-high-water-guess", "keyhost-ops-high-water-empty", "keyhost-ops-stopped-reput", "keyhost-ops-stopped-below", "keyhost-ops-stopped-marker", "keyhost-ops-stopped-said", "keyhost-ops-stopped-proof",
              "host-setup-held-boots", "host-setup-held-anywhere", "host-setup-held-every-gen", "host-setup-held-max", "host-setup-held-discard", "host-setup-status-written", "host-setup-status-check", "host-setup-note-only", "host-setup-log-dir-mode", "host-setup-log-dir-uid", "host-setup-log-mount", "host-setup-log-listdir", "host-setup-console-isreg", "host-setup-console-uid", "host-setup-console-nonblock", "host-setup-console-nofollow", "host-setup-twin-boot-id", "host-setup-twin-signed", "host-setup-twin-old-grammar", "host-setup-twin-held", "host-setup-twin-marker-max", "gateway-ops-status-before-value", "gateway-ops-status-before-none", "gateway-ops-retire-status-before", "gateway-ops-retire-status-tie", "gateway-ops-retire-status-e2e", "gateway-ops-retire-held", "gateway-ops-upgrade-flag-name", "rehearse-upgrade-argv-flags", "gateway-ops-prepare-third", "rehearse-upgrade-boot", "rehearse-upgrade-boot-absent", "rehearse-c15-tag-order", "rehearse-c15-prepared-seq", "rehearse-c15-runner-run-tool", "rehearse-c15-runner-later", "rehearse-c15-leg1-argv", "rehearse-c15-console-twin",
-             "host-setup-held-bound-early", "host-setup-skipped-rest", "host-setup-skipped-carry", "host-setup-skipped-tail-first", "host-setup-skipped-tail-next", "host-setup-skipped-middle", "host-setup-status-boot-held", "host-setup-status-boot-check", "host-setup-status-boot-search", "host-setup-log-dir-isdir", "host-setup-status-before-option", "host-setup-status-boot-option", "gateway-ops-status-boot-value", "gateway-ops-status-boot-shape", "gateway-ops-status-boot-e2e", "rehearse-upgrade-argv-status-boot", "rehearse-c15-leg1-status-boot"},
+             "host-setup-held-bound-early", "host-setup-skipped-rest", "host-setup-skipped-carry", "host-setup-skipped-tail-first", "host-setup-skipped-tail-next", "host-setup-skipped-middle", "host-setup-status-boot-held", "host-setup-status-boot-check", "host-setup-status-boot-search", "host-setup-log-dir-isdir", "host-setup-status-before-option", "host-setup-status-boot-option", "gateway-ops-status-boot-value", "gateway-ops-status-boot-shape", "gateway-ops-status-boot-e2e", "rehearse-upgrade-argv-status-boot", "rehearse-c15-leg1-status-boot",
+             "rehearse-inventory-live-off", "rehearse-inventory-live-mode"},
     "lint": {"lint"},
     "audit": {"audit"},
     "lint-pds": {"lint-pds", "tls-audit-names"},
@@ -11072,6 +11073,15 @@ CASES = {
         t, 'tools/rehearse-deploy', '            "--status-boot", status_boot,\n',
         '            "--status-boot", "none",\n'),
         "FAIL c15 contract T3-5: leg 1's host-setup upgrade argv is the handoff, --package, --expect-release-pub-sha256, --status-before, --status-boot, --prefix and --expect-commit, and host-setup's parser takes it"),
+    # C15 real run: production's shipper state churn during the rehearsal
+    "rehearse-inventory-live-off": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'INVENTORY_LIVE = (H.SHIP_STATE, str(pathlib.PurePosixPath(H.SHIP_STATE).parent))\n',
+        'INVENTORY_LIVE = ()\n'),
+        "FAIL allow: inventory with production's ship state rewritten by its shipper"),
+    "rehearse-inventory-live-mode": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'if f not in ("mtime_ns", "sha256")}',
+        'if f not in ("mtime_ns", "sha256", "mode")}'),
+        "FAIL deny: inventory the ship state's mode"),
     "suite-exit-monitorhost": (["pins"], lambda t: edit(
         t, 'tests/tools/test_monitorhost.py', 'def case_units(base) -> list:\n',
         'def case_units(base) -> list:\n    raise SystemExit("planted")\n'),

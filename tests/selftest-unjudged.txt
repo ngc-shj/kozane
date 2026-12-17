@@ -489,6 +489,7 @@ rehearse-host-clean-rc
 rehearse-host-clean-zero
 rehearse-image-refusal
 rehearse-inventory
+rehearse-inventory-live-mode
 rehearse-known-hosts-kept
 rehearse-known-hosts-reason
 rehearse-known-hosts-refused
