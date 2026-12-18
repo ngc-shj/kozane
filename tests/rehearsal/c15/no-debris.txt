@@ -1,0 +1,5 @@
+c15 v1
+run no-debris
+source 3a275cccaf56515d5c4737df684f5dd6e1855fb4265578ff457685dc020756f5
+commit 9ed93b9a5d4ea9cbf511147d68a18d4c271c72f9
+rename killed=yes exit=1 debris=1 rerun=0 debris_after=1 stored=yes

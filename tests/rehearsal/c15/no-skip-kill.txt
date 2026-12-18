@@ -1,0 +1,13 @@
+c15 v1
+run no-skip-kill
+source 3a275cccaf56515d5c4737df684f5dd6e1855fb4265578ff457685dc020756f5
+commit 9ed93b9a5d4ea9cbf511147d68a18d4c271c72f9
+kill keyhost-ops fetched killed=yes exit=-9 rerun=0 ids=equal leaves=0
+kill keyhost-ops made killed=yes exit=-9 rerun=0 ids=equal leaves=0
+kill keyhost-ops logged killed=yes exit=-9 rerun=0 ids=equal leaves=0
+kill rebuild-ops built killed=yes exit=-9 rerun=0 ids=equal leaves=0
+kill rebuild-ops submitted killed=yes exit=-9 rerun=0 ids=equal leaves=0
+kill rebuild-ops packed killed=yes exit=-9 rerun=1 ids=missing leaves=0
+kill rebuild-ops put killed=yes exit=-9 rerun=1 ids=equal leaves=0
+kill link-ship pushed killed=yes exit=-9 rerun=0 ids=equal leaves=0
+kill link-ship acked killed=yes exit=-9 rerun=0 ids=equal leaves=0

@@ -729,3 +729,9 @@ then:
   `link_reset` clears `.arrival/<kind>` with the entries (case through
   `C15.link_digest`; mutants `rehearse-link-digest-arrivals` and
   `rehearse-link-digest-counter`).
+- The run at 9ed93b9 passed (REHEARSAL-OK 9ed93b9a5d4e…, production
+  restarted): its eight C15 transcripts are recorded in
+  tests/rehearsal/c15/ (REHEARSE-CASES 751 → 759), current over the C15
+  sources. Gates over them: `make check` green; every mutant whose anchor
+  lies in a line changed since 2a66330 is one of the run fixes' own,
+  each red-proved.
