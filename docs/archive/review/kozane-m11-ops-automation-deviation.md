@@ -722,3 +722,10 @@ then:
     a second carrier's upload beside it (second keyhost-ops, corrupt:
     ENOSPC). It is 256 MiB, and the stand-in link's 256 MiB for the
     corrupt release beside X's (production's 4 GiB and 1 GiB unchanged).
+- The run at 6cffb42 passed every scenario but link-ship's kills, still
+  `ids=differ`: besides the link's arrival clocks, its spool keeps its
+  own count (`.counter`) and arrival order (`.arrival/<kind>/<id>`), which
+  run on across C15's resets. The link digest now skips those too, and
+  `link_reset` clears `.arrival/<kind>` with the entries (case through
+  `C15.link_digest`; mutants `rehearse-link-digest-arrivals` and
+  `rehearse-link-digest-counter`).

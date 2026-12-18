@@ -759,7 +759,8 @@ CASES_FOR_GATE = {
              "rehearse-dropper-close-only",
              "monitorhost-outbox-dir-umask", "monitorhost-outbox-file-umask",
              "monitorhost-outbox-dir-chmod",
-             "rehearse-digest-skip-top-only"},
+             "rehearse-digest-skip-top-only",
+             "rehearse-link-digest-arrivals", "rehearse-link-digest-counter"},
     "lint": {"lint"},
     "audit": {"audit"},
     "lint-pds": {"lint-pds", "tls-audit-names"},
@@ -11109,7 +11110,16 @@ CASES = {
     "rehearse-digest-skip-top-only": (["pins"], lambda t: edit(
         t, 'tools/rehearse-deploy', '            if p != d and p.relative_to(d).parts[0] in skip:\n',
         '            if p.parent == d and p.name in skip:\n'),
-        'FAIL c15 allow: the link digest ignores what a skipped entry holds'),
+        'FAIL c15 allow: the link digest ignores the arrival clocks, the spool\'s count and arrival order'),
+    # the C15 run at 6cffb42: the spool's own bookkeeping entered the link digest
+    "rehearse-link-digest-arrivals": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'skip=(MH.ARRIVED, xfer.ARRIVALS, xfer.COUNTER))',
+        'skip=(MH.ARRIVED, xfer.COUNTER))'),
+        "FAIL c15 allow: the link digest ignores the arrival clocks, the spool's count and arrival order"),
+    "rehearse-link-digest-counter": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', 'skip=(MH.ARRIVED, xfer.ARRIVALS, xfer.COUNTER))',
+        'skip=(MH.ARRIVED, xfer.ARRIVALS))'),
+        "FAIL c15 allow: the link digest ignores the arrival clocks, the spool's count and arrival order"),
     "suite-exit-monitorhost": (["pins"], lambda t: edit(
         t, 'tests/tools/test_monitorhost.py', 'def case_units(base) -> list:\n',
         'def case_units(base) -> list:\n    raise SystemExit("planted")\n'),

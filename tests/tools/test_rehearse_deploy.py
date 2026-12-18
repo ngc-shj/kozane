@@ -1011,19 +1011,27 @@ def c15_piece_cases(base: pathlib.Path) -> list:
         why = str(e)
     srv.close()
     out.append(("c15 allow: a second dropper binds the port the first one left", why is None, why or ""))
-    # The link's arrivals, under artifacts/arrived/<kind>/, hold each run's clock.
-    arts = base / "digest/artifacts"
-    (arts / "arrived/release").mkdir(parents=True)
+    # The link's arrival clocks and the spool's count and arrival order run
+    # on across C15's resets: a rerun's stored entries match by what they hold.
+    c = RD.C15.__new__(RD.C15)
+    c.link = base / "digest"
+    arts = c.link / "artifacts"
+    for sub in (RD.MH.ARRIVED, RD.xfer.ARRIVALS):
+        (arts / sub / "release").mkdir(parents=True)
     (arts / "release/r1").mkdir(parents=True)
     (arts / "release/r1/manifest").write_bytes(b"m")
-    (arts / "arrived/release/r1").write_text("100\n")
-    before = RD.tree_digest(arts, skip=("arrived",))
-    (arts / "arrived/release/r1").write_text("200\n")
-    out.append(("c15 allow: the link digest ignores what a skipped entry holds",
-                RD.tree_digest(arts, skip=("arrived",)) == before, ""))
+
+    def bookkeep(n: int):
+        for sub in (RD.MH.ARRIVED, RD.xfer.ARRIVALS):
+            (arts / sub / "release/r1").write_text(f"{n}\n")
+        (arts / RD.xfer.COUNTER).write_text(f"{n}\n")
+    bookkeep(1)
+    before = c.link_digest()
+    bookkeep(2)
+    out.append(("c15 allow: the link digest ignores the arrival clocks, the spool's count and arrival order",
+                c.link_digest() == before, ""))
     (arts / "release/r1/manifest").write_bytes(b"n")
-    out.append(("c15 deny: the link digest sees a stored entry's bytes",
-                RD.tree_digest(arts, skip=("arrived",)) != before, ""))
+    out.append(("c15 deny: the link digest sees a stored entry's bytes", c.link_digest() != before, ""))
     return out
 
 

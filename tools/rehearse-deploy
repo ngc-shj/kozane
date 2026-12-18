@@ -4477,12 +4477,14 @@ class C15:
         self.host.remove(pp(self.run, HS.LINK_ACKED))
         arts = self.link / "artifacts"
         for kind in xfer.LINK_KINDS:
-            for top in (arts / kind, arts / MH.ARRIVED / kind):
+            for top in (arts / kind, arts / MH.ARRIVED / kind, arts / xfer.ARRIVALS / kind):
                 for name in os.listdir(top) if top.is_dir() else []:
                     clear_path(top / name)
 
     def link_digest(self) -> str:
-        return tree_digest(self.link / "artifacts", skip=(MH.ARRIVED,))
+        # What is stored, not when: the link's arrival clocks and the
+        # spool's own count and arrival order run on across resets.
+        return tree_digest(self.link / "artifacts", skip=(MH.ARRIVED, xfer.ARRIVALS, xfer.COUNTER))
 
     def link_records(self) -> str:
         acked = self.host.p(pp(self.run, HS.LINK_ACKED))
