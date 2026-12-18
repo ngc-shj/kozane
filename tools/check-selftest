@@ -757,7 +757,8 @@ CASES_FOR_GATE = {
              "host-setup-held-bound-early", "host-setup-skipped-rest", "host-setup-skipped-carry", "host-setup-skipped-tail-first", "host-setup-skipped-tail-next", "host-setup-skipped-middle", "host-setup-status-boot-held", "host-setup-status-boot-check", "host-setup-status-boot-search", "host-setup-log-dir-isdir", "host-setup-status-before-option", "host-setup-status-boot-option", "gateway-ops-status-boot-value", "gateway-ops-status-boot-shape", "gateway-ops-status-boot-e2e", "rehearse-upgrade-argv-status-boot", "rehearse-c15-leg1-status-boot",
              "rehearse-inventory-live-off", "rehearse-inventory-live-mode",
              "rehearse-dropper-close-only",
-             "monitorhost-outbox-dir-umask", "monitorhost-outbox-file-umask"},
+             "monitorhost-outbox-dir-umask", "monitorhost-outbox-file-umask",
+             "monitorhost-outbox-dir-chmod"},
     "lint": {"lint"},
     "audit": {"audit"},
     "lint-pds": {"lint-pds", "tls-audit-names"},
@@ -11091,13 +11092,18 @@ CASES = {
         'FAIL c15 allow: a second dropper binds the port the first one left'),
     # C15 real run: the link reads the outbox by group past the tick's UMask
     "monitorhost-outbox-dir-umask": (["pins"], lambda t: edit(
-        t, 'tools/monitorhost', '                os.fchmod(sub, 0o750)\n',
-        '                pass\n'),
-        'FAIL status signing: under UMask=0077, outbox/<time>/ is 0750 and its files 0640'),
+        t, 'tools/monitorhost', '            mask = os.umask(0o027)\n',
+        '            mask = os.umask(0o077)\n'),
+        'FAIL status signing: under UMask=0077, outbox/<time>/ keeps the setgid bit, 2750, and its files are 0640'),
     "monitorhost-outbox-file-umask": (["pins"], lambda t: edit(
         t, 'tools/monitorhost', '                    os.fchmod(out, 0o640)\n',
         ''),
-        'FAIL status signing: under UMask=0077, outbox/<time>/ is 0750 and its files 0640'),
+        'FAIL status signing: under UMask=0077, outbox/<time>/ keeps the setgid bit, 2750, and its files are 0640'),
+    # the C15 run at f02babf: a chmod by kozane-mon drops the outbox's setgid bit
+    "monitorhost-outbox-dir-chmod": (["pins"], lambda t: edit(
+        t, 'tools/monitorhost', '            sub = os.open(temp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)\n            try:\n                for name, body',
+        '            sub = os.open(temp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)\n            try:\n                os.fchmod(sub, 0o750)\n                for name, body'),
+        'FAIL status signing: under UMask=0077, outbox/<time>/ keeps the setgid bit, 2750, and its files are 0640'),
     "suite-exit-monitorhost": (["pins"], lambda t: edit(
         t, 'tests/tools/test_monitorhost.py', 'def case_units(base) -> list:\n',
         'def case_units(base) -> list:\n    raise SystemExit("planted")\n'),

@@ -2736,6 +2736,7 @@ def case_status_signing(base) -> list:
                     d.is_dir() and not verifies(body.replace(str(T0).encode(), str(T0 + 1).encode())), text))
         # The tick's unit runs under UMask=0077; the link reads by group.
         w.monitor(status={"time": T0 + 60, "gateways": {}, "releases": {}})
+        os.chmod(w.p("/var/spool/kozane/link/outbox"), 0o2750)
         old = os.umask(0o077)
         try:
             rc, text = w.tick()
@@ -2743,8 +2744,8 @@ def case_status_signing(base) -> list:
             os.umask(old)
         d = w.p(f"/var/spool/kozane/link/outbox/{T0 + 60}")
         modes = {p.name: stat.S_IMODE(p.stat().st_mode) for p in [d, *d.iterdir()]} if d.is_dir() else {}
-        out.append(("status signing: under UMask=0077, outbox/<time>/ is 0750 and its files 0640",
-                    rc == 0 and modes == {str(T0 + 60): 0o750, "status.json": 0o640,
+        out.append(("status signing: under UMask=0077, outbox/<time>/ keeps the setgid bit, 2750, and its files are 0640",
+                    rc == 0 and modes == {str(T0 + 60): 0o2750, "status.json": 0o640,
                                           "status.json.monitor-sig": 0o640}, text + repr(modes)))
         for k in range(1, 5):
             w.monitor(status={"time": T0 + k * 3600, "gateways": {}, "releases": {}})

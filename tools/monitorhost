@@ -2115,12 +2115,17 @@ def sign_status(a):
         if str(t) not in os.listdir(fd):
             temp = f"{xfer.TEMP}{t}"
             xfer.remove_at(fd, temp)
-            os.mkdir(temp, 0o750, dir_fd=fd)
+            # The link reads by the outbox's group, which the new directory
+            # takes with its setgid bit: modes are set past the tick's
+            # UMask=0077 by umask, since a chmod by kozane-mon, not in that
+            # group, would drop the bit and the files' group with it.
+            mask = os.umask(0o027)
+            try:
+                os.mkdir(temp, 0o750, dir_fd=fd)
+            finally:
+                os.umask(mask)
             sub = os.open(temp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             try:
-                # The link reads them by the outbox's group: modes set past
-                # the tick's UMask=0077.
-                os.fchmod(sub, 0o750)
                 for name, body in (("status.json", data), ("status.json.monitor-sig", r.stdout)):
                     out = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640, dir_fd=sub)
                     os.fchmod(out, 0o640)

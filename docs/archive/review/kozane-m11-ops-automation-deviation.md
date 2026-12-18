@@ -701,3 +701,12 @@ then:
     `sign_status` now sets 0750 and 0640 explicitly (case: status signing
     under UMask=0077; mutants `monitorhost-outbox-dir-umask` and
     `monitorhost-outbox-file-umask`).
+- The run at f02babf passed every kill scenario and failed the link's
+  status read again: the outbox is setgid with the link's group, and
+  `fchmod(sub, 0o750)` by kozane-mon, not in that group, dropped the bit,
+  so the files took the monitor's group. The directory is now made under
+  umask 027 and never chmod-ed, so it keeps the bit (case: outbox/<time>/
+  keeps the setgid bit, 2750; mutant `monitorhost-outbox-dir-chmod`, and
+  `monitorhost-outbox-dir-umask` re-anchored). Sweep: every other chmod in
+  `xfer.py` and `monitorhost` sets a regular file, or is a no-op under a
+  setgid parent (xfer's receive).
