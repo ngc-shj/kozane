@@ -3013,7 +3013,7 @@ def case_install_link_loopback(base) -> list:
     unit = i.unit("kozane-rehearsal-link-fs.service")
     image, mount = f"{i.top}/var/lib/kozane-link.img", f"{i.top}/var/spool/kozane/link"
     out.append(("install-link loopback: a small image mounted by a rehearsal unit, started, its stop unmounting it",
-                f"fallocate -l 128M $ROOT{PREFIX}/var/lib/kozane-link.img.new" in calls
+                f"fallocate -l 256M $ROOT{PREFIX}/var/lib/kozane-link.img.new" in calls
                 and "systemctl start kozane-rehearsal-link-fs.service" in calls
                 and not any(c.startswith("systemctl enable") or ".mount" in c for c in calls)
                 and f"\nExecStart=/usr/bin/mount -o loop,nodev,nosuid,noexec {image} {mount}\n" in unit

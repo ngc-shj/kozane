@@ -1011,6 +1011,19 @@ def c15_piece_cases(base: pathlib.Path) -> list:
         why = str(e)
     srv.close()
     out.append(("c15 allow: a second dropper binds the port the first one left", why is None, why or ""))
+    # The link's arrivals, under artifacts/arrived/<kind>/, hold each run's clock.
+    arts = base / "digest/artifacts"
+    (arts / "arrived/release").mkdir(parents=True)
+    (arts / "release/r1").mkdir(parents=True)
+    (arts / "release/r1/manifest").write_bytes(b"m")
+    (arts / "arrived/release/r1").write_text("100\n")
+    before = RD.tree_digest(arts, skip=("arrived",))
+    (arts / "arrived/release/r1").write_text("200\n")
+    out.append(("c15 allow: the link digest ignores what a skipped entry holds",
+                RD.tree_digest(arts, skip=("arrived",)) == before, ""))
+    (arts / "release/r1/manifest").write_bytes(b"n")
+    out.append(("c15 deny: the link digest sees a stored entry's bytes",
+                RD.tree_digest(arts, skip=("arrived",)) != before, ""))
     return out
 
 

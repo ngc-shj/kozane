@@ -710,3 +710,15 @@ then:
   `monitorhost-outbox-dir-umask` re-anchored). Sweep: every other chmod in
   `xfer.py` and `monitorhost` sets a regular file, or is a no-op under a
   setgid parent (xfer's receive).
+- The run at 69141b1 passed the drop, rename and every keyhost-ops and
+  rebuild-ops kill scenario, and failed two ways:
+  - link-ship's kill scenarios read `ids=differ`: `tree_digest` skipped
+    only the entry named in `skip`, not what it holds, so the link's
+    `arrived/<kind>/<id>` clocks entered the digest and no rerun could
+    match the reference. A skipped entry now skips its whole subtree
+    (cases: allow a changed arrival, deny a changed stored byte; mutant
+    `rehearse-digest-skip-top-only`).
+  - the exchange's 64 MiB stand-in filesystem held one release but not
+    a second carrier's upload beside it (second keyhost-ops, corrupt:
+    ENOSPC). It is 256 MiB, and the stand-in link's 256 MiB for the
+    corrupt release beside X's (production's 4 GiB and 1 GiB unchanged).

@@ -2008,12 +2008,12 @@ def sha256_of(path: pathlib.Path) -> str | None:
 
 def tree_digest(*dirs: pathlib.Path, skip: tuple = ()) -> str:
     """One sha256 over every path, type and file's bytes under `dirs`, but
-    the entries directly under them named in `skip`: what a refusal must
-    leave byte-identical."""
+    the entries directly under them named in `skip`, with all they hold:
+    what a refusal must leave byte-identical."""
     h = hashlib.sha256()
     for d in dirs:
         for p in sorted([d, *d.rglob("*")] if d.exists() else [d]):
-            if p.parent == d and p.name in skip:
+            if p != d and p.relative_to(d).parts[0] in skip:
                 continue
             h.update(f"{p}\0{'link' if p.is_symlink() else 'dir' if p.is_dir() else 'file'}\0".encode())
             if p.is_file() and not p.is_symlink():
@@ -4044,7 +4044,7 @@ LINK_ID = LOOP_UID_BASE + 7
 assert H.REHEARSAL_ACCOUNT.fullmatch(XCHG_USER_R) and HS.REHEARSAL_XCHG_USER == XCHG_USER_R
 assert HS.REHEARSAL_LINK_USER == MH.REHEARSAL_LINK
 XCHG_PORT, DROP_PORT = 51824, 51825
-XCHG_FS_MIB = 64
+XCHG_FS_MIB = 256
 XCHG_FS_UNIT, XCHG_SSHD_UNIT = "kozane-rehearsal-exchange-fs.service", "kozane-rehearsal-xchg-sshd.service"
 XCHG_SSHD_CONF, XCHG_HOST_KEY = "/etc/ssh/kozane-rehearsal-xchg.conf", "/etc/ssh/xchg_host_ed25519_key"
 C15_DIR = "/c15"

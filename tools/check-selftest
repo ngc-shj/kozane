@@ -758,7 +758,8 @@ CASES_FOR_GATE = {
              "rehearse-inventory-live-off", "rehearse-inventory-live-mode",
              "rehearse-dropper-close-only",
              "monitorhost-outbox-dir-umask", "monitorhost-outbox-file-umask",
-             "monitorhost-outbox-dir-chmod"},
+             "monitorhost-outbox-dir-chmod",
+             "rehearse-digest-skip-top-only"},
     "lint": {"lint"},
     "audit": {"audit"},
     "lint-pds": {"lint-pds", "tls-audit-names"},
@@ -11104,6 +11105,11 @@ CASES = {
         t, 'tools/monitorhost', '            sub = os.open(temp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)\n            try:\n                for name, body',
         '            sub = os.open(temp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)\n            try:\n                os.fchmod(sub, 0o750)\n                for name, body'),
         'FAIL status signing: under UMask=0077, outbox/<time>/ keeps the setgid bit, 2750, and its files are 0640'),
+    # the C15 run at 69141b1: a skipped entry's contents were digested
+    "rehearse-digest-skip-top-only": (["pins"], lambda t: edit(
+        t, 'tools/rehearse-deploy', '            if p != d and p.relative_to(d).parts[0] in skip:\n',
+        '            if p.parent == d and p.name in skip:\n'),
+        'FAIL c15 allow: the link digest ignores what a skipped entry holds'),
     "suite-exit-monitorhost": (["pins"], lambda t: edit(
         t, 'tests/tools/test_monitorhost.py', 'def case_units(base) -> list:\n',
         'def case_units(base) -> list:\n    raise SystemExit("planted")\n'),

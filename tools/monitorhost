@@ -335,7 +335,7 @@ LINK_DROPIN = "/etc/ssh/sshd_config.d/60-kozane-link.conf"
 # would be the prefix's path, not a rehearsal name).
 REHEARSAL_LINK = "kozane-rehearsal-link"
 REHEARSAL_LINK_FS_UNIT = "kozane-rehearsal-link-fs.service"
-LOOPBACK_LINK_FS_MIB = 128
+LOOPBACK_LINK_FS_MIB = 256
 # The monitor's own status signature (C8, control class DA): its key, made
 # at install-link, and the namespace keyhost-ops verifies it under.
 STATUS_KEY = f"{MON_DIR}/status-key"
